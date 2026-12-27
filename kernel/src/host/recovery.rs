@@ -15,6 +15,7 @@ use crate::checkpoint::{
 use crate::Handle;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -107,6 +108,47 @@ fn report_for_checkpoint(cp: &CheckpointPayload, restored_triggers: Vec<HandleCh
 
 pub(crate) fn hc(h: Handle) -> HandleCheckpoint { HandleCheckpoint { kernel: h.kernel, slot: h.slot, generation: h.generation } }
 fn handle(h: &HandleCheckpoint) -> Handle { Handle { kernel: h.kernel, slot: h.slot, generation: h.generation } }
+
+// A binding can make a tool callable. Only the original system services are
+// durable. No custom alias, recycled slot or edited target inherits a route.
+fn builtin_matches(live: &crate::Slot, program: u64) -> bool {
+    let Some(c) = &live.config else { return false };
+    live.generation == 1 && live.ring == crate::Ring::System
+        && live.terminal.is_none() && !live.stopped && live.awaiting.is_none()
+        && !live.run_revoked && live.rights.contains(crate::Rights::RUN | crate::Rights::FIRE)
+        && live.state == crate::State::Running
+        && c.source.kind == crate::contract::config::SourceKind::Signal && c.source.is_call_only()
+        && c.target.kind == crate::contract::config::TargetKind::Program
+        && c.target.program.as_ref().is_some_and(|p| {
+            p.id == program && p.function == "click" && p.version.is_none()
+        })
+}
+
+fn restore_with_tools(
+    config: &HostConfig,
+    kernel: &mut crate::Kernel,
+    cp: &CheckpointPayload,
+) -> Result<(Vec<HandleCheckpoint>, BTreeMap<String, Handle>), String> {
+    use crate::checkpoint::CheckpointError::Corrupt;
+    crate::checkpoint::restore_kernel_checked(kernel, &cp.kernel, |slots| {
+        let mut bindings = BTreeMap::new();
+        if !config.tools.enabled || config.concurrency.slots < 3 {
+            return Ok(bindings);
+        }
+        for (name, entry) in &cp.host.builtin_tools {
+            let Some((_, program, slot)) = super::builtin_tool_slots(config).into_iter()
+                .find(|(key, _, _)| *key == name) else {
+                return Err(Corrupt("unknown built-in tool binding in checkpoint".to_owned()));
+            };
+            let expected = Handle { kernel: cp.kernel.kernel_id, slot, generation: 1 };
+            if handle(entry) != expected || !slots.get(slot).is_some_and(|s| builtin_matches(s, program)) {
+                return Err(Corrupt(format!("checkpoint tool binding {name} does not match the configured service")));
+            }
+            bindings.insert(name.clone(), expected);
+        }
+        Ok(bindings)
+    }).map_err(|e| e.to_string())
+}
 
 pub(crate) fn normalized_path(raw: &str) -> String {
     let path = Path::new(raw);
@@ -267,7 +309,18 @@ fn build_payload_forced(host: &Host, saved_at_us: u64, revision: u64, forced: Op
     let archive_identities = Some(host.archive.checkpoint_identities());
     #[cfg(not(feature = "sqlite"))]
     let archive_identities = None;
-    let host_cp = HostCheckpoint { now: saved_at_us, macro_bindings, caller_scopes, archive_acl, archive_owned, archive_grants, archive_identities };
+    let mut builtin_tools = BTreeMap::new();
+    if host.config.tools.enabled && host.config.concurrency.slots >= 3 {
+        for (name, program, slot) in super::builtin_tool_slots(&host.config) {
+            if let Some(h) = host.tool_handle(name)
+                && h.slot == slot
+                && host.kernel().lookup(h).is_some_and(|s| builtin_matches(s, program))
+            {
+                builtin_tools.insert(name.to_owned(), hc(h));
+            }
+        }
+    }
+    let host_cp = HostCheckpoint { now: saved_at_us, builtin_tools, macro_bindings, caller_scopes, archive_acl, archive_owned, archive_grants, archive_identities };
     #[cfg(feature = "sqlite")]
     validate_p05_credentials(&harness, &host_cp)?;
     Ok(CheckpointPayload {
@@ -473,7 +526,8 @@ pub fn restore_on_start(host: &mut Host, envelope: crate::checkpoint::Checkpoint
     #[cfg(feature = "sqlite")]
     validate_archive_acl_mismatches(host, &cp.host.archive_acl)?;
     validate_p05_credentials(&cp.harness, &cp.host)?;
-    let handles = crate::checkpoint::restore_kernel(host.harness.kernel_mut(), &cp.kernel).map_err(|e| e.to_string())?;
+    let (handles, bindings) = restore_with_tools(&host.config, host.harness.kernel_mut(), &cp)?;
+    host.tools.handles = bindings;
     host.harness.checkpoint_restore(&cp.harness, &cp.permissions)?;
     #[cfg(feature = "sqlite")]
     host.archive.restore_identity_checkpoint(cp.host.archive_identities.as_deref())?;
@@ -1015,8 +1069,9 @@ pub fn inspect_recovery_checkpoint(config: &HostConfig, planned: &[super::config
     let visible = inspect_archive_readonly(config.archive.path.as_deref(), &cp.archive)?;
     validate_p05_credentials(&cp.harness, &cp.host)?;
     validate_planned_static(&cp, planned)?;
-    let mut kernel = crate::Kernel::new(cp.kernel.capacity);
-    let handles = crate::checkpoint::restore_kernel(&mut kernel, &cp.kernel).map_err(|e| e.to_string())?;
+    // Apply the same capacity check as Host::try_new before accepting routes.
+    let mut kernel = crate::Kernel::new(config.concurrency.slots);
+    let (handles, _) = restore_with_tools(config, &mut kernel, &cp)?;
     let mut paused = Vec::new();
     for h in &handles {
         let handle = Handle { kernel: h.kernel, slot: h.slot, generation: h.generation };

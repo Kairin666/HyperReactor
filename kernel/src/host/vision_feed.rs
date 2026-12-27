@@ -4,7 +4,6 @@
 //! captured frame. This is host code on the production path, not a test hook.
 use super::Host;
 use crate::{
-    Rights,
     adapter::{self, Caret, CaptureRequest, Rect, Scale},
     frames::Frame,
     host::{program::tools, tracking::TrackAlgorithmId},
@@ -223,10 +222,7 @@ impl Host {
         }
         let interval_us = cfg.refresh_ms.saturating_mul(1_000);
         let timeout_us = cfg.timeout_ms.saturating_mul(1_000);
-        let track_handle = self.tool_handle(tools::TRACK_SIGNAL);
-        let authorized = track_handle.is_some_and(|h| {
-            self.harness.kernel().permits(h, Rights::VIEW | Rights::HID)
-        });
+        let authorized = self.tool_feed_issuer(tools::TRACK_SIGNAL, now).is_some();
         let connected = !self.is_estopped() && !self.bridge.is_closed();
         if !authorized || !connected {
             if !self.vision.active.is_empty() || self.vision.pending.is_some() {
@@ -305,7 +301,6 @@ impl Host {
         self.vision.next_due_us = now.saturating_add(interval_us);
         self.vision.stats.requests += 1;
         self.vision.stats.last_request_us = Some(now);
-        let _ = track_handle;
         self.bus.emit(
             now,
             crate::obs::EventKind::Other("vision.requested".to_owned()),

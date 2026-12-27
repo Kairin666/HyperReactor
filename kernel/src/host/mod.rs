@@ -1427,13 +1427,7 @@ impl Host {
     /// The contract uses `*` for handle-addressed calls. Mark both tools
     /// call-only so broadcasts cannot consume a fire or count a delivery.
     fn install_tool_triggers(&mut self) {
-        let slots = self.config.concurrency.slots;
-        let any_slot = self.config.tools.any_slot.unwrap_or(slots - 2);
-        let track_slot = self.config.tools.track_slot.unwrap_or(slots - 1);
-        for (name, program, slot) in [
-            (tools::ANY_SIGNAL, tools::ANY_PROGRAM, any_slot),
-            (tools::TRACK_SIGNAL, tools::TRACK_PROGRAM, track_slot),
-        ] {
+        for (name, program, slot) in builtin_tool_slots(&self.config) {
             let config = tool_trigger_config(program, "click");
             match self.register(slot, Ring::System, crate::Rights::ALL, Arc::new(config), self.now) {
                 Ok(handle) => self.bind_tool_handle(name, handle),
@@ -1461,6 +1455,22 @@ impl Host {
     /// The Trigger handle bound to a tool name.
     pub fn tool_handle(&self, name: &str) -> Option<Handle> {
         self.tools.handles.get(name).copied()
+    }
+
+    /// A durable binding survives a restart, but its producer stays dormant
+    /// until that specific Trigger resumes. Use the same check for timers,
+    /// the candidate warm-up wait and actual device requests.
+    fn tool_feed_issuer(&self, name: &str, now: u64) -> Option<Handle> {
+        use crate::Rights;
+        let handle = self.tool_handle(name)?;
+        let kernel = self.harness.kernel();
+        let slot = kernel.lookup(handle)?;
+        (slot.state == crate::State::Running
+            && !slot.stopped && !slot.run_revoked
+            && !crate::triggers::halted(slot) && !crate::triggers::exhausted(slot)
+            && slot.rights.contains(Rights::RUN | Rights::FIRE | Rights::VIEW | Rights::HID)
+            && !kernel.expired_at(handle, now))
+            .then_some(handle)
     }
 
     /// Declare core model tools whose host handler is wired for this host.
@@ -5502,11 +5512,8 @@ impl Host {
             && self.scene.observed
             && self.scene.viewport.is_some()
         {
-            let kernel = self.harness.kernel();
             if self.config.tools.candidates.enabled
-                && self
-                    .tool_handle(tools::ANY_SIGNAL)
-                    .is_some_and(|handle| kernel.permits(handle, crate::Rights::VIEW | crate::Rights::HID))
+                && self.tool_feed_issuer(tools::ANY_SIGNAL, now).is_some()
             {
                 let timeout_us = self.config.tools.candidates.timeout_ms.saturating_mul(1_000);
                 let at = match &self.candidate_feed.pending {
@@ -5516,9 +5523,7 @@ impl Host {
                 offer(at.max(now.saturating_add(1)));
             }
             if self.config.tools.vision.enabled
-                && self
-                    .tool_handle(tools::TRACK_SIGNAL)
-                    .is_some_and(|handle| kernel.permits(handle, crate::Rights::VIEW | crate::Rights::HID))
+                && self.tool_feed_issuer(tools::TRACK_SIGNAL, now).is_some()
             {
                 let timeout_us = self.config.tools.vision.timeout_ms.saturating_mul(1_000);
                 if let Some(at) = self.vision.next_wake_us(timeout_us, now) {
@@ -5782,16 +5787,14 @@ impl Host {
 
     /// True while an enabled candidate feed is still waiting for its first
     /// snapshot and the issuer still has the authority to obtain one.
-    fn candidate_cold_start_eligible(&self) -> bool {
+    fn candidate_cold_start_eligible(&self, now: u64) -> bool {
         let cfg = self.config.tools.candidates;
         cfg.enabled
             && self.config.tools.enabled
             && !self.is_estopped()
             && !self.bridge.is_closed()
             && self.tools.candidates().is_none()
-            && self
-                .tool_handle(tools::ANY_SIGNAL)
-                .is_some_and(|handle| self.harness.kernel().permits(handle, crate::Rights::VIEW | crate::Rights::HID))
+            && self.tool_feed_issuer(tools::ANY_SIGNAL, now).is_some()
     }
 
     /// Set the cold-start anchor on the first eligible step and return the end
@@ -5800,7 +5803,7 @@ impl Host {
     /// the periodic fire (not consuming it) until the first listing arrives or
     /// tools.candidates.timeout_ms elapses turns that race into a bounded wait.
     fn candidate_cold_start_until_mut(&mut self, now: u64) -> Option<u64> {
-        if !self.candidate_cold_start_eligible() {
+        if !self.candidate_cold_start_eligible(now) {
             self.candidate_feed.cold_start_since_us = None;
             return None;
         }
@@ -5811,7 +5814,7 @@ impl Host {
 
     /// Read-only form for next_wake_us (the anchor is set by step).
     fn candidate_cold_start_until(&self, now: u64) -> Option<u64> {
-        if !self.candidate_cold_start_eligible() {
+        if !self.candidate_cold_start_eligible(now) {
             return None;
         }
         let since = self.candidate_feed.cold_start_since_us?;
@@ -5858,11 +5861,9 @@ impl Host {
         // The candidate feed is scoped to the any tool Trigger: it is the
         // producer whose VIEW/HID authorizes the listing. If those rights are
         // gone, or the device is gone/estopped, no snapshot may be reused.
-        let issuer = self.tool_handle(tools::ANY_SIGNAL);
-        let authorized = issuer
-            .is_some_and(|handle| self.harness.kernel().permits(handle, crate::Rights::VIEW | crate::Rights::HID));
+        let issuer = self.tool_feed_issuer(tools::ANY_SIGNAL, now);
         let connected = !self.is_estopped() && !self.bridge.is_closed();
-        if !authorized || !connected {
+        if issuer.is_none() || !connected {
             let reason = if connected {
                 "candidate issuer lost view or hid"
             } else {
@@ -7283,6 +7284,14 @@ fn single_round(slot: &crate::Slot) -> bool {
 /// next step is productive: the effect is settled as stale.
 fn round_deadline(round: &RoundState) -> Option<u64> {
     round.action_deadline_us()
+}
+
+fn builtin_tool_slots(config: &HostConfig) -> [(&'static str, u64, usize); 2] {
+    let slots = config.concurrency.slots;
+    [
+        (tools::ANY_SIGNAL, tools::ANY_PROGRAM, config.tools.any_slot.unwrap_or(slots.saturating_sub(2))),
+        (tools::TRACK_SIGNAL, tools::TRACK_PROGRAM, config.tools.track_slot.unwrap_or(slots.saturating_sub(1))),
+    ]
 }
 
 /// The configuration of a signal-sourced tool Trigger.

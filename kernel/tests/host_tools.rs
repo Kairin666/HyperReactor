@@ -33,8 +33,11 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        Self::open(Default::default(), None)
+    }
+
+    fn open(mut config: hyperreactor_kernel::host::config::HostConfig, restored: Option<Handle>) -> Self {
         let device = Arc::new(RecordingDevice::new(scene("https://example.com/app", 1, 1)));
-        let mut config = hyperreactor_kernel::host::config::HostConfig::default();
         config.concurrency.slots = 8;
         // The tool resolves its target through the kernel's ledger, so the
         // adapter reports no element metadata for the click itself. A
@@ -54,7 +57,7 @@ impl World {
         let mut deps = HostDeps::new(device.clone());
         let clock = Arc::new(ManualClock::new(NOW));
         deps.clock = clock.clone();
-        let mut host = Host::new(config, deps);
+        let mut host = Host::try_new(config, deps).expect("start a tool host");
         // A model Trigger stands in for the caller of the tool.
         let mut caller = TriggerConfig::default();
         caller.source.kind = SourceKind::External;
@@ -64,12 +67,13 @@ impl World {
         caller.target.kind = TargetKind::Llm;
         caller.limits.budget.rpm_class = RpmClass::Shared;
         caller.limits.expires_at_us = Some(u64::MAX / 2);
-        let caller = host
+        let caller = restored.unwrap_or_else(|| host
             .register(0, Ring::Reactor, Rights::ALL, Arc::new(caller), NOW)
-            .expect("the caller instance");
-        // The tool Triggers took the last two slots.
-        assert!(host.tool_handle("any").is_some());
-        assert!(host.tool_handle("track").is_some());
+            .expect("the caller instance"));
+        if restored.is_none() {
+            assert!(host.tool_handle("any").is_some());
+            assert!(host.tool_handle("track").is_some());
+        }
         // Wait for the first scene reading: the device pump delivers it.
         for _ in 0..500 {
             if host.scene().observed {
@@ -143,6 +147,107 @@ impl World {
     fn acts(&self) -> Vec<hyperreactor_kernel::adapter::ActRequest> {
         self.device.acts()
     }
+}
+
+#[cfg(feature = "sqlite")]
+fn durable_tools() -> (std::path::PathBuf, hyperreactor_kernel::host::config::HostConfig) {
+    use hyperreactor_kernel::host::config::{ArchiveMode, CheckpointMode, HostConfig};
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("hr-tools-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut cfg = HostConfig::default();
+    cfg.archive.mode = Some(ArchiveMode::Durable);
+    cfg.archive.path = Some(dir.join("archive.sqlite").to_string_lossy().into_owned());
+    cfg.checkpoint.mode = CheckpointMode::Durable;
+    cfg.checkpoint.path = Some(dir.join("state.json").to_string_lossy().into_owned());
+    cfg.tools.any_slot = Some(3);
+    cfg.tools.track_slot = Some(5);
+    (dir, cfg)
+}
+
+#[test]
+#[cfg(feature = "sqlite")]
+fn durable_tool_feeds_wait_for_their_own_explicit_resume() {
+    use hyperreactor_kernel::adapter::DeviceRequest;
+    let requests = |world: &World| {
+        let log = world.device.requests();
+        let candidates = log.iter().filter(|(_, r, _)| matches!(r, DeviceRequest::Candidates { .. })).count();
+        let captures = log.iter().filter(|(_, r, _)| matches!(r, DeviceRequest::Capture(_))).count();
+        (candidates, captures)
+    };
+    for (first, second, expected) in [("any", "track", (1, 0)), ("track", "any", (0, 1))] {
+        let (dir, mut cfg) = durable_tools();
+        cfg.tools.candidates.enabled = true;
+        cfg.tools.vision.enabled = true;
+        let mut original = World::open(cfg.clone(), None);
+        let caller = original.caller;
+        original.host.checkpoint_now().unwrap();
+        drop(original);
+
+        let mut world = World::open(cfg, Some(caller));
+        for _ in 0..50 { world.step(); }
+        assert_eq!(requests(&world), (0, 0), "paused bindings cannot start a feed");
+        assert_ne!(world.host.next_wake_us(), Some(world.clock.now() + 1));
+        let h = world.host.tool_handle(first).unwrap();
+        world.host.resume_recovered(h).unwrap();
+        world.step();
+        assert_eq!(requests(&world), expected, "resumed {first} only");
+        let h = world.host.tool_handle(second).unwrap();
+        world.host.resume_recovered(h).unwrap();
+        world.step();
+        assert_eq!(requests(&world), (1, 1));
+        assert!(world.acts().is_empty());
+        drop(world);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+#[cfg(feature = "sqlite")]
+fn durable_tool_handles_resume_the_original_generations_and_accept_fresh_work() {
+    use hyperreactor_kernel::contract::Status;
+    let (dir, cfg) = durable_tools();
+    let mut world = World::open(cfg.clone(), None);
+    let caller = world.caller;
+    let any = world.host.tool_handle("any").unwrap();
+    let track = world.host.tool_handle("track").unwrap();
+    world.candidates();
+    world.host.checkpoint_now().unwrap();
+    drop(world);
+
+    let mut world = World::open(cfg, Some(caller));
+    assert!(world.host.tools().candidates().is_none(), "restore bindings without old observations");
+    for (name, h) in [("any", any), ("track", track)] {
+        assert_eq!(world.host.kernel().state(h).unwrap().status(), Status::Paused);
+        assert_eq!(world.host.tool_handle(name), Some(h));
+    }
+    assert!(world.acts().is_empty());
+    world.host.resume_recovered(caller).unwrap();
+    let paused = world.turn();
+    assert!(world.host.signal_tool("any", &paused, json!({"task":"paused","count":1}), NOW).is_none());
+    world.host.kernel_mut().fail(paused);
+    assert_eq!(world.host.kernel().state(any).unwrap().fires(), 0);
+    world.host.resume_recovered(any).unwrap();
+    world.host.resume_recovered(track).unwrap();
+    assert_eq!(world.host.deliver(Event::Signal { name: "any".into() }, NOW), 0);
+    assert!(world.acts().is_empty());
+    world.candidates();
+    let turn = world.turn();
+    let (_, reply) = world.host.signal_tool("any", &turn, json!({"task":"after-restart","count":1}), NOW + 1)
+        .expect("a new handle-addressed call is accepted");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !world.host.rounds().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "tool did not settle");
+        world.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(matches!(reply.poll(world.host.kernel(), &turn),
+        hyperreactor_kernel::signals::Poll::Returned(value) if value["task"] == "after-restart"));
+    assert_eq!(world.acts().len(), 1);
+    assert_eq!(world.acts()[0].op, ActOp::Click);
+    world.host.kernel_mut().fail(turn);
+    drop(world);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

@@ -189,12 +189,129 @@ fn corrupt_truncated_bad_checksum_unknown_schema_and_missing_archive_fail_closed
 
 fn hex_bytes(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 fn reopen(dir: &Path) -> Host {
+    open_durable_host(durable_config(dir)).expect("reopen checkpoint")
+}
+fn open_durable_host(config: HostConfig) -> Result<Host, String> {
     let device = Arc::new(RecordingDevice::new(scene("https://example.com/recovery", 1, 1)));
     let mut deps = HostDeps::new(device);
     deps.output = Arc::new(RecordingOutput::new());
     deps.programs = registry(Arc::new(AtomicU64::new(0)));
     deps.clock = Arc::new(ManualClock::new(NOW));
-    Host::try_new(durable_config(dir), deps).expect("reopen checkpoint")
+    Host::try_new(config, deps)
+}
+
+#[test]
+fn builtin_tool_check_and_restart_agree_on_binding_identity_and_legacy_snapshots() {
+    use hyperreactor_kernel::{checkpoint::CheckpointEnvelope, host::recovery::inspect_recovery_checkpoint};
+    let dir = temp_dir("tool-bindings");
+    let mut config = durable_config(&dir);
+    config.tools.enabled = true;
+    let mut host = open_durable_host(config.clone()).unwrap();
+    let any = host.tool_handle("any").unwrap();
+    host.checkpoint_now().unwrap();
+    drop(host);
+    let raw = std::fs::read_to_string(dir.join("state.json")).unwrap();
+    let saved = serde_json::from_str::<CheckpointEnvelope>(&raw).unwrap().payload;
+    assert_eq!(saved.host.builtin_tools.len(), 2);
+    assert!(inspect_recovery_checkpoint(&config, &[]).unwrap().is_some());
+    for mismatch in ["generation", "kernel", "program", "slot", "name", "configured_slot"] {
+        let mut cp = saved.clone();
+        let mut current = config.clone();
+        let tool = cp.host.builtin_tools.get_mut("any").unwrap();
+        match mismatch {
+            "generation" => tool.generation += 1,
+            "kernel" => tool.kernel += 1,
+            "slot" => tool.slot += 1,
+            "program" => {
+                let slot = cp.kernel.slots.iter_mut().find(|s| s.slot == any.slot()).unwrap();
+                slot.config["target"]["program"]["id"] = json!(hyperreactor_kernel::host::program::TRACK_PROGRAM);
+            }
+            "name" => {
+                let entry = cp.host.builtin_tools.remove("any").unwrap();
+                cp.host.builtin_tools.insert("unknown".into(), entry);
+            }
+            "configured_slot" => current.tools.any_slot = Some(1),
+            _ => unreachable!(),
+        }
+        let text = serde_json::to_string(&cp.seal().unwrap()).unwrap();
+        write_checkpoint_text(&dir, &text);
+        let inspect = inspect_recovery_checkpoint(&current, &[]).err().expect(mismatch);
+        let restart = open_durable_host(current).err().expect(mismatch);
+        assert!(inspect.contains("tool binding"), "{mismatch}: {inspect}");
+        assert!(restart.contains("tool binding"), "{mismatch}: {restart}");
+        assert_eq!(std::fs::read_to_string(dir.join("state.json")).unwrap(), text);
+    }
+    write_checkpoint_text(&dir, &raw);
+    // Keep both service slot numbers stable but change the kernel capacity.
+    // The read-only check must predict the real host's refusal.
+    let mut resized = config.clone();
+    resized.tools.any_slot = Some(saved.host.builtin_tools["any"].slot);
+    resized.tools.track_slot = Some(saved.host.builtin_tools["track"].slot);
+    resized.concurrency.slots += 1;
+    assert!(open_durable_host(resized.clone()).err().unwrap().contains("slot capacity"));
+    assert!(inspect_recovery_checkpoint(&resized, &[]).err().is_some_and(|e| e.contains("slot capacity")));
+    let mut disabled = config.clone();
+    disabled.tools.enabled = false;
+    let host = open_durable_host(disabled).unwrap();
+    assert!(host.tool_handle("any").is_none() && host.tool_handle("track").is_none());
+    drop(host);
+
+    let mut legacy = saved;
+    legacy.host.builtin_tools.clear();
+    let raw = serde_json::to_string(&legacy.seal().unwrap()).unwrap();
+    assert!(!raw.contains("builtin_tools"));
+    write_checkpoint_text(&dir, &raw);
+    assert!(inspect_recovery_checkpoint(&config, &[]).unwrap().is_some());
+    let host = open_durable_host(config).unwrap();
+    assert!(host.tool_handle("any").is_none() && host.tool_handle("track").is_none());
+    assert_eq!(host.kernel().state(any).unwrap().status(), hyperreactor_kernel::contract::Status::Paused);
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn builtin_tool_validation_precedes_kernel_replacement() {
+    use hyperreactor_kernel::{checkpoint::CheckpointEnvelope, host::recovery::restore_on_start};
+    let dir = temp_dir("tool-rejected-restore");
+    let mut config = durable_config(&dir);
+    config.tools.enabled = true;
+    let mut host = open_durable_host(config).unwrap();
+    let any = host.tool_handle("any").unwrap();
+    let before = host.kernel().state(any).unwrap().status();
+    host.checkpoint_now().unwrap();
+    let raw = std::fs::read_to_string(dir.join("state.json")).unwrap();
+    let mut saved = serde_json::from_str::<CheckpointEnvelope>(&raw).unwrap().payload;
+    saved.host.builtin_tools.get_mut("any").unwrap().generation += 1;
+    let err = restore_on_start(&mut host, saved.seal().unwrap()).unwrap_err();
+    assert!(err.contains("tool binding"));
+    assert_eq!(host.tool_handle("any"), Some(any));
+    assert_eq!(host.kernel().state(any).unwrap().status(), before);
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn builtin_tool_restart_does_not_adopt_a_recycled_slot_or_custom_alias() {
+    let dir = temp_dir("tool-reuse");
+    let mut config = durable_config(&dir);
+    config.tools.enabled = true;
+    let mut host = open_durable_host(config.clone()).unwrap();
+    let any = host.tool_handle("any").unwrap();
+    let track = host.tool_handle("track").unwrap();
+    let target = host.kernel().config(any).unwrap().clone();
+    assert!(host.kernel_mut().revoke(None, any, Rights::RUN, |_, _, _| true));
+    let replacement = host.register(any.slot(), Ring::System, Rights::ALL, target, NOW).unwrap();
+    assert_ne!(replacement, any);
+    host.bind_tool_handle("custom", track);
+    host.checkpoint_now().unwrap();
+    drop(host);
+    let host = open_durable_host(config).unwrap();
+    assert_eq!(host.tool_handle("track"), Some(track));
+    assert_eq!(host.tool_handle("any"), None);
+    assert_eq!(host.tool_handle("custom"), None);
+    assert_eq!(host.contract_trigger_at(any.slot()).unwrap().0, replacement);
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
