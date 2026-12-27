@@ -622,6 +622,23 @@ fn w2_5_any_and_track_execute_and_refuse_per_ring() {
         assert_eq!(rig.device.acts().len(), 1, "track clicked ({ring:?})");
         assert_eq!(rig.device.acts()[0].op, ActOp::Click);
         assert_eq!(rig.refused(), 0, "track authorized ({ring:?})");
+        if ring == Ring::Reactor {
+            let mut limited = Rig::new(
+                ring, ALL_TAIL, true,
+                vec![vec![
+                    call("t", "track", r#"{"id":1}"#),
+                    call("s", "speak", r#"{"text":"extra"}"#),
+                    completed(),
+                ]],
+                Default::default(),
+            );
+            limit_output(&mut limited, 1);
+            let _tracker_keep = setup_track(&mut limited);
+            limited.fire_and_settle();
+            assert_eq!(limited.device.acts().len(), 1);
+            assert!(limited.output.spoken().is_empty());
+            assert_eq!(limited.refused(), 1);
+        }
         let mut rig = Rig::new(
             ring,
             ALL_TAIL,
@@ -653,6 +670,15 @@ fn audit_rig(op: &str, args: &str) -> Rig {
         vec![vec![call("c1", op, args), completed()]],
         Default::default(),
     )
+}
+
+fn limit_output(rig: &mut Rig, max_actions: u32) {
+    use hyperreactor_kernel::contract::ConfigVersion;
+    let mut config = rig.host.kernel().config(rig.caller).unwrap().as_ref().clone();
+    config.output.max_actions = max_actions;
+    rig.host.kernel_mut().replace_config(
+        rig.caller, Arc::new(config), ConfigVersion::new(2).unwrap(), rig.now,
+    ).unwrap();
 }
 
 fn audit_candidates(rig: &mut Rig) {
@@ -859,6 +885,68 @@ fn a_stale_menu_after_revocation_cannot_invoke_the_tool() {
         aborted.iter().any(|event| event.data["reason"] == json!("the caller lacks view or hid")),
         "the refusal names the missing permission: {aborted:?}"
     );
+}
+
+#[test]
+fn selector_budget_is_not_refunded_when_the_child_finds_no_member() {
+    let mut rig = Rig::new(
+        Ring::Reactor,
+        ALL_TAIL,
+        true,
+        vec![vec![
+            call("missing", "any", r#"{"ids":[77],"count":1}"#),
+            call("second", "any", r#"{"ids":[1],"count":1}"#),
+            completed(),
+        ]],
+        Default::default(),
+    );
+    limit_output(&mut rig, 1);
+    audit_candidates(&mut rig);
+    rig.fire_and_settle();
+    assert!(rig.device.acts().is_empty());
+    let events = rig.host.bus().snapshot(0);
+    assert_eq!(events.iter().filter(|e| e.kind == EventKind::ProgramStarted).count(), 1);
+    assert!(events.iter().any(|e| {
+        e.kind == EventKind::Other("intent.refused".into())
+            && e.data["reason"] == "the round reached its action limit"
+    }));
+}
+
+#[test]
+fn selector_budget_is_shared_with_direct_effects_without_double_counting_receipts() {
+    let script = || vec![
+        call("pick", "any", r#"{"ids":[1],"count":1}"#),
+        call("say", "speak", r#"{"text":"extra"}"#),
+        completed(),
+    ];
+    for (max, authorized) in [(1, true), (2, true), (1, false)] {
+        let mut rig = Rig::new(
+            Ring::Reactor, ALL_TAIL, true, vec![script(), script()], Default::default(),
+        );
+        limit_output(&mut rig, max);
+        if !authorized {
+            assert!(rig.host.kernel_mut().revoke(None, rig.caller, Rights::SIGNAL, |_, _, _| true));
+        }
+        audit_candidates(&mut rig);
+        for _ in 0..2 {
+            rig.fire_and_settle();
+        }
+        let speak = !authorized || max == 2;
+        assert_eq!(rig.device.acts().len(), if authorized { 2 } else { 0 });
+        assert_eq!(rig.output.spoken().len(), if speak { 2 } else { 0 }, "max={max}, authorized={authorized}");
+        assert_eq!(rig.refused(), if max == 2 { 0 } else { 2 });
+        let events = rig.host.bus().snapshot(0);
+        let committed: Vec<_> = events.iter().filter(|e| {
+            e.kind == EventKind::RoundCommitted && e.trigger == Some(rig.caller)
+        }).collect();
+        assert_eq!(committed.len(), 2);
+        for event in committed {
+            // The child owns its click. Only a directly submitted speak
+            // belongs in the parent model's device ledger.
+            assert_eq!(event.data["effects"], u64::from(speak));
+            assert_eq!(event.data["effect_ledger"]["queued"], u64::from(speak));
+        }
+    }
 }
 
 #[test]
