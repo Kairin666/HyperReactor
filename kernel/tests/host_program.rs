@@ -584,6 +584,79 @@ fn reset_is_refused_without_authorization_and_exclusive_with_it() {
 }
 
 #[test]
+fn program_output_boundaries_return_refusals_and_reset_on_the_next_round() {
+    use hyperreactor_kernel::{host::program::ProgramError, tools::Status};
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let records = observed.clone();
+    let worker = ProgramSpec::new(91, limits()).entry(EntrySpec {
+        name: "report".into(),
+        access: Access::Exclusive,
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+            let denied = ctx.act(Action::Display { text: "not listed".into() });
+            let allowed = ctx.act(Action::Speak { text: "listed".into() });
+            let extra = ctx.act(Action::Speak { text: "over budget".into() });
+            records.lock().unwrap().push((denied, allowed, extra));
+            Ok(())
+        })),
+    });
+    let mut world = World::build(vec![worker], |_| {});
+    let mut config = to_function(external("go"), 91, "report");
+    config.output.actions = vec!["speak".into()];
+    config.output.max_actions = 1;
+    world.register(0, config).unwrap();
+    for _ in 0..2 {
+        let event = Event::ExternalChannel { channel: "go".into() };
+        assert_eq!(world.host.deliver(event, world.clock.now()), 1);
+        pump_until_idle(&mut world);
+    }
+    assert!(world.output.displayed().is_empty(), "{:?}", world.output.displayed());
+    assert_eq!(world.output.spoken(), ["listed", "listed"]);
+    let observed = observed.lock().unwrap();
+    assert_eq!(observed.len(), 2);
+    for (denied, allowed, extra) in observed.iter() {
+        assert!(matches!(denied, Err(ProgramError::Refused(_))));
+        assert!(matches!(allowed, Ok(Status::Success)));
+        assert!(matches!(extra, Err(ProgramError::Refused(_))));
+    }
+    assert_eq!(world.events(EventKind::EffectQueued).len(), 2);
+    assert_eq!(world.events(EventKind::EffectApplied).len(), 2);
+    let refusals = world.events(EventKind::Other("intent.refused".into()));
+    assert_eq!(refusals.len(), 4);
+    for pair in refusals.chunks_exact(2) {
+        assert!(pair[0].round.is_some());
+        assert_eq!(pair[0].round, pair[1].round);
+        assert_eq!(pair[0].data["op"], "display");
+        assert_eq!(pair[1].data["op"], "speak");
+        assert_eq!(pair[0].data["reason"], "Invalid");
+        assert_eq!(pair[1].data["reason"], "Limit");
+        assert_ne!(pair[0].data["seq"], pair[1].data["seq"]);
+    }
+    assert_eq!(world.host.model_counters(), (0, 0));
+}
+
+#[test]
+fn program_output_blocks_a_kernel_target_before_capture() {
+    use hyperreactor_kernel::{adapter::DeviceRequest, contract::config::KERNEL_PROGRAM_ID};
+    let mut world = World::new();
+    let mut config = to_function(signal("snap"), KERNEL_PROGRAM_ID, "capture");
+    config.output.actions = vec!["speak".into()];
+    let source = world.register(0, config).unwrap();
+    let event = Event::Signal { name: "snap".into() };
+    assert_eq!(world.host.deliver(event, world.clock.now()), 1);
+    pump_until_idle(&mut world);
+    assert!(world.events(EventKind::EffectQueued).is_empty());
+    assert!(world.device.requests().iter().all(|(_, request, _)| {
+        !matches!(request, DeviceRequest::Capture(_))
+    }));
+    let refused = world.events(EventKind::RoundAborted);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].trigger, Some(source));
+    assert!(refused[0].data["reason"].as_str().unwrap().contains("output.actions"));
+}
+
+#[test]
 fn a_once_trigger_keeps_a_long_program_running_and_producing_effects() {
     let mut world = World::new();
     // The signal Trigger the long program wakes must exist first.

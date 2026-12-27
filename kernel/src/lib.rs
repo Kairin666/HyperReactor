@@ -439,8 +439,9 @@ pub struct Kernel {
     /// never advertises a tool the host cannot execute.
     core_filter: Option<Arc<BTreeSet<String>>>,
     /// The rounds that were started and not completed yet, by source and
-    /// sequence. A round is completed once, whatever handles to it exist.
-    inflight: std::collections::HashSet<(Handle, u64)>,
+    /// sequence. The value counts accepted program actions for this invocation.
+    /// All handles to a round share one budget and one completion.
+    inflight: std::collections::HashMap<(Handle, u64), u32>,
 }
 
 impl Kernel {
@@ -632,7 +633,7 @@ impl Kernel {
             s.state = State::InGrace;
         }
         self.sequence = sequence;
-        self.inflight.insert((h, sequence));
+        self.inflight.insert((h, sequence), 0);
         Some(Turn {
             fired_us: now,
             opportunity_us,
@@ -791,7 +792,7 @@ impl Kernel {
             // and nothing is decided until it comes back.
             return Outcome::Stale;
         }
-        if !self.inflight.remove(&(turn.source, turn.sequence)) {
+        if self.inflight.remove(&(turn.source, turn.sequence)).is_none() {
             // This round was completed already, through another handle to it:
             // completing it twice releases nothing a second time.
             return Outcome::Stale;

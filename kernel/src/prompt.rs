@@ -2242,7 +2242,7 @@ mod staged_commit_tests {
         k.slots[child.slot].awaiting = Some((parent, sequence));
         k.slots[child.slot].awaiting_commit_only = sleep;
         k.slots[child.slot].recipe = Some(child_recipe);
-        k.inflight.insert((parent, sequence));
+        k.inflight.insert((parent, sequence), 0);
         let handle = k.slots[child.slot].recipe.as_ref().unwrap().point.clone();
         (k, parent, sequence, turn, old, handle)
     }

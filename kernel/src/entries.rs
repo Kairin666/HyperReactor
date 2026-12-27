@@ -210,6 +210,20 @@ macro_rules! builtins {
     }
 
 impl Builtin {
+    /// A program emits a typed action. Accept its kernel entry name or the
+    /// corresponding adapter operation without changing any live grants.
+    pub(crate) fn allowed_output(self, names: &[String]) -> bool {
+        names.is_empty() || names.iter().any(|name| {
+            name == self.name() || matches!(
+                (self, name.as_str()),
+                (Self::DblClick, "dblclick")
+                    | (Self::Type | Self::FillAt, "fill")
+                    | (Self::ScrollAt, "scroll")
+                    | (Self::HoldKey, "key_down")
+            )
+        })
+    }
+
     pub(crate) fn bit(self) -> u32 {
         1u32 << (self as u8)
     }

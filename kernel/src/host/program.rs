@@ -334,7 +334,8 @@ impl ProgramCtx {
         let _ = self.send(ProgramRequest::Renew);
     }
 
-    /// Produce a text chunk. Text is never executed.
+    /// Publish a text chunk when the fired round permits free text.
+    /// This does not affect the structured reply to a caller.
     pub fn text(&mut self, chunk: impl Into<String>) {
         let _ = self.send(ProgramRequest::Text {
             chunk: chunk.into(),
@@ -433,8 +434,8 @@ impl ProgramCtx {
         }).ok().flatten()
     }
 
-    /// Submit one effect and return its ticket. The round stays in flight:
-    /// a long-running program may submit as many as it needs.
+    /// Submit one effect and return its ticket. The round stays in flight,
+    /// sharing its configured output limit across all accepted effects.
     pub fn submit(&mut self, action: Action) -> Result<Ticket, ProgramError> {
         let call = self.next_ticket();
         self.send(ProgramRequest::Effect { call, action })?;
@@ -945,6 +946,18 @@ struct Running {
     fenced: bool,
 }
 
+impl Running {
+    /// Program-supplied chunks and error strings share the same publication
+    /// boundary. Structured call replies and local diagnostics are separate.
+    fn permits_text(&self, host: &Host) -> bool {
+        self.turn.as_ref().is_some_and(|turn| {
+            turn.config().is_none_or(|config| config.output.free_text)
+                && host.kernel().can_execute(turn)
+                && host.kernel().permits(turn.source(), Rights::RUN)
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Finish {
     renew: bool,
@@ -1450,6 +1463,7 @@ impl InProcRunner {
         };
         match request {
             ProgramRequest::Effect { call, action } => {
+                let op = action.builtin();
                 let result = if !accepting {
                     Err("the program round is cancelled".to_owned())
                 } else {
@@ -1474,6 +1488,16 @@ impl InProcRunner {
                         Some(running.source),
                         Some(running.round.get()),
                         json!({"effect_id": call, "op": "program"}),
+                    );
+                } else if let Err(reason) = &result {
+                    // No effect entered the device queue. Report the refusal
+                    // without creating a device settlement or logging arguments.
+                    host.bus().emit(
+                        now,
+                        EventKind::Other("intent.refused".to_owned()),
+                        Some(running.source),
+                        Some(running.round.get()),
+                        json!({"seq": call, "op": op.name(), "reason": reason}),
                     );
                 }
                 let _ = running.tx.send(ProgramResponse::Effect { call, result });
@@ -1581,6 +1605,11 @@ impl InProcRunner {
                 }
             }
             ProgramRequest::Text { chunk } => {
+                // Check before either copy becomes visible to readers. A
+                // successful round with no published text still finishes Empty.
+                if !accepting || !running.permits_text(host) {
+                    return;
+                }
                 let source = format!("program:{}.{}", running.program, running.function);
                 host.record_program_text(source, running.source, running.round, &chunk, now);
                 if let Some(state) = host.rounds_mut().get_mut(running.round) {
@@ -1665,11 +1694,18 @@ impl InProcRunner {
                 error,
             } => {
                 let source = format!("program:{}.{}", running.program, running.function);
+                let public_error = error.as_deref().map(|reason| {
+                    if accepting && running.permits_text(host) {
+                        reason
+                    } else {
+                        "details withheld"
+                    }
+                });
                 host.finish_program_text(
                     source,
                     running.source,
                     running.round,
-                    error.as_deref(),
+                    public_error,
                     now,
                 );
                 if let Some(state) = host.rounds_mut().get_mut(running.round) {
@@ -2176,10 +2212,17 @@ pub fn kernel_body() -> HostFn {
                 stream,
                 reply: Some(json!({"builtin": function})),
             },
-            Err(turn) => HostResult::Failed {
-                turn,
-                reason: format!("the arguments of `{function}` are not acceptable"),
-            },
+            Err(turn) => {
+                let reason = match turn.target() {
+                    crate::triggers::Target::Kernel(entry)
+                        if turn.config().is_some_and(|c| !entry.allowed_output(&c.output.actions)) =>
+                    {
+                        format!("output.actions does not allow `{function}` in this round")
+                    }
+                    _ => format!("the arguments of `{function}` are not acceptable"),
+                };
+                HostResult::Failed { turn, reason }
+            }
         }
     })
 }

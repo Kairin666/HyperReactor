@@ -659,6 +659,37 @@ impl Kernel {
         Ok(stream)
     }
 
+    /// Both intermediate effects and the final action belong to the fired
+    /// invocation. Its snapshot bounds output even after a hot edit. The
+    /// live permission and dispatch checks still apply independently.
+    fn open_program_round(
+        &mut self,
+        turn: Turn,
+        origin: u64,
+        action: &Action,
+        now: u64,
+    ) -> Result<Stream, (Turn, Error)> {
+        let Some(config) = turn.config() else {
+            return self.open_round(turn, now).map_err(|t| (t, Error::Unknown));
+        };
+        let output = &config.output;
+        if !action.builtin().allowed_output(&output.actions) {
+            return Err((turn, Error::Invalid));
+        }
+        let key = (turn.source, origin);
+        let Some(&used) = self.inflight.get(&key) else {
+            return Err((turn, Error::Invalid));
+        };
+        if used >= output.max_actions {
+            return Err((turn, Error::Limit));
+        }
+        let stream = self.open_round(turn, now).map_err(|t| (t, Error::Unknown))?;
+        // Opening a stream never completes its owner. Charge only after
+        // admission and never refund a queued action on failure or collection.
+        *self.inflight.get_mut(&key).expect("active program invocation") = used + 1;
+        Ok(stream)
+    }
+
     /// Submit an intermediate effect. Keep the original invocation and its concurrency
     /// permit until it returns. Collect the effect with collect_local after worker ACK.
     pub fn program_effect(
@@ -675,7 +706,6 @@ impl Kernel {
             return Err(Error::Invalid);
         }
         let sequence = self.sequence.checked_add(1).ok_or(Error::Limit)?;
-        self.sequence = sequence;
         let effect = Turn {
             fired_us: owner.fired_us,
             opportunity_us: owner.opportunity_us,
@@ -697,7 +727,9 @@ impl Kernel {
             signal: None,
             carried: owner.carried.clone(),
         };
-        let stream = self.open_round(effect, now).map_err(|_| Error::Unknown)?;
+        let stream = self.open_program_round(effect, owner.sequence, &action, now)
+            .map_err(|(_, error)| error)?;
+        self.sequence = sequence;
         self.slots[owner.source.slot].active += 1;
         let r = self.tools.get(stream)?;
         r.effect = true;
@@ -916,7 +948,9 @@ impl Kernel {
         {
             return Err(turn);
         }
-        let stream = self.open_round(turn, now)?;
+        let origin = turn.sequence;
+        let stream = self.open_program_round(turn, origin, &action, now)
+            .map_err(|(turn, _)| turn)?;
         self.submit_local(stream, action, extra_resources, now);
         Ok(stream)
     }

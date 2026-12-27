@@ -358,12 +358,14 @@ fn text_trigger(channel: &str) -> TriggerConfig {
 }
 
 fn program_reporter() -> ProgramRegistry {
+    program_reporter_with(Arc::new(|ctx: &mut ProgramCtx| {
+        ctx.text("program says hi");
+        Ok(())
+    }))
+}
+
+fn program_reporter_with(body: hyperreactor_kernel::host::program::ProgramFn) -> ProgramRegistry {
     let mut registry = ProgramRegistry::new();
-    let body: hyperreactor_kernel::host::program::ProgramFn =
-        Arc::new(|ctx: &mut ProgramCtx| {
-            ctx.text("program says hi");
-            Ok(())
-        });
     registry.install(
         ProgramSpec::new(
             17,
@@ -775,6 +777,71 @@ fn suffix_text(request: &ModelRequest) -> String {
 // ---------------------------------------------------------------------------
 // W6.4 SQL, Program and signal text blocks
 // ---------------------------------------------------------------------------
+
+#[test]
+fn program_output_failure_does_not_publish_unpermitted_free_text() {
+    let registry = program_reporter_with(Arc::new(|ctx| {
+        ctx.text("partial marker");
+        Err("error marker".into())
+    }));
+    let mut world = World::new(HostConfig::default(), vec![vec![completed()]], registry);
+    let mut config = program_trigger("prog");
+    config.output.free_text = false;
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    let producer = world.register(1, config);
+    let reader = world.register(0, model_trigger("read", vec![program_block("program:17.report")]));
+    world.host.allow_root(reader, producer, "read").unwrap();
+    world.deliver("prog");
+    world.settle();
+    let aborted = world.events(EventKind::RoundAborted);
+    assert_eq!(aborted.len(), 1);
+    assert_eq!(aborted[0].data["reason"], "error marker");
+    world.deliver("read");
+    world.settle();
+    let requests = world.transport.requests();
+    assert_eq!(requests.len(), 1);
+    let text = suffix_text(&requests[0]);
+    assert!(!text.contains("partial marker") && !text.contains("error marker"), "{text}");
+    assert!(text.contains("[program program:17.report] failed: details withheld"), "{text}");
+}
+
+#[test]
+fn program_output_free_text_follows_the_fired_version_in_model_inputs() {
+    use hyperreactor_kernel::contract::ConfigVersion;
+    let scripts = vec![vec![completed()], vec![completed()]];
+    let mut world = World::new(HostConfig::default(), scripts, program_reporter());
+    let mut config = program_trigger("prog");
+    // One invocation per delivery, with no silent grace confirmation.
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    let producer = world.register(1, config.clone());
+    let reader = world.register(0, model_trigger("read", vec![program_block("program:17.report")]));
+    world.host.allow_root(reader, producer, "read").unwrap();
+
+    // The first invocation already fired with permission to publish text.
+    world.deliver("prog");
+    config.output.free_text = false;
+    world.host.kernel_mut().replace_config(
+        producer, Arc::new(config), ConfigVersion::new(2).unwrap(), world.now,
+    ).unwrap();
+    world.settle();
+    world.deliver("read");
+    world.settle();
+    assert_eq!(world.events(EventKind::ProgramStarted).len(), 1);
+    let first = suffix_text(&world.transport.requests()[0]);
+    assert!(first.contains("program says hi"), "{first}");
+
+    // A successful silent invocation clears the previous visible result.
+    world.deliver("prog");
+    world.settle();
+    world.deliver("read");
+    world.settle();
+    assert_eq!(world.events(EventKind::ProgramStarted).len(), 2);
+    let requests = world.transport.requests();
+    assert_eq!(requests.len(), 2);
+    let next = suffix_text(&requests[1]);
+    assert!(!next.contains("program says hi"), "{next}");
+    assert!(next.contains("[program program:17.report] empty"), "{next}");
+}
 
 #[test]
 fn round118_program_result_max_age_ages_actual_output_but_not_static_definitions_or_queries() {
