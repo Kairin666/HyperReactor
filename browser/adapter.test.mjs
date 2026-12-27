@@ -631,21 +631,29 @@ test("act drag from a coordinate carries the pointer to the destination", async 
   assert.equal(events[1][4] - events[0][4], steps);
 });
 
-test("act drag moves the pointer in steps by distance", async () => {
-  // [origin, destination, moves between the press and the release]
+test("act drag moves the pointer in steps by distance", async (t) => {
+  // Keep these ten button events out of the shared fixture's bounded text log.
+  const device = await Adapter.start();
+  t.after(() => device.stop());
+  // Dragging over selectable text can make the next press start a native
+  // text drag, which sends pointercancel instead of pointerup.
+  const from = await device.belowText("#drag-source");
+  // [horizontal distance, vertical distance, moves while pressed]
   const cases = [
-    [{ x: 780, y: 250 }, { x: 790, y: 250 }, 1], // 10 px
-    [{ x: 780, y: 250 }, { x: 780, y: 266 }, 1], // 16 px
-    [{ x: 780, y: 250 }, { x: 780, y: 267 }, 2], // 17 px
-    [{ x: 780, y: 250 }, { x: 780, y: 290 }, 3], // 40 px
-    [{ x: 20, y: 700 }, { x: 1020, y: 700 }, 24], // 1000 px, capped
+    [10, 0, 1],
+    [0, 16, 1],
+    [0, 17, 2],
+    [0, 40, 3],
+    [1000, 0, 24], // capped
   ];
-  for (const [from, at, steps] of cases) {
-    const before = (await adapter.json("#pointer-out")).buttons.length;
-    applied(await adapter.actAt({ op: "drag", from, at }));
-    const pointer = await adapter.json("#pointer-out");
+  for (const [dx, dy, steps] of cases) {
+    const at = { x: from.x + dx, y: from.y + dy };
+    const before = (await device.json("#pointer-out")).buttons.length;
+    applied(await device.actAt({ op: "drag", from, at }));
+    const pointer = await device.json("#pointer-out");
     const events = pointer.buttons.slice(before);
     assert.deepEqual(events.map(([type]) => type), ["pointerdown", "pointerup"]);
+    assert.equal(events[0][1], "drag-source");
     assert.equal(events[1][4] - events[0][4], steps, `${JSON.stringify(from)} -> ${JSON.stringify(at)}`);
     // The last step lands on the destination itself.
     assert.ok(Math.abs(pointer.x - at.x) <= 1 && Math.abs(pointer.y - at.y) <= 1);
