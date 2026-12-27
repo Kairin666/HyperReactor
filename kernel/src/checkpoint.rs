@@ -697,7 +697,7 @@ pub fn export_kernel(kernel: &crate::Kernel) -> Result<KernelCheckpoint, Checkpo
     for (index, slot) in kernel.slots.iter().enumerate() {
         let Some(config) = &slot.config else { continue };
         let runtime = &slot.runtime;
-        slots.push(SlotCheckpoint {
+        let mut saved = SlotCheckpoint {
             slot: index, generation: slot.generation, ring: ring_checkpoint(slot.ring), rights: slot.rights.bits(),
             config: config.to_value(), version: slot.version.get(), fires: slot.fires, last_fire_us: slot.last_fire_us,
             created_at_us: slot.created_at_us, updated_at_us: slot.updated_at_us,
@@ -712,7 +712,20 @@ pub fn export_kernel(kernel: &crate::Kernel) -> Result<KernelCheckpoint, Checkpo
             terminal_at: slot.terminal_at,
             runtime: RuntimeCheckpoint { base: runtime.base, tick: runtime.tick, matched: runtime.matched, cooldown_until: runtime.cooldown_until, last: runtime.last, owed: runtime.owed, spent: runtime.spent, owed_due: runtime.owed_due.iter().copied().collect(), pending_due: runtime.pending_due, trailing_due: runtime.trailing_due, opportunities: runtime.opportunities, ticks_skipped: runtime.ticks_skipped, ticks_coalesced: runtime.ticks_coalesced, ticks_admission_refused: runtime.ticks_admission_refused, pending_event: runtime.pending_offer.as_ref().map(|pending| { let (source, name) = match &pending.event { crate::triggers::Event::ConditionNamed { name, .. } => ("condition", Some(name.clone())), crate::triggers::Event::Condition(_) => ("condition", None), crate::triggers::Event::Signal { name } => ("signal", Some(name.clone())), crate::triggers::Event::ExternalChannel { channel } => ("external", Some(channel.clone())), crate::triggers::Event::External => ("external", None), _ => ("event", None) }; PendingEventCheckpoint { source: source.to_owned(), name, opportunity_us: pending.opportunity_us, first_refused_us: pending.first_refused_us, attempts: pending.attempts, superseded: pending.superseded, deadline_us: pending.deadline_us, last_reason: pending.last_reason.to_owned() } }), event_offered: runtime.event_offered, event_admitted: runtime.event_admitted, event_merged: runtime.event_merged, event_dropped: runtime.event_dropped },
             recipe: slot.recipe.as_ref().map(|recipe| recipe.checkpoint_export()),
-        });
+        };
+        if slot.awaiting.is_some() {
+            // The issuing turn will not be replayed, so this reservation can
+            // never commit on restart. Keep the consumed generation to prevent
+            // old handles and grants from addressing the next occupant.
+            saved.terminal = Some(crate::contract::Status::Revoked.as_str().to_owned());
+            saved.terminal_at = kernel.clock;
+            saved.rights = 0;
+            saved.paused = false;
+            saved.pending_grace = false;
+            saved.runtime = RuntimeCheckpoint::default();
+            saved.recipe = None;
+        }
+        slots.push(saved);
     }
     Ok(KernelCheckpoint { kernel_id: kernel.id, capacity: kernel.slots.len(), sequence: kernel.sequence, clock: kernel.clock, slots })
 }

@@ -1510,7 +1510,7 @@ pub static FIELDS: &[FieldDoc] = &[
     field("triggers", Kind::Triggers, "[]", "初始 Trigger 列表；每一项是契约 `TriggerConfig` 加上宿主字段"),
     field("triggers[].slot", Kind::NullableUint, "null", "内核槽位；缺省取最小的空闲槽位"),
     field("triggers[].ring", Kind::NullableString, "null", "管理上限 Ring：`system`、`supervisor`、`reactor`；缺省取 `identity.ring`"),
-    field("triggers[].rights", Kind::StringArray, "null", "内核权限位名列表；缺省为 `fire`、`renew`、`commit`，程序目标再加 `run`"),
+    field("triggers[].rights", Kind::StringArray, "null", "内核权限位名列表。省略时授予 `fire`、`renew`、`commit`，程序或宏目标加 `run`，frame_change 来源加 `view` 和 `capture`"),
     field("triggers[].owner", Kind::NullableString, "null", "创建者；缺省取 `identity.owner`"),
     field("triggers[].anchor", Kind::NullableString, "null", "上下文锚点：`base`、`self` 或本配置登记的 `T<n>`；缺省取 `context.anchor`"),
     field("triggers[].root_grants", Kind::Array, "[]", "宿主根授权：Trigger 登记后由宿主发出"),

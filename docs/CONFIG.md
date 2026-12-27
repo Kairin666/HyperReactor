@@ -163,7 +163,7 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 | `triggers` | array | `[]` | 初始 Trigger 列表；每一项是契约 `TriggerConfig` 加上宿主字段 |
 | `triggers[].slot` | uint|null | `null` | 内核槽位；缺省取最小的空闲槽位 |
 | `triggers[].ring` | string|null | `null` | 管理上限 Ring：`system`、`supervisor`、`reactor`；缺省取 `identity.ring` |
-| `triggers[].rights` | string[] | `null` | 内核权限位名列表；缺省为 `fire`、`renew`、`commit`，程序目标再加 `run` |
+| `triggers[].rights` | string[] | `null` | 内核权限位名列表。省略时授予 `fire`、`renew`、`commit`，程序或宏目标加 `run`，frame_change 来源加 `view` 和 `capture` |
 | `triggers[].owner` | string|null | `null` | 创建者；缺省取 `identity.owner` |
 | `triggers[].anchor` | string|null | `null` | 上下文锚点：`base`、`self` 或本配置登记的 `T<n>`；缺省取 `context.anchor` |
 | `triggers[].management` | bool | `false` | 显式为 Ring 1 模型 Trigger 打开完整 `tg` 管理语法；仅 `ring=supervisor`、`target.kind=llm`、`inference.protocol=functions` 且 `input.tools.core=true` 时有效；不授予任何权限 |
@@ -265,7 +265,7 @@ Trigger 在 `inference` 中指定 `provider` 和 `model`，缺失的分量取自
 |---|---|
 | `slot` | 内核槽位（从 0 起）。缺省取最小的空闲槽位。工具 Trigger 占用最后两个槽位（`tools.any_slot` / `tools.track_slot`）。 |
 | `ring` | 管理上限：`system`、`supervisor`、`reactor`。缺省取 `identity.ring`（`reactor`）。 |
-| `rights` | 内核权限位名列表：`fire`、`hid`、`tts`、`hud`、`virtual`、`commit`、`revoke`、`renew`、`condition`、`message`、`frequency`、`capture`、`view`、`inference`、`signal`、`run`、`delegate_frame`。缺省为 `fire`、`renew`、`commit`，程序或宏目标再加 `run`。必须含 `fire`；程序目标必须含 `run`；Kernel Program 的入口还要求它自己需要的位（例如 `capture` 需要 `view`）。 |
+| `rights` | 可列出 `fire`、`hid`、`tts`、`hud`、`virtual`、`commit`、`revoke`、`renew`、`condition`、`message`、`frequency`、`capture`、`view`、`inference`、`signal`、`run`、`delegate_frame`。省略时授予 `fire`、`renew`、`commit`，程序或宏目标加 `run`，frame_change 来源加 `view` 和 `capture`。显式列表不会补齐采集权限。必须含 `fire`，程序目标还须含 `run` 和入口要求的位（例如 `capture` 需要 `view`）。 |
 | `owner` | 创建者。缺省取 `identity.owner`（空串表示宿主）。 |
 | `anchor` | 上下文锚点：`base`、`self`，或本配置登记的 `T<n>`。缺省取 `context.anchor`。`C<id>` 与 `node:<id>` 在本宿主里无法解析，报错。 |
 | `root_grants` | 宿主根授权，Trigger 全部登记后由宿主发出。 |
