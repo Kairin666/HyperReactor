@@ -1339,6 +1339,48 @@ fn delegated_any_and_track_guards_recheck_after_resource_wait_on_state_and_revoc
 }
 
 #[test]
+fn target_visible_checks_both_ends_of_an_object_drag_before_dispatch() {
+    for (source_x, drop_x, drop_y, refusal) in [
+        (100, 20, 30, None),
+        (100, 900, 30, Some("outside the visible viewport")),
+        (100, 20, -1, Some("outside the visible viewport")),
+        (900, 20, 30, Some("not a visible target")),
+    ] {
+        let mut rig = Rig::new(vec![], ProgramRegistry::default());
+        let now = rig.now;
+        seed_candidates(&mut rig, 2, 1, source_x, 100, now);
+        let mut config = model_config();
+        config.validity.guards = vec![builtin_guard("drag", json!({"target_visible": true}))];
+        let caller = rig.register(config);
+        let kernel = rig.host.kernel_mut();
+        let turn = kernel.trigger(caller, Event::External, now, || true).unwrap();
+        let stream = kernel.open_stream(turn, now).unwrap();
+        let command = json!({"action": {"drag_object": {
+            "object": 1, "to_x": drop_x, "to_y": drop_y
+        }}});
+        kernel.tool_chunk(stream, 1, command.to_string().as_bytes(), true, now).unwrap();
+        assert!(rig.until(|r| !matches!(
+            r.host.kernel().status(stream, 1), Some(CallStatus::Waiting | CallStatus::Running)
+        )));
+        if let Some(reason) = refusal {
+            // A later adapter geometry rejection is not a declared guard veto.
+            assert_eq!(rig.host.kernel().status(stream, 1), Some(CallStatus::ConditionFailed));
+            assert!(rig.host.kernel().guard_refusal(stream, 1)
+                .is_some_and(|message| message.contains(reason)), "{:?}", rig.reasons());
+            assert!(rig.acts().is_empty());
+            assert!(rig.events(&EventKind::EffectDispatched).is_empty());
+        } else {
+            assert_eq!(rig.host.kernel().status(stream, 1), Some(CallStatus::Success));
+            assert!(rig.reasons().is_empty(), "{:?}", rig.reasons());
+            let acts = rig.acts();
+            assert_eq!(acts.len(), 1);
+            assert_eq!(acts[0].object_id, Some(1));
+            assert_eq!(acts[0].at.map(|p| (p.x, p.y)), Some((20.0, 30.0)));
+        }
+    }
+}
+
+#[test]
 fn builtin_target_visible_separates_object_generation_from_scene_epoch_and_checks_age() {
     // Positive: object generation 2 in scene epoch 1 is a visible target.
     let state = GuardPrograms::new();
