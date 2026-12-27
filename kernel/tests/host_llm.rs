@@ -5236,6 +5236,118 @@ fn mixed_clean_and_tool_call_round_do_not_commit_clean_immediately() {
 }
 
 #[test]
+fn terminal_message_text_obeys_free_text_in_the_next_request_without_losing_calls() {
+    use hyperreactor_kernel::transport::{MapStatus, ResponseMapper, SseFrame};
+    for allowed in [false, true] {
+        let event = "response.output_item.done";
+        let message = |id: &str, body: &str| {
+            json!({
+                "type": event,
+                "item": {"type":"message", "role":"assistant", "id":id,
+                    "content":[{"type":"output_text","text":body}]}
+            })
+        };
+        let mut mapped = Vec::new();
+        let mut mapper = ResponseMapper::new();
+        let frame = SseFrame {
+            event: event.into(),
+            data: message("msg_1", "mapped final marker").to_string(),
+            id: None,
+        };
+        assert_eq!(mapper.map(&frame, &mut mapped), MapStatus::Event);
+        assert!(matches!(mapped.as_slice(), [TransportEvent::ItemDone(_)]));
+        let mut script = vec![text("stream marker")];
+        script.extend(mapped.into_iter().map(Step::Event));
+        script.push(Step::Event(TransportEvent::ItemDone(message(
+            "msg_2",
+            "wrapped final marker",
+        ))));
+        script.push(call("renew", "tg", r#"{"cmd":"+"}"#));
+        script.push(completed());
+        let mut fixture = Fixture::new(vec![script, vec![completed()]]);
+        let mut config = model(Protocol::Functions);
+        config.lifecycle.renew_mode = RenewMode::Auto;
+        config.context.follow = true;
+        config.output.free_text = allowed;
+        fixture.register(0, Ring::Reactor, config);
+        for _ in 0..2 {
+            assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+            fixture.settle();
+        }
+        assert_eq!(fixture.events(&EventKind::RoundCommitted).len(), 2);
+        let requests = fixture.transport.requests();
+        assert_eq!(requests.len(), 2);
+        let input = &requests[1].input;
+        let history = serde_json::to_string(input).unwrap();
+        for marker in [
+            "stream marker",
+            "mapped final marker",
+            "wrapped final marker",
+        ] {
+            assert_eq!(history.contains(marker), allowed, "{marker}: {history}");
+        }
+        for kind in ["function_call", "function_call_output"] {
+            assert_eq!(
+                input
+                    .iter()
+                    .filter(|item| { item["type"] == kind && item["call_id"] == "renew" })
+                    .count(),
+                1,
+                "{kind}: {history}"
+            );
+        }
+    }
+}
+
+#[test]
+fn terminal_message_filter_preserves_compact_and_symbol_commands() {
+    for (protocol, command) in [(Protocol::Compact, "C 5 6;"), (Protocol::Symbols, "a")] {
+        let raw = Step::Event(TransportEvent::ItemDone(json!({
+            "type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"not a command"}]
+        })));
+        let mut fixture = Fixture::new(vec![
+            vec![text(command), raw, completed()],
+            vec![completed()],
+        ]);
+        let mut config = model(protocol);
+        config.lifecycle.renew_mode = RenewMode::Auto;
+        config.context.follow = true;
+        config.output.free_text = false;
+        if protocol == Protocol::Symbols {
+            config.input.tools.tail = vec!["symbols".into()];
+            fixture.host.kernel_mut().define_tool(
+                "symbols",
+                Offer::Symbol {
+                    code: 'a',
+                    action: Action::Click { x: 5, y: 6 },
+                    label: "click".into(),
+                },
+            );
+        }
+        fixture.register(0, Ring::Reactor, config);
+        for _ in 0..2 {
+            assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+            fixture.settle();
+        }
+        assert_eq!(fixture.acts().len(), 1);
+        let requests = fixture.transport.requests();
+        assert_eq!(requests.len(), 2);
+        let input = &requests[1].input;
+        assert!(
+            input
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"][0]["text"] == command)
+        );
+        assert!(
+            !serde_json::to_string(input)
+                .unwrap()
+                .contains("not a command")
+        );
+    }
+}
+
+#[test]
 fn a_free_text_round_commits_its_text_only_when_allowed() {
     let mut fixture = Fixture::new(vec![vec![text("hello there"), completed()]]);
     let mut config = model(Protocol::Functions);
