@@ -438,10 +438,39 @@ impl Kernel {
         allow: impl FnOnce(Handle, Handle) -> bool,
         admit: impl FnOnce() -> bool,
     ) -> Option<(Turn, Reply)> {
-        if self.self_wait(caller, to) {
+        self.call_inner(caller, to, args.into(), |kernel| {
+            kernel.deliver_signal(caller, to, now, allow, admit)
+        })
+    }
+
+    /// One host-authorized JSON call. Frame delegation and worker calls
+    /// continue to require the ordinary entry grant.
+    pub(crate) fn call_via_host(
+        &mut self,
+        caller: &Turn,
+        to: Handle,
+        args: Value,
+        now: u64,
+        model: bool,
+    ) -> Option<(Turn, Reply)> {
+        self.call_inner(caller, to, args.into(), |kernel| {
+            kernel.deliver_checked(
+                caller, to, now, crate::triggers::Delivery::HostRoute(None), |_, _| true, || model,
+            )
+        })
+    }
+
+    fn call_inner(
+        &mut self,
+        caller: &Turn,
+        to: Handle,
+        args: CallArgs,
+        deliver: impl FnOnce(&mut Self) -> Option<Turn>,
+    ) -> Option<(Turn, Reply)> {
+        if self.self_wait(caller, to) || caller.executor_only() {
             return None;
         }
-        let CallArgs(args, mut resource) = args.into();
+        let CallArgs(args, mut resource) = args;
         if let Some(region) = self.lookup(to).and_then(|s| s.schedule.as_ref()?.region) {
             let r = resource.as_mut()?;
             if !r.region.unwrap_or(r.frame.bounds()).contains(region) {
@@ -477,7 +506,7 @@ impl Kernel {
         {
             return None;
         }
-        let mut child = self.signal_checked(caller, to, now, allow, admit)?;
+        let mut child = deliver(self)?;
         if resource.is_some() {
             // One root per source generation. Revocation sets a flag without
             // walking queues. The child keeps its own trigger and route guards.

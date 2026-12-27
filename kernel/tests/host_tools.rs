@@ -251,6 +251,175 @@ fn durable_tool_handles_resume_the_original_generations_and_accept_fresh_work() 
 }
 
 #[test]
+fn host_tool_calls_do_not_leave_a_standing_grant_on_success_or_refusal() {
+    use hyperreactor_kernel::contract::ConfigVersion;
+
+    for accepted in [false, true] {
+        let mut world = World::new();
+        world.candidates();
+        let any = world.host.tool_handle("any").unwrap();
+        let target = world.host.kernel().target(any).unwrap();
+        let turn = world.turn();
+        let set_enabled = |host: &mut Host, enabled, version| {
+            let mut config = (**host.kernel().config(any).unwrap()).clone();
+            config.lifecycle.enabled = enabled;
+            host.kernel_mut().replace_config(
+                any, Arc::new(config), ConfigVersion::new(version).unwrap(), NOW,
+            ).unwrap();
+        };
+        if !accepted {
+            set_enabled(&mut world.host, false, 2);
+        }
+        let args = json!({"task":"scope","count":1});
+        let result = world.host.signal_tool("any", &turn, args.clone(), NOW);
+        assert_eq!(result.is_some(), accepted);
+        if let Some((_, reply)) = result {
+            assert!(pump_until(&mut world, |w| w.host.rounds().is_empty()));
+            assert!(matches!(reply.poll(world.host.kernel(), &turn),
+                hyperreactor_kernel::signals::Poll::Returned(value) if value["task"] == "scope"));
+        } else {
+            set_enabled(&mut world.host, true, 3);
+        }
+        assert_eq!(world.acts().len(), usize::from(accepted));
+        let now = world.clock.now();
+        // The raw call has no host binding check and needs a standing grant.
+        let kernel = world.host.kernel_mut();
+        assert!(kernel.call(&turn, any, args.clone(), now, |_, _| true, || true).is_none(),
+            "host call leaked a grant, accepted={accepted}");
+        assert!(kernel.set_call_grant(turn.source(), target, true));
+        let (child, _) = kernel.call(&turn, any, args, now, |_, _| true, || true)
+            .expect("the same route works with an explicit grant");
+        kernel.fail(child);
+        kernel.fail(turn);
+    }
+}
+
+#[test]
+fn host_tool_binding_respects_an_explicit_entry_revocation_until_regrant() {
+    let mut world = World::new();
+    world.candidates();
+    let any = world.host.tool_handle("any").unwrap();
+    let target = world.host.kernel().target(any).unwrap();
+    let turn = world.turn();
+    let args = json!({"task":"revoked","count":1});
+    assert!(world.host.kernel_mut().set_call_grant(turn.source(), target, true));
+    assert!(world.host.kernel_mut().set_call_grant(turn.source(), target, false));
+    assert!(world.host.signal_tool("any", &turn, args.clone(), NOW).is_none());
+    assert!(world.acts().is_empty());
+    assert_eq!(world.host.kernel().state(any).unwrap().fires(), 0);
+    assert!(world.host.kernel_mut().set_call_grant(turn.source(), target, true));
+    let (_, reply) = world.host.signal_tool("any", &turn, args.clone(), NOW + 1).unwrap();
+    assert!(pump_until(&mut world, |w| w.host.rounds().is_empty()));
+    assert!(matches!(reply.poll(world.host.kernel(), &turn),
+        hyperreactor_kernel::signals::Poll::Returned(value) if value["task"] == "revoked"));
+    assert_eq!(world.acts().len(), 1);
+    let now = world.clock.now();
+    let kernel = world.host.kernel_mut();
+    let (child, _) = kernel.call(&turn, any, args, now, |_, _| true, || true)
+        .expect("the host call preserved the explicit grant");
+    kernel.fail(child);
+    kernel.fail(turn);
+}
+
+#[test]
+fn draining_the_caller_does_not_clear_an_explicit_entry_revocation() {
+    let mut world = World::new();
+    world.candidates();
+    let turn = world.turn();
+    let any = world.host.tool_handle("any").unwrap();
+    let entry = world.host.kernel().target(any).unwrap();
+    let kernel = world.host.kernel_mut();
+    assert!(kernel.set_call_grant(turn.source(), entry, false));
+    assert!(kernel.revoke(None, turn.source(), Rights::FIRE, |_, _, _| true));
+    assert!(kernel.permits(turn.source(), Rights::SIGNAL));
+    assert!(!kernel.permits(turn.source(), Rights::FIRE));
+    let args = json!({"task":"retiring","count":1});
+    assert!(world.host.signal_tool("any", &turn, args, NOW).is_none());
+    assert_eq!(world.host.kernel().state(any).unwrap().fires(), 0);
+    assert!(world.acts().is_empty());
+    world.host.kernel_mut().fail(turn);
+
+    // A new caller generation in the same slot starts with its own policy.
+    let next = register_external_model(&mut world.host, world.caller.slot(), "replacement", NOW);
+    assert_ne!(next, world.caller);
+    let turn = turn_for(&mut world, next, "replacement");
+    let (_, reply) = world.host.signal_tool(
+        "any", &turn, json!({"task":"replacement","count":1}), NOW,
+    ).unwrap();
+    assert!(pump_until(&mut world, |w| w.host.rounds().is_empty()));
+    assert!(matches!(reply.poll(world.host.kernel(), &turn),
+        hyperreactor_kernel::signals::Poll::Returned(value) if value["task"] == "replacement"));
+    assert_eq!(world.acts().len(), 1);
+    world.host.kernel_mut().fail(turn);
+}
+
+#[test]
+fn rebinding_a_tool_name_cannot_reopen_a_blocked_builtin() {
+    use hyperreactor_kernel::contract::config::{
+        KERNEL_PROGRAM_ID, ProgramRef, RenewMode, SignalSpec,
+    };
+    use hyperreactor_kernel::{entries::Builtin, triggers::Target};
+
+    let mut world = World::new();
+    let mut config = TriggerConfig::default();
+    config.source.kind = SourceKind::Signal;
+    config.source.signal = Some(SignalSpec { name: "*".into() });
+    config.target.kind = TargetKind::Program;
+    config.target.program = Some(ProgramRef {
+        id: KERNEL_PROGRAM_ID,
+        version: None,
+        function: "move".into(),
+    });
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    config.limits.expires_at_us = Some(u64::MAX / 2);
+    let target = world.host.register(2, Ring::Reactor, Rights::ALL, Arc::new(config), NOW).unwrap();
+    let turn = world.turn();
+    let entry = Target::Kernel(Builtin::Move);
+    let args = json!({"x":10,"y":20,"restore":false});
+    assert!(world.host.kernel_mut().set_call_grant(turn.source(), entry, false));
+    world.host.bind_tool_handle("move-alias", target);
+    assert!(world.host.signal_tool("move-alias", &turn, args.clone(), NOW).is_none());
+    assert_eq!(world.host.kernel().state(target).unwrap().fires(), 0);
+    assert!(world.acts().is_empty());
+    assert!(world.host.kernel_mut().set_call_grant(turn.source(), entry, true));
+    assert!(world.host.signal_tool("move-alias", &turn, args, NOW).is_some());
+    assert!(pump_until(&mut world, |w| w.host.rounds().is_empty()));
+    assert_eq!(world.acts().len(), 1);
+    world.host.kernel_mut().fail(turn);
+}
+
+#[test]
+fn routed_tool_reply_remains_fenced_across_explicit_grant_changes() {
+    use hyperreactor_kernel::signals::Poll;
+    for promote_first in [false, true] {
+        let mut world = World::new();
+        world.candidates();
+        world.device.hold_acts(true);
+        let turn = world.turn();
+        let any = world.host.tool_handle("any").unwrap();
+        let entry = world.host.kernel().target(any).unwrap();
+        let (_, reply) = world.host.signal_tool(
+            "any", &turn, json!({"task":"pending","count":1}), NOW,
+        ).unwrap();
+        assert!(pump_until(&mut world, |w| w.device.held() == 1));
+        assert_eq!(reply.poll(world.host.kernel(), &turn), Poll::Pending);
+        let kernel = world.host.kernel_mut();
+        if promote_first {
+            assert!(kernel.set_call_grant(turn.source(), entry, true));
+            assert_eq!(reply.poll(kernel, &turn), Poll::Pending);
+        }
+        assert!(kernel.set_call_grant(turn.source(), entry, false));
+        assert!(kernel.set_call_grant(turn.source(), entry, true));
+        assert_eq!(reply.poll(kernel, &turn), Poll::Cancelled);
+        world.device.start_acts();
+        assert!(pump_until(&mut world, |w| w.host.rounds().is_empty()));
+        assert_eq!(reply.poll(world.host.kernel(), &turn), Poll::Cancelled);
+        assert_eq!(world.acts().len(), 1);
+        world.host.kernel_mut().fail(turn);
+    }
+}
+
+#[test]
 fn the_any_tool_clicks_a_member_and_consumes_it_after_the_receipt() {
     let mut world = World::new();
     world.candidates();

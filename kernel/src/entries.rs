@@ -40,6 +40,31 @@ impl Target {
 
 pub const KERNEL_ID: u64 = u64::MAX;
 
+/// One fence per caller generation and entry. A host route can produce a
+/// cancellable child without granting the caller general access to the entry.
+#[derive(Debug, Clone)]
+pub(crate) enum CallGrant {
+    Standing(Cancellation),
+    Routed(Cancellation),
+    Revoked,
+}
+
+impl CallGrant {
+    pub(crate) fn token(&self, via_host: bool) -> Option<&Cancellation> {
+        match self {
+            Self::Standing(token) => Some(token),
+            Self::Routed(token) if via_host => Some(token),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        if let Some(token) = self.token(true) {
+            token.cancel();
+        }
+    }
+}
+
 impl Kernel {
     /// Host-only declaration phase. Freeze the table before any trigger uses it.
     pub fn export(&mut self, id: u64, name: &str, entry: Entry) -> Option<Target> {
@@ -98,6 +123,7 @@ impl Kernel {
     }
     /// Trusted host only. Removing a grant fences queued calls. Regranting creates
     /// a fresh token and cannot revive an invocation submitted with the old grant.
+    /// Explicit revocation also blocks host-routed calls until regrant.
     /// Retiring or replacing the caller generation cancels every grant it issued.
     pub fn set_call_grant(&mut self, caller: Handle, target: Target, enabled: bool) -> bool {
         if self.lookup(caller).is_none() || self.entry_name(target).is_none() {
@@ -113,12 +139,21 @@ impl Kernel {
             }
         }
         let grants = &mut slot.grants;
-        if let Some(i) = grants.iter().position(|(t, _)| *t == target) {
-            if !enabled {
-                grants.swap_remove(i).1.cancel();
+        let index = grants.iter().position(|(t, _)| *t == target);
+        let grant = match index {
+            Some(i) => &mut grants[i].1,
+            None => {
+                grants.push((target, CallGrant::Revoked));
+                &mut grants.last_mut().unwrap().1
             }
-        } else if enabled {
-            grants.push((target, Cancellation::default()));
+        };
+        if enabled {
+            // Keep the fence of any live routed calls when adding a standing
+            // grant, so a later revoke also reaches those calls.
+            *grant = CallGrant::Standing(grant.token(true).cloned().unwrap_or_default());
+        } else {
+            grant.cancel();
+            *grant = CallGrant::Revoked;
         }
         true
     }

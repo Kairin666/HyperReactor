@@ -930,6 +930,45 @@ fn macro_program_selects_the_requested_entry_and_returns_its_real_reply() {
 }
 
 #[test]
+fn routed_model_and_macro_entries_require_a_separate_grant_for_later_sends() {
+    for via_macro in [false, true] {
+        let (mut rig, log) = entry_rig(via_macro, Some("scan"), true, ("preview", "*"));
+        rig.deliver("r2");
+        assert_eq!(*log.lock().unwrap(), ["scan"]);
+        assert_no_standing_entry(&mut rig, "scan");
+    }
+}
+
+fn assert_no_standing_entry(rig: &mut Rig, label: &str) {
+    let source = rig.handle("T1");
+    let target = rig.handle(label);
+    let kernel = rig.host.kernel_mut();
+    let turn = kernel.trigger(source, Event::ExternalChannel { channel: "r2".into() }, rig.now, || true).unwrap();
+    let report = kernel.signal_with_report(&turn, target, None, rig.now, |_, _| true, || true).unwrap();
+    assert_eq!(report.admitted(), 0);
+    assert_eq!(report.attempts[0].reason.as_deref(), Some("grant_missing"));
+    kernel.fail(turn);
+}
+
+#[test]
+fn routed_model_and_macro_entries_cannot_restore_a_revoked_function() {
+    for via_macro in [false, true] {
+        let (mut rig, log) = entry_rig(via_macro, Some("scan"), true, ("preview", "*"));
+        let caller = rig.handle("T1");
+        let entry = rig.host.kernel().target(rig.handle("scan")).unwrap();
+        assert!(rig.host.kernel_mut().set_call_grant(caller, entry, false));
+        rig.deliver("r2");
+        assert!(log.lock().unwrap().is_empty());
+        assert!(rig.events_of(EventKind::ProgramEnqueued).is_empty());
+        if via_macro {
+            assert_eq!(rig.events("macro.finished")[0].data["kind"], "failed");
+        } else {
+            assert_eq!(rig.events("intent.refused").len(), 1);
+        }
+    }
+}
+
+#[test]
 fn program_selects_only_unique_handle_addressed_endpoints() {
     // A named broadcast subscription is not a candidate for a call, even
     // when it runs the same entry and occupies the lower slot.
@@ -1070,6 +1109,8 @@ fn direct_macro_program_signal_and_model_steps_use_the_existing_macro_runner() {
     assert!(rig.events("macro.refused").is_empty());
     assert_eq!(rig.host.last_macro_result(t2).unwrap()["value"], "macro-thought");
     assert!(rig.acts().is_empty(), "no direct device effect was declared");
+    assert_no_standing_entry(&mut rig, "T3");
+    assert_no_standing_entry(&mut rig, "T4");
 }
 
 #[test]
