@@ -1916,6 +1916,40 @@ impl Kernel {
         Ok(vec![turn])
     }
 
+    /// A worker emits a synchronous, one-way notification. A subscribed
+    /// program opts into broadcasts separately from handle-addressed calls.
+    /// Never let a refused send become a pending, senderless Host event.
+    pub(crate) fn program_signal(
+        &mut self,
+        caller: &Turn,
+        name: &str,
+        payload: &Value,
+        now: u64,
+        model: bool,
+    ) -> Vec<Turn> {
+        if !matches!(caller.target(), Target::Program(_) | Target::Function(_))
+            || !self.can_execute(caller)
+            || caller.depth >= 16
+            || !self.permits(caller.source, Rights::RUN | Rights::SIGNAL)
+            || !crate::signals::payload_within_limits(payload)
+        {
+            return Vec::new();
+        }
+        self.signal_subscribers(name).into_iter().filter_map(|to| {
+            // A builtin consumes the arguments as a device operation. Require
+            // the same live device rights and revocable grant as a direct send.
+            // Let fire_config diagnose unavailable targets, including stale pins.
+            if matches!(self.target(to), Some(Target::Kernel(_))) {
+                return self.deliver_checked(caller, to, now,
+                    Delivery { named: Some(name), payload: Some(payload) }, |_, _| true, || model);
+            }
+            let event = Event::Signal { name: name.to_owned() };
+            let mut child = self.fire_config(to, event, now, caller.depth + 1, || model, false, None)?;
+            Self::record_sender(&mut child, caller.source, Some(payload));
+            Some(child)
+        }).collect()
+    }
+
     /// A turn emits a named signal. Every contract instance subscribed to the
     /// name receives one child round, in priority order; each delivery is
     /// authorized on its own.
@@ -2496,16 +2530,20 @@ impl Kernel {
             false => self.fire(to, None, now, caller.depth + 1, admit)?,
         };
         child.grant = token;
+        Self::record_sender(&mut child, caller.source, delivery.payload);
+        Some(child)
+    }
+
+    fn record_sender(child: &mut Turn, source: Handle, payload: Option<&Value>) {
         // The kernel records who woke the round; the payload cannot name it.
         child.carried = std::sync::Arc::new(crate::Carried {
             inference: child.carried.inference,
             config: child.carried.config.clone(),
-            caller: Some(caller.source),
+            caller: Some(source),
         });
-        if let Some(payload) = delivery.payload {
-            crate::signals::attach_payload(&mut child, Some(caller.source), payload.clone());
+        if let Some(payload) = payload {
+            crate::signals::attach_payload(child, Some(source), payload.clone());
         }
-        Some(child)
     }
 
     fn fire(

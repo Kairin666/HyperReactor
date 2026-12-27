@@ -183,7 +183,8 @@ Preparing → Executing → Draining → Committing → Finished
 `ProgramCtx` 给程序提供：
 
 - `submit` / `act` / `wait_effect`：提交效果（`program_effect`）并等回执；
-- `signal(name, payload)`：发具名信号。宿主检查发送者的 `signal` 位，再由内核按名字投递给订阅者；负载与认证发送者随信号进入它启动的每个轮次（`Signal` 输入块由内核放进提示），超限负载整条信号不启动任何轮次；
+- `signal(name, payload)` 同步返回本次实际启动的子轮数。内核检查发送轮仍可执行、具备 `RUN` 和 `SIGNAL`、负载不超限且发送轮深度小于 16。每一跳保留直接发送者与负载，深度加一。部分订阅者忙时，其他订阅者仍可启动。未获准的投递不会排队重试，也不会覆盖同一订阅者正在等待的宿主广播。
+- 普通程序可订阅具名广播，`source.call_only=true` 的入口只接受按句柄调用。直接以设备内核函数为目标的订阅会把参数当作设备操作，因此发送者还须持有该函数要求的设备权限和 `set_call_grant` 授权。升级前若依赖程序广播触发这类函数，请逐个核对授权。订阅本身不会给发送者增加权限。
 - 进程内程序用 `sender()` 读取内核随调用或信号负载记录的直接发送者，用 `expects_reply()` 判断本轮是否有回复通道。宿主广播的发送者为 `None`。即使负载中的字段声称自己有某个身份或回复通道，也只作为 `args()` 数据处理。发送者身份不授予权限。
 - `call` / `wait_call` / `call_and_wait`：调用另一个入口并等回复（`signals::call` + `Reply`）；
 - `latest_frame` / `frame_roi`：读宿主发布的最新帧（`FrameStore`，零拷贝 `Arc`）或按物理像素裁剪一次；
@@ -285,7 +286,7 @@ Preparing → Executing → Draining → Committing → Finished
 
 它们各自绑定一个信号型工具 Trigger（Ring `System`、权限位 `Rights::ALL`、`renew_mode=auto`，占用内核的最后两个槽位，可由 `HostConfig.tools` 改）。宿主在 `Host::new` 里注册并 `bind_tool_handle("any", h)` / `("track", h)`；`Host::tool_handle(name)` 取回句柄。
 
-两个工具 Trigger 的信号名都是 `*`：契约校验要求信号名非空（`source.signal.name.format`），而内核只允许**按句柄的调用**（带参数、回复与认证过的发送者）到达名字为 `*` 或空的信号实例（`triggers::matches_unnamed`），所以 `*` 是唯一可用的名字，工具按句柄寻址（`tool_handle`）。`*` 同时是具名广播的通配符，因此宿主在 `dispatch_turn` 里先拒绝**没有回复通道**的工具轮次（`a tool is reachable only through a call`；T03e 之后信号也带发送者，所以判据是回复通道而不是发送者），工具程序再校验一次，并且要求调用者是模型轮次（`kernel.target(caller) == Target::Llm`）。
+宿主新建的 `any` 与 `track` 工具 Trigger 使用 `source.signal.name="*"` 和 `source.call_only=true`。调用方通过 `tool_handle` 寻址，内核在匹配具名广播时就跳过这两个工具，因此广播不会消耗工具的触发次数、留下待重试事件或增加发送者的送达计数。普通通配订阅仍能接收广播。对于已绑定的旧工具配置，`dispatch_turn` 仍会拒绝没有回复通道的轮次。工具程序还会核实调用者是模型轮次（`kernel.target(caller) == Target::Llm`）。
 
 调用方式（模型轮或测试都走这一条）：
 

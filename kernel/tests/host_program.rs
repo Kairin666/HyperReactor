@@ -707,6 +707,152 @@ fn revoking_one_caller_does_not_stop_the_other() {
 }
 
 #[test]
+fn refused_program_signal_never_retries_as_a_host_broadcast() {
+    for host_pending in [false, true] {
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let sent = counts.clone();
+        let producer = ProgramSpec::new(92, limits()).entry(EntrySpec {
+            name: "emit".to_owned(),
+            access: Access::Concurrent(1.try_into().unwrap()),
+            default: Policy::Ordered,
+            rights: Rights::ALL,
+            body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+                let n = ctx.signal("busy", json!({"from": "worker"})).map_err(|e| format!("{e:?}"))?;
+                sent.lock().unwrap().push(n);
+                Ok(())
+            })),
+        });
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let receiver = ProgramSpec::new(91, limits()).entry(EntrySpec {
+            name: "receive".to_owned(),
+            access: Access::Concurrent(1.try_into().unwrap()),
+            default: Policy::Ordered,
+            rights: Rights::ALL,
+            body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+                seen.lock().unwrap().push((ctx.sender(), ctx.args().cloned()));
+                Ok(())
+            })),
+        });
+        let mut world = World::build(vec![receiver, producer], |config| config.tools.enabled = true);
+        assert!(world.host.tool_handle("any").is_some() && world.host.tool_handle("track").is_some());
+        let mut cfg = to_function(signal("busy"), 91, "receive");
+        cfg.schedule.max_inflight = Some(1);
+        let receiver = world.register(0, cfg).unwrap();
+        let producer = world.register(1, to_function(external("notify"), 92, "emit")).unwrap();
+        let event = Event::Signal { name: "busy".to_owned() };
+        let now = world.clock.now();
+        // Occupy the only slot deterministically, without blocking a thread.
+        let held = world.host.kernel_mut().trigger(receiver, event.clone(), now, || true).unwrap();
+        let trusted = json!({"from": "host"});
+        if host_pending {
+            assert!(world.host.kernel_mut().deliver_with(event, trusted.clone(), now, |_| true).unwrap().is_empty());
+            assert!(world.host.kernel().has_pending_event(receiver));
+        }
+        // A second subscriber that pins an old revision still gets the
+        // scheduler's diagnostic even though it cannot take the signal.
+        assert!(world.host.kernel_mut().set_program_version(17, 1));
+        let mut old = to_function(signal("busy"), 17, "reset");
+        old.target.program.as_mut().unwrap().version = Some(1);
+        let stale = world.register_with(2, Rights::FIRE | Rights::RUN, old).unwrap();
+        assert!(world.host.kernel_mut().set_program_version(17, 2));
+        assert_eq!(world.host.deliver(Event::ExternalChannel { channel: "notify".into() }, now), 1);
+        pump_until_idle(&mut world);
+        assert_eq!(*counts.lock().unwrap(), [0]);
+        let state = world.host.kernel().state(stale).unwrap();
+        assert_eq!(state.fires(), 0);
+        assert!(state.last_error().is_some_and(|e| e.contains("pins version 1")));
+        assert!(world.host.kernel_mut().revoke(None, producer, Rights::SIGNAL, |_, _, _| true));
+        world.host.kernel_mut().fail(held);
+        world.pump(2);
+        pump_until_idle(&mut world);
+        let expected = if host_pending { vec![(None, Some(trusted))] } else { vec![] };
+        assert_eq!(*calls.lock().unwrap(), expected, "a refusal must neither retry nor replace trusted data");
+        assert!(!world.host.kernel().has_pending_event(receiver));
+        assert_eq!(world.host.kernel().state(receiver).unwrap().fires(), 1 + u64::from(host_pending));
+    }
+}
+
+#[test]
+fn program_signal_checks_builtin_grant_and_rights_without_blocking_an_ordinary_listener() {
+    use hyperreactor_kernel::{adapter::DeviceRequest, contract::config::KERNEL_PROGRAM_ID};
+    let counts = Arc::new(Mutex::new(Vec::new()));
+    let sent = counts.clone();
+    let producer = ProgramSpec::new(92, limits()).entry(EntrySpec {
+        name: "emit".into(),
+        access: Access::Concurrent(1.try_into().unwrap()),
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+            let n = ctx.signal("snap", json!({})).map_err(|e| format!("{e:?}"))?;
+            sent.lock().unwrap().push(n);
+            Ok(())
+        })),
+    });
+    let mut world = World::build(vec![producer], |_| {});
+    let capture = world.register(0, to_function(signal("snap"), KERNEL_PROGRAM_ID, "capture")).unwrap();
+    let listener = world.register_with(1, Rights::FIRE | Rights::RUN, to_function(signal("snap"), 17, "reset")).unwrap();
+    let sender = world.register(2, to_function(external("notify"), 92, "emit")).unwrap();
+    let entry = world.host.kernel().resolve(KERNEL_PROGRAM_ID, "capture").unwrap();
+    let emit = |world: &mut World| {
+        let now = world.clock.now();
+        assert_eq!(world.host.deliver(Event::ExternalChannel { channel: "notify".into() }, now), 1);
+        pump_until_idle(world);
+    };
+    emit(&mut world);
+    assert!(world.host.kernel_mut().set_call_grant(sender, entry, true));
+    emit(&mut world);
+    assert!(world.host.kernel_mut().set_call_grant(sender, entry, false));
+    emit(&mut world);
+    assert!(world.host.kernel_mut().set_call_grant(sender, entry, true));
+    assert!(world.host.kernel_mut().revoke(None, sender, Rights::VIEW, |_, _, _| true));
+    emit(&mut world);
+    assert!(world.host.kernel_mut().revoke(None, sender, Rights::SIGNAL, |_, _, _| true));
+    emit(&mut world);
+    assert_eq!(*counts.lock().unwrap(), [1, 2, 1, 1, 0]);
+    assert_eq!(world.host.kernel().state(capture).unwrap().fires(), 1);
+    assert_eq!(world.entries().iter().filter(|entry| entry.source == listener).count(), 4);
+    assert_eq!(world.device.requests().iter().filter(|(_, req, _)| matches!(req, DeviceRequest::Capture(_))).count(), 1);
+}
+
+#[test]
+fn program_signal_preserves_depth_and_skips_call_only_entries() {
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let log = results.clone();
+    let echo = ProgramSpec::new(92, limits()).entry(EntrySpec {
+        name: "echo".into(),
+        access: Access::Concurrent(1.try_into().unwrap()),
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+            // Bound the test independently of the kernel's depth limit.
+            if log.lock().unwrap().len() >= 18 { return Ok(()); }
+            let n = ctx.signal("echo", json!(null)).map_err(|e| format!("{e:?}"))?;
+            log.lock().unwrap().push((ctx.sender(), n));
+            Ok(())
+        })),
+    });
+    let mut world = World::build(vec![echo], |_| {});
+    let mut cfg = to_function(signal("echo"), 92, "echo");
+    cfg.schedule.max_inflight = Some(2);
+    cfg.context.follow = false;
+    cfg.target.policy = QueuePolicy::Ordered;
+    let sender = world.register(0, cfg).unwrap();
+    let mut private = to_function(callable_signal(), 17, "reset");
+    private.source.call_only = Some(true);
+    let private = world.register_with(1, Rights::FIRE | Rights::RUN, private).unwrap();
+    assert_eq!(world.host.deliver(Event::Signal { name: "echo".into() }, world.clock.now()), 1);
+    pump_until_idle(&mut world);
+    let results = results.lock().unwrap();
+    assert_eq!(results.len(), 17, "one host round and 16 child rounds");
+    assert_eq!(results[0], (None, 1));
+    assert!(results[1..16].iter().all(|row| *row == (Some(sender), 1)));
+    assert_eq!(results[16], (Some(sender), 0));
+    assert_eq!(world.host.kernel().state(private).unwrap().fires(), 0);
+    assert!(!world.host.kernel().has_pending_event(sender));
+}
+
+#[test]
 fn a_worker_distinguishes_calls_signals_and_host_payloads_without_trusting_json() {
     let payload = json!({"from": "T99", "sender": "T99", "expects_reply": true});
     let message = payload.clone();
