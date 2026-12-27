@@ -654,11 +654,28 @@ impl SyntheticFrames {
     }
 }
 
-/// RGBA8 pixels whose first pixel encodes the sequence and the instant.
+/// Synthetic RGBA8. When there is room the first 16 bytes store the sequence
+/// and capture instant in little-endian order.
 pub fn pixels(width: u32, height: u32, sequence: u64, captured_us: u64) -> Vec<u8> {
     let mut out = vec![0u8; width as usize * height as usize * 4];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = ((sequence as usize + i) % 251) as u8;
+    // The original byte pattern repeats every 251 bytes up to the wrap of
+    // sequence + offset. Fill one period, then copy complete periods. This
+    // keeps synthetic captures off the critical path of real-time tests.
+    const PERIOD: usize = 251;
+    let start = sequence as usize;
+    let until_wrap = (usize::MAX - start).saturating_add(1);
+    let first_len = until_wrap.min(out.len());
+    let (before, after) = out.split_at_mut(first_len);
+    for (bytes, phase) in [(before, start % PERIOD), (after, 0)] {
+        let mut filled = PERIOD.min(bytes.len());
+        for (i, byte) in bytes[..filled].iter_mut().enumerate() {
+            *byte = ((phase + i) % PERIOD) as u8;
+        }
+        while filled < bytes.len() {
+            let count = filled.min(bytes.len() - filled);
+            bytes.copy_within(..count, filled);
+            filled += count;
+        }
     }
     if out.len() >= 16 {
         out[..8].copy_from_slice(&sequence.to_le_bytes());

@@ -266,10 +266,12 @@ pub struct RgbParams {
     pub gray_weights: [u16; 3],
 }
 
+const GRAY_WEIGHTS: [u16; 3] = [77, 150, 29];
+
 impl Default for RgbParams {
     fn default() -> Self {
         Self {
-            gray_weights: [77, 150, 29],
+            gray_weights: GRAY_WEIGHTS,
         }
     }
 }
@@ -743,19 +745,18 @@ fn note(kind: &str, bbox: Option<Roi>, label: String, clickable: bool) -> Annota
     }
 }
 
-fn gray_weighted(pixel: &[u8], weights: [u16; 3]) -> u8 {
-    ((u32::from(pixel[0]) * u32::from(weights[0])
-        + u32::from(pixel[1]) * u32::from(weights[1])
-        + u32::from(pixel[2]) * u32::from(weights[2]))
-        >> 8) as u8
+fn gray_plane(frame: &FrameView<'_>) -> Vec<u8> {
+    gray_plane_with(frame, GRAY_WEIGHTS)
 }
 
-fn gray_plane(frame: &FrameView<'_>) -> Vec<u8> {
-    // Pre-sized destination and a tight slice loop: the iterator/collect form
-    // was about twice as slow on the 1280x720 flow path (measured probe).
-    let mut gray = vec![0u8; frame.pixels.len() / 4];
-    for (output, pixel) in gray.iter_mut().zip(frame.pixels.chunks_exact(4)) {
-        *output = gray_weighted(pixel, [77, 150, 29]);
+fn gray_plane_with(frame: &FrameView<'_>, weights: [u16; 3]) -> Vec<u8> {
+    // Widen once per plane. Fixed-size pixels avoid repeated slice checks
+    // in the two full-frame passes before flow matching.
+    let [wr, wg, wb] = weights.map(u32::from);
+    let pixels = frame.pixels.as_chunks::<4>().0;
+    let mut gray = vec![0u8; pixels.len()];
+    for (output, &[r, g, b, _]) in gray.iter_mut().zip(pixels) {
+        *output = ((wr * r as u32 + wg * g as u32 + wb * b as u32) >> 8) as u8;
     }
     gray
 }
@@ -831,7 +832,7 @@ fn components(dirty: &[bool], across: usize, down: usize) -> Vec<(usize, usize, 
 /// Force alpha 255 on every pixel. Only `raw` passes the input alpha through,
 /// so every copy of input pixels into an output image goes through this.
 fn opaque(data: &mut [u8]) {
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
 }
@@ -1211,18 +1212,9 @@ fn rgb(input: &Input<'_>, p: &RgbParams) -> Result<EncodedImage, EncodeError> {
     check("rgb.gray_weights", sum == 256, "weights must sum to 256")?;
     let count = input.frames.len();
     let picks = [0, count / 2, count - 1];
-    let planes: Vec<Vec<u8>> = picks
-        .iter()
-        .map(|&k| {
-            input.frames[k]
-                .pixels
-                .chunks_exact(4)
-                .map(|pixel| gray_weighted(pixel, p.gray_weights))
-                .collect()
-        })
-        .collect();
+    let planes = picks.map(|k| gray_plane_with(&input.frames[k], p.gray_weights));
     let mut data = vec![255u8; input.width * input.height * 4];
-    for (i, pixel) in data.chunks_exact_mut(4).enumerate() {
+    for (i, pixel) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         pixel[0] = planes[0][i];
         pixel[1] = planes[1][i];
         pixel[2] = planes[2][i];

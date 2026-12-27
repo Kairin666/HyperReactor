@@ -3,8 +3,6 @@
 //! Frame payloads cross the wire as base64. This decoder is dependency-free so
 //! the adapter module builds without the crate's optional features.
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// A byte that is neither an alphabet symbol nor trailing padding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidBase64 {
@@ -13,6 +11,20 @@ pub struct InvalidBase64 {
 }
 
 pub fn encode(input: &[u8]) -> String {
+    // JPEG pre-roll already enables this dependency. Use its bulk encoder
+    // without changing the adapter's strict decoder or its error offsets.
+    #[cfg(feature = "browser-host")]
+    {
+        use ::base64::Engine as _;
+        ::base64::engine::general_purpose::STANDARD.encode(input)
+    }
+    #[cfg(not(feature = "browser-host"))]
+    encode_scalar(input)
+}
+
+#[cfg(any(test, not(feature = "browser-host")))]
+fn encode_scalar(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
@@ -102,6 +114,15 @@ mod tests {
         for len in 0..=noise.len() {
             let encoded = encode(&noise[..len]);
             assert_eq!(decode(&encoded).unwrap(), &noise[..len], "length {len}");
+        }
+    }
+
+    #[cfg(feature = "browser-host")]
+    #[test]
+    fn bulk_encoder_matches_the_feature_free_wire_bytes() {
+        let bytes: Vec<_> = (0..65_539u32).map(|i| (i * 31 + i / 7) as u8).collect();
+        for len in (0..=1024).chain(65_530..=bytes.len()) {
+            assert_eq!(encode(&bytes[..len]), encode_scalar(&bytes[..len]), "length {len}");
         }
     }
 
