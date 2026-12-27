@@ -970,25 +970,12 @@ fn run_program(
     now: u64,
 ) {
     let (name, function, args) = request;
-    let id = match name.parse::<u64>() {
-        Ok(id) if host.programs.contains(id) => Some(id),
-        _ => host
-            .programs
-            .ids()
-            .iter()
-            .copied()
-            .find(|id| id.to_string() == name),
-    };
-    let Some(id) = id else {
-        round.refuse(queued, &format!("no program named {name} is installed"));
-        return;
-    };
-    let Some(handle) = instance_bound_to(host, id) else {
-        round.refuse(
-            queued,
-            &format!("no Trigger is bound to program {name}"),
-        );
-        return;
+    let (id, handle) = match host.program_endpoint(&name, function.as_deref()) {
+        Ok(endpoint) => endpoint,
+        Err(reason) => {
+            round.refuse(queued, &reason);
+            return;
+        }
     };
     let payload = json!({"program": id, "function": function, "args": args});
     start_call(
@@ -1003,22 +990,6 @@ fn run_program(
         },
         now,
     );
-}
-
-/// A live instance whose target is this program revision.
-fn instance_bound_to(host: &Host, id: u64) -> Option<crate::Handle> {
-    let kernel = host.kernel();
-    let kernel_id = kernel.id;
-    kernel
-        .slots
-        .iter()
-        .enumerate()
-        .find(|(_, slot)| slot.bound_to(id))
-        .map(|(index, slot)| crate::Handle {
-            kernel: kernel_id,
-            slot: index,
-            generation: slot.generation,
-        })
 }
 
 /// The route a recipe binds under this name.

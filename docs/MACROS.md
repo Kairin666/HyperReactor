@@ -36,7 +36,7 @@
   "steps": [
     {"id": "find", "after": [], "rights": ["run"],
      "output": {"name": "candidate", "ty": "object_ref"},
-     "body": {"kind": "program", "program": "P17", "function": "find", "args": {"label": {"$param": "label"}}}},
+     "body": {"kind": "program", "program": "17", "function": "find", "args": {"label": {"$param": "label"}}}},
     {"id": "decide", "after": ["find"], "rights": [],
      "body": {"kind": "branch",
               "predicate": {"cmp": {"op": "eq", "left": {"$step.ok": "find"}, "right": true}},
@@ -411,7 +411,7 @@ steps.into_outbound()?;                             // 还有没人取走的轮�
 | 调用者的数据范围 | 宿主自己的 ACL | 用 `caller_scope` 交给执行器求交；给不出时，实现方必须自己求交 |
 | `ModelStep` | 直接 `StepExecutor` 调用者的模型接口（正式 Host 不走这里，走 `MacroStepHost` 的 `pending_models`，见第 11 节） | `run` 在调度器调用内同步返回；工具集已剔除 `tg`；预算为剩余且取小 |
 | `TargetResolver` | `targets.rs`、`tracking.rs` | 对象编号按当前候选；追踪引用按 T-K1；集合按 T-K2 的任务键与租约；空集合、消失的对象、失效的引用都让步骤失败 |
-| `Directory` | `host/assembly.rs` | `(program, function)` 与 `route` → 句柄；只绑定该调用者可达的名字 |
+| 程序与信号路由 | `host/program.rs`、`host/macro_host.rs` | 宿主按十进制程序编号与函数名匹配唯一可按句柄调用的 Trigger。调用保留步骤权限、作用域和内核准入检查。信号按 route 解析，并核对调用者对目标的信号授权。 |
 | 模型意图 `Macro { id, args }` | `host/intent.rs`、`host/parser.rs`、`host/intents.rs` | `runner.invoke(&turn, id, version, args, now)`；`args: Vec<Value>` 要适配成定义声明的具名参数对象；`runner.list_visible(Some(&turn))` 给出可调用的版本 |
 | 模型意图 `Define { target, code, steps }` | 同上 | 旧浏览器宿主的宏定义形状（`browser.rs` 的 `define`）；新系统的定义是完整 JSON，需要翻译或新增意图；Ring 2 不能发布 |
 | `macro_selector` 轮次的工具列表 | Ring 2 Functions 选择器档（§11） | 只给单个 `run` 工具，枚举=允许清单∩live use grant 的版本钉死 op；不列 `tg` 或其他工具 |

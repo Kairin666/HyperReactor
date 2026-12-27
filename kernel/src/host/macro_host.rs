@@ -3059,33 +3059,10 @@ impl StepHost for MacroStepHost<'_> {
         } else {
             request.function.as_str()
         };
-        let id = match request.program.parse::<u64>() {
-            Ok(id) if self.host.programs.contains(id) => id,
-            _ => self
-                .host
-                .programs
-                .ids()
-                .into_iter()
-                .find(|id| id.to_string() == request.program)
-                .ok_or_else(|| StepError::Rejected {
-                    detail: format!("no program named `{}` is installed", request.program),
-                })?,
-        };
-        let kernel = self.host.kernel();
-        let kernel_id = kernel.id;
-        let handle = kernel
-            .slots
-            .iter()
-            .enumerate()
-            .find(|(_, slot)| slot.bound_to(id))
-            .map(|(slot, info)| Handle {
-                kernel: kernel_id,
-                slot,
-                generation: info.generation,
-            })
-            .ok_or_else(|| StepError::Rejected {
-                detail: format!("no Trigger is bound to program {}", request.program),
-            })?;
+        let (id, handle) = self
+            .host
+            .program_endpoint(&request.program, Some(function))
+            .map_err(|detail| StepError::Rejected { detail })?;
         let args = match &request.args {
             Value::Array(items) => items.clone(),
             Value::Object(map) => map
