@@ -6490,7 +6490,16 @@ fn ttfa_validity_is_anchored_at_opportunity_not_admission() {
 
 #[test]
 fn ttfa_evidence_age_is_rechecked_at_final_dispatch() {
-    for (block_max_age_ms, stale) in [(300u64, true), (500u64, false)] {
+    // The final dispatch deadline is exclusive, even within the last
+    // millisecond of the adapter's TTL. Keep the validity limit at 500 ms
+    // so the 400 ms boundary exercises evidence age on its own.
+    for (block_max_age_ms, age_us, stale) in [
+        (300u64, 400_000u64, true),
+        (400, 399_999, false),
+        (400, 400_000, true),
+        (400, 400_001, true),
+        (500, 400_000, false),
+    ] {
         let transport = ManualTransport::default();
         let mut fixture = Fixture::manual(
             transport.clone(),
@@ -6530,7 +6539,7 @@ fn ttfa_evidence_age_is_rechecked_at_final_dispatch() {
         assert_eq!(turn.opportunity_us(), t0);
         // Slow assembly: the turn fired at t0 but the request is assembled/sent at +250ms.
         fixture.host.dispatch(turn, t0 + 250_000);
-        assert_eq!(transport.streams(), 1, "the frame was fresh at assembly (+250ms < +300/+500ms)");
+        assert_eq!(transport.streams(), 1, "the frame was fresh at assembly (+250ms)");
         let model_sink = transport.sink(0);
         assert!(model_sink.send(TransportEvent::FunctionArgsDone {
             call_id: "c1".to_owned(),
@@ -6538,7 +6547,7 @@ fn ttfa_evidence_age_is_rechecked_at_final_dispatch() {
             arguments: r#"{"x":1,"y":2}"#.to_owned(),
         }));
         assert!(model_sink.send(TransportEvent::Completed { usage: None }));
-        let action_at = t0 + 400_000;
+        let action_at = t0 + age_us;
         fixture.now = action_at;
         for _ in 0..48 {
             fixture.host.step(action_at);
@@ -6557,7 +6566,7 @@ fn ttfa_evidence_age_is_rechecked_at_final_dispatch() {
         let rejected: Vec<_> = fixture.events(&EventKind::EffectRejected).into_iter().filter(|e| e.trigger == Some(handle)).collect();
         assert_eq!(queued, 1);
         if stale {
-            assert_eq!(dispatched, 0, "400ms-old frame must not drive an action with a 300ms block bound");
+            assert_eq!(dispatched, 0, "frame age {age_us} us reached the {block_max_age_ms} ms bound");
             assert_eq!(applied, 0);
             assert!(fixture.acts().is_empty());
             assert_eq!(rejected.len(), 1, "{rejected:?}");
@@ -6566,11 +6575,11 @@ fn ttfa_evidence_age_is_rechecked_at_final_dispatch() {
             assert!(line.data.get("opportunity_ttfa_us").is_none());
             assert!(fixture.host.kernel().stale_effects() >= 1);
         } else {
-            assert_eq!(dispatched, 1, "a 500ms evidence bound still admits the action at +400ms");
+            assert_eq!(dispatched, 1, "frame age {age_us} us is below the {block_max_age_ms} ms bound");
             assert_eq!(applied, 1);
             assert!(rejected.is_empty());
             assert!(fixture.acts().iter().any(|act| act.op == ActOp::Click));
-            assert_eq!(line.data["opportunity_ttfa_us"], json!(400_000));
+            assert_eq!(line.data["opportunity_ttfa_us"], json!(age_us));
             assert_eq!(line.data["stale_actions"], json!(0));
         }
         cancel_all_manual_rounds(&mut fixture);
