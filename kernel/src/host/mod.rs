@@ -1548,7 +1548,7 @@ impl Host {
     /// Send a payload to a tool Trigger on behalf of a caller round. The
     /// caller must hold `signal`; `view` and `hid` are checked by the tool
     /// program itself against the kernel-authenticated sender of the call.
-    /// The host grants the call and dispatches the tool round. Returns the
+    /// The host authorizes this delivery and dispatches the tool round. Returns the
     /// round and the reply channel, or `None` when the call was refused.
     pub fn signal_tool(
         &mut self,
@@ -1569,17 +1569,9 @@ impl Host {
             );
             return None;
         }
-        let target = self.harness.kernel().target(handle)?;
-        self.harness.kernel_mut().set_call_grant(source, target, true);
         let model = self.model_configured();
-        let (child, reply) = self.harness.kernel_mut().call(
-            caller,
-            handle,
-            crate::signals::CallArgs::from(payload),
-            now,
-            |_from, _to| true,
-            || model,
-        )?;
+        let (child, reply) = self.harness.kernel_mut()
+            .call_via_host(caller, handle, payload, now, model)?;
         let round = self.dispatch_turn(child, None, now);
         self.drive(now);
         Some((round, reply))

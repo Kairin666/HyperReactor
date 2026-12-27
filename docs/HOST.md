@@ -175,6 +175,8 @@ Preparing → Executing → Draining → Committing → Finished
 
 模型的 `program` 工具与宏的 `program` 步骤按程序编号和函数名查找接收调用的 Trigger。宿主只考虑能按句柄接收信号、且绑定版本有效的入口。命名广播订阅不能代收调用。模型省略 `function` 时，必须只有一个这样的入口。多个 Trigger 绑定同一函数也会导致歧义，调用者可改用已获授权的具体 Trigger 路由。缺失、歧义、权限不足或准入失败均不尝试其他函数。实际进入队列的函数可在 `program.enqueued` 和 `program.started` 中核对。
 
+**调用授权的范围。** 工具绑定、模型的定向调用、宏的程序步骤和定向信号只授权本次投递。宿主每次重新检查对应的路由或步骤权限。成功或拒绝后，调用者都不能据此直接调用该函数或向它广播。直接调用具名入口仍需受信宿主授予 `set_call_grant(..., true)`。在当前进程内，同一调用者代次对同一入口的在途子轮共用撤销令牌，显式 `set_call_grant(..., false)` 也会阻断宿主经路由发起的新调用，直至显式重授。重授不会恢复旧回执，已派发的设备效果仍按实际回执结算。
+
 `ProgramRunner` 有两种实现：
 
 | 运行器 | 说明 |
@@ -298,7 +300,7 @@ Preparing → Executing → Draining → Committing → Finished
 let (round, reply) = host.signal_tool("any", &caller_turn, payload, now)?;
 ```
 
-`signal_tool` 只检查调用者的 `signal` 位并为具名入口建立调用授权，用 `signals::call` 把负载带进工具轮，再由设备桥派发；终结后 `collect_result`，并按回执调用 `TargetSet::receipt`（任务键去重与确认后消费）。**视图与物理输入由工具程序自己校验**：它取内核认证过的调用者（`Turn::sender()`），没有发送者或发送者缺 `view` / `hid` 就拒绝；负载里自称的身份从不采信。
+`signal_tool` 检查工具绑定和调用者的 `signal` 位，再由内核检查入口撤权和本次准入。负载只随获准的工具轮送达。设备桥派发动作后，宿主通过 `collect_result` 收取终态，并按回执调用 `TargetSet::receipt`（任务键去重与确认后消费）。工具程序从 `Turn::sender()` 取得内核认证的调用者，缺少发送者或发送者缺 `view` / `hid` 都会被拒绝。负载里自称的身份从不采信。
 
 `Turn::sender()` 的语义（读 `signals.rs` 与 `triggers.rs`）：`Kernel::call` 与带调用者的 `signal_with` / `signal_named_with` 会给子轮装上 `Message { from: caller.source, … }`，所以这些轮次有认证过的发送者；宿主广播（`Kernel::deliver`）产生的轮次没有 `Message`，`sender()` 为 `None`。`from` 由内核从调用者的句柄写入，负载只是不透明的 JSON，伪造字段不会被读取。工具程序据此：有发送者才授权，没有就拒绝；宿主自己用回复通道（`Turn::expects_reply`）区分调用与信号。
 

@@ -711,13 +711,13 @@ impl Slot {
     }
 }
 
-/// Where a signal goes and what it carries.
+/// Only a directed delivery whose host route has just been checked may
+/// use a routed entry fence. No payload selects this authority.
 #[derive(Clone, Copy)]
-pub(crate) struct Delivery<'a> {
-    /// The name a named signal is sent to; `None` for the handle-addressed form.
-    pub(crate) named: Option<&'a str>,
-    /// The payload the receiving rounds read.
-    pub(crate) payload: Option<&'a Value>,
+pub(crate) enum Delivery<'a> {
+    Named(&'a str, Option<&'a Value>),
+    Directed(Option<&'a Value>),
+    HostRoute(Option<&'a Value>),
 }
 
 /// The payload a signal carries, checked against the contract's limits before
@@ -1957,7 +1957,7 @@ impl Kernel {
             // Let fire_config diagnose unavailable targets, including stale pins.
             if matches!(self.target(to), Some(Target::Kernel(_))) {
                 return self.deliver_checked(caller, to, now,
-                    Delivery { named: Some(name), payload: Some(payload) }, |_, _| true, || model);
+                    Delivery::Named(name, Some(payload)), |_, _| true, || model);
             }
             let event = Event::Signal { name: name.to_owned() };
             let mut child = self.fire_config(to, event, now, caller.depth + 1, || model, false, None)?;
@@ -2003,10 +2003,7 @@ impl Kernel {
                     caller,
                     to,
                     now,
-                    Delivery {
-                        named: Some(name),
-                        payload: payload.as_ref(),
-                    },
+                    Delivery::Named(name, payload.as_ref()),
                     &allow,
                     &mut admit,
                 )
@@ -2037,10 +2034,7 @@ impl Kernel {
                 caller,
                 to,
                 now,
-                Delivery {
-                    named: Some(name),
-                    payload: payload.as_ref(),
-                },
+                Delivery::Named(name, payload.as_ref()),
                 &mut allow,
                 &mut admit,
             ) {
@@ -2276,17 +2270,42 @@ impl Kernel {
         admit_llm: impl FnOnce() -> bool,
     ) -> Result<SignalReport, crate::tools::Error> {
         let payload = checked_payload(payload)?;
+        Ok(self.directed_report(caller, to, now, Delivery::Directed(payload.as_ref()), allow, admit_llm))
+    }
+
+    /// A directed macro signal after checking the step and target grant.
+    pub(crate) fn signal_via_host(
+        &mut self,
+        caller: &Turn,
+        to: Handle,
+        payload: Value,
+        now: u64,
+        model: bool,
+    ) -> Result<SignalReport, crate::tools::Error> {
+        let payload = checked_payload(payload)?;
+        Ok(self.directed_report(caller, to, now, Delivery::HostRoute(payload.as_ref()), |_, _| true, || model))
+    }
+
+    fn directed_report(
+        &mut self,
+        caller: &Turn,
+        to: Handle,
+        now: u64,
+        delivery: Delivery<'_>,
+        allow: impl FnOnce(Handle, Handle) -> bool,
+        admit_llm: impl FnOnce() -> bool,
+    ) -> SignalReport {
         let mut report = SignalReport::default();
         if self
             .lookup(to)
             .is_some_and(|s| s.schedule.is_some_and(|p| p.region.is_some()))
         {
             report.attempts.push(SignalAttempt::refused(to, "unroutable_region"));
-            return Ok(report);
+            return report;
         }
         if caller.executor_only() {
             report.attempts.push(SignalAttempt::refused(to, "executor_only"));
-            return Ok(report);
+            return report;
         }
         let mut allow_once = Some(allow);
         let mut allow_fn = |source: Handle, target: Handle| {
@@ -2298,10 +2317,7 @@ impl Kernel {
             caller,
             to,
             now,
-            Delivery {
-                named: None,
-                payload: payload.as_ref(),
-            },
+            delivery,
             &mut allow_fn,
             &mut admit_fn,
         ) {
@@ -2311,20 +2327,7 @@ impl Kernel {
             }
             Err(reason) => report.attempts.push(SignalAttempt::refused(to, reason)),
         }
-        Ok(report)
-    }
-    pub(crate) fn signal_checked(
-        &mut self,
-        caller: &Turn,
-        to: Handle,
-        now: u64,
-        allow: impl FnOnce(Handle, Handle) -> bool,
-        admit_llm: impl FnOnce() -> bool,
-    ) -> Option<Turn> {
-        if caller.executor_only() {
-            return None;
-        }
-        self.deliver_signal(caller, to, now, allow, admit_llm)
+        report
     }
 
     pub(crate) fn deliver_signal(
@@ -2339,10 +2342,7 @@ impl Kernel {
             caller,
             to,
             now,
-            Delivery {
-                named: None,
-                payload: None,
-            },
+            Delivery::Directed(None),
             allow,
             admit_llm,
         )
@@ -2361,10 +2361,7 @@ impl Kernel {
             caller,
             to,
             now,
-            Delivery {
-                named: None,
-                payload,
-            },
+            Delivery::Directed(payload),
             allow,
             admit_llm,
         )
@@ -2421,10 +2418,10 @@ impl Kernel {
             }
             return Err("admission_refused".to_owned());
         }
-        Err(self.delivery_failure_reason(caller, to, now))
+        Err(self.delivery_failure_reason(caller, to, now, matches!(delivery, Delivery::HostRoute(_))))
     }
 
-    fn delivery_failure_reason(&self, caller: &Turn, to: Handle, now: u64) -> String {
+    fn delivery_failure_reason(&self, caller: &Turn, to: Handle, now: u64, via_host: bool) -> String {
         let Some(slot) = self.lookup(to) else {
             return "target_unavailable".to_owned();
         };
@@ -2469,7 +2466,8 @@ impl Kernel {
             {
                 return "unauthorized".to_owned();
             }
-            if !caller_slot.grants.iter().any(|(granted, _)| *granted == target) {
+            let entry = caller_slot.grants.iter().find(|(granted, _)| *granted == target);
+            if !entry.map_or(via_host, |(_, grant)| grant.token(via_host).is_some()) {
                 return "grant_missing".to_owned();
             }
         }
@@ -2482,7 +2480,7 @@ impl Kernel {
     /// handle-addressed form, which reaches a contract instance only when its
     /// signal name is `*` or empty. A named signal reaches the instances
     /// subscribed to that name.
-    fn deliver_checked(
+    pub(crate) fn deliver_checked(
         &mut self,
         caller: &Turn,
         to: Handle,
@@ -2497,10 +2495,15 @@ impl Kernel {
         {
             return None;
         }
+        let (named, payload) = match delivery {
+            Delivery::Named(name, payload) => (Some(name), payload),
+            Delivery::Directed(payload) | Delivery::HostRoute(payload) => (None, payload),
+        };
         let s = self.lookup(to)?;
-        if !s.accepts_signal(delivery.named) || !allow(caller.source, to) {
+        if !s.accepts_signal(named) || !allow(caller.source, to) {
             return None;
         }
+        let configured = s.config.is_some();
         let target = self.target(to)?;
         let token = if target.named() {
             let slot = self.lookup(caller.source)?;
@@ -2509,20 +2512,35 @@ impl Kernel {
             {
                 return None;
             }
-            Some(slot.grants.iter().find(|(t, _)| *t == target)?.1.clone())
+            let via_host = matches!(delivery, Delivery::HostRoute(_));
+            match slot.grants.iter().find(|(t, _)| *t == target) {
+                Some((_, grant)) => Some(grant.token(via_host)?.clone()),
+                None if via_host => None,
+                None => return None,
+            }
         } else {
             None
         };
-        let mut child = if s.config.is_some() {
+        let mut child = if configured {
             let event = Event::Signal {
-                name: delivery.named.unwrap_or("*").to_owned(),
+                name: named.unwrap_or("*").to_owned(),
             };
             self.fire_config(to, event, now, caller.depth + 1, admit, false, None)?
         } else {
             self.fire(to, None, now, caller.depth + 1, admit)?
         };
-        child.grant = token;
-        Self::record_sender(&mut child, caller.source, delivery.payload);
+        // Only an admitted first host call needs a new cancellation fence.
+        // A refused delivery leaves the caller's grant table untouched.
+        child.grant = if target.named() && token.is_none() {
+            let fence = crate::programs::Cancellation::default();
+            self.slots[caller.source.slot].grants.push((
+                target, crate::entries::CallGrant::Routed(fence.clone()),
+            ));
+            Some(fence)
+        } else {
+            token
+        };
+        Self::record_sender(&mut child, caller.source, payload);
         Some(child)
     }
 

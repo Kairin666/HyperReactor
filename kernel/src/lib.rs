@@ -273,7 +273,7 @@ struct Slot {
     recipe: Option<std::sync::Arc<prompt::Recipe>>,
     generation: u64,
     ring: Ring,
-    grants: Vec<(Target, programs::Cancellation)>,
+    grants: Vec<(Target, entries::CallGrant)>,
     frame_authority: Option<programs::Cancellation>,
     blocked: u32,
     latest_decision: u64,
@@ -336,8 +336,11 @@ impl Slot {
     /// Invalidate every named-call grant this slot issued. Delivered child turns
     /// hold clones of these tokens, so cancelling fences queued and in-flight calls.
     fn revoke_calls(&mut self) {
-        for (_, grant) in self.grants.drain(..) {
+        // An existing turn can still hold SIGNAL while its source drains.
+        // Do not turn an explicit denial back into an unconfigured entry.
+        for (_, grant) in &mut self.grants {
             grant.cancel();
+            *grant = entries::CallGrant::Revoked;
         }
     }
     fn cancel(&mut self) {
@@ -510,6 +513,7 @@ impl Kernel {
         s.terminal_by = None;
         s.terminal_reported = false;
         s.revoke_calls();
+        s.grants.clear();
         s.frame_authority = None;
         s.blocked = 0;
         s.cancellation = None;
@@ -694,6 +698,9 @@ impl Kernel {
             s.revoke_frames();
         }
         s.grants.retain(|(t, g)| {
+            if matches!(g, entries::CallGrant::Revoked) {
+                return true;
+            }
             let keep = s.rights.contains(Rights::SIGNAL)
                 && !matches!(t, Target::Kernel(b) if !s.rights.contains(b.rights()));
             if !keep {

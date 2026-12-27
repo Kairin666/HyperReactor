@@ -3088,18 +3088,9 @@ impl StepHost for MacroStepHost<'_> {
                 detail: "the caller no longer holds signal for a program call".to_owned(),
             });
         }
-        if let Some(target) = self.host.kernel().target(handle) {
-            let _ = self.host.kernel_mut().set_call_grant(self.caller_source, target, true);
-        }
         let model = self.host.model_configured();
-        let call = self.host.kernel_mut().call(
-            &self.caller,
-            handle,
-            crate::signals::CallArgs::from(payload),
-            self.now,
-            |_, _| allowed,
-            || model,
-        );
+        let call = self.host.kernel_mut()
+            .call_via_host(&self.caller, handle, payload, self.now, model);
         let Some((child, reply)) = call else {
             return Err(StepError::Rejected {
                 detail: "the kernel refused the program call".to_owned(),
@@ -3158,18 +3149,8 @@ impl StepHost for MacroStepHost<'_> {
                     detail: format!("the caller may not signal `{route}`"),
                 });
             }
-            if let Some(target) = self.host.kernel().target(handle)
-                && target.named()
-            {
-                let _ = self.host.kernel_mut().set_call_grant(self.caller_source, target, true);
-            }
-            let report = match self.host.kernel_mut().signal_with_report(
-                &self.caller,
-                handle,
-                Some(request.payload.clone()),
-                self.now,
-                |_, _| allowed,
-                || model,
+            let report = match self.host.kernel_mut().signal_via_host(
+                &self.caller, handle, request.payload, self.now, model,
             ) {
                 Ok(report) => report,
                 Err(error) => {

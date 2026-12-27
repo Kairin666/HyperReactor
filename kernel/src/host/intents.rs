@@ -932,17 +932,7 @@ fn start_call(
         round.refuse(queued, "the call was not authorized for this Trigger");
         return;
     }
-    // The host authorizes the round's source to call the entry the Trigger
-    // exposes. This runs only after the authorization above: a caller whose
-    // right was taken away never gets its grant back here.
-    if let Some(target) = host.kernel().target(handle)
-        && target.named()
-    {
-        let _ = host.kernel_mut().set_call_grant(source, target, true);
-    }
-    let outcome = host
-        .kernel_mut()
-        .call(turn, handle, args, now, |_, _| allowed, || model);
+    let outcome = host.kernel_mut().call_via_host(turn, handle, args, now, model);
     match outcome {
         Some((child, reply)) => {
             host.adopt_turn(child, now);
