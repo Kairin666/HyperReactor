@@ -2241,7 +2241,7 @@ impl HostConfig {
                     if super::intents::effect_of_action(&action).is_none() {
                         errors.push(ConfigError::new(
                             format!("{base}.action"),
-                            "the action has no host effect mapping (drag and button_up are not expressible as static symbols)",
+                            "the action has no host effect mapping (check the target and action kind)",
                         ));
                     }
                 }
@@ -3436,6 +3436,28 @@ mod tests {
     }
 
     #[test]
+    fn drag_symbol_checks_source_identity_before_admission() {
+        let check = |action: &str| {
+            let raw = format!(
+                r#"{{"device":{{"url":"page.html"}},"symbols":[
+                    {{"name":"move_item","label":"drag item","code":"d","action":{action}}}
+                ]}}"#
+            );
+            HostConfig::check(&raw, 0)
+        };
+        check(r#"{"drag_object":{"object":7,"to_x":3,"to_y":4}}"#).unwrap();
+        for (action, path) in [
+            (r#"{"drag_object":{"object":7,"object":8,"to_x":3,"to_y":4}}"#, "<document>"),
+            (r#"{"drag_object":{"object":0,"to_x":3,"to_y":4}}"#, "symbols[0].action"),
+            (r#"{"drag":{"from_x":1,"from_y":2,"to_x":1000,"to_x":3,"to_y":4}}"#, "<document>"),
+        ] {
+            let errors = check(action).err().expect("refuse the symbol");
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].path, path, "{action}");
+        }
+    }
+
+    #[test]
     fn duplicate_config_fields_are_rejected_before_shape_checking() {
         for raw in [
             r#"{"kernel":{"slots":4},"kernel":{"slots":8}}"#,
@@ -3443,7 +3465,8 @@ mod tests {
             r#"{"symbols":[{"name":"point","label":"here","code":"x","action":{"click":{"x":1,"x":2,"y":3}}}]}"#,
         ] {
             assert!(HostConfig::from_json_str(raw).is_err(), "{raw}");
-            assert!(HostConfig::check(raw, 0).is_err(), "{raw}");
+            let errors = HostConfig::check(raw, 0).err().expect("reject duplicate keys");
+            assert_eq!(errors[0].path, "<document>", "{raw}");
         }
     }
 

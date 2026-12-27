@@ -1407,13 +1407,8 @@ fn a_symbol_the_host_cannot_express_is_refused_before_registration() {
         "symbols",
         Offer::Symbol {
             code: 'd',
-            action: Action::Drag {
-                from_x: 1,
-                from_y: 2,
-                to_x: 3,
-                to_y: 4,
-            },
-            label: "drag".to_owned(),
+            action: Action::ButtonUp { button: hyperreactor_kernel::input::Button::Left },
+            label: "release button".to_owned(),
         },
     );
     fixture.host.kernel_mut().define_tool(
@@ -1817,7 +1812,7 @@ fn eight_prepared_images_and_the_tool_catalog_survive_request_assembly() {
     let mut config = model(Protocol::Functions);
     // Compare every field of the complete fill and scroll schemas below.
     // The default fixture only offers their numbered-object entries.
-    config.input.tools.tail.extend(["fill_at".to_owned(), "scroll_at".to_owned()]);
+    config.input.tools.tail.extend(["fill_at".to_owned(), "scroll_at".to_owned(), "drag".to_owned()]);
     config.capture.feeds = vec![feed()];
     single_round(&mut config);
     let protocol = assembly::protocol_of(&config);
@@ -1907,13 +1902,13 @@ fn eight_prepared_images_and_the_tool_catalog_survive_request_assembly() {
     }
     let expected_len = expected_tools.len();
     #[cfg(feature = "sqlite")]
-    assert_eq!(expected_len, 30, "W2 28 capability-filtered plus W6 wired edit and sql");
+    assert_eq!(expected_len, 31, "29 tools including drag, plus wired edit and sql");
     #[cfg(feature = "sqlite")]
     for present in ["edit", "sql"] {
         assert!(expected_tools.iter().any(|tool| tool["name"] == present), "wired archive handler missing: {present}");
     }
     #[cfg(not(feature = "sqlite"))]
-    assert_eq!(expected_len, 28, "without an archive the W2-filtered catalog stays at 28 tools");
+    assert_eq!(expected_len, 29, "without an archive the full action catalog includes drag");
     #[cfg(not(feature = "sqlite"))]
     for absent in ["edit", "sql"] {
         assert!(expected_tools.iter().all(|tool| tool["name"] != absent), "unwired archive handler declared: {absent}");

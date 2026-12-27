@@ -884,6 +884,51 @@ fn tool_names_resolve_and_must_agree_with_the_command() {
 }
 
 #[test]
+fn drag_needs_exactly_one_source_and_a_complete_destination() {
+    for (native, canonical, target) in [
+        (
+            r#"{"action":{"drag":{"from_x":-1,"from_y":2,"to_x":3,"to_y":4}}}"#,
+            r#"{"drag":{"from_x":-1,"from_y":2,"to_x":3,"to_y":4}}"#,
+            Target::Drag { from_x: -1, from_y: 2, to_x: 3, to_y: 4 },
+        ),
+        (
+            r#"{"action":{"drag_object":{"object":7,"to_x":3,"to_y":4}}}"#,
+            r#"{"drag":{"id":7,"to_x":3,"to_y":4}}"#,
+            Target::DragObject { id: 7, to_x: 3, to_y: 4 },
+        ),
+    ] {
+        let expected = fx(Op::Drag, target, None, None);
+        assert_eq!(first(native), Ok(expected.clone()));
+        assert_eq!(first(canonical), Ok(expected));
+        let step = first(&format!(r#"{{"define":"T2","code":"A","steps":[{native}]}}"#));
+        assert_eq!(step, Ok(IntentKind::Define {
+            target: "T2".into(),
+            code: "A".into(),
+            steps: vec![serde_json::from_str(canonical).unwrap()],
+        }));
+    }
+    for malformed in [
+        r#"{"drag":{"to_x":3,"to_y":4}}"#,
+        r#"{"drag":{"id":0,"to_x":3,"to_y":4}}"#,
+        r#"{"drag":{"id":1,"to_x":3}}"#,
+        r#"{"drag":{"id":1,"to_x":3,"to_y":4,"from_y":2}}"#,
+        r#"{"drag":{"id":1,"from_x":1,"from_y":2,"to_x":3,"to_y":4}}"#,
+        r#"{"drag":{"from_x":1,"to_x":3,"to_y":4}}"#,
+        r#"{"drag":{"from_x":1,"from_y":2,"to_x":3,"to_y":4.5}}"#,
+        r#"{"drag":{"from_x":1,"from_y":2,"to_x":2147483648,"to_y":4}}"#,
+        r#"{"action":{"drag":{"from_x":1.0,"from_y":2,"to_x":3,"to_y":4}}}"#,
+        r#"{"action":{"drag_object":{"object":0,"to_x":3,"to_y":4}}}"#,
+        r#"{"action":{"drag_object":{"object":1,"to_x":3,"to_y":4,"other":0}}}"#,
+    ] {
+        assert_eq!(first(malformed), Err(ParseError::Malformed), "{malformed}");
+    }
+    assert_eq!(
+        first(r#"{"drag":{"id":1,"to_x":3,"to_y":4},"resources":["voice"]}"#),
+        Err(ParseError::Resource),
+    );
+}
+
+#[test]
 fn a_tool_named_after_an_operation_takes_its_own_parameters() {
     use Op::*;
     // One accepted call for every tool name whose parameters include `text`,

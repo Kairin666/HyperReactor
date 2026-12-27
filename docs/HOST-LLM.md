@@ -170,7 +170,7 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 
 引用未封口的序号（解析器不会产生）与被丢弃的依赖都有事件。
 
-**无法表达的符号。** 配方要约里绑定了宿主无法映射的动作（`Drag`、`ButtonUp` 等）的符号仍会绑定到占位意图：模型发出该符号时只拒绝这一条意图并返回错误回执，不中止整轮。
+静态符号可绑定 `Drag` 和 `DragObject`。无法映射的静态动作（如 `ButtonUp`）在配置解析或注册时拒绝，不发模型请求。
 
 **`wait` 的毫秒数。** 解析器校验 `1..3000` 毫秒后丢弃，意图不带时长；屏障按“前置效果全部终结”放行，不按时钟等待。工具 schema 仍要求 `ms`（解析器要求），语义以本节为准。
 
@@ -178,7 +178,7 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 
 **调度优先级（阶段 2）**：该轮配置快照的 `schedule.priority` 在 `open_round` 换算为内核仲裁序（数值大者先；默认 1 对应旧默认 rank 128，0→129，legacy 无配置仍 128）。`set_priority` 保留旧语义（数值小者更急，供输入叠层与 `Job.priority`）并同时作为仲裁序。reserve 在满足依赖、guard 路径、权限、时效与资源（claim + 显式额外类）可用性的候选中按“公平轮次优先、再 rank、再原 round/call 顺序”授予；等待不占租约、Running 不抢占、不同资源并行、`after` 未满足不越过。被严格更高优先级的冲突授予越过 4 次就绪等待者提升为公平轮次，按提升序 FIFO、不降级；撤销/取消/失败释放资源，被拒绝/取消或依赖未满足的等待者不计。priority 不绕过准入与资源租约；`schedule.priority` 的启动排序（ready/deliver）不变。
 
-**内核不接受的形状**：`drag` 的统一模式只带一个端点，内核动作需要源与终点 → 明确回执。
+**Functions 直接拖动**需要 `input.tools.tail` 显式列出 `drag`，并具备 HID 权限。用 `from_x`、`from_y` 或者正整数 `id` 表示起点，`to_x`、`to_y` 表示落点。两种形式都占用指针和左键。只带一个端点的旧命令得到拒绝回执，依赖它的动作不能执行。旧前缀的单端点工具定义不会对外提供，需使用新前缀。静态符号可绑定完整的 `drag` 或 `drag_object` 内核动作，执行时仍检查权限。
 
 ## 5. 提交与结束
 
@@ -218,7 +218,7 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 - **音频请求形状是宿主对声明支持音频的模拟后端的最小约定**（`input_audio` + `audio_url`）；真实供应商的原生音频格式未验证，不在本轮声称支持。**音频生产边界（Phase48–49）**：新增 bounded `media::audio::AudioFileProducer`，实际读盘解码 PCM/extensible PCM/有限IEEE float32 WAVE并规范化为 PCM16 data URL，经 `Host::stage_captured_audio` 进入正式 `PreparedSample::Audio` staged 路径；仍是本地文件输入，不是麦克风/预卷/ASR/全双工。没有音频设备或实时节奏生产者；`ModelCapabilities.audio` 在路由 API 与正式 `model_routes[].capabilities.audio` 声明中均可用，但它只是能力协商声明，不代表供应商原生音频已经验证。
 - **视频块按预卷帧作为图像发送**并附块说明；供应商原生视频输入格式未验证。
 - **元素绑定的指针效果**：适配器协议没有命中测试消息，默认策略（最小授权）下 `click {"id":n}` 这类元素绑定效果会被安全引擎拒绝（S20–S23）。宿主进程必须二选一：(a) 在构造设备桥时装配 `HitTestHook`（由设备或宿主实测目标元素仍在预期位置）——钩子接线属于 T07；(b) 在 `HostConfig.security.policy` 里显式关闭 `Rule::TargetIdentity`、`Rule::HitTestMissing`、`Rule::HitTestFailed`、`Rule::UnidentifiedTarget` 并承担后果——纯坐标场景（画布游戏）按后者配置，测试用的 `open_policy()` 也是后者。
-- `drag` 的统一模式只带一个端点，内核动作需要源与终点 → 明确错误回执（T-DRAG / T03c 合入后按目标映射）。
+- 拖动的设备端仍可因源对象不可见、落点越界或场景变化而拒绝操作。开始后被中断的拖动按实际回执处理，不自动重试。
 - 排空的时间上限要读宿主时钟（每个取到的事件一次，见第 1 节）；注入时钟冻结时它不起作用。
 - 排空丢弃 `truncated_by` 与 `overflowed`（见第 1 节“没接的标志与后果”）；转发通道无界，队列因此没有内存上界。
 - `host/mod.rs` 的改动（逐处）：`Host` 增加私有字段 `llm_rounds`、`latency`、`window`、`prepared`、`due`；新增 `prepared_mut`、`latency`、`llm_rounds`；`register` 在模型实例上绑定前缀；`dispatch_turn` 的 `Target::Llm` 分支改为 `llm::start`，并带上该轮的期限；新增私有 `adopt_turn`（转调 `dispatch_turn`）与 `deliver_prepared`；`drive` 在运行器与设备桥之前调用 `llm::pump`；`next_wake_us` 为能自己推进的模型轮给出下一个瞬间；`estop` 调用 `llm::cancel_all`。

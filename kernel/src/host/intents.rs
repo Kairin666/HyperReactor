@@ -1110,8 +1110,13 @@ fn action_wire(effect: &Effect) -> Result<Value, String> {
         (Op::Display, _) => json!({"display": {"text": text()?}}),
         (Op::Announce, _) => json!({"announce": {"text": text()?}}),
         (Op::Capture, _) => json!("capture"),
-        // The unified mode carries one endpoint; the kernel's drag needs a
-        // source and a destination.
+        (Op::Drag, IntentTarget::Drag { from_x, from_y, to_x, to_y }) => {
+            json!({"drag": {"from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y}})
+        }
+        (Op::Drag, IntentTarget::DragObject { id, to_x, to_y }) => {
+            json!({"drag_object": {"object": id, "to_x": to_x, "to_y": to_y}})
+        }
+        // A legacy one-target call must never guess the missing endpoint.
         (Op::Drag, _) => {
             return Err("drag needs a source and a destination; this command carries one".to_owned());
         }
@@ -1281,8 +1286,17 @@ pub fn effect_of_action(action: &Action) -> Option<Effect> {
         Action::Display { text } => effect(Op::Display, IntentTarget::None, Some(text.clone())),
         Action::Announce { text } => effect(Op::Announce, IntentTarget::None, Some(text.clone())),
         Action::Capture => effect(Op::Capture, IntentTarget::None, None),
-        // No intent operation carries these.
-        Action::ButtonUp { .. } | Action::Drag { .. } | Action::DragObject { .. } => None,
+        Action::Drag { from_x, from_y, to_x, to_y } => effect(
+            Op::Drag,
+            IntentTarget::Drag { from_x: *from_x, from_y: *from_y, to_x: *to_x, to_y: *to_y },
+            None,
+        ),
+        Action::DragObject { object, to_x, to_y } if *object > 0 => effect(
+            Op::Drag,
+            IntentTarget::DragObject { id: *object, to_x: *to_x, to_y: *to_y },
+            None,
+        ),
+        Action::ButtonUp { .. } | Action::DragObject { .. } => None,
     }
 }
 
