@@ -10,6 +10,12 @@
 
 修复前写出的检查点未区分预留与生效的子项。如果旧快照可能保存于父轮提交之前，请核对动态子项及授权，避免直接批量恢复。
 
+具名入口的撤权随调用者代次保存。可选字段 `denied_entries` 记录程序编号和函数名，恢复时按当前程序表重新定位，不依赖导出顺序。缺少程序时保留拒绝记录，直到对应函数导出。内置动作的拒绝同时作用于模型工具和定向调用。显式恢复 Trigger 不会解除拒绝，受信宿主可以通过 `set_call_grant(..., true)` 重授。常驻调用授权、撤销令牌和在途回复通道不会恢复。
+
+没有拒绝记录时省略该字段。旧检查点无法证明过去是否撤过权，升级后请在恢复前重新应用部署的拒绝策略。旧版读取器会拒绝含 `denied_entries` 的检查点。回退时请使用兼容备份并重新核对撤权，勿直接删字段。
+
+在 Rust 中直接构造 `SlotCheckpoint` 的调用方需要提供 `denied_entries`。新建且从未撤权的槽位可传 `Vec::new()`。复制已有状态时保留原值。
+
 ## 1. 配置：最小 durable 组合
 
 `checkpoint.mode=durable` 需要显式 `checkpoint.path`、`checkpoint.fsync="FULL"` 与 durable `archive.path`（`archive.mode="durable"`），两者不能是同一文件。`recovery.on_restart` 只实现 `"pause"`；`"resume_rebased"` 会被配置校验拒绝。缺省 `checkpoint.mode="off"` 时不创建路径、不写文件，`Host::checkpoint_now()` 返回错误且没有 I/O。

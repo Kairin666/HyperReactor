@@ -274,6 +274,9 @@ struct Slot {
     generation: u64,
     ring: Ring,
     grants: Vec<(Target, entries::CallGrant)>,
+    // A checkpoint can be inspected or restored before a program is installed.
+    // Bind its denials at export time, never on the delivery hot path.
+    unbound_denials: Vec<checkpoint::EntryDenialCheckpoint>,
     frame_authority: Option<programs::Cancellation>,
     blocked: u32,
     latest_decision: u64,
@@ -514,6 +517,7 @@ impl Kernel {
         s.terminal_reported = false;
         s.revoke_calls();
         s.grants.clear();
+        s.unbound_denials.clear();
         s.frame_authority = None;
         s.blocked = 0;
         s.cancellation = None;

@@ -291,3 +291,111 @@ fn individual_kernel_denial_fences_old_click_but_preserves_typing() {
     assert!(matches!(j.action, Action::Type { .. }));
     assert_eq!(k.status(s, 1), Some(Status::Denied));
 }
+
+fn checkpoint_caller(k: &mut Kernel) -> Handle {
+    use hyperreactor_kernel::{
+        Ring,
+        contract::{TriggerConfig, config::{ExternalSpec, SourceKind, TargetKind}},
+    };
+    let mut c = TriggerConfig::default();
+    c.source.kind = SourceKind::External;
+    c.source.external = Some(ExternalSpec { channel: "caller".into() });
+    c.target.kind = TargetKind::Llm;
+    c.limits.expires_at_us = Some(600_000_000);
+    k.register_config(0, Ring::Reactor, Rights::ALL, c.into(), 0).unwrap()
+}
+
+#[test]
+fn entry_denials_bind_by_name_before_or_after_program_installation() {
+    use hyperreactor_kernel::checkpoint::{export_kernel, restore_kernel};
+    let mut k = Kernel::new(2);
+    let caller = checkpoint_caller(&mut k);
+    assert!(k.install_program(17, Limits {
+        concurrency: 4.try_into().unwrap(),
+        pending_per_trigger: 8.try_into().unwrap(),
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+    }));
+    // Here reset is the first entry. In the new table predict comes first.
+    let reset = k.export(17, "reset", Entry {
+        access: Access::Exclusive,
+        default: Policy::Ordered,
+        rights: rights(),
+    }).unwrap();
+    assert!(k.set_call_grant(caller, reset, false));
+    let cp = export_kernel(&k).unwrap();
+    assert_eq!(cp.slots[0].denied_entries.len(), 1);
+    assert_eq!(cp.slots[0].denied_entries[0].function, "reset");
+
+    for install_first in [true, false] {
+        let mut fresh = Kernel::new(2);
+        if install_first {
+            install(&mut fresh);
+        }
+        restore_kernel(&mut fresh, &cp).unwrap();
+        if !install_first {
+            // A catalog-free inspection or another restart must not lose it.
+            let again = export_kernel(&fresh).unwrap();
+            assert_eq!(again.slots[0].denied_entries, cp.slots[0].denied_entries);
+            fresh = Kernel::new(2);
+            restore_kernel(&mut fresh, &again).unwrap();
+            install(&mut fresh);
+        }
+        let predict = fresh.resolve(17, "predict").unwrap();
+        let reset = fresh.resolve(17, "reset").unwrap();
+        assert!(fresh.set_call_grant(caller, predict, true));
+        assert_eq!(export_kernel(&fresh).unwrap().slots[0].denied_entries, cp.slots[0].denied_entries);
+        assert!(fresh.set_call_grant(caller, reset, true));
+        assert!(export_kernel(&fresh).unwrap().slots[0].denied_entries.is_empty());
+    }
+}
+
+#[test]
+fn checkpoint_preserves_builtin_denial_but_drops_standing_authority() {
+    use hyperreactor_kernel::checkpoint::{export_kernel, restore_kernel, resume_restored_trigger};
+    let mut k = Kernel::new(2);
+    let caller = checkpoint_caller(&mut k);
+    let click = Target::Kernel(Builtin::Click);
+    let type_text = Target::Kernel(Builtin::Type);
+    assert!(k.set_call_grant(caller, type_text, true));
+    let before = serde_json::to_value(export_kernel(&k).unwrap()).unwrap();
+    assert!(before["slots"][0].get("denied_entries").is_none());
+    assert!(k.set_call_grant(caller, click, false));
+    let cp = export_kernel(&k).unwrap();
+    assert_eq!(cp.slots[0].denied_entries.len(), 1);
+    let mut fresh = Kernel::new(2);
+    restore_kernel(&mut fresh, &cp).unwrap();
+    assert!(resume_restored_trigger(&mut fresh, caller));
+    let target = fresh.register_trigger(1, rights() | Rights::HID, cfg(type_text, Source::Signal)).unwrap();
+    let turn = fresh.trigger(caller, Event::ExternalChannel { channel: "caller".into() }, 1, || true).unwrap();
+    assert!(fresh.call(&turn, target, json!({"text":"ok"}), 2, |_, _| true, || false).is_none());
+    assert!(fresh.set_call_grant(caller, type_text, true));
+    let (child, _) = fresh.call(&turn, target, json!({"text":"ok"}), 2, |_, _| true, || false).unwrap();
+    fresh.fail(child);
+    let stream = fresh.open_stream(turn, 2).unwrap();
+    fresh.tool_chunk(stream, 1, br#"{"action":{"click":{"x":1,"y":2}}}"#, true, 3).unwrap();
+    fresh.tool_chunk(stream, 2, br#"{"action":{"type":{"text":"ok"}}}"#, true, 3).unwrap();
+    let job = fresh.next_job(4).unwrap().unwrap();
+    assert!(matches!(job.action, Action::Type { .. }));
+    assert_eq!(fresh.status(stream, 1), Some(Status::Denied));
+}
+
+#[test]
+fn malformed_entry_denials_fail_before_replacing_live_state() {
+    use hyperreactor_kernel::checkpoint::{export_kernel, restore_kernel};
+    let mut k = Kernel::new(2);
+    let h = checkpoint_caller(&mut k);
+    assert!(k.set_call_grant(h, Target::Kernel(Builtin::Click), false));
+    let cp = export_kernel(&k).unwrap();
+    let mut destination = Kernel::new(2);
+    let live = destination.register(1, Rights::ALL).unwrap();
+    for bad in ["click", "unknown", ""] {
+        let mut broken = cp.clone();
+        let denied = &mut broken.slots[0].denied_entries;
+        let mut extra = denied[0].clone();
+        extra.function = bad.into();
+        denied.push(extra);
+        assert!(restore_kernel(&mut destination, &broken).is_err());
+        assert!(destination.permits(live, Rights::FIRE));
+    }
+}
