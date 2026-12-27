@@ -779,20 +779,24 @@ impl ToolState {
     /// latest published version stays. Callers publish after decoding outside
     /// any lock.
     pub fn publish_view(&self, captured_us: u64, pixels: &[u8]) -> bool {
-        let Some(pool) = &self.view else {
-            return false;
-        };
-        let Ok(mut pool) = pool.try_lock() else {
-            return false;
-        };
-        matches!(pool.try_publish(captured_us, |dst| {
+        self.publish_view_frame(captured_us, pixels).is_some()
+    }
+
+    /// Take the reference while still holding the publication lock. A later
+    /// writer cannot substitute another frame between publication and tracking.
+    pub(in crate::host) fn publish_view_frame(
+        &self, captured_us: u64, pixels: &[u8],
+    ) -> Option<crate::frames::Frame> {
+        let mut pool = self.view.as_ref()?.try_lock().ok()?;
+        pool.try_publish(captured_us, |dst| {
             if dst.len() == pixels.len() {
                 dst.copy_from_slice(pixels);
                 Ok(())
             } else {
                 Err(std::io::ErrorKind::InvalidInput.into())
             }
-        }), Ok(Some(_)))
+        }).ok()??;
+        pool.latest()
     }
 
     /// Whether this stream is an any-click stream whose terminal receipt is

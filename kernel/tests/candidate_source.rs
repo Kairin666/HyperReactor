@@ -745,6 +745,11 @@ fn a_view_pool_with_changed_bounds_is_replaced_not_silently_reused() {
     let pixels = vec![7u8; 4 * 3 * 4];
     assert!(tools.publish_view(1_000, &pixels), "frame fits the 4x3 pool");
     assert_eq!(pool.lock().unwrap().latest().unwrap().bounds(), bounds);
+    {
+        let reader = pool.lock().unwrap();
+        assert!(!tools.publish_view(1_001, &pixels), "publication never waits on a reader");
+        assert_eq!(reader.latest().unwrap().captured_us(), 1_000);
+    }
 
     // Same pixel count, different viewport origin (ROI/DPR shift): the pool is
     // rebuilt (a new pool id and no old frame) instead of mapping pixels to the
@@ -1038,6 +1043,88 @@ impl Device for HoldCaptureDevice {
     }
     fn caps(&self) -> Caps {
         self.inner.caps()
+    }
+}
+
+/// Separate capture age from the request timeout. The device has answered,
+/// but the reply waits in the pump while the manual clock advances.
+fn delayed_view(started_us: u64, elapsed: u64, prior_size: Option<(u32, u32)>) -> Host {
+    let inner = Arc::new(RecordingDevice::new(scene_at(1, 1, 1.0)));
+    let mut capture = frame_jpeg(None);
+    capture.started_us = started_us;
+    capture.finished_us = started_us;
+    inner.script_capture(capture);
+    let wrapped = Arc::new(HoldCaptureDevice::new(inner));
+    wrapped.hold.store(true, Ordering::SeqCst);
+    let mut cfg = HostConfig::default();
+    cfg.concurrency.slots = 8;
+    cfg.tools.candidates.enabled = false;
+    cfg.tools.vision = VisionConfig {
+        enabled: true, refresh_ms: 100, timeout_ms: 400, max_age_ms: 50,
+        roi: Some(CandidateRoi { x: 0, y: 0, width: 200, height: 150 }),
+        tracks: Vec::new(),
+    };
+    let clock = Arc::new(ManualClock::new(NOW));
+    let mut deps = HostDeps::new(wrapped.clone());
+    deps.clock = clock.clone();
+    let mut host = Host::new(cfg, deps);
+    let limit = Instant::now() + Duration::from_secs(5);
+    while wrapped.held_len() == 0 {
+        assert!(Instant::now() < limit, "capture was not requested");
+        host.step(NOW);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(host.vision_stats().last_request_us, Some(NOW));
+    if let Some((w, h)) = prior_size {
+        host.tools_mut().view(Roi::new(0, 0, w, h).unwrap()).unwrap();
+        assert!(host.tools().publish_view(NOW - 1, &vec![3; (w * h * 4) as usize]));
+    }
+    let now = clock.advance(elapsed);
+    wrapped.release_held(false, &wrapped.held_tickets());
+    while host.vision_stats().answers == 0 {
+        assert!(Instant::now() < limit, "held capture did not settle");
+        host.step(now);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    host
+}
+
+#[test]
+fn expired_view_never_creates_replaces_or_advances_the_pool() {
+    for prior in [None, Some((200, 150)), Some((20, 15))] {
+        let host = delayed_view(NOW, 50_001, prior);
+        let stats = host.vision_stats();
+        assert_eq!((stats.published, stats.rejected, stats.last_reject_code), (0, 1, Some("frame_expired")));
+        let events = host.bus().snapshot(0);
+        let request = events.iter().find(|e| e.kind == EventKind::Other("vision.requested".into())).unwrap();
+        let rejection = events.iter().find(|e| e.kind == EventKind::Other("vision.rejected".into())).unwrap();
+        assert_eq!(rejection.trigger, host.tool_handle("track"));
+        assert_eq!(rejection.data["ticket"], request.data["ticket"]);
+        assert_eq!(rejection.data["issuer_version"], 1);
+        assert!(!events.iter().any(|e| e.kind == EventKind::Other("vision.frame".into())));
+        let latest = host.tools().view_pool().and_then(|p| p.lock().unwrap().latest());
+        assert_eq!(latest.map(|f| (f.bounds().dimensions(), f.sequence(), f.captured_us())),
+            prior.map(|size| (size, 1, NOW - 1)));
+    }
+}
+
+#[test]
+fn a_missing_or_future_start_time_does_not_make_a_queued_view_fresh() {
+    for started in [0, NOW + 900_000] {
+        let host = delayed_view(started, 50_001, None);
+        assert_eq!(host.vision_stats().last_reject_code, Some("frame_expired"));
+        assert!(host.tools().view_pool().is_none());
+    }
+}
+
+#[test]
+fn a_view_at_the_age_limit_publishes_its_exact_capture_time() {
+    for (started, elapsed, expected) in [(NOW + 10_000, 60_000, NOW + 10_000), (0, 50_000, NOW)] {
+        let host = delayed_view(started, elapsed, None);
+        let stats = host.vision_stats();
+        assert_eq!((stats.published, stats.rejected, stats.last_frame_age_us), (1, 0, Some(50_000)));
+        let latest = host.tools().view_pool().unwrap().lock().unwrap().latest().unwrap();
+        assert_eq!((latest.captured_us(), latest.sequence()), (expected, 1));
     }
 }
 
