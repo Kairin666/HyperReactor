@@ -1,5 +1,5 @@
 //! Adapter-view producer for `track`: periodic captures become decoded frames in
-//! the ToolState view pool (`publish_view`), and configured tracks are bound
+//! the ToolState view pool, and configured tracks are bound
 //! from candidate identities (`bind_track`) using an icon patch from the first
 //! captured frame. This is host code on the production path, not a test hook.
 use super::Host;
@@ -319,7 +319,7 @@ impl Host {
     }
 
     /// Fold one completed vision capture: decode JPEG into BGRA, publish it
-    /// into the ToolState view pool through `publish_view`, then bind/observe
+    /// into the ToolState view pool, then bind/observe
     /// the configured trackers on that exact frame.
     pub(crate) fn ingest_vision_capture(&mut self, ticket: adapter::Ticket, reply: &adapter::CaptureReply, now: u64) {
         let cfg = self.config.tools.vision.clone();
@@ -364,6 +364,24 @@ impl Host {
             self.reject_vision(now, "frame_too_large", format!("capture {} bytes / {pixels_count} pixels exceeds the bounded vision decode budget", reply.frame.bytes.len()), interval_us);
             return;
         }
+        // Queue time is part of the age. A missing or future sampling time
+        // cannot refresh a delayed observation to the time of receipt.
+        let captured_us = match reply.started_us {
+            t if t > 0 && t <= now => t,
+            _ => pending.issued_us,
+        };
+        if captured_us < self.vision.last_frame_captured_us {
+            self.reject_vision(now, "stale_frame", "capture time went backwards".to_owned(), interval_us);
+            return;
+        }
+        let age = now.saturating_sub(captured_us);
+        if age > cfg.max_age_ms.saturating_mul(1_000) {
+            // Even view(bounds) may evict another pool and its track refs.
+            self.vision.next_due_us = now.saturating_add(interval_us);
+            self.record_vision_reject(now, "frame_expired",
+                format!("view frame is {age} us old"), Some(&pending));
+            return;
+        }
         let Some(pixels) = decode_jpeg_bgra(&reply.frame.bytes, reply.frame.w, reply.frame.h) else {
             self.reject_vision(now, "decode_failed", "the captured frame is not a decodable JPEG of the view size".to_owned(), interval_us);
             return;
@@ -375,11 +393,6 @@ impl Host {
             self.reject_vision(now, "bad_frame", "the view has no valid bounds".to_owned(), interval_us);
             return;
         };
-        let captured_us = if reply.started_us == 0 { now } else { reply.started_us.min(now) };
-        if captured_us < self.vision.last_frame_captured_us {
-            self.reject_vision(now, "stale_frame", "capture time went backwards".to_owned(), interval_us);
-            return;
-        }
         // A bounds change (resize/DPR/ROI) replaces the pool inside ToolState,
         // which also clears its track refs. Drop and unbind every VisionFeed
         // active tracker at the same instant so an old tracker is never
@@ -388,40 +401,20 @@ impl Host {
             .tools
             .view_pool_bounds()
             .is_some_and(|current| current != bounds);
-        let Some(pool) = self.tools.view(bounds) else {
+        if self.tools.view(bounds).is_none() {
             self.reject_vision(now, "view_unavailable", "the ToolState view pool could not be created".to_owned(), interval_us);
             return;
-        };
+        }
         if view_bounds_changed {
             self.reset_vision(now, "view bounds changed");
         }
-        // Time spent waiting for the view-pool mutex and copying the frame in
-        // publish_view; the host thread must never block here for long.
+        // A single non-blocking lock covers the copy and reference acquisition.
         let publish_started = Instant::now();
-        if !self.tools.publish_view(captured_us, &pixels) {
+        let Some(frame) = self.tools.publish_view_frame(captured_us, &pixels) else {
             self.reject_vision(now, "view_refused", "publish_view refused the decoded frame".to_owned(), interval_us);
             return;
-        }
+        };
         let publish_wait = publish_started.elapsed();
-        let frame = {
-            let guard = match pool.try_lock() {
-                Ok(guard) => guard,
-                Err(_) => {
-                    self.reject_vision(now, "view_busy", "the view pool was busy".to_owned(), interval_us);
-                    return;
-                }
-            };
-            guard.latest()
-        };
-        let Some(frame) = frame else {
-            self.reject_vision(now, "view_empty", "the view pool has no latest frame".to_owned(), interval_us);
-            return;
-        };
-        let age = now.saturating_sub(frame.captured_us());
-        if age > cfg.max_age_ms.saturating_mul(1_000) {
-            self.reject_vision(now, "frame_expired", format!("decoded view frame is {age} us old"), interval_us);
-            return;
-        }
         self.vision.last_frame_captured_us = captured_us;
         self.vision.next_due_us = now.saturating_add(interval_us);
         self.vision.stats.published += 1;
