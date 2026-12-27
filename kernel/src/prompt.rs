@@ -423,6 +423,13 @@ impl Recipe {
     /// the configuration asks for core tools, the grammar its exposure allows,
     /// and provider tool search only when the host checked it.
     pub(crate) fn request_tools(&self, search_allowed: bool) -> Vec<Value> {
+        self.request_tools_where(search_allowed, |_, _| true)
+    }
+    fn request_tools_where(
+        &self,
+        search_allowed: bool,
+        include: impl Fn(&Value, Option<Builtin>) -> bool,
+    ) -> Vec<Value> {
         if self.macro_only || !self.core_tools {
             return Vec::new();
         }
@@ -441,11 +448,26 @@ impl Recipe {
             {
                 continue;
             }
-            if let Some(n) = name
-                && action_core_name(n).is_some()
-                && !self.menu_actions.iter().any(|offered| offered == n)
-            {
+            let name_str = name.unwrap_or_default();
+            let entries = action_entries(name_str);
+            if !entries.is_empty() && !self.menu_actions.iter().any(|n| n == name_str) {
                 continue;
+            }
+            match entries {
+                [] if include(tool, None) => {}
+                [entry] if include(tool, Some(*entry)) => {}
+                // A shared name only proves that at least one form was offered.
+                // Filter each entry before exposing its parameters.
+                [object, point] => {
+                    let offered = |entry| self.allows_direct(entry) && include(tool, Some(entry));
+                    if let Some(schema) = crate::host::assembly::with_action_targets(
+                        tool, offered(*object), offered(*point),
+                    ) {
+                        tools.push(schema);
+                    }
+                    continue;
+                }
+                _ => continue,
             }
             if name == Some("track") && self.protocol() == Protocol::Functions {
                 let mut cloned = tool.clone();
@@ -577,26 +599,30 @@ impl Recipe {
     }
 }
 
-fn action_core_name(tool: &str) -> Option<Builtin> {
-    Some(match tool {
-        "click" => Builtin::Click,
-        "dblclick" => Builtin::DblClick,
-        "move" => Builtin::Move,
-        "scroll" => Builtin::Scroll,
-        "hover" => Builtin::Hover,
-        "fill" => Builtin::Type,
-        "press" => Builtin::Press,
-        "key_down" | "hold_key" => Builtin::HoldKey,
-        "key_up" => Builtin::KeyUp,
-        "hold_button" => Builtin::HoldButton,
-        "focus" => Builtin::Focus,
-        "virtual_click" => Builtin::VirtualClick,
-        "speak" => Builtin::Speak,
-        "display" => Builtin::Display,
-        "announce" => Builtin::Announce,
-        "capture" => Builtin::Capture,
-        _ => return None,
-    })
+fn action_allowed(slot: &crate::Slot, entry: Builtin) -> bool {
+    slot.rights.contains(entry.rights()) && slot.blocked & entry.bit() == 0
+}
+
+fn action_entries(tool: &str) -> &'static [Builtin] {
+    match tool {
+        "click" => &[Builtin::Click],
+        "dblclick" => &[Builtin::DblClick],
+        "move" => &[Builtin::Move],
+        "scroll" => &[Builtin::Scroll, Builtin::ScrollAt],
+        "hover" => &[Builtin::Hover],
+        "fill" => &[Builtin::Type, Builtin::FillAt],
+        "press" => &[Builtin::Press],
+        "key_down" | "hold_key" => &[Builtin::HoldKey],
+        "key_up" => &[Builtin::KeyUp],
+        "hold_button" => &[Builtin::HoldButton],
+        "focus" => &[Builtin::Focus],
+        "virtual_click" => &[Builtin::VirtualClick],
+        "speak" => &[Builtin::Speak],
+        "display" => &[Builtin::Display],
+        "announce" => &[Builtin::Announce],
+        "capture" => &[Builtin::Capture],
+        _ => &[],
+    }
 }
 
 fn builtin_core_names(builtin: Builtin) -> &'static [&'static str] {
@@ -815,16 +841,15 @@ impl Kernel {
         let live_tail = &slot.config.as_ref()?.input.tools.tail;
         let terms: Vec<_> = query.split(|c: char| !c.is_alphanumeric() && c != '_')
             .filter(|word| !word.is_empty()).collect();
-        Some(recipe.request_tools(false).into_iter().filter(|tool| {
+        Some(recipe.request_tools_where(false, |tool, entry| {
+            let Some(entry) = entry else { return false };
             let Some(name) = tool["name"].as_str() else { return false };
-            let Some(entry) = action_core_name(name) else { return false };
-            tool["type"] == "function"
+            tool["type"] == "function" && action_allowed(slot, entry)
                 && tail.iter().any(|n| n == entry.name())
                 && live_tail.iter().any(|n| n == entry.name())
-                && slot.rights.contains(entry.rights())
                 && terms.iter().any(|word| word.eq_ignore_ascii_case(name)
                     || word.eq_ignore_ascii_case(entry.name()))
-        }).collect())
+        }))
     }
 
     fn bind_checked(
@@ -1717,13 +1742,9 @@ impl Kernel {
                             continue;
                         }
                         let allowed = match offer {
-                            Offer::Symbol { action, .. } => {
-                                let method = action.builtin();
-                                slot.rights.contains(method.rights())
-                                    && slot.blocked & method.bit() == 0
-                            }
+                            Offer::Symbol { action, .. } => action_allowed(slot, action.builtin()),
                             Offer::Direct(m) | Offer::Macro { method: m, .. } => {
-                                slot.rights.contains(m.rights()) && slot.blocked & m.bit() == 0
+                                action_allowed(slot, *m)
                             }
                             Offer::SymbolMacro { rights, .. } => slot.rights.contains(*rights),
                         };
@@ -1764,22 +1785,23 @@ impl Kernel {
             let tool = json!({"type":"function","name":"run","description":"Choose at most one listed operation.","parameters":{"type":"object","properties":{"op":{"type":"string","enum":names}},"required":["op"],"additionalProperties":false}});
             return Ok(t.profile().request(Value::Array(input), vec![tool]));
         }
-        let mut tools = recipe.request_tools(recipe.search_enabled);
-        if recipe.search_enabled && recipe.core_tools && !recipe.macro_only
-            && let Some(config) = t.config()
+        let deferred = t.config().filter(|_| recipe.search_enabled)
+            .map(|config| &config.input.tools.tail);
+        let mut tools = recipe.request_tools_where(recipe.search_enabled, |_, entry| {
+            entry.is_none_or(|entry| {
+                action_allowed(slot, entry)
+                    && !deferred.is_some_and(|tail| tail.iter().any(|n| n == entry.name()))
+            })
+        });
+        if deferred.is_some() && recipe.core_tools && !recipe.macro_only
+            && !tools.iter().any(|tool| tool["type"] == "tool_search")
         {
-            // Keep stable management tools up front. Only explicitly named
-            // tail action schemas are eligible for deferred loading.
-            tools.retain(|tool| !tool["name"].as_str().and_then(action_core_name)
-                .is_some_and(|entry| config.input.tools.tail.iter().any(|n| n == entry.name())));
-            if !tools.iter().any(|tool| tool["type"] == "tool_search") {
-                tools.push(json!({
-                    "type":"tool_search", "execution":"client",
-                    "description":"Load action schemas by exact names from Actions, separated by spaces.",
-                    "parameters":{"type":"object","properties":{"query":{"type":"string"}},
-                                  "required":["query"],"additionalProperties":false}
-                }));
-            }
+            tools.push(json!({
+                "type":"tool_search", "execution":"client",
+                "description":"Load action schemas by exact names from Actions, separated by spaces.",
+                "parameters":{"type":"object","properties":{"query":{"type":"string"}},
+                              "required":["query"],"additionalProperties":false}
+            }));
         }
         // The output allowlist travels with the turn. Rights and remaining
         // fires are live. Automatic renewal needs no token on normal rounds.
@@ -2029,6 +2051,21 @@ pub const VIEW_FEED_ID: u32 = 0x7FFF_FFFE;
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    #[test]
+    fn action_names_and_entry_filters_agree_for_each_alias() {
+        for &entry in Builtin::ALL {
+            for &name in builtin_core_names(entry) {
+                assert!(action_entries(name).contains(&entry), "missing {entry:?} for {name}");
+            }
+        }
+        for tool in crate::host::assembly::core_tools() {
+            let Some(name) = tool["name"].as_str() else { continue };
+            for &entry in action_entries(name) {
+                assert!(builtin_core_names(entry).contains(&name), "missing {name} for {entry:?}");
+            }
+        }
+    }
 
     #[test]
     fn projected_catalog_preserves_order_duplicates_and_original_grammar() {

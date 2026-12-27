@@ -1079,6 +1079,109 @@ fn the_formal_config_pins_the_kernel_program_version_and_refuses_an_unknown_one(
 // ---------------------------------------------------------------------------
 
 #[test]
+fn functions_menu_tracks_builtin_revocation_regrant_and_rights_on_the_next_request() {
+    use hyperreactor_kernel::{entries::Builtin, triggers::Target};
+    let mut trigger = external_trigger("go", json!(null));
+    trigger["input"]["tools"]["tail"] = json!(["speak", "hold_key", "click", "scroll_at"]);
+    trigger["rights"] = json!(["fire", "renew", "commit", "run", "tts", "hid", "inference"]);
+    let done = Step::Event(TransportEvent::Completed {usage: None});
+    let transport = ScriptedTransport::new(vec![vec![done]; 3]);
+    let doc = json!({"model": model_section(), "triggers": [trigger]});
+    let (mut host, handles) = boot(doc, Arc::new(transport.clone()));
+    let caller = handles[0];
+    let mut now = NOW;
+    let key = Target::Kernel(Builtin::HoldKey);
+    let point = Target::Kernel(Builtin::ScrollAt);
+    run_round(&mut host, "go", &mut now);
+    assert!(host.kernel_mut().set_call_grant(caller, key, false));
+    // The unrelated Scroll entry cannot stand in for the only offered form.
+    assert!(host.kernel_mut().set_call_grant(caller, point, false));
+    run_round(&mut host, "go", &mut now);
+    assert!(host.kernel_mut().set_call_grant(caller, key, true));
+    assert!(host.kernel_mut().set_call_grant(caller, point, true));
+    assert!(host.kernel_mut().set_call_grant(caller, Target::Kernel(Builtin::Scroll), false));
+    assert!(host.kernel_mut().revoke(None, caller, Rights::TTS, |_, _, _| true));
+    run_round(&mut host, "go", &mut now);
+    let actual: Vec<_> = transport.requests().iter().map(|request| {
+        let tools = request.tools.as_deref().unwrap();
+        ["key_down", "hold_key", "speak", "click", "tg", "scroll"]
+            .map(|name| tools.iter().any(|t| t["name"] == name))
+    }).collect();
+    assert_eq!(actual, [
+        [true, true, true, true, true, true],
+        [false, false, true, true, true, false],
+        [true, true, false, true, true, true],
+    ]);
+    host.shutdown();
+}
+
+#[test]
+fn tool_search_observes_entry_revocation_without_rewriting_paired_history() {
+    use hyperreactor_kernel::{entries::Builtin, triggers::Target};
+    let mut trigger = external_trigger("go", json!(null));
+    trigger["inference"]["tool_search"] = json!("on");
+    trigger["input"]["tools"]["tail"] = json!(["speak", "click", "scroll_at", "fill_at"]);
+    trigger["rights"] = json!(["fire", "renew", "commit", "run", "tts", "hid", "inference"]);
+    trigger["context"] = json!({"follow":true});
+    let done = Step::Event(TransportEvent::Completed {usage: None});
+    let transport = ScriptedTransport::new(vec![
+        vec![search_step("blocked", "speak click scroll_at fill_at"), done.clone()],
+        vec![search_step("restored", "speak click scroll fill"), done.clone()],
+        vec![done],
+    ]);
+    let (mut host, handles) = boot(json!({"model": model_section(), "triggers": [trigger]}), Arc::new(transport.clone()));
+    let mut now = NOW;
+    let speak = Target::Kernel(Builtin::Speak);
+    assert!(host.kernel_mut().set_call_grant(handles[0], Target::Kernel(Builtin::Type), false));
+    for allowed in [false, true] {
+        assert!(host.kernel_mut().set_call_grant(handles[0], speak, allowed));
+        run_round(&mut host, "go", &mut now);
+    }
+    run_round(&mut host, "go", &mut now);
+    let requests = transport.requests();
+    for request in &requests {
+        assert!(!request.tools.as_ref().unwrap().iter().any(|t| t["name"] == "scroll" || t["name"] == "fill"));
+    }
+    for (n, id, spoken) in [(1, "blocked", false), (2, "blocked", false), (2, "restored", true)] {
+        let history = &requests[n].input;
+        let i = history.iter().position(|item| item["call_id"] == id).unwrap();
+        let answer = &history[i+1];
+        assert_eq!(answer["type"], "tool_search_output");
+        assert_eq!(answer["call_id"], id);
+        let tools = answer["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "click"));
+        for name in ["scroll", "fill"] {
+            let targets: Vec<_> = tools.iter().filter(|t| t["name"] == name).collect();
+            assert_eq!(targets.len(), 1);
+            let params = &targets[0]["parameters"];
+            assert!(params["properties"].get("id").is_none());
+            for key in ["x", "y", "text"] {
+                assert!(params["properties"].get(key).is_some());
+                assert!(params["required"].as_array().unwrap().iter().any(|n| n == key));
+            }
+        }
+        assert_eq!(tools.iter().any(|t| t["name"] == "speak"), spoken);
+    }
+    host.shutdown();
+}
+
+fn search_step(id: &str, query: &str) -> Step {
+    use hyperreactor_kernel::transport::{ResponseMapper, SseFrame};
+    let frame = SseFrame {
+        event: "response.output_item.done".into(),
+        id: None,
+        data: json!({"type":"response.output_item.done","item":{
+            "type":"tool_search_call","call_id":id,"execution":"client","arguments":{"query":query},
+            "tools":[{"type":"function","name":"injected"}]
+        }}).to_string(),
+    };
+    let mut events = Vec::new();
+    let _ = ResponseMapper::new().map(&frame, &mut events);
+    assert_eq!(events.len(), 1);
+    Step::Event(events.pop().unwrap())
+}
+
+#[test]
 fn tool_search_pairs_a_client_call_with_only_the_live_tail_and_replays_on_next_fire() {
     let mut on = external_trigger("go", json!(null));
     on["inference"]["tool_search"] = json!("on");
@@ -1087,23 +1190,8 @@ fn tool_search_pairs_a_client_call_with_only_the_live_tail_and_replays_on_next_f
     on["context"] = json!({"follow":true});
     let doc = json!({"model": model_section(), "triggers": [on]});
     let done = Step::Event(TransportEvent::Completed {usage: None});
-    let search = |id: &str, query: &str| {
-        use hyperreactor_kernel::transport::{ResponseMapper, SseFrame};
-        let frame = SseFrame {
-            event: "response.output_item.done".into(),
-            id: None,
-            data: json!({"type":"response.output_item.done","item":{
-                "type":"tool_search_call","call_id":id,"execution":"client","arguments":{"query":query},
-                "tools":[{"type":"function","name":"injected"}]
-            }}).to_string(),
-        };
-        let mut events = Vec::new();
-        let _ = ResponseMapper::new().map(&frame, &mut events);
-        assert_eq!(events.len(), 1);
-        Step::Event(events.pop().unwrap())
-    };
     let transport = ScriptedTransport::new(vec![
-        vec![search("one", "speak click"), search("two", "click"), done.clone()],
+        vec![search_step("one", "speak click"), search_step("two", "click"), done.clone()],
         vec![done],
     ]);
     let (mut host, _) = boot(doc, Arc::new(transport.clone()));
@@ -1504,6 +1592,7 @@ fn tg_reincarnate_self_moves_the_voice_lane_to_the_new_generation() {
     assert_eq!(host.kernel().voice_binding(), Some(voice));
     grant_all_management(&mut host, manager, manager);
     grant_all_management(&mut host, manager, voice);
+    #[cfg(feature = "sqlite")]
     if let Some(archive) = host.harness_mut().archive_mut() {
         archive.grant(
             &hyperreactor_kernel::history::Principal::host(),
@@ -1573,6 +1662,7 @@ fn tg_reincarnate_self_moves_the_temporary_raise_to_the_new_generation() {
     assert_eq!(host.kernel().active_burst().map(|(h, e, _)| (h, e)), Some((owner, 1)));
     grant_all_management(&mut host, manager, manager);
     grant_all_management(&mut host, manager, owner);
+    #[cfg(feature = "sqlite")]
     if let Some(archive) = host.harness_mut().archive_mut() {
         for node in 1..=6 {
             let _ = archive.grant(
