@@ -177,8 +177,11 @@ impl Host {
     }
 
     fn live_watch_version(kernel: &crate::Kernel, handle: Handle, now: u64) -> Option<u64> {
-        if !kernel.permits(handle, Rights::VIEW | Rights::CAPTURE)
-            || kernel.is_stopped(handle) || kernel.expired_at(handle, now)
+        // A new self child occupies a slot before its parent's branch commits.
+        // Mere reservation must not start a detector or a device request.
+        let slot = kernel.lookup(handle)?;
+        if slot.awaiting.is_some() || !slot.rights.contains(Rights::VIEW | Rights::CAPTURE)
+            || slot.stopped || kernel.expired_at(handle, now)
         {
             return None;
         }

@@ -6,6 +6,10 @@
 
 旧检查点没有该字段，无法从旧数据推断当时是否欠一轮确认。旧版读取器会拒绝含新字段的检查点，回退前请保留与目标版本兼容的备份。
 
+父轮提交前，`new self` 和 `sleep` 预留的子 Trigger 还没有生效。此时保存检查点不会干扰正在运行的父轮。重启时父轮不会重放，快照里的预留代次保持 `revoked`，无法显式恢复，也不能开始画面采样。宿主会撤销关联授权，复用槽位时分配新代次。父轮已经提交且正常生效的子项按普通 Trigger 暂停，等待显式恢复。
+
+修复前写出的检查点未区分预留与生效的子项。如果旧快照可能保存于父轮提交之前，请核对动态子项及授权，避免直接批量恢复。
+
 ## 1. 配置：最小 durable 组合
 
 `checkpoint.mode=durable` 需要显式 `checkpoint.path`、`checkpoint.fsync="FULL"` 与 durable `archive.path`（`archive.mode="durable"`），两者不能是同一文件。`recovery.on_restart` 只实现 `"pause"`；`"resume_rebased"` 会被配置校验拒绝。缺省 `checkpoint.mode="off"` 时不创建路径、不写文件，`Host::checkpoint_now()` 返回错误且没有 I/O。

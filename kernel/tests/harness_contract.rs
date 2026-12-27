@@ -1843,6 +1843,47 @@ fn a_refused_reincarnate_leaves_the_old_generation_exactly_as_it_was() {
 }
 
 #[test]
+fn derived_watcher_requires_live_sampling_rights_at_creation() {
+    let patch = json!({
+        "source":{"kind":"frame_change", "external":null, "frame_change":{"feed":1}},
+        "capture":{"feeds":[{"id":1,"formats":["raw"],"window":{"latest":{"count":1,"max_age_ms":1000}}}]}
+    });
+    for command in ["new base", "copy T3", "reincarnate T3"] {
+        for lost in [None, Some(Rights::VIEW), Some(Rights::CAPTURE)] {
+            let mut w = World::new();
+            let root = w.root;
+            w.full(root, w.leaf);
+            let now = w.tick();
+            let mut turn = w.turn(root, now);
+            w.h.tg(&mut turn, "list", now).unwrap();
+            w.h.drain_events();
+            let instances = w.h.kernel().live_instances();
+            if let Some(right) = lost {
+                assert!(w.h.kernel_mut().revoke(None, root, right, |_, _, _| true));
+            }
+            let result = w.h.tg(&mut turn, &format!("{command} {patch}"), now);
+            if lost.is_some() {
+                assert_eq!(result, Err(Error::Denied), "{command} after losing {lost:?}");
+                assert_eq!(w.h.kernel().live_instances(), instances);
+                assert_eq!(w.h.resolve("T3"), Ok(w.leaf));
+                assert_eq!(w.h.resolve("T5"), Err(Error::Denied));
+                assert_eq!(w.h.kernel().config(w.leaf).unwrap().source.kind, SourceKind::External);
+                assert!(w.h.drain_events().is_empty());
+                assert!(w.h.has(root, w.leaf, "new"));
+                // The same caller can still create work that does not sample.
+                assert_eq!(w.h.tg(&mut turn, &format!("new base {}", child_patch("timer", 1000)), now), Ok(json!("T5")));
+            } else {
+                let result = result.unwrap_or_else(|e| panic!("{command}: {e:?}"));
+                let child = w.h.resolve(result.as_str().unwrap()).unwrap();
+                assert_eq!(w.h.kernel().config(child).unwrap().source.kind, SourceKind::FrameChange);
+                assert!(w.h.kernel().permits(child, Rights::VIEW | Rights::CAPTURE));
+            }
+            w.h.kernel_mut().fail(turn);
+        }
+    }
+}
+
+#[test]
 fn a_refused_new_or_copy_leaves_no_trace() {
     let mut w = World::new();
     let root = w.root;

@@ -197,6 +197,23 @@ fn frame_change_contract_defaults_ranges_targets_and_own_feed() {
 }
 
 #[test]
+fn static_watcher_defaults_and_explicit_rights_are_distinct() {
+    let mut doc = json!({
+        "device":{"url":"about:blank"},
+        "model":{"kind":"script","path":"unused.json"},
+        "triggers":[{
+            "source":{"kind":"frame_change","frame_change":{"feed":1}},
+            "capture":{"feeds":[{"id":1,"formats":["raw"],"window":{"latest":{"count":1,"max_age_ms":1000}}}]},
+            "limits":{"max_fires":10}, "target":{"kind":"llm"}
+        }]
+    });
+    let rights = |doc: &serde_json::Value| HostConfig::check(&doc.to_string(), NOW).unwrap().1.triggers[0].rights;
+    assert!(rights(&doc).contains(Rights::VIEW | Rights::CAPTURE));
+    doc["triggers"][0]["rights"] = json!(["fire","view"]);
+    assert_eq!(rights(&doc), Rights::FIRE | Rights::VIEW);
+}
+
+#[test]
 fn checked_capture_config_disables_sampling_even_for_explicit_anchors() {
     let (cfg, _) = HostConfig::check(r#"{
         "device":{"url":"about:blank"},
@@ -1337,11 +1354,7 @@ fn different_feed_roi_uses_a_separate_watcher_key_and_isolates_emit_and_fire() {
     assert_eq!(states[1].map(|x| x.1), Some(1), "B fired once: {states:?}");
 }
 
-#[test]
-fn tg_pause_resume_stop_frame_change_watcher_stops_and_resumes_sampling_without_rounds() {
-    let base = canvas();
-    let device = Arc::new(RecordingDevice::new(small_scene()));
-    for _ in 0..200 { device.script_capture(reply(&base)); }
+fn watcher_creation_command() -> String {
     let child_patch = json!({
         "source": { "kind": "frame_change", "external": null, "frame_change": { "feed": 1, "settle_ms": 100, "max_wait_ms": 600, "cooldown_ms": 100, "noise_filter": "standard" } },
         "capture": { "feeds": [{ "id": 1, "window": { "latest": { "count": 1, "max_age_ms": 1000 } }, "formats": ["raw"], "scale": "device" }] },
@@ -1350,7 +1363,10 @@ fn tg_pause_resume_stop_frame_change_watcher_stops_and_resumes_sampling_without_
         "limits": { "max_fires": 100, "expires_at_us": u64::MAX / 2 },
         "lifecycle": { "enabled": true, "renew_mode": "auto" }
     });
-    let commands = vec![format!("new base {}", serde_json::to_string(&child_patch).unwrap()), "pause T2".to_owned(), "resume T2".to_owned(), "stop T2".to_owned()];
+    format!("new base {child_patch}")
+}
+
+fn management_scripts(commands: Vec<String>) -> ScriptedTransport {
     let scripts = commands.into_iter().enumerate().map(|(i, cmd)| {
         let args = serde_json::to_string(&json!({"cmd": cmd})).unwrap();
         vec![
@@ -1358,7 +1374,175 @@ fn tg_pause_resume_stop_frame_change_watcher_stops_and_resumes_sampling_without_
             Step::Event(TransportEvent::Completed { usage: None }),
         ]
     }).collect();
-    let transport = ScriptedTransport::new(scripts);
+    ScriptedTransport::new(scripts)
+}
+
+fn watcher_manager(transport: Option<ScriptedTransport>) -> (World, Handle) {
+    let mut cfg = HostConfig::default();
+    cfg.tools.enabled = true;
+    cfg.concurrency.slots = 8;
+    let mut world = World::before_scene(vec![reply(&canvas()); 80], transport, None, cfg);
+    world.advance_ms(100);
+    let mut parent = config(1, 150, 600, 100, NoiseFilter::Standard);
+    parent.source.kind = SourceKind::External;
+    parent.source.frame_change = None;
+    parent.source.external = Some(hyperreactor_kernel::contract::config::ExternalSpec { channel: "manage".into() });
+    parent.capture.feeds.clear();
+    parent.lifecycle.renew_mode = hyperreactor_kernel::contract::config::RenewMode::Auto;
+    let parent = world.host.register(0, Ring::System, Rights::ALL, Arc::new(parent), world.clock.now()).unwrap();
+    (world, parent)
+}
+
+#[test]
+#[cfg(feature = "sqlite")]
+fn staged_watcher_cannot_be_resumed_from_an_uncommitted_checkpoint() {
+    use hyperreactor_kernel::{contract::Status, host::recovery, timing::Window};
+    for lost in [None, Some(Rights::CAPTURE)] {
+        let (mut world, parent) = watcher_manager(None);
+        let now = world.clock.now();
+        let event = Event::ExternalChannel { channel: "manage".into() };
+        let mut turn = world.host.kernel_mut().trigger(parent, event, now, || true).unwrap();
+        let cmd = watcher_creation_command().replacen("new base", "new self", 1);
+        world.host.harness_mut().tg(&mut turn, &cmd, now).unwrap();
+        let child = world.host.harness().resolve("T2").unwrap();
+        world.host.allow_root(parent, child, "delete").unwrap();
+        if let Some(right) = lost {
+            assert!(world.host.kernel_mut().revoke(None, parent, right, |_, _, _| true));
+        }
+        let saved = recovery::build_payload(&world.host, now, 1).unwrap().seal().unwrap();
+        // Export must not abort the live reservation or mutate its permissions.
+        assert!(world.host.harness().has(parent, child, "delete"));
+        let kernel = world.host.kernel_mut();
+        let stream = kernel.open_stream(turn, now).unwrap();
+        kernel.close_stream(stream, now).unwrap();
+        let mut turn = kernel.collect_stream(stream, &mut Window::new(1)).unwrap().unwrap();
+        assert!(kernel.commit_branch(&mut turn, vec![json!({"role":"assistant","content":"ready"})]).is_some());
+        kernel.finish(turn, hyperreactor_kernel::Decision::Renew);
+        world.advance_ms(200);
+        assert_eq!(world.captures() > 0, lost.is_none());
+
+        // Prepare the same initial archive root that the snapshot references.
+        let (mut recovered, _) = watcher_manager(None);
+        let report = recovery::restore_on_start(&mut recovered.host, saved).unwrap();
+        assert!(recovered.host.resume_recovered(child).is_err(), "{lost:?}");
+        assert!(!report.paused_triggers.iter().any(|h| h.slot == child.slot()));
+        assert_eq!(recovered.host.kernel().state(child).unwrap().status(), Status::Revoked);
+        assert!(recovered.host.kernel().rights(child).is_none());
+        assert!(!recovered.host.harness().has(parent, child, "delete"));
+        assert!(!recovered.host.harness().has(child, child, "new"));
+        assert!(report.paused_triggers.iter().any(|h| h.slot == parent.slot()));
+        assert_eq!(recovered.host.resume_all_recovered(), report.paused_triggers.len());
+        recovered.advance_ms(200);
+        assert_eq!(recovered.captures(), 0);
+        let next = recovered.host.register(1, Ring::Reactor, Rights::ALL,
+            Arc::new(config(1, 150, 600, 100, NoiseFilter::Standard)), recovered.clock.now()).unwrap();
+        assert_ne!(next, child);
+        assert_eq!(recovered.host.harness().resolve("T2.2"), Ok(next));
+        assert!(!recovered.host.harness().has(parent, next, "delete"));
+        assert!(recovered.host.resume_recovered(child).is_err());
+        recovered.advance_ms(200);
+        assert!(recovered.captures() > 0, "a new generation may sample under its own authority");
+    }
+}
+
+#[test]
+fn staged_watcher_waits_for_commit_and_rechecks_creator_before_sampling() {
+    use hyperreactor_kernel::timing::Window;
+    for mode in ["commit", "abort", "view", "capture"] {
+        let (mut world, parent) = watcher_manager(None);
+        let now = world.clock.now();
+        let event = Event::ExternalChannel { channel: "manage".into() };
+        let mut turn = world.host.kernel_mut().trigger(parent, event, now, || true).unwrap();
+        let cmd = watcher_creation_command().replacen("new base", "new self", 1);
+        assert_eq!(world.host.harness_mut().tg(&mut turn, &cmd, now).unwrap(), "T2");
+        let child = world.host.harness().resolve("T2").unwrap();
+        world.advance_ms(200);
+        assert_eq!(world.captures(), 0, "a staged child sampled before commit");
+        assert_eq!(world.host.change_watch_stats().watchers_created, 0);
+        let now = world.clock.now();
+        let kernel = world.host.kernel_mut();
+        if mode == "abort" {
+            kernel.fail(turn);
+        } else {
+            let stream = kernel.open_stream(turn, now).unwrap();
+            kernel.close_stream(stream, now).unwrap();
+            let mut turn = kernel.collect_stream(stream, &mut Window::new(1)).unwrap().unwrap();
+            if matches!(mode, "view" | "capture") {
+                let lost = if mode == "view" { Rights::VIEW } else { Rights::CAPTURE };
+                assert!(kernel.revoke(None, parent, lost, |_, _, _| true));
+            }
+            assert!(kernel.commit_branch(&mut turn, vec![json!({"role":"assistant","content":"ready"})]).is_some());
+            kernel.finish(turn, hyperreactor_kernel::Decision::Renew);
+        }
+        world.advance_ms(200);
+        assert_eq!(world.host.kernel().permits(child, Rights::FIRE), mode == "commit", "{mode}");
+        assert_eq!(world.captures() > 0, mode == "commit", "{mode}");
+        assert!(world.transport.requests().is_empty());
+    }
+}
+
+#[test]
+fn derived_watcher_obeys_live_creator_rights_and_generation_scoped_delete_grants() {
+    for lost in [Some(Rights::VIEW), Some(Rights::CAPTURE), None] {
+        let transport = management_scripts(vec![
+            watcher_creation_command(), "delete T2".into(), "delete T2".into(),
+            watcher_creation_command(), "delete T2.2".into(),
+        ]);
+        let (mut world, parent) = watcher_manager(Some(transport));
+        if let Some(right) = lost {
+            assert!(world.host.kernel_mut().revoke(None, parent, right, |_, _, _| true));
+        }
+        let issue = |world: &mut World, count| {
+            let channel = Event::ExternalChannel { channel: "manage".into() };
+            assert_eq!(world.host.deliver(channel, world.clock.now()), 1);
+            for _ in 0..200 {
+                world.steps(1);
+                if world.transport.requests().len() == count && world.host.rounds().is_empty()
+                    && world.host.llm_rounds().is_empty() { return; }
+            }
+            panic!("management request {count} did not settle");
+        };
+        issue(&mut world, 1);
+        world.advance_ms(200);
+        if lost.is_some() {
+            assert!(world.host.harness().resolve("T2").is_err());
+            assert_eq!(world.host.change_watch_stats().watchers_created, 0);
+            assert_eq!(world.captures(), 0);
+            continue;
+        }
+        let child = world.host.harness().resolve("T2").unwrap();
+        let before = world.captures();
+        assert!(before > 0);
+        assert!(!world.host.harness().has(parent, child, "delete"));
+        issue(&mut world, 2);
+        world.advance_ms(200);
+        assert_eq!(world.host.harness().resolve("T2"), Ok(child));
+        assert!(world.captures() > before, "delete without a grant leaves sampling live");
+        world.host.allow_root(parent, child, "delete").unwrap();
+        assert!(world.host.harness().has(parent, child, "delete"));
+        issue(&mut world, 3);
+        assert!(world.host.harness().resolve("T2").is_err());
+        let stopped = world.captures();
+        world.advance_ms(200);
+        assert_eq!(world.captures(), stopped);
+        issue(&mut world, 4);
+        let next = world.host.harness().resolve("T2.2").unwrap();
+        assert_ne!(child, next);
+        assert!(!world.host.harness().has(parent, next, "delete"));
+        issue(&mut world, 5);
+        world.advance_ms(200);
+        assert_eq!(world.host.harness().resolve("T2.2"), Ok(next));
+        assert!(world.captures() > stopped);
+        assert!(world.changes().is_empty());
+    }
+}
+
+#[test]
+fn tg_pause_resume_stop_frame_change_watcher_stops_and_resumes_sampling_without_rounds() {
+    let base = canvas();
+    let device = Arc::new(RecordingDevice::new(small_scene()));
+    for _ in 0..200 { device.script_capture(reply(&base)); }
+    let transport = management_scripts(vec![watcher_creation_command(), "pause T2".into(), "resume T2".into(), "stop T2".into()]);
     let mut cfg = HostConfig::default(); cfg.tools.enabled = true; cfg.concurrency.slots = 8; cfg.capture.change.sample_ms = 50; cfg.capture.change.timeout_ms = 250; cfg.capture.change.max_watchers = 8; cfg.security.policy = open_policy();
     let clock = Arc::new(ManualClock::new(NOW));
     let mut deps = HostDeps::new(device.clone() as Arc<dyn adapter::Device>); deps.clock = clock.clone(); deps.model = Some(Arc::new(transport.clone()));

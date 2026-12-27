@@ -2399,8 +2399,9 @@ impl Harness {
                     if self.fault == Some(HarnessFault::Adopt) {
                         return Err(Capacity);
                     }
+                    let rights = self.created_rights(who, config)?;
                     self.kernel
-                        .can_adopt(h.slot, self.created_rights(who, config), config, now, None)
+                        .can_adopt(h.slot, rights, config, now, None)
                         .map_err(map_register)?;
                     if config.target.kind == TargetKind::Llm && prepared.point.is_none() {
                         return Err(Denied);
@@ -2408,6 +2409,7 @@ impl Harness {
                     steps.push(Step::Register {
                         h,
                         config: config.clone(),
+                        rights,
                         deferred: *deferred,
                     });
                 }
@@ -2416,10 +2418,11 @@ impl Harness {
                     if self.fault == Some(HarnessFault::Adopt) {
                         return Err(Capacity);
                     }
+                    let rights = self.created_rights(who, config)?;
                     self.kernel
                         .can_reincarnate(
                             h,
-                            self.created_rights(who, config),
+                            rights,
                             config,
                             prepared.point.as_ref(),
                             now,
@@ -2428,6 +2431,7 @@ impl Harness {
                     steps.push(Step::Reincarnate {
                         h,
                         config: config.clone(),
+                        rights,
                         ring: *ring,
                     });
                 }
@@ -2626,8 +2630,7 @@ impl Harness {
                     self.kernel.commit_replacement(h, next, plan, version, now, false)
                 }
                 Step::Legacy(h, change) => self.apply_legacy(h, change, now),
-                Step::Register { h, config, deferred } => {
-                    let rights = self.created_rights(t.source, &config);
+                Step::Register { h, config, rights, deferred } => {
                     let child = self.kernel.install_instance(
                         h.slot,
                         kernel_ring(config.identity.ring),
@@ -2670,8 +2673,7 @@ impl Harness {
                         }
                     }
                 }
-                Step::Reincarnate { h, config, ring } => {
-                    let rights = self.created_rights(t.source, &config);
+                Step::Reincarnate { h, config, rights, ring } => {
                     let next = self.kernel.commit_reincarnate(
                         h,
                         kernel_ring(ring),
@@ -2895,12 +2897,19 @@ impl Harness {
     /// created can give up capabilities the way its creator does. Only a
     /// model target inherits it: an entry has to carry every bit of the
     /// instance bound to it.
-    fn created_rights(&self, creator: Handle, config: &TriggerConfig) -> Rights {
+    fn created_rights(&self, creator: Handle, config: &TriggerConfig) -> Result<Rights> {
+        // A frame-change source gets VIEW and CAPTURE at creation. Check
+        // the creator now, before installing or reserving a generation.
+        if config.source.kind == SourceKind::FrameChange
+            && !self.kernel.permits(creator, Rights::VIEW | Rights::CAPTURE)
+        {
+            return Err(Denied);
+        }
         let mut rights = Kernel::instance_rights(config);
         if config.target.kind == TargetKind::Llm && self.kernel.permits(creator, Rights::REVOKE) {
             rights = rights | Rights::REVOKE;
         }
-        rights
+        Ok(rights)
     }
 
     /// Check what a slot takes from its configuration. Nothing is changed.
@@ -3163,12 +3172,14 @@ enum Step {
     Register {
         h: Handle,
         config: Arc<TriggerConfig>,
+        rights: Rights,
         deferred: bool,
     },
     /// A new generation takes the slot of the old one.
     Reincarnate {
         h: Handle,
         config: Arc<TriggerConfig>,
+        rights: Rights,
         ring: config::Ring,
     },
 }
@@ -3320,6 +3331,9 @@ impl Harness {
         self.events.clear();
         self.anchors.clear();
         self.fault = None;
+        // Restore the permission graph first so retiring uncommitted children
+        // also withdraws the grants derived from theirs, before any host use.
+        self.prune();
         Ok(())
     }
 }

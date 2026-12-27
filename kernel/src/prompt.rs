@@ -1984,17 +1984,23 @@ impl Kernel {
         // `point=None` and always retires them.
         let commit_live = self.permits(t.source, Rights::COMMIT);
         let fire_live = self.permits(t.source, Rights::FIRE);
+        let sampling_live = self.permits(t.source, Rights::VIEW | Rights::CAPTURE);
         let self_stopped = commit_live && self.slots[t.source.slot].stopped;
         for s in &mut self.slots {
             if s.awaiting != Some((t.source, t.sequence)) {
                 continue;
             }
             let sleep_live = s.awaiting_commit_only && self_stopped;
+            // A staged watcher can only acquire sampling authority at commit.
+            // Its creator may have lost that authority since the command.
+            let watcher = s.config.as_ref().is_some_and(|config|
+                config.source.kind == crate::contract::config::SourceKind::FrameChange);
             s.awaiting = None;
             s.awaiting_commit_only = false;
             if let Some(p) = point
                 && commit_live
                 && (fire_live || sleep_live)
+                && (!watcher || sampling_live)
                 && s.state == crate::State::Running
             {
                 if let Some(recipe) = s.recipe.as_mut() {

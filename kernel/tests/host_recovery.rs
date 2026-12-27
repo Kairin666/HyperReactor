@@ -325,6 +325,49 @@ fn durable_resume_keeps_only_the_unstarted_grace_confirmation() {
 }
 
 #[test]
+fn durable_restart_preserves_only_committed_children_and_their_authority() {
+    use hyperreactor_kernel::{contract::Status, timing::Window};
+    for committed in [false, true] {
+        let dir = temp_dir("child-commit");
+        let mut host = reopen(&dir);
+        let mut config = TriggerConfig::default();
+        config.source.kind = SourceKind::External;
+        config.source.external = Some(ExternalSpec { channel: "ask".into() });
+        config.limits.max_fires = Some(4);
+        config.lifecycle.renew_mode = RenewMode::Auto;
+        let parent = host.register(0, Ring::System, Rights::ALL, Arc::new(config), NOW).unwrap();
+        let event = Event::ExternalChannel { channel: "ask".into() };
+        let mut turn = host.kernel_mut().trigger(parent, event, NOW, || true).unwrap();
+        let command = r#"new self {"source":{"kind":"external","external":{"channel":"child"}}}"#;
+        host.harness_mut().tg(&mut turn, command, NOW).unwrap();
+        let child = host.harness().resolve("T2").unwrap();
+        host.allow_root(parent, child, "delete").unwrap();
+        if committed {
+            let kernel = host.kernel_mut();
+            let stream = kernel.open_stream(turn, NOW).unwrap();
+            kernel.close_stream(stream, NOW).unwrap();
+            let mut turn = kernel.collect_stream(stream, &mut Window::new(1)).unwrap().unwrap();
+            assert!(kernel.commit_branch(&mut turn, vec![json!({"role":"assistant","content":"ok"})]).is_some());
+            kernel.finish(turn, hyperreactor_kernel::Decision::Renew);
+        }
+        host.checkpoint_now().unwrap();
+        drop(host);
+        // A second save and restart must not reintroduce a rejected child.
+        for _ in 0..2 {
+            let mut host = reopen(&dir);
+            let expected = if committed { Status::Paused } else { Status::Revoked };
+            assert_eq!(host.kernel().state(child).unwrap().status(), expected);
+            assert_eq!(host.harness().has(parent, child, "delete"), committed);
+            assert_eq!(host.harness().resolve("T2").is_ok(), committed);
+            assert_eq!(host.resume_recovered(child).is_ok(), committed);
+            host.resume_recovered(parent).unwrap();
+            host.checkpoint_now().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn llm_trigger_definition_and_recipe_restore_paused_without_issuing_a_model_request() {
     let dir = temp_dir("recipe");
     let mut host = reopen(&dir);

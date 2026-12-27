@@ -163,9 +163,17 @@ the triggering pixels should use `change_frame()`. Delegated call frames still u
   discards its detector/baseline/pending; an empty watcher cancels its in-flight ticket and drops its frame
   buffer. Lost VIEW/CAPTURE, pause, stop, expiry, exhaustion, config replacement and
   `capture.change.enabled=false` therefore cause no further capture or dispatch. A Trigger not satisfying
-  these conditions never creates a watcher. Dynamic `tg new/copy/reincarnate` FrameChange children receive
-  their own intrinsic `VIEW|CAPTURE` bits from `instance_rights` (still independently revocable); model/
-  runner/effects-created Triggers are reconciled and sampled in the same drive tail. `next_wake_us` also
+  these conditions never creates a watcher.
+- A static host configuration that omits `rights` gives a frame_change Trigger VIEW and CAPTURE
+  by default. An explicit list is authoritative. Dynamic `tg new`, `copy` and `reincarnate`
+  require both live kernel bits on the creator when the resulting source is frame_change.
+  Refusal leaves the instance table, grants and prior generation intact. A `new self` child
+  starts no watcher while waiting for its parent to commit. The kernel checks both bits again
+  at activation and retires the reservation if either was withdrawn. Once active, the child
+  has its own independently revocable permissions. A checkpoint taken before commit
+  records the reserved generation as revoked. Recovery never starts a watcher for it,
+  even on explicit resume. See [recovery](RECOVERY.md) for older snapshots.
+- The host reconciles newly created Triggers at the drive tail. `next_wake_us` also
   offers a bounded immediate wake for an uncovered eligible live FrameChange subscriber only when the
   cap-aware `would_admit` holds: an existing same-key watcher will survive pruning (append/update uses no
   new watcher slot), or after stale-subscriber pruning fewer than `capture.change.max_watchers` watcher
@@ -228,9 +236,9 @@ only canvas pixels and checks the two settled changes without a scene revision.
 The `watcher_reply` tests use a held device response and a manual clock to exercise revocation,
 edits, expiry, timeout and a shared peer on the exact polling boundary.
 
-In the original management scenario, model
-`tg delete` of a derived Trigger was denied by the contract permission store (watcher drop is covered by
-VIEW/CAPTURE revoke, expiry, stop, `tg stop`, estop; deletion management itself is outside this slice).
-An anchor with no usable frame emits no synthetic event; the Host logs `change.frame_rejected` rather than
-a separate FrameMissing bus event, and no frame/round is fabricated. These remain open for independent
-review and follow-up; existing weak tests were not removed or relaxed.
+The `derived_watcher` tests also exercise a model issuing `tg delete`. Creation alone does
+not grant deletion. A target-specific delete grant permits retirement and sampling stops.
+A later generation in the same slot requires a new grant.
+
+An anchor with no usable frame emits no synthetic event. The Host logs
+`change.frame_rejected` on capture failure and produces no separate FrameMissing bus event.
