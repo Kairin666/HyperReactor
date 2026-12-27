@@ -1851,7 +1851,7 @@ impl FunctionsParser {
                 Err(ParseError::Conflict)
             };
         }
-        let value: Value = serde_json::from_slice(&args).map_err(|_| ParseError::Malformed)?;
+        let value = super::unique_json::parse(&args).map_err(|_| ParseError::Malformed)?;
         let intent = self.round.seal(command_for_tool(&name, value)?.into_kind())?;
         self.sealed.insert(key.to_owned(), (name, args));
         out.push(intent);

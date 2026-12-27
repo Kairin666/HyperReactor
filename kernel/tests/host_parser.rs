@@ -1403,6 +1403,28 @@ fn functions_bytewise_chunks_equal_the_whole_call() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn functions_reject_duplicate_fields_before_sealing_any_intent() {
+    for (name, arguments) in [
+        ("click", r#"{"x":1,"x":3,"y":4}"#),
+        ("click", r#"{"x":1,"\u0078":3,"y":4}"#),
+        ("click", r#"{"action":{"click":{"x":1,"y":2,"y":3}}}"#),
+        ("click", r#"{"click":{"id":7},"click":{"id":9}}"#),
+        ("click", r#"{"id":7,"resources":["voice"],"resources":["hid"]}"#),
+        ("signal", r#"{"to":"T2","payload":{"items":[{"n":1,"n":2}]}}"#),
+    ] {
+        let mut parser = FunctionsParser::new();
+        let result = seal(&mut parser, 0, "a", name, arguments);
+        assert_eq!(result.error(), Some(&ParseError::Malformed), "{arguments}");
+        assert!(result.intents().is_empty());
+    }
+    let mut parser = FunctionsParser::new();
+    let repeated_in_siblings = r#"{"to":"T2","payload":[{"n":1},{"n":2}]}"#;
+    let result = seal(&mut parser, 0, "b", "signal", repeated_in_siblings);
+    assert!(result.is_ok(), "{:?}", result.error());
+    assert_eq!(result.intents().len(), 1);
+}
+
+#[test]
 fn malformed_commands_are_rejected() {
     let cases = [
         "[]",

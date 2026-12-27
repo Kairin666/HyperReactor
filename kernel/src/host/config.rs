@@ -1868,7 +1868,7 @@ impl HostConfig {
     /// reports the unknown fields, the type errors and the semantic problems
     /// together.
     pub fn check(text: &str, now_us: u64) -> Result<(Self, Resolved), Vec<ConfigError>> {
-        let value: Value = serde_json::from_str(text)
+        let value = super::unique_json::parse(text.as_bytes())
             .map_err(|error| vec![ConfigError::new("<document>", format!("invalid JSON: {error}"))])?;
         let mut errors = Vec::new();
         let clean = check_shape(&value, "", &mut errors);
@@ -1893,7 +1893,7 @@ impl HostConfig {
     /// Parse and shape-check a configuration document: every unknown field
     /// and wrong JSON type is reported, section by section.
     pub fn from_json_str(text: &str) -> Result<Self, Vec<ConfigError>> {
-        let value: Value = serde_json::from_str(text)
+        let value = super::unique_json::parse(text.as_bytes())
             .map_err(|error| vec![ConfigError::new("<document>", format!("invalid JSON: {error}"))])?;
         Self::from_value(value)
     }
@@ -3433,6 +3433,18 @@ mod tests {
         let config = parse(r#"{"concurrency":{"slots":4},"observability":{"bus_capacity":8}}"#);
         assert_eq!(config.concurrency.slots, 4);
         assert_eq!(config.observability.bus_capacity, 8);
+    }
+
+    #[test]
+    fn duplicate_config_fields_are_rejected_before_shape_checking() {
+        for raw in [
+            r#"{"kernel":{"slots":4},"kernel":{"slots":8}}"#,
+            r#"{"kernel":{"slots":4,"sl\u006fts":8}}"#,
+            r#"{"symbols":[{"name":"point","label":"here","code":"x","action":{"click":{"x":1,"x":2,"y":3}}}]}"#,
+        ] {
+            assert!(HostConfig::from_json_str(raw).is_err(), "{raw}");
+            assert!(HostConfig::check(raw, 0).is_err(), "{raw}");
+        }
     }
 
     #[test]
