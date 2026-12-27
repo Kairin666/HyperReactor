@@ -610,8 +610,9 @@ impl Recipe {
     }
 }
 
-fn action_allowed(slot: &crate::Slot, entry: Builtin) -> bool {
+fn action_allowed(slot: &crate::Slot, turn: &Turn, entry: Builtin) -> bool {
     slot.rights.contains(entry.rights()) && slot.blocked & entry.bit() == 0
+        && turn.config().is_none_or(|c| entry.allowed_output(&c.output.actions))
 }
 
 fn action_entries(tool: &str) -> &'static [Builtin] {
@@ -662,32 +663,6 @@ fn builtin_core_names(builtin: Builtin) -> &'static [&'static str] {
     }
 }
 
-fn action_output_names(tool: &str) -> &'static [&'static str] {
-    match tool {
-        "dblclick" => &["dblclick", "dbl_click"],
-        "fill" => &["fill", "type"],
-        "key_down" => &["key_down"],
-        "hold_key" => &["hold_key"],
-        other => match other {
-            "click" => &["click"],
-            "move" => &["move"],
-            "drag" => &["drag"],
-            "scroll" => &["scroll"],
-            "hover" => &["hover"],
-            "press" => &["press"],
-            "key_up" => &["key_up"],
-            "hold_button" => &["hold_button"],
-            "focus" => &["focus"],
-            "virtual_click" => &["virtual_click"],
-            "speak" => &["speak"],
-            "display" => &["display"],
-            "announce" => &["announce"],
-            "capture" => &["capture"],
-            _ => &[],
-        },
-    }
-}
-
 fn menu_actions(blocks: &[Block], output_actions: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for block in blocks {
@@ -698,12 +673,17 @@ fn menu_actions(blocks: &[Block], output_actions: &[String]) -> Vec<String> {
             let Offer::Direct(builtin) = offer else {
                 continue;
             };
+            if !builtin.allowed_output(output_actions) {
+                continue;
+            }
             for name in builtin_core_names(*builtin) {
-                let allowed_by_output = output_actions.is_empty()
-                    || action_output_names(name)
-                        .iter()
-                        .any(|op| output_actions.iter().any(|a| a == op));
-                if allowed_by_output && !names.iter().any(|n| n == name) {
+                // These are two distinct Functions names for one kernel entry.
+                if *builtin == Builtin::HoldKey && !output_actions.is_empty()
+                    && !output_actions.iter().any(|op| op == name)
+                {
+                    continue;
+                }
+                if !names.iter().any(|n| n == name) {
                     names.push((*name).to_owned());
                 }
             }
@@ -858,7 +838,7 @@ impl Kernel {
         Some(recipe.request_tools_where(false, |tool, entry| {
             let Some(entry) = entry else { return false };
             let Some(name) = tool["name"].as_str() else { return false };
-            tool["type"] == "function" && action_allowed(slot, entry)
+            tool["type"] == "function" && action_allowed(slot, turn, entry)
                 && tail.iter().any(|n| n == entry.name())
                 && live_tail.iter().any(|n| n == entry.name())
                 && terms.iter().any(|word| word.eq_ignore_ascii_case(name)
@@ -1751,14 +1731,25 @@ impl Kernel {
                 }
                 Block::Tools(offers) => {
                     let mut menu = Vec::new();
+                    // A static HoldKey always decodes as hold_key. Only the
+                    // Functions entry can be called by its key_down alias.
+                    let key_down_only = t.config().is_some_and(|config| {
+                        let names = &config.output.actions;
+                        names.iter().any(|n| n == "key_down")
+                            && !names.iter().any(|n| n == "hold_key")
+                    });
                     for offer in offers {
                         if recipe.macro_only && !matches!(offer, Offer::SymbolMacro { .. }) {
                             continue;
                         }
                         let allowed = match offer {
-                            Offer::Symbol { action, .. } => action_allowed(slot, action.builtin()),
+                            Offer::Symbol { action, .. } => {
+                                let entry = action.builtin();
+                                !(key_down_only && entry == Builtin::HoldKey)
+                                    && action_allowed(slot, t, entry)
+                            }
                             Offer::Direct(m) | Offer::Macro { method: m, .. } => {
-                                action_allowed(slot, *m)
+                                action_allowed(slot, t, *m)
                             }
                             Offer::SymbolMacro { rights, .. } => slot.rights.contains(*rights),
                         };
@@ -1779,6 +1770,7 @@ impl Kernel {
                             {
                                 "S".into()
                             }
+                            Offer::Direct(Builtin::HoldKey) if key_down_only => "key_down".into(),
                             Offer::Direct(m) => m.name().to_owned(),
                         });
                     }
@@ -1803,7 +1795,7 @@ impl Kernel {
             .map(|config| &config.input.tools.tail);
         let mut tools = recipe.request_tools_where(recipe.search_enabled, |_, entry| {
             entry.is_none_or(|entry| {
-                action_allowed(slot, entry)
+                action_allowed(slot, t, entry)
                     && !deferred.is_some_and(|tail| tail.iter().any(|n| n == entry.name()))
             })
         });

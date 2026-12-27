@@ -214,6 +214,83 @@ fn contract_ring(ring: Ring) -> hyperreactor_kernel::contract::config::Ring {
 }
 
 #[test]
+fn target_output_key_names_do_not_authorize_each_other() {
+    use hyperreactor_kernel::contract::ConfigVersion;
+    for allowed in ["key_down", "hold_key"] {
+        let mut rig = Rig::new(
+            Ring::Reactor,
+            &["hold_key"],
+            true,
+            vec![vec![
+                call("one", "key_down", r#"{"text":"Shift"}"#),
+                call("two", "hold_key", r#"{"text":"Shift"}"#),
+                completed(),
+            ]],
+            Default::default(),
+        );
+        let mut config = rig.host.kernel().config(rig.caller).unwrap().as_ref().clone();
+        config.output.actions = vec![allowed.to_owned()];
+        rig.host.kernel_mut().replace_config(
+            rig.caller, Arc::new(config), ConfigVersion::new(2).unwrap(), rig.now,
+        ).unwrap();
+        rig.fire_and_settle();
+        let requests = rig.transport.requests();
+        let tools = requests[0].tools.as_ref().unwrap();
+        for name in ["key_down", "hold_key"] {
+            assert_eq!(tools.iter().any(|t| t["name"] == name), name == allowed);
+        }
+        let input = serde_json::to_string(&requests[0].input).unwrap();
+        assert!(input.contains(&format!("Actions: [{allowed}]")), "{input}");
+        assert_eq!(rig.refused(), 1);
+        assert_eq!(rig.device.acts().iter().filter(|a| a.op == ActOp::HoldKey).count(), 1);
+    }
+}
+
+#[test]
+fn target_output_edits_narrow_the_shared_schema_and_device_calls() {
+    use hyperreactor_kernel::contract::ConfigVersion;
+    for (name, entry, point, text) in [
+        ("fill", "type", false, "hi"),
+        ("fill", "fill_at", true, "hi"),
+        ("scroll", "scroll_at", true, "0,40"),
+    ] {
+        let tail = if name == "fill" { ["type", "fill_at"] } else { ["scroll", "scroll_at"] };
+        let mut rig = Rig::new(
+            Ring::Reactor,
+            &tail,
+            true,
+            vec![vec![
+                call("point", name, &format!(r#"{{"x":10,"y":20,"text":"{text}"}}"#)),
+                call("object", name, &format!(r#"{{"id":3,"text":"{text}"}}"#)),
+                completed(),
+            ]],
+            Default::default(),
+        );
+        let mut config = rig.host.kernel().config(rig.caller).unwrap().as_ref().clone();
+        config.output.actions = vec![entry.to_owned()];
+        rig.host.kernel_mut().replace_config(
+            rig.caller, Arc::new(config), ConfigVersion::new(2).unwrap(), rig.now,
+        ).unwrap();
+        rig.fire_and_settle();
+        let acts = rig.device.acts();
+        assert_eq!(acts.len(), 1, "{entry}: {acts:?}");
+        assert_eq!(acts[0].at.map(|p| (p.x, p.y)), point.then_some((10.0, 20.0)));
+        assert_eq!(acts[0].object_id, (!point).then_some(3));
+        assert_eq!(rig.refused(), 1, "{entry}");
+        let requests = rig.transport.requests();
+        let request = &requests[0];
+        let tools = request.tools.as_ref().unwrap();
+        let params = &tools.iter().find(|t| t["name"] == name).unwrap()["parameters"];
+        for (field, allowed) in [("id", !point), ("x", point), ("y", point), ("text", true)] {
+            assert_eq!(params["properties"].get(field).is_some(), allowed, "{entry}: {params}");
+            assert_eq!(params["required"].as_array().unwrap().iter().any(|n| n == field), allowed);
+        }
+        let input = serde_json::to_string(&request.input).unwrap();
+        assert!(input.contains(&format!("Actions: [{entry}]")), "{input}");
+    }
+}
+
+#[test]
 fn shared_action_schemas_and_device_calls_follow_the_live_target_entries() {
     use hyperreactor_kernel::{entries::Builtin, triggers::Target};
     for (tool, op, object, point, text) in [

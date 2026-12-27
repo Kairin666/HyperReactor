@@ -162,6 +162,18 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 
 **边界（硬）**：`output.actions`（动作白名单，接受适配器名与内核入口名）、`output.macros`、`output.lifecycle`（tg 行映射到 `fire/renew/pause/resume/stop/delete/copy/new`，非生命周期动词在白名单非空时被拒）、`output.max_actions`。越界意图不执行，返回简短错误回执，并发射 `intent.refused` 事件。
 
+**共享工具的输出范围**取触发时的配置，叠加当前权限和实际提供的入口。菜单、工具搜索和执行都按目标区分。特别是 `output.actions` 仅含 `type` 时，坐标填入也会被拒绝。原来依靠 `type` 填入坐标的配置应显式增加 `fill_at`，并在工具列表中提供该入口。
+
+| `output.actions` 中的名称 | 模型可使用的形式 |
+|---|---|
+| `fill` | 所提供的全部填入形式 |
+| `type` | 当前输入位置或对象编号 |
+| `fill_at` | 仅坐标填入 |
+| `scroll` | 所提供的全部滚动形式 |
+| `scroll_at` | 仅坐标滚动 |
+
+Functions 的 `key_down` 与 `hold_key` 共用内核入口，输出白名单仍按各自的工具名检查。绑定 `HoldKey` 的静态符号发出 `hold_key`，仅允许 `key_down` 时不显示该符号。
+
 **依赖。** `after` 引用的序号分三类：
 
 - 指向已入队的效果 → 映射成内核调用编号，由内核按位图排序；前置失败使后继 `Skipped`。

@@ -1116,6 +1116,38 @@ fn functions_menu_tracks_builtin_revocation_regrant_and_rights_on_the_next_reque
 }
 
 #[test]
+fn target_output_search_intersects_the_fired_allowlist_and_live_grants() {
+    use hyperreactor_kernel::{entries::Builtin, triggers::Target};
+    let mut trigger = external_trigger("go", json!(null));
+    trigger["inference"]["tool_search"] = json!("on");
+    trigger["input"]["tools"]["tail"] = json!(["type", "fill_at", "scroll", "scroll_at", "click"]);
+    trigger["output"]["actions"] = json!(["fill_at", "scroll_at"]);
+    trigger["rights"] = json!(["fire", "renew", "commit", "run", "hid", "inference"]);
+    trigger["context"] = json!({"follow":true});
+    let done = Step::Event(TransportEvent::Completed {usage: None});
+    let transport = ScriptedTransport::new(vec![
+        vec![search_step("point", "fill scroll click"), done.clone()],
+        vec![done],
+    ]);
+    let (mut host, handles) = boot(
+        json!({"model": model_section(), "triggers": [trigger]}), Arc::new(transport.clone()),
+    );
+    assert!(host.kernel_mut().set_call_grant(handles[0], Target::Kernel(Builtin::ScrollAt), false));
+    let mut now = NOW;
+    run_round(&mut host, "go", &mut now);
+    run_round(&mut host, "go", &mut now);
+    let requests = transport.requests();
+    let history = &requests[1].input;
+    let i = history.iter().position(|item| item["call_id"] == "point").unwrap();
+    let tools = history[i + 1]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1, "{tools:?}");
+    assert_eq!(tools[0]["name"], "fill");
+    let fields = &tools[0]["parameters"]["properties"];
+    assert!(fields.get("id").is_none() && fields.get("x").is_some() && fields.get("y").is_some());
+    host.shutdown();
+}
+
+#[test]
 fn tool_search_observes_entry_revocation_without_rewriting_paired_history() {
     use hyperreactor_kernel::{entries::Builtin, triggers::Target};
     let mut trigger = external_trigger("go", json!(null));
