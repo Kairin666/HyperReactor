@@ -730,7 +730,11 @@ pub fn core_tools() -> Vec<Value> {
             "id": {"type": "integer", "minimum": 1},
             "restore": {"type": "boolean"},
         }), &[])),
-        tool("drag", "Drag from a numbered object to a point.", object(point_or_id.clone(), &[])),
+        tool("drag", "Drag from one source (from_x and from_y, or a numbered object id) to the point (to_x, to_y).", object(json!({
+            "from_x": {"type": "integer"}, "from_y": {"type": "integer"},
+            "id": {"type": "integer", "minimum": 1},
+            "to_x": {"type": "integer"}, "to_y": {"type": "integer"},
+        }), &["to_x", "to_y"])),
         tool("scroll", "Scroll by text \"dx,dy\". Supply either x and y or a numbered object id.", object(json!({
             "x": {"type": "integer"}, "y": {"type": "integer"},
             "id": {"type": "integer", "minimum": 1},
@@ -909,14 +913,14 @@ pub fn core_tools() -> Vec<Value> {
 /// subsystem: the management language, the device actions with working
 /// command shapes, and the kernel intents. Optional capabilities (`macro`,
 /// `define`, `edit`, `sql`, `trace`) and dynamic ones (`any`, `track`,
-/// `program`, and `drag` until its command shape is executable) are added only
-/// when their handler is registered. `trace` is installed only on explicit
-/// audit.query_enabled opt-in.
+/// and `program`) are added only when their handler is registered. `trace`
+/// is installed only on explicit audit.query_enabled opt-in.
 pub const BASE_CORE_TOOLS: &[&str] = &[
     "tg",
     "click",
     "dblclick",
     "move",
+    "drag",
     "scroll",
     "hover",
     "fill",

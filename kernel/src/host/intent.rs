@@ -244,6 +244,10 @@ pub enum Target {
     Point { x: i32, y: i32 },
     /// A 1-based object number in the observation the round was given.
     Object { id: u64 },
+    /// A drag between two points in the round's coordinate system.
+    Drag { from_x: i32, from_y: i32, to_x: i32, to_y: i32 },
+    /// A drag from a numbered object to a point.
+    DragObject { id: u64, to_x: i32, to_y: i32 },
     /// An object number whose position is re-checked before the effect.
     Track { id: u64, method: TrackMethod },
     /// A named track binding configured on the host (for example

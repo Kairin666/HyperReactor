@@ -48,8 +48,9 @@ Functions 读取原始参数字节时逐层检查对象。同一对象内的键�
 
 | 操作键 | 参数 | 产出 |
 |---|---|---|
-| `click`、`dblclick`、`drag`、`hover` | `{"x":i32,"y":i32}` 或 `{"id":n}` | `Effect` |
+| `click`、`dblclick`、`hover` | `{"x":i32,"y":i32}` 或 `{"id":n}` | `Effect` |
 | `move` | 同上，可选 `"restore":bool` | `Effect`；`restore` 缺省为 false |
+| `drag` | `{"from_x":i32,"from_y":i32,"to_x":i32,"to_y":i32}` 或 `{"id":n,"to_x":i32,"to_y":i32}` | 必须选择一种起点。旧单点或单编号命令仍能解析，执行时明确拒绝，不推断第二个端点 |
 | `scroll` | `{"x":i32,"y":i32,"text":"dx,dy"}` 或 `{"id":n,"text":"dx,dy"}` | 执行需要位移。点和对象分别使用 `scroll_at` 与 `scroll` 入口 |
 | `hold_key` | `{"text":s}` 或 `{"key":s}` | `Effect`；键名原样保留，由适配器解释；空或纯空白是 `Malformed`；数值键码 `{"code":n}` 是 `Unsupported` |
 | `hold_button` | `{"text":s}` 或 `{"button":s}` | `Effect`；`left`、`right`、`middle`、`x1`、`x2`。`button` 是内核的参数名 |
@@ -91,6 +92,8 @@ Functions 读取原始参数字节时逐层检查对象。同一对象内的键�
 | `{"click":{"x":1,"y":2}}` | `{"click":{"x":1,"y":2}}` |
 | `{"move":{"x":1,"y":2}}`、`{"move":{"x":1,"y":2,"restore":false}}` | `{"move":{"x":1,"y":2}}` |
 | `{"move":{"x":1,"y":2,"restore":true}}` | 相同 |
+| `{"drag":{"from_x":1,"from_y":2,"to_x":3,"to_y":4}}` | 相同 |
+| `{"drag_object":{"object":7,"to_x":3,"to_y":4}}` | `{"drag":{"id":7,"to_x":3,"to_y":4}}` |
 | `{"hold_key":{"code":3}}` | `Unsupported`：数值键码没有浏览器映射 |
 | `{"hold_button":{"button":"left"}}` | `{"hold_button":{"text":"left"}}` |
 | `{"focus":{"window":7,"restore":true}}` | 相同 |
@@ -99,7 +102,7 @@ Functions 读取原始参数字节时逐层检查对象。同一对象内的键�
 | `{"speak":{"text":s}}`、`{"display":{"text":s}}`、`{"announce":{"text":s}}` | 同名操作 |
 | `"capture"` | `{"capture":null}` |
 
-内核的 11 个动作里 10 个被接受。`hold_key` 的原生参数是数值键码：内核的 `Key(u8)` 是不透明键码，没有可用的统一映射表，而浏览器适配器把 `text` 原样传给 Playwright 的 `keyboard.down`，十进制字符串会被静默误读为数字键。所以 `hold_key` 只接受键名，数值 `code` 返回 `Unsupported`。这次修订来自 Lead 的契约修订：适配器 `act.op` 增加 `hold_key`、`hold_button`、`focus`、`virtual_click`，`act` 请求增加可选字段 `window`（u64）与 `restore`（bool）。浏览器形状没有这五种动作的等价形式，它们只接受原生形状与规范形式。
+原生形状的映射以上表为准。`hold_key` 只接受键名，数值 `code` 返回 `Unsupported`。内核的 `Key(u8)` 是不透明键码，浏览器适配器把 `text` 原样传给 Playwright 的 `keyboard.down`，十进制字符串会被静默误读为数字键。
 
 原生形状与内核的 `Action`、`Command` 一样拒绝未知字段：动作参数里出现该动作没有的字段，或命令级出现 `resources`，都返回 `Malformed`（例如 `{"action":{"click":{"id":3}}}`）。`{"action":{"capture":null}}` 是单元变体的对象写法，被接受。浏览器形状不受这条限制。
 

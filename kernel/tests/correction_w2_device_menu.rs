@@ -81,7 +81,7 @@ pub fn model_config(
 pub const ALL_TAIL: &[&str] = &[
     "click", "dbl_click", "type", "press", "hold_key", "key_up", "hold_button",
     "move", "scroll", "hover", "focus", "virtual_click", "speak", "display",
-    "announce", "capture", "scroll_at",
+    "announce", "capture", "scroll_at", "drag",
 ];
 
 pub struct Rig {
@@ -256,12 +256,85 @@ fn shared_action_schemas_and_device_calls_follow_the_live_target_entries() {
 }
 
 #[test]
+fn ambiguous_drag_arguments_never_reach_the_device_queue() {
+    for args in [
+        r#"{"id":7,"id":8,"to_x":3,"to_y":4}"#,
+        r#"{"id":7,"\u0069d":8,"to_x":3,"to_y":4}"#,
+        r#"{"id":7,"from_x":1,"from_y":2,"to_x":3,"to_y":4}"#,
+        r#"{"from_x":1,"from_y":2,"to_x":1000,"to_x":3,"to_y":4}"#,
+        r#"{"action":{"drag_object":{"object":7,"object":8,"to_x":3,"to_y":4}}}"#,
+        r#"{"action":{"drag_object":{"object":0,"to_x":3,"to_y":4}}}"#,
+    ] {
+        let mut rig = Rig::new(
+            Ring::Reactor,
+            &["drag"],
+            false,
+            vec![vec![call("d", "drag", args), completed()]],
+            Default::default(),
+        );
+        rig.fire_and_settle();
+        assert!(rig.device.acts().is_empty(), "{args}");
+        let events = rig.host.bus().snapshot(0);
+        assert!(events.iter().all(|e| !matches!(
+            e.kind,
+            EventKind::EffectQueued | EventKind::EffectDispatched | EventKind::EffectApplied
+        )), "{args}");
+    }
+}
+
+#[test]
+fn drag_requires_a_live_entry_and_carries_both_endpoints_to_the_device() {
+    use hyperreactor_kernel::{entries::Builtin, tools::Status as CallStatus, triggers::Target};
+    for (args, object) in [
+        (r#"{"from_x":1,"from_y":2,"to_x":30,"to_y":40}"#, None),
+        (r#"{"id":7,"to_x":30,"to_y":40}"#, Some(7)),
+    ] {
+        for (tail, revoked) in [(&["drag"][..], false), (&["drag"][..], true), (&[][..], false)] {
+            let mut rig = Rig::new(
+                Ring::Reactor, tail, false,
+                vec![vec![call("d", "drag", args), completed()]],
+                Default::default(),
+            );
+            if revoked {
+                assert!(rig.host.kernel_mut().set_call_grant(rig.caller, Target::Kernel(Builtin::Drag), false));
+            }
+            rig.fire_and_settle();
+            let requests = rig.transport.requests();
+            let tool = requests[0].tools.as_ref().unwrap().iter().find(|t| t["name"] == "drag");
+            let acts = rig.device.acts();
+            if revoked || tail.is_empty() {
+                assert!(tool.is_none());
+                assert!(acts.is_empty(), "a hidden drag was dispatched");
+                continue;
+            }
+            let params = &tool.expect("the caller offers drag")["parameters"];
+            for key in ["from_x", "from_y", "to_x", "to_y", "id"] {
+                assert_eq!(params["properties"][key]["type"], "integer");
+            }
+            assert_eq!(params["required"], serde_json::json!(["to_x", "to_y"]));
+            assert_eq!(params["additionalProperties"], false);
+            assert_eq!(acts.len(), 1);
+            assert_eq!(acts[0].op, ActOp::Drag);
+            assert_eq!(acts[0].from.map(|p| (p.x, p.y)), object.is_none().then_some((1.0, 2.0)));
+            assert_eq!(acts[0].object_id, object);
+            assert_eq!(acts[0].at.map(|p| (p.x, p.y)), Some((30.0, 40.0)));
+            let receipts: Vec<_> = rig.host.kernel().receipts(rig.caller, 0, u64::MAX).collect();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].method, Builtin::Drag);
+            assert_eq!(receipts[0].status, CallStatus::Success);
+            assert!(receipts[0].reported_success);
+        }
+    }
+}
+
+#[test]
 fn w2_5_every_device_action_reaches_device_or_output_when_authorized_and_nothing_when_denied() {
     // (tool, args, required kernel right, expected act op or output marker)
     let table: &[(&str, &str, Rights, Option<ActOp>, Option<&str>)] = &[
         ("click", r#"{"x":10,"y":20}"#, Rights::HID, Some(ActOp::Click), None),
         ("dblclick", r#"{"x":10,"y":20}"#, Rights::HID, Some(ActOp::Dblclick), None),
         ("move", r#"{"x":10,"y":20}"#, Rights::HID, Some(ActOp::Move), None),
+        ("drag", r#"{"from_x":1,"from_y":2,"to_x":30,"to_y":40}"#, Rights::HID, Some(ActOp::Drag), None),
         ("scroll", r#"{"x":10,"y":20,"text":"0,40"}"#, Rights::HID, Some(ActOp::Scroll), None),
         ("hover", r#"{"id":1}"#, Rights::HID, Some(ActOp::Hover), None),
         ("fill", r#"{"id":1,"text":"hi"}"#, Rights::HID, Some(ActOp::Fill), None),

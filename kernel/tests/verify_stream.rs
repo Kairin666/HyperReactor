@@ -1590,6 +1590,41 @@ fn r4_a_failed_predecessor_skips_its_successor_that_never_reaches_the_device() {
     assert_eq!(rig.count(&EventKind::RoundAborted), 0);
 }
 
+#[test]
+fn streamed_drag_reserves_the_pointer_and_cancellation_withdraws_the_unstarted_act() {
+    let device = RecordingDevice::new(scene("https://example.com/app", 1, 1));
+    device.hold_acts(true);
+    let mut rig = Rig::manual(base_config(), device, open_policy());
+    let mut config = model_trigger("a", Protocol::Functions);
+    config.input.tools.tail = vec!["drag".to_owned(), "click".to_owned()];
+    let handle = rig.register(0, config);
+    assert_eq!(rig.fire("a"), 1);
+    let sink = rig.sink(0);
+    assert!(sink.send(call_event("d", "drag", r#"{"id":7,"to_x":30,"to_y":40}"#)));
+    assert!(sink.send(click_call("c", 10, 20)));
+    assert!(rig.until(BOUND, |r| r.count(&EventKind::EffectQueued) == 2));
+    assert_eq!(rig.count(&EventKind::EffectDispatched), 1);
+    let round = &rig.host.llm_rounds()[0];
+    let id = round.id;
+    assert_eq!(rig.host.kernel().status(round.stream, 1), Some(CallStatus::Running));
+    assert_eq!(rig.host.kernel().status(round.stream, 2), Some(CallStatus::Waiting));
+    assert_eq!(rig.acts()[0].op, ActOp::Drag);
+    llm::cancel_round(&mut rig.host, id, "cancel the held drag", rig.now);
+    assert_eq!(rig.device.cancels().len(), 1);
+    rig.device.hold_acts(false);
+    rig.device.start_acts();
+    assert!(rig.until(BOUND, |r| r.count(&EventKind::RoundAborted) == 1));
+    rig.settle();
+    assert_eq!(rig.acts().len(), 1);
+    assert_eq!(rig.count(&EventKind::EffectApplied), 0);
+    assert!(rig.until(BOUND, |r| !r.receipts(handle).is_empty()));
+    let receipts = rig.receipts(handle);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].method, hyperreactor_kernel::entries::Builtin::Drag);
+    assert!(!receipts[0].reported_success);
+    assert_eq!(rig.acts().len(), 1);
+}
+
 /// R-5: An `after` dependency on an intent the host itself refused (a
 /// one-endpoint drag the protocol cannot express): the successor click is
 /// refused with `dependency 1 was refused` and never reaches the device, while
@@ -1607,8 +1642,7 @@ fn r5_a_refused_predecessor_makes_its_successor_refused_with_a_dependency_reason
     let _handle = rig.register(0, config);
     assert_eq!(rig.fire("a"), 1);
     let sink = rig.sink(0);
-    // Intent 1: the unified drag carries one endpoint, which the kernel action
-    // cannot express. The host refuses it and records the refusal.
+    // Legacy one-point drag. Refuse it without guessing the other endpoint.
     assert!(sink.send(call_event("c1", "drag", r#"{"x":1,"y":2}"#)));
     // Intent 2 depends on intent 1.
     assert!(sink.send(call_event("c2", "click", r#"{"x":3,"y":4,"after":[1]}"#)));

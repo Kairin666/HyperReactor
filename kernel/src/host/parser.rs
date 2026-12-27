@@ -436,6 +436,17 @@ impl Command {
                     Target::Object { id } => {
                         params.insert("id".into(), json!(id));
                     }
+                    Target::Drag { from_x, from_y, to_x, to_y } => {
+                        params.insert("from_x".into(), json!(from_x));
+                        params.insert("from_y".into(), json!(from_y));
+                        params.insert("to_x".into(), json!(to_x));
+                        params.insert("to_y".into(), json!(to_y));
+                    }
+                    Target::DragObject { id, to_x, to_y } => {
+                        params.insert("id".into(), json!(id));
+                        params.insert("to_x".into(), json!(to_x));
+                        params.insert("to_y".into(), json!(to_y));
+                    }
                     Target::Track { id, method } => {
                         params.insert("id".into(), json!(id));
                         params.insert("method".into(), json!(method.name()));
@@ -631,11 +642,9 @@ fn no_resources(resources: Option<Vec<Resource>>) -> Result<(), ParseError> {
 }
 
 /// The kernel's single-tool shape: `{"action": <externally tagged Action>}`.
-/// The value of a variant is the canonical parameter object of its operation,
-/// except that `type` is named `fill`. Ten of the eleven kernel actions map
-/// onto the vocabulary; `hold_key` carries an opaque numeric key code that
-/// only a key name can replace. Like the kernel's `Action`, the shape denies
-/// unknown fields.
+/// Native names and fields may need translation (`type` to `fill`,
+/// `drag_object.object` to `drag.id`). Preserve the kernel's integer and
+/// unknown-field checks. Numeric key codes still require a key name.
 fn native_action(raw: &Value) -> Result<(&'static str, Value), ParseError> {
     let (name, params) = match raw {
         Value::String(s) => match s.as_str() {
@@ -648,6 +657,19 @@ fn native_action(raw: &Value) -> Result<(&'static str, Value), ParseError> {
                 return Err(ParseError::Malformed);
             };
             let canonical = match name.as_str() {
+                "drag" | "drag_object" => {
+                    use crate::tools::Action;
+                    let action: Action = serde::Deserialize::deserialize(raw)
+                        .map_err(|_| ParseError::Malformed)?;
+                    let drag = match action {
+                        Action::Drag { .. } => (*params).clone(),
+                        Action::DragObject { object, to_x, to_y } => {
+                            json!({"id": object, "to_x": to_x, "to_y": to_y})
+                        }
+                        _ => return Err(ParseError::Malformed),
+                    };
+                    return Ok(("drag", drag));
+                }
                 "click" => "click",
                 "move" => "move",
                 "type" => "fill",
@@ -780,6 +802,31 @@ fn point_or_object(params: &Value) -> Result<Target, ParseError> {
     }
 }
 
+fn drag_target(params: &Value) -> Result<Target, ParseError> {
+    let m = object(params)?;
+    // Keep old single-target calls parseable so the executor can refuse
+    // just that intent and its dependents without inventing a drop point.
+    if m.len() <= 2 {
+        return point_or_object(params);
+    }
+    let coord = |key| m.get(key).and_then(as_i32).ok_or(ParseError::Malformed);
+    let (to_x, to_y) = (coord("to_x")?, coord("to_y")?);
+    match m.len() {
+        3 => Ok(Target::DragObject {
+            id: object_id(m.get("id").ok_or(ParseError::Malformed)?)?,
+            to_x,
+            to_y,
+        }),
+        4 => Ok(Target::Drag {
+            from_x: coord("from_x")?,
+            from_y: coord("from_y")?,
+            to_x,
+            to_y,
+        }),
+        _ => Err(ParseError::Malformed),
+    }
+}
+
 /// Remove an optional boolean flag. Absent means `false`.
 fn flag(m: &mut Map<String, Value>, key: &str) -> Result<bool, ParseError> {
     match m.remove(key) {
@@ -871,7 +918,8 @@ fn parse_canonical(
     resources: Option<Vec<Resource>>,
 ) -> Result<Command, ParseError> {
     match op {
-        "click" | "dblclick" | "drag" | "hover" => effect(
+        "drag" => effect(Op::Drag, drag_target(&params)?, None, None, after, resources),
+        "click" | "dblclick" | "hover" => effect(
             op_kind(op).ok_or(ParseError::Unsupported("unknown operation"))?,
             point_or_object(&params)?,
             None,

@@ -1937,8 +1937,34 @@ fn w32_kernel_program_signal_step_twice_reports_both_round_statuses() {
 }
 
 #[test]
+fn static_drag_symbols_preserve_the_source_and_drop_point() {
+    for (action, object) in [
+        (json!({"drag":{"from_x":1,"from_y":2,"to_x":3,"to_y":4}}), None),
+        (json!({"drag_object":{"object":7,"to_x":3,"to_y":4}}), Some(7)),
+    ] {
+        let symbols = symbols_config(vec![("move_item", "d", "drag item", action)]);
+        let mut rig = ManualRig::new(symbols, ProgramRegistry::new());
+        rig.register(0, Ring::Reactor, symbols_trigger("r", vec!["move_item"]));
+        rig.fire("r");
+        assert!(rig.until(|r| r.host.llm_rounds().len() == 1));
+        let sink = rig.transport.sink(0);
+        assert!(sink.send(TransportEvent::TextDelta("d".to_owned())));
+        assert!(rig.until(|r| !r.device.acts().is_empty()));
+        assert_eq!(rig.host.llm_rounds().len(), 1, "dispatch before stream end");
+        assert!(sink.send(done()));
+        assert!(rig.until(|r| r.host.llm_rounds().is_empty() && r.host.rounds().is_empty()));
+        let acts = rig.device.acts();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].op, hyperreactor_kernel::adapter::ActOp::Drag);
+        assert_eq!(acts[0].object_id, object);
+        assert_eq!(acts[0].from.map(|p| (p.x, p.y)), object.is_none().then_some((1.0, 2.0)));
+        assert_eq!(acts[0].at.map(|p| (p.x, p.y)), Some((3.0, 4.0)));
+    }
+}
+
+#[test]
 fn w31_unmappable_static_symbols_are_rejected_before_any_request() {
-    let raw = r#"{"symbols":[{"name":"drag_symbol","code":"d","label":"drag","action":{"drag":{"from_x":1,"from_y":2,"to_x":3,"to_y":4}}}]}"#;
+    let raw = r#"{"symbols":[{"name":"release","code":"d","label":"release button","action":{"button_up":{"button":"left"}}}]}"#;
     let config = HostConfig::from_json_str(raw).expect("the shape is a valid action");
     let errors = config.resolve(0).expect_err("an unmappable static action is rejected semantically");
     assert!(
@@ -1946,25 +1972,25 @@ fn w31_unmappable_static_symbols_are_rejected_before_any_request() {
             && format!("{errors:?}").contains("no host effect mapping")),
         "the config names the bad action path: {errors:?}"
     );
-    let drag = HCfgSymbol {
-        name: "drag_symbol".to_owned(),
+    let release = HCfgSymbol {
+        name: "release".to_owned(),
         code: "d".to_owned(),
-        label: "drag".to_owned(),
-        action: json!({"drag": {"from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4}}),
+        label: "release button".to_owned(),
+        action: json!({"button_up": {"button": "left"}}),
     };
-    let mut rig = ManualRig::new(vec![drag], ProgramRegistry::new());
+    let mut rig = ManualRig::new(vec![release], ProgramRegistry::new());
     let error = rig
         .host
         .register(
             0,
             Ring::Reactor,
             Rights::ALL,
-            Arc::new(symbols_trigger("r", vec!["drag_symbol"])),
+            Arc::new(symbols_trigger("r", vec!["release"])),
             rig.now,
         )
         .expect_err("registration refuses the unmappable symbol");
     assert!(
-        matches!(&error, RegisterError::Binding(BindError::UnsupportedAction(name)) if name == "drag_symbol"),
+        matches!(&error, RegisterError::Binding(BindError::UnsupportedAction(name)) if name == "release"),
         "specific registration error: {error:?}"
     );
     rig.fire("r");

@@ -453,6 +453,17 @@ impl Recipe {
             if !entries.is_empty() && !self.menu_actions.iter().any(|n| n == name_str) {
                 continue;
             }
+            // Old committed catalogs contain a one-endpoint placeholder.
+            // Do not advertise it, or mutate that prefix into a new schema.
+            if name_str == "drag" && self.protocol() == Protocol::Functions {
+                let fields = &tool["parameters"]["properties"];
+                if fields.get("to_x").is_none() || fields.get("to_y").is_none()
+                    || (fields.get("id").is_none()
+                        && (fields.get("from_x").is_none() || fields.get("from_y").is_none()))
+                {
+                    continue;
+                }
+            }
             match entries {
                 [] if include(tool, None) => {}
                 [entry] if include(tool, Some(*entry)) => {}
@@ -608,6 +619,7 @@ fn action_entries(tool: &str) -> &'static [Builtin] {
         "click" => &[Builtin::Click],
         "dblclick" => &[Builtin::DblClick],
         "move" => &[Builtin::Move],
+        "drag" => &[Builtin::Drag],
         "scroll" => &[Builtin::Scroll, Builtin::ScrollAt],
         "hover" => &[Builtin::Hover],
         "fill" => &[Builtin::Type, Builtin::FillAt],
@@ -630,6 +642,7 @@ fn builtin_core_names(builtin: Builtin) -> &'static [&'static str] {
         Builtin::Click => &["click"],
         Builtin::DblClick => &["dblclick"],
         Builtin::Move => &["move"],
+        Builtin::Drag => &["drag"],
         Builtin::Scroll => &["scroll"],
         Builtin::Hover => &["hover"],
         Builtin::Type => &["fill"],
@@ -658,6 +671,7 @@ fn action_output_names(tool: &str) -> &'static [&'static str] {
         other => match other {
             "click" => &["click"],
             "move" => &["move"],
+            "drag" => &["drag"],
             "scroll" => &["scroll"],
             "hover" => &["hover"],
             "press" => &["press"],
@@ -2075,6 +2089,9 @@ mod catalog_tests {
         let hidden = json!({"type":"function","name":"old_handler"});
         let core = vec![
             hidden,
+            json!({"type":"function","name":"drag","parameters":{
+                "properties":{"x":{"type":"integer"},"y":{"type":"integer"},"id":{"type":"integer"}}
+            }}),
             full.clone(),
             search.clone(),
             click.clone(),
@@ -2091,9 +2108,9 @@ mod catalog_tests {
             search_enabled: false,
             blocks: vec![],
             core_tools: true,
-            core_allowed: Some(Arc::new(BTreeSet::from(["tg".into(), "click".into()]))),
+            core_allowed: Some(Arc::new(BTreeSet::from(["tg".into(), "click".into(), "drag".into()]))),
             track_algorithms: None,
-            menu_actions: vec![],
+            menu_actions: vec!["drag".into()],
             anchor_node: None,
             pending_anchor: None,
         };
