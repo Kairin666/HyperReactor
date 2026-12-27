@@ -888,7 +888,7 @@ pub fn core_tools() -> Vec<Value> {
             "since": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 50},
         }), &["op"])),
-        tool("program", "Run a host-registered program.", object(json!({
+        tool("program", "Call one host-registered program by numeric id. Specify the exact function when several entries are bound. Ambiguous calls are refused.", object(json!({
             "program": {"type": "string"},
             "function": {"type": "string"},
             "args": {"type": "array"},
@@ -1022,7 +1022,7 @@ pub fn core_tool_names(host: &Host) -> BTreeSet<String> {
     if host.tool_handle("track").is_some() {
         names.insert("track".to_owned());
     }
-    if !host.programs().ids().is_empty() {
+    if !host.programs().is_empty() {
         names.insert("program".to_owned());
     }
     names

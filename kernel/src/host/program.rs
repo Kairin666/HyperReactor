@@ -836,6 +836,46 @@ impl ProgramRegistry {
     }
 }
 
+impl Host {
+    /// Resolve the entry the worker will actually execute. The payload alone
+    /// cannot select it. Never use caller rights or availability as failover.
+    pub(super) fn program_endpoint(
+        &self,
+        name: &str,
+        function: Option<&str>,
+    ) -> Result<(u64, Handle), String> {
+        let id = name
+            .parse::<u64>()
+            .ok()
+            .filter(|id| self.programs.contains(*id))
+            .ok_or_else(|| format!("no program named {name} is installed"))?;
+        let kernel = self.kernel();
+        let mut matches = kernel.slots.iter().enumerate().filter_map(|(slot, info)| {
+            if !info.bound_to(id) || !info.accepts_signal(None) {
+                return None;
+            }
+            let handle = Handle {
+                kernel: kernel.id,
+                slot,
+                generation: info.generation,
+            };
+            let target = kernel.target(handle)?;
+            (target.program_id() == Some(id)
+                && function.is_none_or(|entry| kernel.entry_name(target) == Some(entry)))
+                .then_some(handle)
+        });
+        let handle = matches.next().ok_or_else(|| {
+            format!("no callable Trigger matches the requested entry of program {id}")
+        })?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "ambiguous program {id} call: select a unique function or Trigger"
+            ));
+        }
+        Ok((id, handle))
+    }
+}
+
 /// One runner of program rounds.
 pub trait ProgramRunner {
     /// Program revisions this runner owns.

@@ -826,6 +826,159 @@ fn step_programs() -> (ProgramRegistry, Arc<Mutex<Vec<String>>>) {
     (registry, log)
 }
 
+fn entry_rig(
+    via_macro: bool,
+    function: Option<&str>,
+    allow_scan: bool,
+    first: (&str, &str),
+) -> (Rig, Arc<Mutex<Vec<String>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = ProgramSpec::new(41, ProgramLimits {
+        concurrency: NonZeroUsize::new(4).unwrap(),
+        pending_per_trigger: NonZeroUsize::new(8).unwrap(),
+        default: ProgramPolicy::Ordered,
+        rights: Rights::ALL,
+    });
+    for name in ["preview", "scan"] {
+        let log = log.clone();
+        spec = spec.entry(EntrySpec {
+            name: name.into(),
+            access: Access::Concurrent(NonZeroUsize::new(1).unwrap()),
+            default: ProgramPolicy::Ordered,
+            rights: Rights::ALL,
+            body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+                log.lock().unwrap().push(ctx.function().to_owned());
+                ctx.reply(json!(ctx.function()));
+                Ok(())
+            })),
+        });
+    }
+    let mut programs = ProgramRegistry::new();
+    assert!(programs.install(spec));
+    let mut rig = if via_macro {
+        let config = direct_only(83, None, "auto", 5);
+        let mut rig = Rig::start_with_programs(&config, vec![], programs);
+        let def = macro_def("83", 1, json!([]), "text", json!([
+            {"id":"invoke","after":[],"rights":["run","signal"],"output":{"name":"entry","ty":"text"},
+             "body":{"kind":"program","program":"41","function":function,"args":[1]}},
+            {"id":"ret","after":["invoke"],"rights":[],"body":{"kind":"return","value":{"$step":"invoke"}}}
+        ]), json!(["run","signal"]), json!({"actions":[],"resources":[],"max_effects":0,"allow_high_risk":false}));
+        let caller = rig.handle("T1");
+        publish(&mut rig, &def, &[caller]);
+        rig
+    } else {
+        let config = host_config(vec![publisher(0, "supervisor", "r2")]);
+        let mut args = json!({"program":"41","args":[1]});
+        if let Some(name) = function {
+            args["function"] = json!(name);
+        }
+        Rig::start_with_programs(&config, vec![vec![answer("p1", "program", &args.to_string()), done()]], programs)
+    };
+    let caller = rig.handle("T1");
+    for (slot, label, (name, signal)) in [(1, "first", first), (2, "scan", ("scan", "*"))] {
+        let mut target = TriggerConfig::default();
+        target.source.kind = SourceKind::Signal;
+        target.source.signal = Some(SignalSpec { name: signal.into() });
+        target.source.call_only = (signal == "*").then_some(true);
+        target.target.kind = TargetKind::Program;
+        target.target.program = Some(ProgramRef {
+            id: 41, version: (slot == 2).then_some(1), function: name.into(),
+        });
+        target.limits.expires_at_us = Some(LATE);
+        target.lifecycle.renew_mode = RenewMode::Auto;
+        rig.register_manual(label, slot, Ring::Reactor, Rights::ALL, target);
+        if !via_macro && (slot == 1 || allow_scan) {
+            rig.host.allow_root(caller, rig.handle(label), "signal").unwrap();
+        }
+    }
+    (rig, log)
+}
+
+#[test]
+fn model_program_selects_the_requested_entry_before_authorizing_the_trigger() {
+    for (function, allow, expected) in [("scan", true, true), ("scan", false, false), ("missing", true, false)] {
+        let (mut rig, log) = entry_rig(false, Some(function), allow, ("preview", "*"));
+        rig.deliver("r2");
+        let requests = rig.transport.requests();
+        assert!(requests[0].tools.as_ref().unwrap().iter().any(|tool| tool["name"] == "program"));
+        let actual = log.lock().unwrap().clone();
+        assert_eq!(actual, if expected { vec!["scan"] } else { vec![] }, "{function} allow={allow}");
+        assert_eq!(rig.events("intent.refused").len(), usize::from(!expected));
+        assert_eq!(rig.host.kernel().state(rig.handle("first")).unwrap().fires(), 0);
+        assert_eq!(rig.host.kernel().state(rig.handle("scan")).unwrap().fires(), u64::from(expected));
+    }
+}
+
+#[test]
+fn macro_program_selects_the_requested_entry_and_returns_its_real_reply() {
+    for function in ["scan", "missing"] {
+        let (mut rig, log) = entry_rig(true, Some(function), true, ("preview", "*"));
+        rig.deliver("r2");
+        let actual = log.lock().unwrap().clone();
+        let ok = function == "scan";
+        assert_eq!(actual, if ok { vec!["scan"] } else { vec![] }, "{function}");
+        assert!(rig.transport.requests().is_empty());
+        let finished = rig.events("macro.finished");
+        assert_eq!(finished.len(), 1);
+        if ok {
+            assert_eq!(finished[0].data["value"], "scan");
+        } else {
+            assert_eq!(finished[0].data["kind"], "failed");
+        }
+        assert_eq!(rig.host.kernel().state(rig.handle("first")).unwrap().fires(), 0);
+    }
+}
+
+#[test]
+fn program_selects_only_unique_handle_addressed_endpoints() {
+    // A named broadcast subscription is not a candidate for a call, even
+    // when it runs the same entry and occupies the lower slot.
+    for (via_macro, function, first, ok) in [
+        (false, None, ("scan", "wake"), true),
+        (false, None, ("preview", "*"), false),
+        (false, Some("scan"), ("scan", "*"), false),
+        (true, Some("scan"), ("scan", "*"), false),
+        (true, Some("scan"), ("scan", "wake"), true),
+    ] {
+        let (mut rig, log) = entry_rig(via_macro, function, true, first);
+        rig.deliver("r2");
+        assert_eq!(rig.host.kernel().state(rig.handle("first")).unwrap().fires(), 0);
+        assert_eq!(rig.host.kernel().state(rig.handle("scan")).unwrap().fires(), u64::from(ok));
+        let queued = rig.events_of(EventKind::ProgramEnqueued);
+        let started = rig.events_of(EventKind::ProgramStarted);
+        assert_eq!(queued.len(), usize::from(ok));
+        assert_eq!(started.len(), usize::from(ok));
+        if ok {
+            assert_eq!(queued[0].data["function"], "scan");
+            assert_eq!(started[0].data["function"], "scan");
+            assert_eq!(started[0].trigger, Some(rig.handle("scan")));
+            assert_eq!(*log.lock().unwrap(), ["scan"]);
+        } else {
+            assert!(log.lock().unwrap().is_empty());
+            if via_macro {
+                assert_eq!(rig.events("macro.finished")[0].data["kind"], "failed");
+            } else {
+                assert_eq!(rig.events("intent.refused").len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn program_selects_no_sibling_when_the_requested_entry_pin_is_stale() {
+    for via_macro in [false, true] {
+        let (mut rig, log) = entry_rig(via_macro, Some("scan"), true, ("preview", "*"));
+        assert!(rig.host.kernel_mut().set_program_version(41, 2));
+        assert!(rig.host.kernel().target(rig.handle("scan")).is_none());
+        assert!(rig.host.kernel().target(rig.handle("first")).is_some());
+        rig.deliver("r2");
+        assert!(log.lock().unwrap().is_empty());
+        assert!(rig.events_of(EventKind::ProgramEnqueued).is_empty());
+        assert!(rig.events_of(EventKind::ProgramStarted).is_empty());
+        assert_eq!(rig.host.kernel().state(rig.handle("first")).unwrap().fires(), 0);
+    }
+}
+
 fn steps_macro_def(id: &str, version: u32) -> Value {
     macro_def(
         id,

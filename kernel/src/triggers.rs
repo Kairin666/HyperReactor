@@ -695,6 +695,22 @@ fn matches_unnamed(subscribed: &str) -> bool {
     subscribed.is_empty() || subscribed == "*"
 }
 
+impl Slot {
+    /// Source matching only. Program lookup and delivery must agree on
+    /// which subscriptions can receive a handle-addressed call.
+    pub(crate) fn accepts_signal(&self, named: Option<&str>) -> bool {
+        if let Some(config) = &self.config {
+            let source = &config.source;
+            return source.kind == SourceKind::Signal
+                && source.signal.as_ref().is_some_and(|spec| match named {
+                    Some(name) => !source.is_call_only() && matches_name(&spec.name, name),
+                    None => matches_unnamed(&spec.name),
+                });
+        }
+        named.is_none() && self.schedule.is_some_and(|p| p.config.source == Source::Signal)
+    }
+}
+
 /// Where a signal goes and what it carries.
 #[derive(Clone, Copy)]
 pub(crate) struct Delivery<'a> {
@@ -2482,35 +2498,7 @@ impl Kernel {
             return None;
         }
         let s = self.lookup(to)?;
-        let event = match (&s.config, &s.schedule) {
-            (Some(c), _) => {
-                let spec = c.source.signal.as_ref()?;
-                if c.source.kind != SourceKind::Signal {
-                    return None;
-                }
-                // A named broadcast never reaches a call-only endpoint: it is
-                // excluded while matching, before anything is charged.
-                if delivery.named.is_some() && c.source.is_call_only() {
-                    return None;
-                }
-                match delivery.named {
-                    Some(name) if matches_name(&spec.name, name) => Event::Signal {
-                        name: name.to_string(),
-                    },
-                    // The handle-addressed form reaches a contract instance
-                    // only when its signal name is `*` or empty.
-                    None if matches_unnamed(&spec.name) => Event::Signal {
-                        name: "*".to_string(),
-                    },
-                    _ => return None,
-                }
-            }
-            (None, Some(p)) if delivery.named.is_none() && p.config.source == Source::Signal => {
-                Event::Timer
-            }
-            _ => return None,
-        };
-        if !allow(caller.source, to) {
+        if !s.accepts_signal(delivery.named) || !allow(caller.source, to) {
             return None;
         }
         let target = self.target(to)?;
@@ -2525,9 +2513,13 @@ impl Kernel {
         } else {
             None
         };
-        let mut child = match s.config.is_some() {
-            true => self.fire_config(to, event, now, caller.depth + 1, admit, false, None)?,
-            false => self.fire(to, None, now, caller.depth + 1, admit)?,
+        let mut child = if s.config.is_some() {
+            let event = Event::Signal {
+                name: delivery.named.unwrap_or("*").to_owned(),
+            };
+            self.fire_config(to, event, now, caller.depth + 1, admit, false, None)?
+        } else {
+            self.fire(to, None, now, caller.depth + 1, admit)?
         };
         child.grant = token;
         Self::record_sender(&mut child, caller.source, delivery.payload);
