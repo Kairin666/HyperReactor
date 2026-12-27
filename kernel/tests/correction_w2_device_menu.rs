@@ -214,6 +214,48 @@ fn contract_ring(ring: Ring) -> hyperreactor_kernel::contract::config::Ring {
 }
 
 #[test]
+fn shared_action_schemas_and_device_calls_follow_the_live_target_entries() {
+    use hyperreactor_kernel::{entries::Builtin, triggers::Target};
+    for (tool, op, object, point, text) in [
+        ("fill", ActOp::Fill, Builtin::Type, Builtin::FillAt, "hi"),
+        ("scroll", ActOp::Scroll, Builtin::Scroll, Builtin::ScrollAt, "0,40"),
+    ] {
+        for at_point in [true, false] {
+            let mut rig = Rig::new(
+                Ring::Reactor,
+                &[object.name(), point.name()],
+                true,
+                vec![vec![
+                    call("point", tool, &format!(r#"{{"x":10,"y":20,"text":"{text}"}}"#)),
+                    call("object", tool, &format!(r#"{{"id":3,"text":"{text}"}}"#)),
+                    completed(),
+                ]],
+                Default::default(),
+            );
+            let revoked = if at_point { object } else { point };
+            assert!(rig.host.kernel_mut().set_call_grant(rig.caller, Target::Kernel(revoked), false));
+            rig.fire_and_settle();
+            let acts = rig.device.acts();
+            assert_eq!(acts.len(), 1, "{tool} point={at_point}: {acts:?}");
+            assert_eq!(acts[0].op, op);
+            assert_eq!(acts[0].at.map(|p| (p.x, p.y)), at_point.then_some((10.0, 20.0)));
+            assert_eq!(acts[0].object_id, (!at_point).then_some(3));
+            if op == ActOp::Fill {
+                assert_eq!(acts[0].text.as_deref(), Some(text));
+            }
+            let requests = rig.transport.requests();
+            let offered = requests[0].tools.as_ref().unwrap();
+            let schema = &offered.iter().find(|t| t["name"] == tool).unwrap()["parameters"];
+            let required = schema["required"].as_array().unwrap();
+            for (field, allowed) in [("id", !at_point), ("x", at_point), ("y", at_point), ("text", true)] {
+                assert_eq!(schema["properties"].get(field).is_some(), allowed, "{schema}");
+                assert_eq!(required.iter().any(|n| n == field), allowed, "{schema}");
+            }
+        }
+    }
+}
+
+#[test]
 fn w2_5_every_device_action_reaches_device_or_output_when_authorized_and_nothing_when_denied() {
     // (tool, args, required kernel right, expected act op or output marker)
     let table: &[(&str, &str, Rights, Option<ActOp>, Option<&str>)] = &[

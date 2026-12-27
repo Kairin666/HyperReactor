@@ -1003,6 +1003,10 @@ fn parse_canonical(
                 2 => Target::Object {
                     id: object_id(m.get("id").ok_or(ParseError::Malformed)?)?,
                 },
+                3 => Target::Point {
+                    x: m.get("x").and_then(as_i32).ok_or(ParseError::Malformed)?,
+                    y: m.get("y").and_then(as_i32).ok_or(ParseError::Malformed)?,
+                },
                 _ => return Err(ParseError::Malformed),
             };
             effect(Op::Fill, target, Some(text), None, after, resources)

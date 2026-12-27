@@ -47,13 +47,14 @@
 
 | 操作键 | 参数 | 产出 |
 |---|---|---|
-| `click`、`dblclick`、`drag`、`scroll`、`hover` | `{"x":i32,"y":i32}` 或 `{"id":n}` | `Effect` |
+| `click`、`dblclick`、`drag`、`hover` | `{"x":i32,"y":i32}` 或 `{"id":n}` | `Effect` |
 | `move` | 同上，可选 `"restore":bool` | `Effect`；`restore` 缺省为 false |
+| `scroll` | `{"x":i32,"y":i32,"text":"dx,dy"}` 或 `{"id":n,"text":"dx,dy"}` | 执行需要位移。点和对象分别使用 `scroll_at` 与 `scroll` 入口 |
 | `hold_key` | `{"text":s}` 或 `{"key":s}` | `Effect`；键名原样保留，由适配器解释；空或纯空白是 `Malformed`；数值键码 `{"code":n}` 是 `Unsupported` |
 | `hold_button` | `{"text":s}` 或 `{"button":s}` | `Effect`；`left`、`right`、`middle`、`x1`、`x2`。`button` 是内核的参数名 |
 | `focus` | `{"window":u64,"restore"?:bool}` | `Effect`；无目标 |
 | `virtual_click` | `{"window":u64,"x":i32,"y":i32}` | `Effect`；坐标点 |
-| `fill` | `{"text":s}` 或 `{"id":n,"text":s}` | `Effect`；无 `id` 表示当前焦点 |
+| `fill` | `{"x":i32,"y":i32,"text":s}` 或 `{"id":n,"text":s}` | 点和对象分别使用 `fill_at` 与 `type` 入口。仍可解析旧式 `{"text":s}`，设备桥因缺少目标拒绝执行 |
 | `press`、`key_down`、`key_up`、`speak`、`display`、`announce` | `{"text":s}`，非空 | `Effect` |
 | `capture` | `null` 或 `{}` | `Effect` |
 | `any` | `{"ids":[n…],"count":1}` | `Effect`；`ids` 非空、互不相同、不超过 128（与模型菜单 `maxItems=128` 一致）；`count` 必须恰为 1，缺失/0/大于 1/非整数拒绝，`count>1` 返回 `Unsupported`（多选未交付） |

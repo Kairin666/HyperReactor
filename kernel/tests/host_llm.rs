@@ -1815,6 +1815,9 @@ fn the_capture_budget_drops_the_oldest_unpinned_image_and_says_so() {
 fn eight_prepared_images_and_the_tool_catalog_survive_request_assembly() {
     let mut fixture = Fixture::new(vec![vec![completed()]]);
     let mut config = model(Protocol::Functions);
+    // Compare every field of the complete fill and scroll schemas below.
+    // The default fixture only offers their numbered-object entries.
+    config.input.tools.tail.extend(["fill_at".to_owned(), "scroll_at".to_owned()]);
     config.capture.feeds = vec![feed()];
     single_round(&mut config);
     let protocol = assembly::protocol_of(&config);

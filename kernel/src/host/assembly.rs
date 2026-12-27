@@ -731,13 +731,14 @@ pub fn core_tools() -> Vec<Value> {
             "restore": {"type": "boolean"},
         }), &[])),
         tool("drag", "Drag from a numbered object to a point.", object(point_or_id.clone(), &[])),
-        tool("scroll", "Scroll by \"dx,dy\" at a point or a numbered object.", object(json!({
+        tool("scroll", "Scroll by text \"dx,dy\". Supply either x and y or a numbered object id.", object(json!({
             "x": {"type": "integer"}, "y": {"type": "integer"},
             "id": {"type": "integer", "minimum": 1},
             "text": {"type": "string"},
-        }), &[])),
+        }), &["text"])),
         tool("hover", "Hover a point or a numbered object.", object(point_or_id.clone(), &[])),
-        tool("fill", "Fill the focused element, or a numbered object.", object(json!({
+        tool("fill", "Fill with text. Supply either x and y or a numbered object id.", object(json!({
+            "x": {"type": "integer"}, "y": {"type": "integer"},
             "id": {"type": "integer", "minimum": 1},
             "text": {"type": "string"},
         }), &["text"])),
@@ -1065,6 +1066,33 @@ pub fn with_track_algorithms(mut tool: Value, names: &[String]) -> Value {
         }
     }
     tool
+}
+
+/// Project a shared fill/scroll schema onto its offered target forms without
+/// adding fields absent from the committed prefix (e.g. a pre-coordinate fill).
+pub(crate) fn with_action_targets(tool: &Value, object: bool, point: bool) -> Option<Value> {
+    let properties = tool["parameters"]["properties"].as_object()?;
+    let object = object && properties.contains_key("id");
+    let point = point && properties.contains_key("x") && properties.contains_key("y");
+    if !(object || point) || !properties.contains_key("text") {
+        return None;
+    }
+    let mut result = tool.clone();
+    if object && point {
+        return Some(result);
+    }
+    let fields: &[&str] = if object { &["id", "text"] } else { &["x", "y", "text"] };
+    let params = &mut result["parameters"];
+    params["properties"].as_object_mut()?.retain(|name, _| fields.contains(&name.as_str()));
+    params["required"] = json!(fields);
+    result["description"] = match (tool["name"].as_str()?, object) {
+        ("fill", true) => "Fill the numbered object with text.",
+        ("fill", false) => "Fill at the given point with text.",
+        ("scroll", true) => "Scroll by text \"dx,dy\" at the numbered object.",
+        ("scroll", false) => "Scroll by text \"dx,dy\" at the given point.",
+        _ => return None,
+    }.into();
+    Some(result)
 }
 
 fn tool(name: &str, description: &str, parameters: Value) -> Value {
@@ -2651,6 +2679,22 @@ pub fn is_model(config: &TriggerConfig) -> bool {
 mod tests {
     use super::*;
     use crate::inference::Profile;
+
+    #[test]
+    fn shared_target_selection_cannot_add_coordinates_to_an_older_fill_prefix() {
+        let mut fill = core_tools().into_iter().find(|t| t["name"] == "fill").unwrap();
+        assert_eq!(with_action_targets(&fill, true, true), Some(fill.clone()));
+        assert!(with_action_targets(&fill, false, false).is_none());
+        let fields = fill["parameters"]["properties"].as_object_mut().unwrap();
+        fields.remove("x");
+        fields.remove("y");
+        let original = fill.clone();
+        assert!(with_action_targets(&fill, false, true).is_none());
+        let offered = with_action_targets(&fill, true, true).unwrap();
+        assert_eq!(offered["parameters"]["required"], json!(["id", "text"]));
+        assert_eq!(offered["parameters"]["properties"], fill["parameters"]["properties"]);
+        assert_eq!(fill, original);
+    }
 
     #[test]
     fn suffix_moves_media_and_consumes_equal_urls_in_prepared_order() {
