@@ -131,6 +131,74 @@ fn fire_external(k: &mut Kernel, h: Handle, channel: &str, now: u64) -> hyperrea
 }
 
 #[test]
+fn program_output_limits_follow_the_fired_version_and_survive_collection_and_twins() {
+    use hyperreactor_kernel::tools::Error;
+    let mut k = Kernel::new(2);
+    install(&mut k, 17);
+    let mut config = to_function(external("go"), 17, "predict");
+    config.target.policy = Policy::Parallel;
+    config.schedule.max_inflight = Some(2);
+    config.output.actions = vec!["display".into()];
+    config.output.max_actions = 1;
+    let h = reg(&mut k, 0, config.clone());
+    let old = fire_external(&mut k, h, "go", 1);
+    config.output.actions = vec!["speak".into()];
+    config.output.max_actions = 2;
+    k.replace_config(h, Arc::new(config), version(2), 2).unwrap();
+    let new = fire_external(&mut k, h, "go", 3);
+    for turn in [old, new] {
+        k.enqueue_program(Invocation { turn, event: 0 }).unwrap();
+    }
+    let old = k.next_program(17, 4, |_| panic!()).unwrap().turn;
+    let new = k.next_program(17, 4, |_| panic!()).unwrap().turn;
+    let display = || Action::Display { text: "old".into() };
+    let speak = || Action::Speak { text: "new".into() };
+    assert_eq!(k.program_effect(&old, speak(), 4), Err(Error::Invalid));
+    assert_eq!(k.program_effect(&new, display(), 4), Err(Error::Invalid));
+    for (turn, action) in [(&old, display()), (&new, speak()), (&new, speak())] {
+        let stream = k.program_effect(turn, action, 5).unwrap();
+        let job = k.next_job(5).unwrap().unwrap();
+        k.job_done(job.ticket, true, 5).unwrap();
+        k.collect_local(stream).unwrap();
+    }
+    assert_eq!(k.program_effect(&old.twin(), display(), 6), Err(Error::Limit));
+    assert_eq!(k.program_effect(&new, speak(), 6), Err(Error::Limit));
+    assert!(k.program_action(old.twin(), display(), 6).is_err());
+    assert!(k.next_job(6).unwrap().is_none());
+    k.finish(old, Decision::Renew);
+    k.finish(new, Decision::Renew);
+}
+
+#[test]
+fn program_output_counts_failed_and_final_actions_but_not_refused_submissions() {
+    use hyperreactor_kernel::tools::Error;
+    let mut k = Kernel::new(1);
+    install(&mut k, 17);
+    let mut config = to_function(external("go"), 17, "predict");
+    config.output.actions = vec!["fill".into(), "dblclick".into()];
+    config.output.max_actions = 2;
+    let h = reg(&mut k, 0, config);
+    let turn = fire_external(&mut k, h, "go", 1);
+    k.enqueue_program(Invocation { turn, event: 0 }).unwrap();
+    let turn = k.next_program(17, 2, |_| panic!()).unwrap().turn;
+    let click = || Action::DblClick { x: 1, y: 2 };
+    let turn = k.program_action(turn, Action::Capture, 3).unwrap_err();
+    let fill = Action::FillAt { x: 2, y: 3, text: "hello".into() };
+    let first = k.program_effect(&turn, fill, 4).unwrap();
+    let job = k.next_job(4).unwrap().unwrap();
+    k.job_done(job.ticket, false, 4).unwrap();
+    k.collect_local(first).unwrap();
+    let twin = turn.twin();
+    let last = k.program_action(turn, click(), 5).unwrap();
+    assert_eq!(k.program_effect(&twin, click(), 5), Err(Error::Limit));
+    let job = k.next_job(5).unwrap().unwrap();
+    k.job_done(job.ticket, true, 5).unwrap();
+    k.collect_program(last, Decision::Renew).unwrap();
+    assert_eq!(k.program_effect(&twin, click(), 6), Err(Error::Invalid));
+    assert!(k.next_job(6).unwrap().is_none());
+}
+
+#[test]
 fn contract_program_targets_queue_run_and_reply() {
     let mut k = Kernel::new(8);
     install(&mut k, 17);
