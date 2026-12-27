@@ -266,7 +266,7 @@ fn archive_ref(host: &Host) -> Result<ArchiveRef, String> {
         item_labels = Some(host.archive.item_label_evidence().map_err(|e| format!("checkpoint archive item-label evidence: {e:?}"))?);
     }
     #[cfg(not(feature = "sqlite"))]
-    let visible_version = 0i64;
+    let (visible_version, item_labels) = (0i64, None);
     Ok(ArchiveRef { path, present, visible_version, head_count, heads, item_labels })
 }
 

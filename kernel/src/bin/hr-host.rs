@@ -29,6 +29,7 @@
 //! process leaves, including the paths where assembly fails after the device
 //! is already running.
 
+#[cfg(feature = "sqlite")]
 #[path = "../goals_cli.rs"]
 mod goals_cli;
 #[path = "../audio_request_cli.rs"]
@@ -2183,6 +2184,7 @@ fn privacy_cli_error(operation: &str, code: &str, message: &str) -> i32 {
 
 /// Strict operator spelling: explicit category names (security/privacy/health),
 /// comma-separated union; `none` is accepted only where the option allows it.
+#[cfg(feature = "sqlite")]
 fn privacy_cli_classes(raw: &str, allow_none: bool) -> Result<hyperreactor_kernel::history::ContentClass, ()> {
     use hyperreactor_kernel::history::ContentClass;
     let parts: Vec<&str> = raw.split(',').collect();
@@ -2199,6 +2201,7 @@ fn privacy_cli_classes(raw: &str, allow_none: bool) -> Result<hyperreactor_kerne
     Ok(mask)
 }
 
+#[cfg(feature = "sqlite")]
 fn privacy_cli_mask_flags(rest: &[String]) -> Result<(hyperreactor_kernel::history::ContentClass, hyperreactor_kernel::history::ContentClass), ()> {
     use hyperreactor_kernel::history::ContentClass;
     let mut add: Option<ContentClass> = None;
@@ -2221,6 +2224,7 @@ fn privacy_cli_mask_flags(rest: &[String]) -> Result<(hyperreactor_kernel::histo
     Ok((add, remove))
 }
 
+#[cfg(feature = "sqlite")]
 fn privacy_cli_open(path: &str) -> Option<hyperreactor_kernel::history::Archive> {
     // Management targets an existing local archive only. Never create a new DB.
     let p = Path::new(path);
@@ -2230,6 +2234,7 @@ fn privacy_cli_open(path: &str) -> Option<hyperreactor_kernel::history::Archive>
     hyperreactor_kernel::history::Archive::open(p).ok()
 }
 
+#[cfg(feature = "sqlite")]
 fn privacy_cli_history_code(operation: &str, error: hyperreactor_kernel::history::Error) -> i32 {
     use hyperreactor_kernel::history::Error as E;
     match error {
@@ -2248,6 +2253,7 @@ fn privacy_cli_history_code(operation: &str, error: hyperreactor_kernel::history
 /// override, raw source readback or model guess is performed here. The only
 /// content-returning command is show-projection, restricted to a node proven
 /// by durable projection audit + metadata and an explicit allowed-class mask.
+#[cfg(feature = "sqlite")]
 fn run_privacy_cli(tokens: &[String]) -> i32 {
     use hyperreactor_kernel::history::{ContentClass, Principal};
     let operation = tokens.first().map(String::as_str).unwrap_or("privacy");
@@ -2327,6 +2333,11 @@ fn run_privacy_cli(tokens: &[String]) -> i32 {
         }
         _ => privacy_cli_error("privacy", "invalid_argument", "privacy requires an explicit operation: label-node, label-item, project-visible, or show-projection; no Host was started"),
     }
+}
+
+#[cfg(not(feature = "sqlite"))]
+fn run_privacy_cli(_: &[String]) -> i32 {
+    privacy_cli_error("privacy", "sqlite_unavailable", "privacy requires the sqlite feature")
 }
 
 fn run(args: Args) -> i32 {
@@ -3073,7 +3084,20 @@ fn main() -> ExitCode {
         return ExitCode::from(voice_query_cli::run(&raw[1..]) as u8);
     }
     if raw.first().map(String::as_str) == Some("goals") {
+        #[cfg(feature = "sqlite")]
         return ExitCode::from(goals_cli::run(&raw[1..]) as u8);
+        #[cfg(not(feature = "sqlite"))]
+        {
+            if matches!(raw.get(1).map(String::as_str), Some("--help" | "-h" | "help")) {
+                println!("hr-host goals requires the sqlite feature. Rebuild with --features sqlite.");
+                return ExitCode::SUCCESS;
+            }
+            let body = json!({"operation":"goals","valid":false,"error":{
+                "code":"sqlite_unavailable","message":"goals requires the sqlite feature"
+            }});
+            eprintln!("hr-host: goals error {body}");
+            return ExitCode::from(EXIT_CONFIG as u8);
+        }
     }
     let audit_journal_read_cli = raw.iter().any(|arg| {
         matches!(
@@ -3095,6 +3119,8 @@ fn main() -> ExitCode {
         Ok(Some(args)) => args,
         Ok(None) => {
             println!("{USAGE}");
+            #[cfg(not(feature = "sqlite"))]
+            println!("This build has no SQLite support. The goals and privacy commands are unavailable.");
             return ExitCode::SUCCESS;
         }
         Err(_why) if audit_journal_read_cli => {
