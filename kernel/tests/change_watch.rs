@@ -1160,7 +1160,9 @@ impl adapter::Device for HoldCaptures {
         let mut out = Vec::new();
         if !self.holding.load(Ordering::SeqCst) { out.append(&mut self.held.lock().unwrap()); }
         for message in self.inner.poll() {
-            if self.holding.load(Ordering::SeqCst) && matches!(&message, DeviceMessage::Response(adapter::Response { body: adapter::ResponseBody::Capture(_), .. })) {
+            if self.holding.load(Ordering::SeqCst) && matches!(&message, DeviceMessage::Response(adapter::Response {
+                body: adapter::ResponseBody::Capture(_) | adapter::ResponseBody::Act(_), ..
+            })) {
                 self.held.lock().unwrap().push(message);
             } else { out.push(message); }
         }
@@ -1275,6 +1277,10 @@ fn held_anchor(shared: bool, expiry: Option<u64>) -> (World, Arc<HoldCaptures>, 
 }
 
 fn release_anchor(world: &mut World, held: &HoldCaptures, failed: bool) {
+    release_anchor_batch(world, held, failed, None);
+}
+
+fn release_anchor_batch(world: &mut World, held: &HoldCaptures, failed: bool, stop_first: Option<bool>) {
     use hyperreactor_kernel::host::device_bridge::BridgeEvent;
     let ticket = {
         let mut replies = held.held.lock().unwrap();
@@ -1282,7 +1288,12 @@ fn release_anchor(world: &mut World, held: &HoldCaptures, failed: bool) {
         if failed {
             reply.body = adapter::ResponseBody::Failed(adapter::Failure { code: "missing".into(), message: "missing".into() });
         }
-        reply.ticket
+        let ticket = reply.ticket;
+        if let Some(first) = stop_first {
+            let index = if first { 0 } else { replies.len() };
+            replies.insert(index, DeviceMessage::Estop { reason: "operator stop".into() });
+        }
+        ticket
     };
     held.release();
     for _ in 0..200 {
@@ -1293,6 +1304,75 @@ fn release_anchor(world: &mut World, held: &HoldCaptures, failed: bool) {
         std::thread::sleep(Duration::from_millis(2));
     }
     panic!("held response was never polled");
+}
+
+#[test]
+fn same_batch_estop_blocks_change_samples_and_failed_anchor_fallback() {
+    for failed in [true, false] {
+        for first in [false, true] {
+            let (mut world, held, _, _) = held_anchor(true, None);
+            let before = world.host.change_watch_stats().clone();
+            assert_eq!(before.frames, 1);
+            assert!(world.changes().is_empty());
+            release_anchor_batch(&mut world, &held, failed, Some(first));
+            assert!(world.host.is_estopped());
+            let after = world.host.change_watch_stats();
+            assert_eq!((after.frames, after.emits), (before.frames, before.emits),
+                "failed={failed} stop_first={first}");
+            assert_eq!(after.stale, before.stale + 1);
+            assert_eq!(after.last_reject, Some("estopped"));
+            assert!(world.changes().is_empty());
+            assert!(world.transport.requests().is_empty());
+            let rejected = world.host.bus().snapshot(0).into_iter()
+                .filter(|event| event.kind == EventKind::Other("change.frame_rejected".into())
+                    && event.data["reason"] == "estopped" && event.data["ticket"].is_u64())
+                .count();
+            assert_eq!(rejected, 1);
+        }
+    }
+}
+
+#[test]
+fn same_batch_estop_preserves_the_applied_receipt_of_an_already_dispatched_action() {
+    use hyperreactor_kernel::{contract::config::ExternalSpec, host::round::Phase};
+    for first in [false, true] {
+        let (mut world, held, _, _) = held_anchor(false, None);
+        let mut config = TriggerConfig::default();
+        config.source.kind = SourceKind::External;
+        config.source.external = Some(ExternalSpec { channel: "input".into() });
+        config.inference.protocol = Protocol::Functions;
+        config.input.tools.tail = vec!["scroll_at".into()];
+        config.limits.expires_at_us = Some(u64::MAX / 2);
+        let host = &mut world.host;
+        let source = host.register(1, Ring::Reactor, Rights::ALL, Arc::new(config), NOW).unwrap();
+        let turn = host.kernel_mut().trigger(
+            source, Event::ExternalChannel { channel: "input".into() }, NOW, || true,
+        ).unwrap();
+        let id = host.rounds_mut().begin(turn, NOW);
+        let turn = host.rounds_mut().take_turn(id).unwrap();
+        let stream = host.kernel_mut().open_stream(turn, NOW).unwrap();
+        let round = host.rounds_mut().get_mut(id).unwrap();
+        round.stream = Some(stream);
+        round.phase = Phase::Executing;
+        host.kernel_mut().tool_chunk(stream, 1, br#"{"action":{"scroll_at":{"x":10,"y":10,"dx":0,"dy":10}}}"#, true, NOW).unwrap();
+        assert_eq!(host.dispatch_effects(NOW), 1);
+        for _ in 0..200 {
+            if held.held.lock().unwrap().len() == 2 { break; }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(held.held.lock().unwrap().len(), 2);
+        release_anchor_batch(&mut world, &held, false, Some(first));
+        assert!(world.host.is_estopped());
+        assert!(world.changes().is_empty());
+        assert_eq!(world.host.change_watch_stats().frames, 1);
+        assert_eq!(world.host.abandon_pending_effects(NOW, "drain"), 0);
+        world.host.poll_device(NOW);
+        let events = world.host.bus().snapshot(0);
+        let applied: Vec<_> = events.iter().filter(|e| e.kind == EventKind::EffectApplied).collect();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].round, Some(id.get()));
+        assert_eq!(world.device.acts().len(), 1);
+    }
 }
 
 #[test]

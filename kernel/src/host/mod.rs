@@ -3820,7 +3820,13 @@ impl Host {
                     } else if self.vision.pending_ticket() == Some(*ticket) {
                         self.ingest_vision_capture(*ticket, reply, now);
                     } else if !self.note_late_vision_ticket(now, *ticket, None) {
-                        self.preroll.ingest(*ticket, reply, &self.scene, now, &self.bus);
+                        // Settle pre-roll tickets without storing stopped pixels.
+                        // Action receipts still follow the normal bridge path.
+                        if self.bridge.is_estopped() {
+                            self.preroll.capture_failed(*ticket, "estopped", now, &self.bus);
+                        } else {
+                            self.preroll.ingest(*ticket, reply, &self.scene, now, &self.bus);
+                        }
                     }
                 }
                 BridgeEvent::Failed { ticket, failure } => {

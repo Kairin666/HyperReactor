@@ -167,6 +167,8 @@ Preparing → Executing → Draining → Committing → Finished
 
 **紧急停止。** `DeviceBridge::estop` 依次：撤回未开始的 act（`cancel`）、发 `estop`、发一次全量 `release`。紧停后的新效果在桥里直接拒绝。
 
+设备同一批消息内的急停覆盖整批采集回包，与消息顺序无关。变化监听器在解码和锚点回退前丢弃对应票据，记录 `change.frame_rejected`，原因为 `estopped`。预卷的成功回包按缺帧结算，`frame.missing` 的 `detail` 为 `estopped`，画面不会进入时间线。已派发动作的回执照常结算。
+
 ## 5. 程序轮
 
 程序轮与模型轮由同一个调度器产生（I2、I3）。宿主把 `Turn` 交给内核的程序队列（`enqueue_program`），运行器自己出队（`next_program`）、执行、回复并把 `Turn` 以 `finish` 或 `fail` 交回。函数级权限与并发全部由内核执行：入口的 `Access`（`Exclusive` / `Concurrent(n)`）、队列策略（`latest` / `ordered` / `parallel` / `exclusive`）与调用授权（`set_call_grant`）。`ordered` 只串行同一个 Trigger 自己的事件；`exclusive` 让该轮次独占整个程序实例：它只在程序空闲且排在自己的队首时运行，运行期间任何其他 Trigger 的任何入口都不能出队，后来的轮次也排在它后面。
