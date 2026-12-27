@@ -3790,7 +3790,7 @@ impl Host {
                 }
                 BridgeEvent::Estop { reason } => follow_up.push(reason.clone()),
                 BridgeEvent::Capture { ticket, reply } => {
-                    if self.ingest_change_capture(*ticket, reply, now) {
+                    if self.ingest_change_capture(*ticket, Ok(reply), now) {
                         // Handled by the local change watcher.
                     } else if self.vision.pending_ticket() == Some(*ticket) {
                         self.ingest_vision_capture(*ticket, reply, now);
@@ -3799,7 +3799,7 @@ impl Host {
                     }
                 }
                 BridgeEvent::Failed { ticket, failure } => {
-                    if self.ingest_change_failure(*ticket, &failure.message, now) {
+                    if self.ingest_change_capture(*ticket, Err(&failure.message), now) {
                         // Handled by the local change watcher (failed/stale capture).
                     } else if self.vision.pending_ticket() == Some(*ticket) {
                         self.fail_vision_capture(*ticket, failure, now);
