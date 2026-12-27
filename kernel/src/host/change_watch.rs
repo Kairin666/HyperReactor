@@ -169,7 +169,9 @@ impl Host {
     /// Public observability snapshot of local change watchers.
     pub fn change_watch_stats(&self) -> &ChangeWatchStats { &self.change_watch.stats }
 
-    fn change_enabled(&self) -> bool { self.config.capture.change.enabled && self.estopped.is_none() }
+    fn change_enabled(&self) -> bool {
+        self.config.capture.change.enabled && self.estopped.is_none() && !self.bridge.is_estopped()
+    }
     fn change_forget_ticket(&mut self, ticket: Ticket) {
         if self.change_watch.forgotten.len() >= RECENT_FORGOTTEN { self.change_watch.forgotten.pop_front(); }
         self.change_watch.forgotten.push_back(ticket);
@@ -347,6 +349,15 @@ impl Host {
             return false;
         };
         let pending = self.change_watch.watchers[index].pending.take().expect("position matched pending");
+        // The bridge has seen the whole batch. Host::estop clears watchers
+        // after the fold, too late to prevent a sample or an anchor fallback.
+        if self.bridge.is_estopped() {
+            self.change_watch.stats.stale += 1;
+            self.change_watch.stats.last_reject = Some("estopped");
+            self.bus.emit(now, EventKind::Other("change.frame_rejected".to_owned()), None, None,
+                json!({"reason": "estopped", "ticket": ticket.get()}));
+            return true;
+        }
         let sample_us = self.config.capture.change.sample_ms.max(1).saturating_mul(1_000);
         self.change_watch.watchers[index].next_due_us = now.saturating_add(sample_us);
         // poll_device can run before the next timer and subscription pass.

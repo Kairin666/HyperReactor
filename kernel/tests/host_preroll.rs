@@ -2238,6 +2238,43 @@ fn world_holding_last_pre_roll_reply(captured_us: u64) -> (World, Handle, u64) {
 }
 
 #[test]
+fn same_batch_estop_settles_the_pre_roll_ticket_without_storing_its_frame() {
+    for first in [false, true] {
+        let (mut world, handle, _) = world_holding_last_pre_roll_reply(due_minus_5ms());
+        let scripted = world.scripted.clone().unwrap();
+        // The fixture announces the hold just before appending the reply.
+        for _ in 0..500 {
+            if !scripted.held.lock().unwrap().is_empty() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let ticket = {
+            let mut batch = scripted.held.lock().unwrap();
+            assert_eq!(batch.len(), 1);
+            let DeviceMessage::Response(response) = &batch[0] else { panic!("expected capture") };
+            let ticket = response.ticket;
+            let index = if first { 0 } else { batch.len() };
+            batch.insert(index, DeviceMessage::Estop { reason: "operator stop".into() });
+            ticket
+        };
+        world.release();
+        for _ in 0..500 {
+            world.host.poll_device(world.clock.now());
+            if world.host.is_estopped() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(world.host.is_estopped());
+        let captures = world.events(EventKind::FrameCaptured);
+        assert!(captures.iter().all(|event| event.data["ticket"] != ticket.get()),
+            "stored the stopped capture, stop_first={first}");
+        let missing = world.events(EventKind::FrameMissing);
+        assert_eq!(missing.iter().filter(|event| event.trigger == Some(handle)
+            && event.data["ticket"] == format!("{ticket:?}")
+            && event.data["detail"] == "estopped").count(), 1);
+        assert!(world.events(EventKind::TriggerFired).is_empty());
+    }
+}
+
+#[test]
 fn a_fresh_same_tick_pre_roll_reply_is_prepared_before_the_due_round_assembles() {
     let (mut world, _handle, due) = world_holding_last_pre_roll_reply(due_minus_5ms());
     let scripted = world.scripted.clone().expect("scripted device");
