@@ -259,6 +259,10 @@ pub struct MacroBindingCheckpoint {
 #[serde(deny_unknown_fields)]
 pub struct HostCheckpoint {
     pub now: u64,
+    /// Host-installed any/track bindings only. Older snapshots carry no
+    /// binding evidence. Never infer it from a slot number after restart.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub builtin_tools: BTreeMap<String, HandleCheckpoint>,
     #[serde(default)]
     pub macro_bindings: Vec<HostMacroBindingCheckpoint>,
     #[serde(default)]
@@ -735,6 +739,16 @@ pub fn export_kernel(kernel: &crate::Kernel) -> Result<KernelCheckpoint, Checkpo
 /// running contract instances come back paused until the host explicitly resumes
 /// them. Terminal (revoked/expired/exhausted) instances stay terminal.
 pub fn restore_kernel(kernel: &mut crate::Kernel, cp: &KernelCheckpoint) -> Result<Vec<HandleCheckpoint>, CheckpointError> {
+    restore_kernel_checked(kernel, cp, |_| Ok(())).map(|(handles, ())| handles)
+}
+
+/// Check host-owned references against the parsed candidate before replacing
+/// the kernel. The host and the kernel see exactly the same validated slots.
+pub(crate) fn restore_kernel_checked<T>(
+    kernel: &mut crate::Kernel,
+    cp: &KernelCheckpoint,
+    check: impl FnOnce(&[crate::Slot]) -> Result<T, CheckpointError>,
+) -> Result<(Vec<HandleCheckpoint>, T), CheckpointError> {
     if cp.capacity != kernel.slots.len() {
         return Err(CheckpointError::Corrupt(format!("checkpoint kernel slot capacity {} does not match configured {}", cp.capacity, kernel.slots.len())));
     }
@@ -773,6 +787,7 @@ pub fn restore_kernel(kernel: &mut crate::Kernel, cp: &KernelCheckpoint) -> Resu
         slot.runtime = crate::triggers::ConfigRuntime { base: sc.runtime.base, tick: sc.runtime.tick, matched: sc.runtime.matched, cooldown_until: sc.runtime.cooldown_until, last: sc.runtime.last, owed: sc.runtime.owed, owed_due, spent: sc.runtime.spent, opportunities: sc.runtime.opportunities, ticks_skipped: sc.runtime.ticks_skipped, ticks_coalesced: sc.runtime.ticks_coalesced, ticks_admission_refused: sc.runtime.ticks_admission_refused, pending_due: sc.runtime.pending_due, trailing_due: sc.runtime.trailing_due, pending_offer: None, event_offered: sc.runtime.event_offered, event_admitted: sc.runtime.event_admitted, event_merged: sc.runtime.event_merged, event_dropped: sc.runtime.event_dropped.saturating_add(u64::from(sc.runtime.pending_event.is_some())) };
         slot.last_error = None; // free-form model/provider errors never enter a checkpoint
     }
+    let checked = check(&fresh)?;
     kernel.id = cp.kernel_id;
     kernel.sequence = cp.sequence;
     kernel.clock = cp.clock;
@@ -805,7 +820,7 @@ pub fn restore_kernel(kernel: &mut crate::Kernel, cp: &KernelCheckpoint) -> Resu
             });
         }
     }
-    Ok(handles)
+    Ok((handles, checked))
 }
 
 /// Early explicit resume of a restored Trigger. Only an instance that was

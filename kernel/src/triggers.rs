@@ -985,7 +985,7 @@ fn advance_periodic_blocked(
 
 /// No new round starts while this holds: paused, staged, or draining towards a
 /// replacement configuration.
-fn halted(slot: &Slot) -> bool {
+pub(super) fn halted(slot: &Slot) -> bool {
     slot.paused
         || slot.awaiting.is_some()
         || slot.pending.is_some()

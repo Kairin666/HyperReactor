@@ -95,6 +95,16 @@ hr-host --config <你的durable配置.json> --recovery-check --recovery-receipts
 
 需要显式恢复时才加 `--recovery-resume`（仅与 `--recovery-check` 一起生效；见上方实际命令）。这会先打印恢复报告和 `before`，调用 `resume_all_recovered` 后打印 `after`；`resumed` 为实际恢复数量，`after` 中相应 Trigger 变为 `running`。不加 `--recovery-check` 的普通 `hr-host --config <durable配置.json>` 会恢复状态但保持恢复的 Trigger 暂停，不会擅自重放旧工作；常驻进程或嵌入宿主需要由宿主/调用方通过公开 API `Host::resume_recovered(handle)`（单个）或 `Host::resume_all_recovered()`（全部）显式恢复，并继续驱动 `step`/`deliver`。恢复 Harness 不会重新执行旧根授权；静态配置的 Trigger 定义/Ring/Rights 与检查点不一致时拒绝启动。
 
+### 2.3 内置工具的恢复
+
+启用内置工具时，检查点的可选字段 `host.builtin_tools` 保存 `any` 和 `track` 原有的名称与句柄。只有仍在服务的第一代系统工具可以写入，且目标必须是原工具的 `click` 入口，来源必须只接受按句柄的调用。自定义别名、替代实例、候选物体、追踪数据、帧和在途调用均不随绑定恢复。
+
+重启前先运行 `--recovery-check`。只读检查与实际启动都核对本次配置的内核容量。工具启用时还核对保存的内核标识、槽位、代次和目标。更改工具槽位导致不匹配时，请恢复原配置后再试。关闭工具时不安装任何绑定，关闭期间生成的新检查点也不会写入绑定。
+
+恢复的工具仍暂停。宿主会分别等待 `any` 和 `track` 显式恢复，再按配置与现有权限启用各自的候选查询和画面采集。仅恢复调用者不会启动工具采集。工具需要当前场景的新观测才能执行新任务。
+
+未保存绑定的旧快照仍可读取。宿主不会凭槽位推断绑定。嵌入方若需要恢复旧工具，应先核实原定义和权限，再用 `Host::bind_tool_handle` 显式绑定。旧版读取器会拒绝带新字段的文件，回退时使用升级前同一时点的检查点和归档备份。
+
 ## 3. 报告里三类旧工作与不重放边界
 
 - `abandoned`：旧 Program 轮次/调用未结束（例如程序请求描述符 `program_request` 或 `program:round:N`）；恢复只报告，不把它当作存活轮次继续。动态 Trigger 仍保留为暂停状态，旧轮次本身不恢复为运行中。
