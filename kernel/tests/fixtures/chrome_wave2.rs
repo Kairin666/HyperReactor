@@ -380,13 +380,43 @@ fn wave2_p07_real_chrome_pixel_only_canvas_settles_without_title_or_dom_signal_a
     assert!(ok, "wave2 P07 pure-pixel no-DOM real Chrome change-watch case failed");
 }
 
+fn roi_request() -> Value {
+    json!({"mode": "roi", "roi": {"x": 40, "y": 30, "w": 80, "h": 48}, "window": {"kind": "latest", "count": 1, "max_age_ms": 1500}})
+}
+
+fn active_vision_trigger(rounds: u32, commit_base_image: bool) -> Value {
+    // A standing capture commits a page-A image older than the next view
+    // window. Only the stale-history case should send it back to the model.
+    let capture = if commit_base_image {
+        json!({"feeds": [{"id": 1, "formats": ["raw"], "roi": {"x": 0, "y": 0, "w": 320, "h": 180}, "window": {"preroll_ms": 1000, "fps": 1}}]})
+    } else {
+        json!({"feeds": []})
+    };
+    let blocks = json!([{"kind": "text", "text": "Use view to observe the red ROI, then click Next page and observe the green ROI on the new page."}]);
+    let mut trigger = llm_trigger(
+        json!({"kind": "periodic", "period_ms": 2500}), rounds, "auto",
+        &["fire", "renew", "commit", "inference", "hid", "view"], basic_grants(),
+        blocks, &["click"], &["click"], capture,
+    );
+    // Never arm the second view against the outgoing page.
+    trigger["schedule"]["max_inflight"] = json!(1);
+    trigger["view"] = json!({"enabled": true, "modes": ["roi"], "max_ttl_ms": 4000, "max_ttl_turns": 1, "max_pure_rounds": 2});
+    trigger
+}
+
+fn request_image_count(req: &Value) -> usize {
+    req["body"]["input"].as_array().unwrap().iter()
+        .filter_map(|item| item["content"].as_array()).flatten()
+        .filter(|part| part["type"] == "input_image").count()
+}
+
 #[test]
 #[ignore = "requires installed Chrome, locked npm dependencies and the transparent evidence tee"]
 fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation() {
     let ok = run_case("wave2_active_vision_real_chrome_epoch", |evidence| {
         let navigated = evidence.path("page-b.gate");
         let slow_click = std::env::var_os("HRT_TEST_SLOW_VISION_CLICK").is_some();
-        let view_args = json!({"mode": "roi", "roi": {"x": 40, "y": 30, "w": 80, "h": 48}, "window": {"kind": "latest", "count": 1, "max_age_ms": 1500}});
+        let view_args = roi_request();
         let mut s1 = tool_call(0, "view", &view_args); s1.push(completed_event());
         // Dispatch the real click while streaming. Do not end this dependent
         // turn on the click acknowledgement alone: navigation is asynchronous.
@@ -396,17 +426,7 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
         let mut s3 = tool_call(2, "view", &view_args); s3.push(completed_event());
         let s4 = vec![text_event("second page observed"), completed_event()];
         let mock = MockModel::start(evidence, vec![s1, s2, s3, s4]);
-        let capture = json!({"feeds": [{"id": 1, "formats": ["raw"], "roi": {"x": 0, "y": 0, "w": 320, "h": 180}, "window": {"preroll_ms": 1000, "fps": 1}}]});
-        let blocks = json!([{"kind": "text", "text": "Use view to observe the red ROI, then click Next page and observe the green ROI on the new page."}]);
-        let mut trigger = llm_trigger(
-            json!({"kind": "periodic", "period_ms": 2500}), 4, "auto",
-            &["fire", "renew", "commit", "inference", "hid", "view"], basic_grants(),
-            blocks, &["click"], &["click"], capture,
-        );
-        // These decisions form a chain. A slow model may span a
-        // timer tick. Never arm the second view against the outgoing page.
-        trigger["schedule"]["max_inflight"] = json!(1);
-        trigger["view"] = json!({"enabled": true, "modes": ["roi"], "max_ttl_ms": 4000, "max_ttl_turns": 1, "max_pure_rounds": 2});
+        let trigger = active_vision_trigger(4, false);
         let mut config = base_config(evidence, &mock, &evidence.path("unused-control.json"), vec![trigger], &["kernel"]);
         chrome_device(&mut config, "wave2-vision-a.html");
         // Four 2.5 s periods plus room for one skipped instant under load.
@@ -417,13 +437,7 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
         assert!(!views.is_empty(), "cannot issue Next without the page A view");
         let red = image_rgb(&views[0].0, 80, 48, 40, 24);
         assert!(red[0] > 150 && red[1] < 110 && red[2] < 110, "expected red before Next: {red:?}");
-        if slow_click {
-            // Fault injection only: hold the model response across the next
-            // 2.5 s instant and check that the dependent request cannot start.
-            thread::sleep(Duration::from_millis(2_700));
-            assert_eq!(mock.requests().len(), 2, "the slow click is still pending");
-        }
-        evidence.write("red-view.gate", if slow_click { "held 2700 ms" } else { "observed" });
+        evidence.write("red-view.gate", "observed");
         let deadline = Instant::now() + Duration::from_secs(5);
         while host.is_running() && Instant::now() < deadline {
             // The live tee may be in the middle of appending its last line.
@@ -433,7 +447,14 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
                 .any(|e| e["dir"] == "from_adapter" && e["msg"]["kind"] == "scene"
                     && e["msg"]["title"] == "wave2-vision-B")
             {
-                evidence.write("page-b.gate", "observed");
+                if slow_click {
+                    // The click must start while the ROI is fresh. Hold the
+                    // completion across the next 2.5 s instant instead. The
+                    // delayed-action case below checks a late click is denied.
+                    thread::sleep(Duration::from_millis(2_700));
+                    assert_eq!(mock.requests().len(), 2, "the click round is still pending");
+                }
+                evidence.write("page-b.gate", if slow_click { "held 2700 ms" } else { "observed" });
                 break;
             }
             thread::sleep(Duration::from_millis(25));
@@ -465,6 +486,8 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
         assert_eq!(finished.code, 0, "hr-host exits cleanly: {}", finished.stderr);
         assert_eq!(finished.summary()["drained"], true);
         assert_eq!(requests.len(), 4, "four periodic rounds (view, click, view, done): {}", event_counts(&events));
+        assert_eq!(requests.iter().map(request_image_count).collect::<Vec<_>>(), [0, 1, 0, 1],
+            "ephemeral views never re-enter the next request through history");
         let starts = events_of(&events, "round.started");
         let finishes = events_of(&events, "round.finished");
         assert_eq!((starts.len(), finishes.len()), (4, 4));
@@ -489,12 +512,107 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
         assert!(scene_b["epoch"].as_u64().unwrap_or(0) > scene_a["epoch"].as_u64().unwrap_or(0), "real navigation advances the adapter epoch: A={scene_a} B={scene_b}");
         assert!(console.iter().any(|s| s.contains("wave2-vision-a next-clicked")) && console.iter().any(|s| s.contains("wave2-vision-b loaded green")), "real Chrome navigated to page B: {console:?}");
         assert_eq!(acts.len(), 1, "one real click act was sent to the adapter: {acts:?}");
-        assert!(count_kind(&events, "effect.applied") >= 1, "click effect applied: {}", event_counts(&events));
+        assert_eq!(count_kind(&events, "effect.applied"), 1, "click effect applied: {}", event_counts(&events));
+        let timelines = events_of(&events, "round.timeline");
+        let dispatched = events_of(&events, "effect.dispatched");
+        assert_eq!((timelines.len(), dispatched.len()), (4, 1));
+        let click = &timelines[1]["data"];
+        assert_eq!(dispatched[0]["round"], timelines[1]["round"]);
+        let sent = dispatched[0]["at_us"].as_u64().unwrap();
+        assert_eq!(click["stale_actions"], 0);
+        let observed = click["evidence_us"].as_u64().unwrap();
+        assert_eq!(click["action_deadline_us"], observed + 1_500_000);
+        assert!((observed..observed + 1_500_000).contains(&sent), "clicked while evidence was fresh");
         assert_eq!(count_kind(&events, "round.aborted"), 0, "no aborted round: {}", event_counts(&events));
         assert!(!shots.is_empty(), "tee saved raw capture frames from the real Chrome adapter: {shots:?}");
         assert_reconciled(evidence, &events);
     });
     assert!(ok, "wave2 active-vision real Chrome case failed");
+}
+
+fn stale_vision_case(name: &str, history: bool) {
+    let ok = run_case(name, |evidence| {
+        let release = evidence.path("release-click.gate");
+        let mut view = tool_call(0, "view", &roi_request());
+        view.push(completed_event());
+        let mut click = tool_call(1, "click", &json!({"x": 170, "y": 148}));
+        click[0] = click[0].clone().before(&release);
+        click.push(completed_event());
+        let mock = MockModel::start(evidence, vec![view, click]);
+        let trigger = active_vision_trigger(2, history);
+        let mut config = base_config(evidence, &mock, &evidence.path("unused-control.json"), vec![trigger], &["kernel"]);
+        chrome_device(&mut config, "wave2-vision-a.html");
+        let mut host = start_wave2(evidence, &config, if history { "8" } else { "11" });
+        let requests = mock.wait_requests(2, PATIENCE);
+        assert_eq!(requests.len(), 2);
+        let views = view_images(&requests[1]);
+        assert_eq!(views.len(), 1, "the request includes a real view");
+        let red = image_rgb(&views[0].0, 80, 48, 40, 24);
+        assert!(red[0] > 150 && red[1] < 110 && red[2] < 110, "page A ROI: {red:?}");
+        if history {
+            assert_eq!(request_image_count(&requests[0]), 1);
+            assert_eq!(request_image_count(&requests[1]), 2);
+            let old = latest_request_image(&requests[0]).expect("committed page-A observation");
+            assert!(requests[1]["body"]["input"][0]["content"].as_array().unwrap().iter()
+                .any(|part| part["image_url"].as_str() == Some(old.as_str())),
+                "the old observation was actually replayed in the prompt");
+        } else {
+            assert_eq!(request_image_count(&requests[0]), 0);
+            assert_eq!(request_image_count(&requests[1]), 1);
+            thread::sleep(Duration::from_millis(2_700));
+            assert_eq!(mock.requests().len(), 2, "the click did not complete at the next tick");
+        }
+        evidence.write("release-click.gate", "release");
+        let finished = host.wait(PATIENCE);
+        let events = read_jsonl(&evidence.path("obs/events.jsonl"));
+        let wire_all = wire(evidence);
+        diagnostics(evidence, &finished, &events, &[], &mock.requests());
+        assert_eq!(finished.code, 0);
+        assert_eq!(finished.summary()["drained"], true);
+        assert_eq!(mock.requests().len(), 2);
+        assert_eq!(count_kind(&events, "round.finished"), 2);
+        assert_eq!(count_kind(&events, "round.aborted"), 0);
+        let queued = events_of(&events, "effect.queued");
+        let rejected = events_of(&events, "effect.rejected");
+        assert_eq!((queued.len(), rejected.len()), (1, 1));
+        assert_eq!(queued[0]["data"]["op"], "click");
+        assert!(rejected[0]["data"]["reason"].as_str().unwrap().contains("stale"));
+        let timelines = events_of(&events, "round.timeline");
+        assert_eq!(timelines.len(), 2);
+        assert_eq!(queued[0]["round"], timelines[1]["round"]);
+        let click = &timelines[1]["data"];
+        assert_eq!(click["stale_actions"], 1);
+        let observed = click["evidence_us"].as_u64().unwrap();
+        let deadline = click["action_deadline_us"].as_u64().unwrap();
+        assert_eq!(deadline, observed + 1_500_000);
+        if history {
+            assert_eq!(timelines[0]["data"]["evidence_us"], observed);
+            assert!(deadline < click["opportunity_us"].as_u64().unwrap());
+        } else {
+            let sent = click["sent_us"].as_u64().unwrap();
+            assert!((observed..deadline).contains(&sent), "the delayed call started with a fresh view");
+            assert!(click["first_byte_us"].as_u64().unwrap() >= deadline, "only the reply was late");
+        }
+        assert!(queued[0]["at_us"].as_u64().unwrap() >= deadline);
+        assert_eq!(count_kind(&events, "effect.dispatched"), 0);
+        assert_eq!(count_kind(&events, "effect.applied"), 0);
+        assert!(wire_acts_sent(&wire_all).is_empty());
+        assert!(!wire_scenes(&wire_all).iter().any(|scene| scene["title"] == "wave2-vision-B"));
+        assert_reconciled(evidence, &events);
+    });
+    assert!(ok, "{name} failed");
+}
+
+#[test]
+#[ignore = "requires installed Chrome, locked npm dependencies and the transparent evidence tee"]
+fn wave2_active_vision_rejects_a_click_based_on_old_history_in_real_chrome() {
+    stale_vision_case("wave2_active_vision_stale_history", true);
+}
+
+#[test]
+#[ignore = "requires installed Chrome, locked npm dependencies and the transparent evidence tee"]
+fn wave2_active_vision_rejects_a_delayed_click_in_real_chrome() {
+    stale_vision_case("wave2_active_vision_stale_click", false);
 }
 
 #[test]
