@@ -84,7 +84,7 @@ impl std::fmt::Debug for FramePin {
 pub enum ProgramRequest {
     /// Submit one effect. The round stays in flight.
     Effect { call: u64, action: Action },
-    /// Emit a named signal. Every subscribed Trigger receives a child round.
+    /// Emit a named signal. Only immediately admitted subscribers start.
     Signal { call: u64, name: String, payload: Value },
     /// Call another entry and wait for one reply.
     Call { call: u64, to: Handle, args: Value },
@@ -462,6 +462,7 @@ impl ProgramCtx {
     }
 
     /// Emit a named signal. Returns how many child rounds it started.
+    /// Refused deliveries do not queue a retry.
     pub fn signal(&mut self, name: &str, payload: Value) -> Result<usize, ProgramError> {
         let call = self.next_ticket();
         self.send(ProgramRequest::Signal {
@@ -1438,33 +1439,13 @@ impl InProcRunner {
                 let _ = running.tx.send(ProgramResponse::Effect { call, result });
             }
             ProgramRequest::Signal { call, name, payload } => {
-                // A named signal is a broadcast: the host checks the emitter's
-                // own `signal` right and the kernel delivers to every
-                // subscriber. The payload travels with the signal: the round
-                // it wakes reads it with `Turn::signal_payload`, and a `Signal`
-                // input block puts it into the prompt. A call, which needs a
-                // reply, takes the granted path instead.
-                let turn = running.turn.as_ref();
-                let allowed = accepting
-                    && turn.is_some_and(|turn| host.kernel().permits(turn.source(), Rights::SIGNAL));
-                // A model target only starts when a model transport exists:
-                // the real admission closure, never an unconditional `true`.
+                // Keep the sending turn alive through admission. Host broadcasts
+                // may wait and coalesce, but a worker gets a final count here.
                 let model = host.model_configured();
-                // A payload over the contract's limits is refused and no round
-                // starts, exactly as the kernel refuses it on the named path.
-                let delivered = if allowed && crate::signals::payload_within_limits(&payload) {
-                    let children = host.kernel_mut().deliver(
-                        crate::triggers::Event::Signal { name: name.clone() },
-                        now,
-                        |_handle| model,
-                    );
+                let delivered = if let Some(turn) = running.turn.as_ref().filter(|_| accepting) {
+                    let children = host.kernel_mut().program_signal(turn, &name, &payload, now, model);
                     let count = children.len();
-                    for mut child in children {
-                        crate::signals::attach_payload(
-                            &mut child,
-                            turn.map(|turn| turn.source()),
-                            payload.clone(),
-                        );
+                    for child in children {
                         host.dispatch_turn(child, None, now);
                     }
                     count

@@ -771,12 +771,15 @@ fn an_identity_named_in_the_payload_is_ignored() {
 
 #[test]
 fn a_tool_round_without_an_authenticated_sender_is_refused() {
-    // A plain named signal starts no tool round at all: the host refuses it
-    // before the round can occupy the tool's queue.
+    // A legacy binding without call_only must still fail at dispatch.
     let mut world = World::new();
     world.candidates();
     let handle = world.host.tool_handle("any").expect("the any Trigger");
     let now = world.clock.now();
+    let mut legacy = (**world.host.kernel().config(handle).unwrap()).clone();
+    legacy.source.call_only = None;
+    world.host.kernel_mut().replace_config(handle, Arc::new(legacy),
+        hyperreactor_kernel::contract::ConfigVersion::new(2).unwrap(), now).unwrap();
     let model = world.host.model_configured();
     let turns = world.host.kernel_mut().deliver(
         Event::Signal {
@@ -814,7 +817,6 @@ fn a_tool_round_without_an_authenticated_sender_is_refused() {
             .any(|event| event.data["reason"] == json!("a tool is reachable only through a call")),
         "{aborted:?}"
     );
-    let _ = handle;
 }
 
 #[test]
@@ -830,10 +832,15 @@ fn an_unrelated_named_signal_never_starts_a_tool_round() {
         now,
         |_handle| model,
     );
-    // The wildcard name reaches the tool Trigger, but a signal has no
-    // authenticated sender, so the round is refused before it starts.
-    for turn in turns {
-        world.host.dispatch(turn, world.clock.now());
+    assert!(turns.is_empty(), "broadcast must skip the tool during matching");
+    for name in ["any", "track", "*"] {
+        assert_eq!(world.host.deliver(Event::Signal { name: name.into() }, now), 0);
+    }
+    for name in ["any", "track"] {
+        let handle = world.host.tool_handle(name).unwrap();
+        assert!(world.host.kernel().config(handle).unwrap().source.is_call_only());
+        assert_eq!(world.host.kernel().state(handle).unwrap().fires(), 0);
+        assert_eq!(world.host.kernel().event_ledger(handle).unwrap().offered, 0);
     }
     for _ in 0..50 {
         world.step();
@@ -848,6 +855,7 @@ fn an_unrelated_named_signal_never_starts_a_tool_round() {
             .all(|event| event.kind != EventKind::ProgramEnqueued),
         "no tool round entered the program queue"
     );
+    assert!(world.host.bus().snapshot(0).iter().all(|event| event.kind != EventKind::RoundAborted));
 }
 
 #[test]

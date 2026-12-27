@@ -1424,13 +1424,8 @@ impl Host {
 
     /// Register the two signal-sourced tool Triggers and bind their handles.
     ///
-    /// Both subscribe with the **empty** signal name: the kernel lets a
-    /// handle-addressed call — the one that carries arguments, a reply and the
-    /// authenticated sender — reach a signal instance whose name is empty or
-    /// `*` (`triggers::matches_unnamed`), and an empty name is *not* a
-    /// wildcard for named broadcasts (`matches_name` only treats `*` as one).
-    /// So a tool is reachable by a call from `signal_tool` and by no named
-    /// signal at all.
+    /// The contract uses `*` for handle-addressed calls. Mark both tools
+    /// call-only so broadcasts cannot consume a fire or count a delivery.
     fn install_tool_triggers(&mut self) {
         let slots = self.config.concurrency.slots;
         let any_slot = self.config.tools.any_slot.unwrap_or(slots - 2);
@@ -1439,10 +1434,7 @@ impl Host {
             (tools::ANY_SIGNAL, tools::ANY_PROGRAM, any_slot),
             (tools::TRACK_SIGNAL, tools::TRACK_PROGRAM, track_slot),
         ] {
-            // The contract rejects an empty signal name (`source.signal.name.format`),
-            // so `*` is the only name a handle-addressed call can reach. The
-            // named-signal reach it also allows is closed in `dispatch_turn`.
-            let config = tool_trigger_config(program, "click", "*");
+            let config = tool_trigger_config(program, "click");
             match self.register(slot, Ring::System, crate::Rights::ALL, Arc::new(config), self.now) {
                 Ok(handle) => self.bind_tool_handle(name, handle),
                 Err(error) => {
@@ -7288,15 +7280,16 @@ fn round_deadline(round: &RoundState) -> Option<u64> {
 }
 
 /// The configuration of a signal-sourced tool Trigger.
-fn tool_trigger_config(program: u64, function: &str, signal: &str) -> TriggerConfig {
+fn tool_trigger_config(program: u64, function: &str) -> TriggerConfig {
     use crate::contract::config::{
         Policy as QueuePolicy, ProgramRef, RenewMode, SignalSpec, SourceKind, TargetKind,
     };
     let mut config = TriggerConfig::default();
     config.source.kind = SourceKind::Signal;
     config.source.signal = Some(SignalSpec {
-        name: signal.to_owned(),
+        name: "*".to_owned(),
     });
+    config.source.call_only = Some(true);
     config.target.kind = TargetKind::Program;
     config.target.program = Some(ProgramRef {
         id: program,
