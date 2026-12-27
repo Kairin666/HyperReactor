@@ -996,8 +996,8 @@ fn raw(input: &Input<'_>) -> EncodedImage {
 /// Sum of absolute gray differences between the window around `(x, y)` in
 /// `prev` and the window shifted by `(dx, dy)` in `cur`. Samples are taken at
 /// even offsets within `-radius..=radius` on both axes. Returns `None` as soon
-/// as the sum exceeds `bound`; such a candidate can be neither the best nor
-/// the second-best match.
+/// as the sum exceeds `bound`. The caller includes the uniqueness margin:
+/// a runner-up slightly worse than the best still rules out the motion.
 fn block_cost(prev: &[u8], cur: &[u8], width: usize, x: usize, y: usize, radius: usize, dx: i32, dy: i32, bound: u32) -> Option<u32> {
     let mut sad = 0u32;
     let mut oy = -(radius as i32);
@@ -1036,7 +1036,10 @@ fn match_block(prev: &[u8], cur: &[u8], width: usize, x: usize, y: usize, radius
     let reach = search as i32;
     for dy in -reach..=reach {
         for dx in -reach..=reach {
-            let Some(cost) = block_cost(prev, cur, width, x, y, radius, dx, dy, best) else {
+            // Both bounds only decrease. Anything over either cannot affect
+            // the winner or the final uniqueness decision.
+            let bound = second.min(best + margin);
+            let Some(cost) = block_cost(prev, cur, width, x, y, radius, dx, dy, bound) else {
                 continue;
             };
             if cost < best {
@@ -1069,7 +1072,8 @@ fn match_vertical(prev: &[u8], cur: &[u8], width: usize, x: usize, y: usize, rad
     let mut best_y = 0;
     let reach = search as i32;
     for dy in -reach..=reach {
-        let Some(cost) = block_cost(prev, cur, width, x, y, radius, 0, dy, best) else {
+        let bound = second.min(best + margin);
+        let Some(cost) = block_cost(prev, cur, width, x, y, radius, 0, dy, bound) else {
             continue;
         };
         if cost < best {

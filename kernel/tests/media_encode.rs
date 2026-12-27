@@ -196,6 +196,44 @@ fn raw_rejects_empty_and_malformed_frames() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn flow_and_scroll_guard_reject_near_ties_in_either_search_order() {
+    // One lattice point. Its old window is black. Only the two windows at
+    // ±search are black in the new frame, apart from one sampled gray pixel
+    // in each. Every other offset costs at least one white pixel.
+    for (format, radius, search, margin, kind) in [
+        (Encoding::Trail, 8, 18, 78u8, "scroll_guard"),
+        (Encoding::Flow, 4, 10, 24u8, "flow_arrow"),
+    ] {
+        let size = 2 * (radius + search) + 1;
+        let center = radius + search;
+        for best_first in [true, false] {
+            for (best, gap) in [(0, 0), (0, 1), (0, margin), (0, margin + 1), (7, margin), (7, margin + 1)] {
+                let before = solid(size, size, [0; 3]);
+                let mut latest = solid(size, size, [255; 3]);
+                for y in [radius, size - radius - 1] {
+                    paint(&mut latest, size, center - radius, y - radius,
+                        center + radius + 1, y + radius + 1, [0; 3]);
+                    let cost = if (y > center) == best_first { best + gap } else { best };
+                    paint(&mut latest, size, center, y, center + 1, y + 1, [cost; 3]);
+                }
+                let scene = scene_of(size, size, vec![before.clone(), before, latest], PERIOD_US);
+                let mut params = EncodeParams::default();
+                params.flow.search_radius_px = search;
+                params.trail.scroll_search_px = search;
+                let image = run(&scene, format, params).unwrap();
+                let markers = of_kind(&image, kind);
+                assert_eq!(markers.len(), usize::from(gap > margin),
+                    "{kind}, best_first={best_first}, best={best}, gap={gap}");
+                if gap > margin && format == Encoding::Flow {
+                    let dy = i64::from(search) * if best_first { -1 } else { 1 };
+                    assert_eq!(number(&markers[0].label, "dy="), dy);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn flow_arrows_point_along_constant_horizontal_motion() {
     let scene = motion();
     let image = run(&scene, Encoding::Flow, EncodeParams::default()).unwrap();
