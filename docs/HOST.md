@@ -135,7 +135,7 @@ Preparing → Executing → Draining → Committing → Finished
 | `ButtonUp{button}` | `release`（不是 act） |
 | `Move` | `act move`（`restore`） |
 | `Drag` | `act drag`（`from` 起点 + `at` 终点） |
-| `DragObject` | `act drag`（`object_id` 源 + `at` 终点） |
+| `DragObject` | `act drag`（`object_id` 源 + `at` 终点）。声明 `target_visible` 时，来源对象和放置坐标都必须可见。 |
 | `Scroll` / `ScrollObject` / `ScrollAt{x,y,dx,dy}` | `act scroll`，`text` 为 `"dx,dy"`（对象或坐标；`Scroll` 没有目标，被拒绝） |
 | `Hover` / `HoverObject` | `act hover`（对象；`Hover{x,y}` 没有目标，被拒绝） |
 | `Focus{window}` | `act focus` |

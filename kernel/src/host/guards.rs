@@ -493,6 +493,9 @@ fn target_visible(action: &Action, live: &GuardLive) -> Result<(), String> {
                 }
             });
             if visible {
+                if let Action::DragObject { to_x, to_y, .. } = action {
+                    point(*to_x, *to_y)?;
+                }
                 Ok(())
             } else {
                 Err(format!(
