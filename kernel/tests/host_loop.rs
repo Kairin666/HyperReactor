@@ -1378,7 +1378,11 @@ fn no_wake_inside_the_step_is_lost_in_five_hundred_passes() {
     );
     clock.handle.set(host.stop_handle()).ok();
     settle_scene(&mut host);
-    host.register(0, Ring::Reactor, Rights::ALL, Arc::new(once_program()), NOW)
+    // This probe deliberately submits all 500 clicks from one invocation.
+    // A refused click would never enter the wake handshake.
+    let mut trigger = once_program();
+    trigger.output.max_actions = ROUNDS.try_into().unwrap();
+    host.register(0, Ring::Reactor, Rights::ALL, Arc::new(trigger), NOW)
         .unwrap();
     let bus = host.bus().clone();
     let waker = waker(
