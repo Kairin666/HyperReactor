@@ -1937,6 +1937,31 @@ fn w32_kernel_program_signal_step_twice_reports_both_round_statuses() {
 }
 
 #[test]
+fn target_output_symbols_show_and_execute_only_the_allowed_fill_form() {
+    let symbols = symbols_config(vec![
+        ("item", "i", "item input", json!({"fill_object":{"object":3,"text":"item"}})),
+        ("point", "p", "point input", json!({"fill_at":{"x":10,"y":20,"text":"point"}})),
+        ("key", "k", "hold key", json!({"hold_key":{"code":16}})),
+    ]);
+    let mut rig = ManualRig::new(symbols, ProgramRegistry::new());
+    let mut config = symbols_trigger("r", vec!["item", "point", "key"]);
+    config.output.actions = vec!["fill_at".to_owned(), "key_down".to_owned()];
+    rig.register(0, Ring::Reactor, config);
+    rig.fire("r");
+    assert!(rig.until(|r| r.host.llm_rounds().len() == 1));
+    assert_eq!(manual_actions_menu(&rig, 0), "Actions: [p=point input]");
+    let sink = rig.transport.sink(0);
+    assert!(sink.send(TransportEvent::TextDelta("ikp".to_owned())));
+    assert!(sink.send(done()));
+    assert!(rig.until(|r| r.host.llm_rounds().is_empty() && r.host.rounds().is_empty()));
+    let acts = rig.device.acts();
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0].at.map(|p| (p.x, p.y)), Some((10.0, 20.0)));
+    assert_eq!(acts[0].text.as_deref(), Some("point"));
+    assert_eq!(rig.refused().len(), 2);
+}
+
+#[test]
 fn static_drag_symbols_preserve_the_source_and_drop_point() {
     for (action, object) in [
         (json!({"drag":{"from_x":1,"from_y":2,"to_x":3,"to_y":4}}), None),

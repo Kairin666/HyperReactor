@@ -403,7 +403,7 @@ fn effect_intent(
 ) {
     let config = round.config.clone();
     if let Some(config) = config.as_deref() {
-        if !allowed_action(&config.output.actions, effect.op) {
+        if !allowed_action(&config.output.actions, effect) {
             round.refuse(queued, "the action is not allowed in this round");
             return;
         }
@@ -1041,17 +1041,20 @@ fn lifecycle_allows_line(round: &ModelRound, line: &str) -> bool {
     lifecycle_verb(line).is_some_and(|verb| config.output.lifecycle.iter().any(|a| a == verb))
 }
 
-/// Whether the round may output this action.
-fn allowed_action(list: &[String], op: Op) -> bool {
-    list.is_empty() || list.iter().any(|name| action_names(op).contains(&name.as_str()))
-}
-
-/// The names one operation answers to: the adapter name and the kernel entry.
-fn action_names(op: Op) -> [&'static str; 2] {
-    match op {
-        Op::DblClick => ["dblclick", "dbl_click"],
-        Op::Fill => ["fill", "type"],
-        other => [other.name(), other.name()],
+/// A shared Functions name does not authorize all of its target forms.
+/// Check the same entry that action_wire will send to the kernel.
+fn allowed_action(list: &[String], effect: &Effect) -> bool {
+    use crate::entries::Builtin;
+    if list.is_empty() {
+        return true;
+    }
+    match (effect.op, &effect.target) {
+        (Op::Fill, IntentTarget::Point { .. }) => Builtin::FillAt.allowed_output(list),
+        (Op::Fill, _) => Builtin::Type.allowed_output(list),
+        (Op::Scroll, IntentTarget::Point { .. }) => Builtin::ScrollAt.allowed_output(list),
+        (Op::Scroll, _) => Builtin::Scroll.allowed_output(list),
+        (Op::DblClick, _) => Builtin::DblClick.allowed_output(list),
+        (op, _) => list.iter().any(|name| name == op.name()),
     }
 }
 
