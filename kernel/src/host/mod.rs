@@ -758,6 +758,14 @@ impl CandidateSceneKey {
     }
 }
 
+/// The authority that issued a specific device request. A handle includes
+/// the generation. A live edit can change the version without changing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ToolFeedIssuer {
+    handle: Handle,
+    version: u64,
+}
+
 #[derive(Debug, Clone)]
 struct PendingCandidateRequest {
     ticket: adapter::Ticket,
@@ -769,7 +777,7 @@ struct PendingCandidateRequest {
     /// The actual CSS rectangle the request asks the adapter to list.
     roi: adapter::Rect,
     issued_us: u64,
-    issuer: Option<Handle>,
+    issuer: ToolFeedIssuer,
 }
 
 #[derive(Debug, Default)]
@@ -1460,7 +1468,7 @@ impl Host {
     /// A durable binding survives a restart, but its producer stays dormant
     /// until that specific Trigger resumes. Use the same check for timers,
     /// the candidate warm-up wait and actual device requests.
-    fn tool_feed_issuer(&self, name: &str, now: u64) -> Option<Handle> {
+    fn tool_feed_issuer(&self, name: &str, now: u64) -> Option<ToolFeedIssuer> {
         use crate::Rights;
         let handle = self.tool_handle(name)?;
         let kernel = self.harness.kernel();
@@ -1470,7 +1478,16 @@ impl Host {
             && !crate::triggers::halted(slot) && !crate::triggers::exhausted(slot)
             && slot.rights.contains(Rights::RUN | Rights::FIRE | Rights::VIEW | Rights::HID)
             && !kernel.expired_at(handle, now))
-            .then_some(handle)
+            .then_some(ToolFeedIssuer { handle, version: slot.version.get() })
+    }
+
+    // poll_device may run before the next producer pass. An old answer
+    // cannot be published on behalf of a new generation or configuration.
+    fn accepts_tool_observation(&self, name: &str, issuer: ToolFeedIssuer, now: u64) -> bool {
+        // The bridge latches a stop for the entire batch. Host::estop
+        // follows after the batch has been folded, too late for these data.
+        !self.is_estopped() && !self.bridge.is_estopped() && !self.bridge.is_closed()
+            && self.tool_feed_issuer(name, now) == Some(issuer)
     }
 
     /// Declare core model tools whose host handler is wired for this host.
@@ -5751,19 +5768,30 @@ impl Host {
         code: &'static str,
         detail: String,
     ) {
+        self.record_candidate_reject(now, ticket, code, detail, None);
+    }
+
+    fn record_candidate_reject(
+        &mut self,
+        now: u64,
+        ticket: adapter::Ticket,
+        code: &'static str,
+        detail: String,
+        issuer: Option<ToolFeedIssuer>,
+    ) {
         self.candidate_feed.stats.rejected += 1;
         self.candidate_feed.stats.last_reject_code = Some(code);
         self.candidate_feed.stats.last_reject = Some(detail.clone());
+        let mut data = json!({"ticket": ticket.get(), "code": code, "reason": detail});
+        if let Some(issuer) = issuer {
+            data["issuer_version"] = json!(issuer.version);
+        }
         self.bus.emit(
             now,
             EventKind::Other("candidate.rejected".to_owned()),
+            issuer.map(|issuer| issuer.handle),
             None,
-            None,
-            json!({
-                "ticket": ticket.get(),
-                "code": code,
-                "reason": detail,
-            }),
+            data,
         );
     }
 
@@ -5861,9 +5889,8 @@ impl Host {
         // The candidate feed is scoped to the any tool Trigger: it is the
         // producer whose VIEW/HID authorizes the listing. If those rights are
         // gone, or the device is gone/estopped, no snapshot may be reused.
-        let issuer = self.tool_feed_issuer(tools::ANY_SIGNAL, now);
         let connected = !self.is_estopped() && !self.bridge.is_closed();
-        if issuer.is_none() || !connected {
+        let Some(issuer) = self.tool_feed_issuer(tools::ANY_SIGNAL, now).filter(|_| connected) else {
             let reason = if connected {
                 "candidate issuer lost view or hid"
             } else {
@@ -5872,7 +5899,7 @@ impl Host {
             self.withdraw_candidates(now, reason);
             self.abandon_candidate_pending();
             return;
-        }
+        };
         let Some(viewport) = self.scene.viewport else {
             self.withdraw_candidates(now, "scene has no viewport");
             self.abandon_candidate_pending();
@@ -6028,6 +6055,12 @@ impl Host {
             host.candidate_feed.next_due_us = now.saturating_add(interval_us);
             host.reject_candidate(now, ticket, code, detail);
         };
+        if !self.accepts_tool_observation(tools::ANY_SIGNAL, pending.issuer, now) {
+            self.candidate_feed.next_due_us = now.saturating_add(interval_us);
+            self.record_candidate_reject(now, ticket, "issuer_changed",
+                "the original candidate issuer is no longer active at this version".to_owned(), Some(pending.issuer));
+            return;
+        }
         if now.saturating_sub(pending.issued_us) >= timeout_us {
             reject(
                 self,
@@ -6138,7 +6171,7 @@ impl Host {
             roi: Some(listed),
             request: pending.request,
             generation: pending.generation,
-            issuer: pending.issuer,
+            issuer: Some(pending.issuer.handle),
             required: crate::Rights::VIEW | crate::Rights::HID,
             origin: tools::CandidateOrigin::AdapterDom,
         };
@@ -6158,7 +6191,7 @@ impl Host {
                 self.bus.emit(
                     now,
                     EventKind::Other("candidate.published".to_owned()),
-                    pending.issuer,
+                    Some(pending.issuer.handle),
                     None,
                     json!({
                         "request": pending.request,
