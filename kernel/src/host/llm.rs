@@ -246,7 +246,7 @@ pub struct ModelRound {
     pub refused: BTreeSet<u64>,
     /// Refusals waiting to be observed: `(seq, op, reason)`.
     pub refusals: Vec<(u64, &'static str, String)>,
-    /// Effects this round enqueued.
+    /// Actions admitted against output.max_actions, including selectors.
     pub actions: u32,
     /// Effects reported as stale before dispatch (never sent to the device).
     pub stale_actions: u32,
@@ -1815,10 +1815,12 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
     let cached_tokens = cache_hit_tokens(round.usage.as_ref());
     // The commit reports effects that actually reached the bridge (or host
     // output), never calls that were queued but skipped before dispatch.
+    // Delegated clicks have their own child ledger. The fallback counts
+    // only direct submissions, which each received a local effect id.
     let (submitted_effects, effect_ledger) = host.round(round.id).map_or_else(
         || (
-            u64::from(round.actions),
-            EffectLedger { queued: u64::from(round.actions), dispatched: u64::from(round.actions), ..Default::default() },
+            round.next_effect_id,
+            EffectLedger { queued: round.next_effect_id, dispatched: round.next_effect_id, ..Default::default() },
         ),
         |state| (state.ledger.dispatched, state.audit_effect_ledger()),
     );

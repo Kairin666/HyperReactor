@@ -935,6 +935,12 @@ fn start_call(
     let outcome = host.kernel_mut().call_via_host(turn, handle, args, now, model);
     match outcome {
         Some((child, reply)) => {
+            // Any and Track each request one device action. Spend the
+            // caller's output budget on admission, even when the child
+            // subsequently finds no target. Ordinary calls are separate.
+            if tool_binding {
+                round.actions += 1;
+            }
             host.adopt_turn(child, now);
             // A call / selector / program invocation that the kernel accepted
             // is a real control action. A refused call stays pure.

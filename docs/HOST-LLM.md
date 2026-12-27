@@ -174,6 +174,8 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 
 Functions 的 `key_down` 与 `hold_key` 共用内核入口，输出白名单仍按各自的工具名检查。绑定 `HoldKey` 的静态符号发出 `hold_key`，仅允许 `key_down` 时不显示该符号。
 
+`any` 和 `track` 与直接设备动作共用调用轮的 `output.max_actions`。内核接受工具调用时扣一次，目标缺失或后续执行失败也不退还。未获授权或未能投递的请求不扣额度。实际点击只记在工具子轮的设备账本里。
+
 **依赖。** `after` 引用的序号分三类：
 
 - 指向已入队的效果 → 映射成内核调用编号，由内核按位图排序；前置失败使后继 `Skipped`。
