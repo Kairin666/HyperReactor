@@ -251,6 +251,40 @@ fn durable_tool_handles_resume_the_original_generations_and_accept_fresh_work() 
 }
 
 #[test]
+#[cfg(feature = "sqlite")]
+fn restoring_the_same_caller_does_not_undo_an_entry_revocation() {
+    let (dir, cfg) = durable_tools();
+    let mut original = World::open(cfg.clone(), None);
+    let caller = original.caller;
+    let any = original.host.tool_handle("any").unwrap();
+    let entry = original.host.kernel().target(any).unwrap();
+    assert!(original.host.kernel_mut().set_call_grant(caller, entry, false));
+    original.host.checkpoint_now().unwrap();
+    drop(original);
+
+    let mut world = World::open(cfg, Some(caller));
+    world.host.resume_recovered(caller).unwrap();
+    world.host.resume_recovered(any).unwrap();
+    world.candidates();
+    let turn = world.turn();
+    let args = json!({"task":"restored","count":1});
+    assert!(world.host.signal_tool("any", &turn, args.clone(), NOW).is_none(),
+        "resuming the caller and service must not grant the revoked entry");
+    assert_eq!(world.host.kernel().state(any).unwrap().fires(), 0);
+    assert!(world.acts().is_empty());
+    let entry = world.host.kernel().target(any).unwrap();
+    assert!(world.host.kernel_mut().set_call_grant(caller, entry, true));
+    let (_, reply) = world.host.signal_tool("any", &turn, args, NOW + 1).unwrap();
+    assert!(pump_until(&mut world, |w| w.host.rounds().is_empty()));
+    assert!(matches!(reply.poll(world.host.kernel(), &turn),
+        hyperreactor_kernel::signals::Poll::Returned(value) if value["task"] == "restored"));
+    assert_eq!(world.acts().len(), 1);
+    world.host.kernel_mut().fail(turn);
+    drop(world);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn host_tool_calls_do_not_leave_a_standing_grant_on_success_or_refusal() {
     use hyperreactor_kernel::contract::ConfigVersion;
 

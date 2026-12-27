@@ -40,6 +40,10 @@ impl Target {
 
 pub const KERNEL_ID: u64 = u64::MAX;
 
+pub(crate) fn valid_entry_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
 /// One fence per caller generation and entry. A host route can produce a
 /// cancellable child without granting the caller general access to the entry.
 #[derive(Debug, Clone)]
@@ -69,8 +73,7 @@ impl Kernel {
     /// Host-only declaration phase. Freeze the table before any trigger uses it.
     pub fn export(&mut self, id: u64, name: &str, entry: Entry) -> Option<Target> {
         if id == KERNEL_ID
-            || name.is_empty()
-            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || !valid_entry_name(name)
             || self.slots.iter().any(|s| s.bound_to(id))
         {
             return None;
@@ -86,11 +89,20 @@ impl Kernel {
         }
         let index = p.entries.len();
         p.entries.push((name.to_owned(), entry));
-        Some(Target::Function(Function {
+        let target = Target::Function(Function {
             kernel: self.id,
             program: id,
             index,
-        }))
+        });
+        for slot in &mut self.slots {
+            if let Some(i) = slot.unbound_denials.iter()
+                .position(|d| d.program == id && d.function == name)
+            {
+                slot.unbound_denials.swap_remove(i);
+                slot.grants.push((target, CallGrant::Revoked));
+            }
+        }
+        Some(target)
     }
     pub fn resolve(&self, id: u64, name: &str) -> Option<Target> {
         if id == KERNEL_ID {

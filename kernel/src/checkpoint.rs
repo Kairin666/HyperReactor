@@ -116,6 +116,14 @@ pub struct RecipeCheckpoint {
     pub protocol: String,
 }
 
+/// Only negative policy survives. Entry indices are local to a program table.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryDenialCheckpoint {
+    pub program: u64,
+    pub function: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SlotCheckpoint {
@@ -123,6 +131,8 @@ pub struct SlotCheckpoint {
     pub generation: u64,
     pub ring: String,
     pub rights: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_entries: Vec<EntryDenialCheckpoint>,
     pub config: Value,
     pub version: u64,
     pub fires: u64,
@@ -693,6 +703,54 @@ pub(crate) fn parse_actor(s: &str) -> Result<crate::contract::Actor, String> {
     if s == "host" { Ok(crate::contract::Actor::Host) } else if s == "system" { Ok(crate::contract::Actor::System) } else if let Some(id) = s.strip_prefix("T:") { Ok(crate::contract::Actor::Trigger(id.to_owned())) } else { Err(format!("unknown checkpoint actor {s}")) }
 }
 
+fn entry_denials(
+    kernel: &crate::Kernel,
+    slot: &crate::Slot,
+) -> Result<Vec<EntryDenialCheckpoint>, CheckpointError> {
+    let mut denied = slot.unbound_denials.clone();
+    for &(target, ref grant) in &slot.grants {
+        if !matches!(grant, crate::entries::CallGrant::Revoked) {
+            continue;
+        }
+        let Some((program, function)) = target.program_id().zip(kernel.entry_name(target)) else {
+            return Err(CheckpointError::Corrupt("cannot identify revoked entry".into()));
+        };
+        denied.push(EntryDenialCheckpoint { program, function: function.to_owned() });
+    }
+    denied.sort_unstable();
+    Ok(denied)
+}
+
+fn restore_entry_denials(
+    kernel: &crate::Kernel,
+    restored_id: u64,
+    slot: &mut crate::Slot,
+    denied: &[EntryDenialCheckpoint],
+) -> Result<(), CheckpointError> {
+    use crate::triggers::Target;
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in denied {
+        if !crate::entries::valid_entry_name(&entry.function) || !seen.insert(entry) {
+            return Err(CheckpointError::Corrupt("invalid or duplicate entry denial".into()));
+        }
+        let Some(mut target) = kernel.resolve(entry.program, &entry.function) else {
+            if entry.program == crate::entries::KERNEL_ID {
+                return Err(CheckpointError::Corrupt("unknown denied kernel entry".into()));
+            }
+            slot.unbound_denials.push(entry.clone());
+            continue;
+        };
+        // The candidate kernel id is not published until every slot validates.
+        match &mut target {
+            Target::Function(f) => f.kernel = restored_id,
+            Target::Kernel(b) => slot.blocked |= b.bit(),
+            _ => return Err(CheckpointError::Corrupt("denial is not a named entry".into())),
+        }
+        slot.grants.push((target, crate::entries::CallGrant::Revoked));
+    }
+    Ok(())
+}
+
 /// Read the contract-configured Triggers (definitions, identity, lifecycle counters
 /// and recipe descriptors) out of a live Kernel. Legacy slots and ephemeral
 /// locks/tokens/threads never cross the boundary.
@@ -703,6 +761,7 @@ pub fn export_kernel(kernel: &crate::Kernel) -> Result<KernelCheckpoint, Checkpo
         let runtime = &slot.runtime;
         let mut saved = SlotCheckpoint {
             slot: index, generation: slot.generation, ring: ring_checkpoint(slot.ring), rights: slot.rights.bits(),
+            denied_entries: entry_denials(kernel, slot)?,
             config: config.to_value(), version: slot.version.get(), fires: slot.fires, last_fire_us: slot.last_fire_us,
             created_at_us: slot.created_at_us, updated_at_us: slot.updated_at_us,
             paused: slot.paused,
@@ -763,6 +822,7 @@ pub(crate) fn restore_kernel_checked<T>(
         let terminal = match &sc.terminal { Some(s) => Some(serde_json::from_value::<crate::contract::Status>(Value::String(s.clone())).map_err(|e| CheckpointError::Corrupt(format!("unknown terminal status: {e}")))?), None => None };
         let config = Arc::new(config);
         let slot = &mut fresh[sc.slot];
+        restore_entry_denials(kernel, cp.kernel_id, slot, &sc.denied_entries)?;
         slot.generation = sc.generation; slot.ring = ring; slot.rights = Rights::from_bits(sc.rights);
         slot.config = Some(config.clone()); slot.version = version; slot.fires = sc.fires; slot.last_fire_us = sc.last_fire_us;
         slot.created_at_us = sc.created_at_us; slot.updated_at_us = sc.updated_at_us; slot.run_revoked = sc.run_revoked;
