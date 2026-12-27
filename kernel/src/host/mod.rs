@@ -31,6 +31,7 @@ pub mod scene;
 pub mod testing;
 pub mod trace;
 pub mod tracking;
+mod unique_json;
 pub mod view;
 pub mod vision_feed;
 

@@ -348,6 +348,22 @@ fn w2_5_every_device_action_reaches_device_or_output_when_authorized_and_nothing
 }
 
 #[test]
+fn duplicate_coordinates_cannot_reach_the_recording_device() {
+    let mut rig = Rig::new(
+        Ring::Reactor,
+        &["click"],
+        false,
+        vec![vec![call("c", "click", r#"{"x":1,"x":2,"y":3}"#), completed()]],
+        Default::default(),
+    );
+    rig.fire_and_settle();
+    assert!(rig.device.acts().is_empty());
+    assert!(rig.host.bus().snapshot(0).iter().all(|e| {
+        !matches!(e.kind, EventKind::EffectQueued | EventKind::EffectDispatched | EventKind::EffectApplied)
+    }));
+}
+
+#[test]
 fn w2_5_narrow_tail_only_click_and_speak_declared_and_other_calls_refused() {
 use hyperreactor_kernel::{
         contract::config::Ring as CRing,

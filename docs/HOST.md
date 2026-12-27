@@ -446,6 +446,7 @@ host.bridge_mut().set_policy(policy);
 ## 12. 配置
 
 `HostConfig` 的每一节都可选，缺省即默认；未知字段被拒绝。
+`HostConfig::check` 和 `from_json_str` 读取原始 JSON 时拒绝同一对象内重复的键，包括转义后同名的键。传给 `from_value` 的对象已经解析，无法再辨认原文中的重复键。
 
 | 节 | 内容 |
 |---|---|
