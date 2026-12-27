@@ -34,6 +34,27 @@ use std::sync::{Arc, Mutex};
 const NOW: u64 = 10_000_000;
 const MS: u64 = 1_000;
 
+#[test]
+fn synthetic_pixels_match_the_byte_pattern_across_periods_and_sequence_wrap() {
+    let captured_us = 0x1234_5678_9abc_def0_u64;
+    for (width, height) in [
+        (0, 1), (1, 1), (3, 1), (4, 1), (5, 1),
+        (62, 1), (63, 1), (125, 1), (126, 1), (251, 1), (252, 1), (65, 47),
+    ] {
+        for sequence in [0u64, 1, 250, 251, 252, u64::MAX - 251, u64::MAX - 1, u64::MAX] {
+            let mut expected: Vec<u8> = (0..(width * height * 4) as usize)
+                .map(|i| ((sequence as usize).wrapping_add(i) % 251) as u8)
+                .collect();
+            if expected.len() >= 16 {
+                expected[..8].copy_from_slice(&sequence.to_le_bytes());
+                expected[8..16].copy_from_slice(&captured_us.to_le_bytes());
+            }
+            assert_eq!(pixels(width, height, sequence, captured_us), expected,
+                "{width}x{height} sequence {sequence}");
+        }
+    }
+}
+
 /// A scene whose viewport matches the synthetic frames, so a device-scale
 /// feed selects them.
 fn small_scene() -> adapter::SceneInfo {
