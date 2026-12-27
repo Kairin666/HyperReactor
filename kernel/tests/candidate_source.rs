@@ -1012,7 +1012,7 @@ impl Device for HoldCaptureDevice {
     }
     fn poll(&self) -> Vec<DeviceMessage> {
         // pass is already released (it bypasses hold); only newly produced
-        // inner capture replies are intercepted while hold is set.
+        // inner capture and candidate replies are intercepted while hold is set.
         let mut out = std::mem::take(&mut *self.pass.lock().unwrap());
         let fresh = self.inner.poll();
         if !self.hold.load(Ordering::SeqCst) {
@@ -1023,7 +1023,7 @@ impl Device for HoldCaptureDevice {
         let mut held = self.held.lock().unwrap();
         for message in fresh {
             match &message {
-                DeviceMessage::Response(response) if matches!(response.body, ResponseBody::Capture(_)) => held.push(message),
+                DeviceMessage::Response(response) if matches!(response.body, ResponseBody::Capture(_) | ResponseBody::Candidates(_)) => held.push(message),
                 _ => keep.push(message),
             }
         }
@@ -1038,6 +1038,115 @@ impl Device for HoldCaptureDevice {
     }
     fn caps(&self) -> Caps {
         self.inner.caps()
+    }
+}
+
+#[test]
+fn candidate_and_view_replies_recheck_the_original_live_issuer_before_publication() {
+    use hyperreactor_kernel::contract::ConfigVersion;
+    for mode in ["live", "revoked", "any_only", "track_only", "rebound", "edited", "paused", "expired", "stop_first", "stop_last"] {
+        let inner = Arc::new(RecordingDevice::new(scene_at(1, 1, 1.0)));
+        inner.set_candidate_items(vec![item(1, "Go", 80, 60, 40, 20, 1)]);
+        inner.script_capture(frame_jpeg(Some((100, 70))));
+        let wrapped = Arc::new(HoldCaptureDevice::new(inner.clone()));
+        wrapped.hold.store(true, Ordering::SeqCst);
+        let mut cfg = HostConfig::default();
+        cfg.concurrency.slots = 8;
+        cfg.tools.candidates = feed(true);
+        cfg.tools.vision = VisionConfig {
+            enabled: true, refresh_ms: 20, timeout_ms: 200, max_age_ms: 1_000,
+            roi: Some(CandidateRoi { x: 0, y: 0, width: 200, height: 150 }),
+            tracks: Vec::new(),
+        };
+        let mut deps = HostDeps::new(wrapped.clone());
+        deps.clock = Arc::new(ManualClock::new(NOW));
+        let mut host = Host::new(cfg, deps);
+        let any = host.tool_handle("any").unwrap();
+        let track = host.tool_handle("track").unwrap();
+        let replace = |host: &mut Host, h: Handle, expires, enabled| {
+            let mut config = (**host.kernel().config(h).unwrap()).clone();
+            config.limits.expires_at_us = Some(expires);
+            config.lifecycle.enabled = enabled;
+            host.kernel_mut().replace_config(h, Arc::new(config), ConfigVersion::new(2).unwrap(), NOW).unwrap();
+        };
+        if mode == "expired" {
+            for h in [any, track] { replace(&mut host, h, NOW + 500, true); }
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while wrapped.held_len() < 2 {
+            assert!(Instant::now() < deadline, "expected both requests: {mode}");
+            host.step(NOW);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!((host.candidate_stats().requests, host.vision_stats().requests), (1, 1));
+        match mode {
+            "revoked" | "any_only" | "track_only" => {
+                if mode != "track_only" {
+                    assert!(host.kernel_mut().revoke(None, any, Rights::VIEW, |_, _, _| true));
+                }
+                if mode != "any_only" {
+                    assert!(host.kernel_mut().revoke(None, track, Rights::HID, |_, _, _| true));
+                }
+            }
+            "rebound" => {
+                host.bind_tool_handle("any", track);
+                host.bind_tool_handle("track", any);
+            }
+            "edited" | "paused" => {
+                for h in [any, track] { replace(&mut host, h, NOW + 60_000_000, mode == "edited"); }
+            }
+            _ => {}
+        }
+        let requests = inner.requests();
+        let dom_ticket = requests.iter().find(|(_, r, _)| matches!(r, DeviceRequest::Candidates { .. })).unwrap().0;
+        let capture_ticket = requests.iter().find(|(_, r, _)| matches!(r, DeviceRequest::Capture(_))).unwrap().0;
+        let stopped = matches!(mode, "stop_first" | "stop_last");
+        if stopped {
+            // The bridge sees a single batch before Host folds individual
+            // replies. Either order must prevent publication in that batch.
+            let mut batch = std::mem::take(&mut *wrapped.held.lock().unwrap());
+            let index = if mode == "stop_first" { 0 } else { batch.len() };
+            batch.insert(index, DeviceMessage::Estop { reason: "operator stop".to_owned() });
+            wrapped.pass.lock().unwrap().extend(batch);
+        } else {
+            wrapped.release_held(false, &[dom_ticket, capture_ticket]);
+        }
+        // Embedders may drain replies directly, before another step has
+        // had a chance to withdraw a producer or expire its pending ticket.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while host.candidate_stats().answers == 0 || host.vision_stats().answers == 0 {
+            assert!(Instant::now() < deadline, "expected both replies: {mode}");
+            host.poll_device(NOW + 500);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let dom = host.candidate_stats();
+        let vision = host.vision_stats();
+        assert_eq!(host.is_estopped(), stopped, "{mode}");
+        let dom_ok = matches!(mode, "live" | "track_only");
+        let vision_ok = matches!(mode, "live" | "any_only");
+        assert_eq!((dom.published, vision.published), (u64::from(dom_ok), u64::from(vision_ok)), "{mode}");
+        assert_eq!(host.tools().candidates().is_some(), dom_ok, "{mode}");
+        assert_eq!(host.tools().view_pool().is_some(), vision_ok, "{mode}");
+        assert_eq!((dom.rejected, vision.rejected), (u64::from(!dom_ok), u64::from(!vision_ok)), "{mode}");
+        assert_eq!(dom.last_reject_code, (!dom_ok).then_some("issuer_changed"), "{mode}");
+        assert_eq!(vision.last_reject_code, (!vision_ok).then_some("issuer_changed"), "{mode}");
+        let events = host.bus().snapshot(0);
+        for (name, issuer, ticket, ok) in [
+            ("candidate", any, dom_ticket, dom_ok),
+            ("vision", track, capture_ticket, vision_ok),
+        ] {
+            let receipts: Vec<_> = events.iter().filter(|event| {
+                event.kind == EventKind::Other(format!("{name}.rejected")) && event.data["code"] == "issuer_changed"
+            }).collect();
+            assert_eq!(receipts.len(), usize::from(!ok), "{mode} {name}");
+            if let Some(receipt) = receipts.first() {
+                assert_eq!(receipt.trigger, Some(issuer), "{mode} {name}");
+                assert_eq!(receipt.data["ticket"], ticket.get(), "{mode} {name}");
+                assert_eq!(receipt.data["issuer_version"], if mode == "expired" { 2 } else { 1 }, "{mode} {name}");
+            }
+        }
+        assert_eq!(host.bridge().outstanding(), 0);
+        assert!(inner.acts().is_empty());
     }
 }
 

@@ -39,6 +39,7 @@ pub struct VisionFeedStats {
 #[derive(Debug)]
 struct PendingCapture {
     ticket: adapter::Ticket,
+    issuer: super::ToolFeedIssuer,
     issued_us: u64,
     generation: u64,
     epoch: u64,
@@ -175,22 +176,29 @@ impl Host {
     /// Record a vision rejection without touching the current pending capture
     /// or the next due time (used for late replies belonging to an already
     /// abandoned request, while a newer capture may be in flight).
-    fn record_vision_reject(&mut self, now: u64, code: &'static str, detail: String) {
+    fn record_vision_reject(
+        &mut self, now: u64, code: &'static str, detail: String, request: Option<&PendingCapture>,
+    ) {
         self.vision.stats.rejected += 1;
         self.vision.stats.last_reject_code = Some(code);
         self.vision.stats.last_reject = Some(detail.clone());
+        let mut data = json!({"code": code, "reason": detail});
+        if let Some(request) = request {
+            data["ticket"] = json!(request.ticket.get());
+            data["issuer_version"] = json!(request.issuer.version);
+        }
         self.bus.emit(
             now,
             crate::obs::EventKind::Other("vision.rejected".to_owned()),
+            request.map(|p| p.issuer.handle),
             None,
-            None,
-            json!({"code": code, "reason": detail}),
+            data,
         );
     }
 
     fn reject_vision(&mut self, now: u64, code: &'static str, detail: String, interval_us: u64) {
         self.vision.pending = None;
-        self.record_vision_reject(now, code, detail);
+        self.record_vision_reject(now, code, detail, None);
         self.vision.next_due_us = now.saturating_add(interval_us);
     }
 
@@ -208,7 +216,7 @@ impl Host {
             Some(failure) => format!("vision capture failed after it was abandoned: {} ({})", failure.message, failure.code),
             None => "vision capture succeeded after it was abandoned; discarded without publishing".to_owned(),
         };
-        self.record_vision_reject(now, "late_observation", detail);
+        self.record_vision_reject(now, "late_observation", detail, None);
         true
     }
 
@@ -222,14 +230,13 @@ impl Host {
         }
         let interval_us = cfg.refresh_ms.saturating_mul(1_000);
         let timeout_us = cfg.timeout_ms.saturating_mul(1_000);
-        let authorized = self.tool_feed_issuer(tools::TRACK_SIGNAL, now).is_some();
         let connected = !self.is_estopped() && !self.bridge.is_closed();
-        if !authorized || !connected {
+        let Some(issuer) = self.tool_feed_issuer(tools::TRACK_SIGNAL, now).filter(|_| connected) else {
             if !self.vision.active.is_empty() || self.vision.pending.is_some() {
                 self.reset_vision(now, if connected { "track issuer lost view or hid" } else { "device disconnected" });
             }
             return;
-        }
+        };
         let Some(viewport) = self.scene.viewport else {
             return;
         };
@@ -291,6 +298,7 @@ impl Host {
         let ticket = self.bridge.request_capture(request, now);
         self.vision.pending = Some(PendingCapture {
             ticket,
+            issuer,
             issued_us: now,
             generation: self.scene.generation,
             epoch: self.scene.epoch,
@@ -321,11 +329,17 @@ impl Host {
             if !self.note_late_vision_ticket(now, ticket, None) {
                 // Unknown ticket: record it as late without clearing or
                 // rescheduling a different (newer) pending capture.
-                self.record_vision_reject(now, "late_observation", "capture reply does not answer the outstanding vision request".to_owned());
+                self.record_vision_reject(now, "late_observation", "capture reply does not answer the outstanding vision request".to_owned(), None);
             }
             return;
         };
         self.vision.stats.last_fetch_us = Some(now.saturating_sub(pending.issued_us));
+        if !self.accepts_tool_observation(tools::TRACK_SIGNAL, pending.issuer, now) {
+            self.vision.next_due_us = now.saturating_add(interval_us);
+            self.record_vision_reject(now, "issuer_changed",
+                "the original vision issuer is no longer active at this version".to_owned(), Some(&pending));
+            return;
+        }
         let timeout_us = cfg.timeout_ms.saturating_mul(1_000);
         if now.saturating_sub(pending.issued_us) >= timeout_us {
             self.reject_vision(now, "timeout", "vision capture reply arrived after the bounded wait".to_owned(), interval_us);
@@ -456,7 +470,8 @@ impl Host {
         self.vision.stats.tracks_visible = self.vision.active.len();
 
         // Bind configured tracks that are not bound yet on this frame.
-        if let Some(track_handle) = self.tool_handle(tools::TRACK_SIGNAL) {
+        {
+            let track_handle = pending.issuer.handle;
             let cell = self.tools.candidate_cell();
             let snapshot = {
                 let guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
