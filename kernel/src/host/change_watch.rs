@@ -605,13 +605,13 @@ impl Host {
             let refused_before = self.kernel().admission_charges().1;
             let turn = self.harness.kernel_mut().deliver_frame_change_to(
                 change.trigger, change.event.clone(), now, || model);
-            let mut refusals = self.harness.kernel_mut().take_admission_refusals();
+            let mut refusals = self.harness.kernel_mut().take_admission_notices();
             // Only the current directed attempt is parked here. Preserve
             // unrelated records for the host's ordinary admission reporter.
             if turn.is_none() && self.kernel().admission_charges().1 != refused_before
-                && refusals.last().is_some_and(|r| r.handle == change.trigger && r.at_us == now)
+                && refusals.last().is_some_and(|r| r.record.handle == change.trigger && r.record.at_us == now)
             {
-                let refusal = refusals.pop().expect("matched above");
+                let refusal = refusals.pop().expect("matched above").record;
                 let kernel = self.kernel();
                 let since_us = change.wait.as_ref().map_or(now, |wait| wait.since_us);
                 change.wait = Some(ChangeWait {

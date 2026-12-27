@@ -2315,6 +2315,58 @@ fn an_external_round_refused_by_the_quota_waits_for_refund_without_a_denial() {
 }
 
 #[test]
+fn synchronous_signal_denial_stays_distinct_from_a_host_wait_on_the_same_trigger() {
+    let transport = ManualTransport::default();
+    let mut config = HostConfig::default();
+    config.tools.enabled = false;
+    config.concurrency.admission = Some(AdmissionConfig {
+        base_rpm: 60, hard_rpm: 60, voice_rpm: 0, concurrency: 1, voice_slots: 0,
+    });
+    let mut fixture = Fixture::manual_with_config(
+        transport.clone(), Arc::new(ManualClock::new(NOW)), config,
+    );
+    let mut sender = model(Protocol::Functions);
+    sender.input.tools.core = false;
+    sender.input.tools.tail = vec!["signal".into()];
+    fixture.register(0, Ring::Reactor, sender);
+    let mut listener = model(Protocol::Functions);
+    listener.source.kind = SourceKind::Signal;
+    listener.source.external = None;
+    listener.source.signal = Some(SignalSpec { name: "wake".into() });
+    let target = fixture.register(1, Ring::Reactor, listener);
+    assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+    let id = fixture.host.llm_rounds()[0].id;
+    let offered = fixture.now;
+    assert_eq!(fixture.host.deliver(Event::Signal { name: "wake".into() }, offered), 0);
+    assert_eq!(fixture.events(&EventKind::AdmissionWait).len(), 1);
+
+    // The same listener also gets a synchronous signal from the busy model.
+    // This second attempt cannot wait or supersede the first one.
+    assert!(transport.sink(0).send(TransportEvent::FunctionArgsDone {
+        call_id: "send".into(), name: "signal".into(),
+        arguments: json!({"to":"wake","payload":{"sender":"model"}}).to_string(),
+    }));
+    step_until(&mut fixture, Duration::from_secs(5), |f| {
+        f.events(&EventKind::AdmissionWait).len() + f.events(&EventKind::AdmissionDenied).len() >= 2
+    });
+    let denied = fixture.events(&EventKind::AdmissionDenied);
+    assert_eq!(denied.len(), 1, "the synchronous signal is final even while a host offer waits");
+    assert_eq!(denied[0].trigger, Some(target));
+    assert_eq!(denied[0].data["wait"], false);
+    assert_eq!(denied[0].data["reason"], "concurrency limit reached");
+    assert_eq!(fixture.events(&EventKind::AdmissionWait).len(), 1);
+    assert_eq!(fixture.host.kernel().pending_event_opportunity_us(target), Some(offered));
+    assert_eq!(fixture.host.kernel().admission_charges(), (1, 2));
+
+    llm::cancel_round(&mut fixture.host, id, "release", fixture.now);
+    step_until(&mut fixture, Duration::from_secs(5), |_| transport.streams() == 2);
+    let ledger = fixture.host.kernel().event_ledger(target).unwrap();
+    assert_eq!((ledger.offered, ledger.admitted, ledger.pending, ledger.merged), (1, 1, 0, 0));
+    assert_eq!(fixture.host.kernel().admission_charges(), (2, 2));
+    cancel_all_manual_rounds(&mut fixture);
+}
+
+#[test]
 fn a_pending_external_request_is_visible_and_spends_nothing_until_refund() {
     // G-Runtime-7: the second external request is a bounded latest-wins
     // pending offer, not a denial and not an immediate retry. It spends no

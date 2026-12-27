@@ -6,6 +6,7 @@
 //! `docs/ARCHITECTURE.md` section 5.
 use crate::{
     Handle, Kernel, Rights, Slot, State, Turn,
+    admission::Attempt,
     contract::{
         Actor, ChangeClass, ConfigEvent, ConfigEventKind, ConfigVersion, FieldChange, FieldPath,
         Snapshot, StateParts, Status, TriggerConfig, TriggerState, Violation,
@@ -2566,9 +2567,14 @@ impl Kernel {
         }
         let mut lane = None;
         if p.config.target == Target::Llm {
-            let periodic = !grace && matches!(p.config.source, Source::Periodic { .. });
             if let Some(a) = &mut self.admission {
-                lane = Some(a.choose(&self.slots, h, now, periodic)?);
+                let attempt = match p.config.source {
+                    _ if grace => Attempt::Scheduled,
+                    Source::Periodic { .. } => Attempt::Periodic,
+                    Source::Once { .. } => Attempt::Scheduled,
+                    _ => Attempt::Direct,
+                };
+                lane = Some(a.choose(&self.slots, h, now, attempt)?);
             }
             if !admit() {
                 return None;
@@ -3256,9 +3262,15 @@ impl Kernel {
         }
         let mut lane = None;
         if config.target.kind == TargetKind::Llm {
-            let timer = charged && config.source.kind == SourceKind::Periodic;
             if let Some(a) = &mut self.admission {
-                match a.choose(&self.slots, h, now, timer) {
+                let attempt = if charged && config.source.kind == SourceKind::Periodic {
+                    Attempt::Periodic
+                } else if event_source.is_some() && !retain {
+                    Attempt::Direct
+                } else {
+                    Attempt::Scheduled
+                };
+                match a.choose(&self.slots, h, now, attempt) {
                     Some(l) => lane = Some(l),
                     None => {
                         if event_source.is_some() {
@@ -3509,7 +3521,7 @@ impl Kernel {
         let mut lane = None;
         if config.target.kind == TargetKind::Llm {
             if let Some(a) = &mut self.admission {
-                match a.choose(&self.slots, h, now, false) {
+                match a.choose(&self.slots, h, now, Attempt::Scheduled) {
                     Some(l) => lane = Some(l),
                     None => {
                         let reason = a

@@ -293,6 +293,32 @@ fn disabled_voice_has_no_events_no_requests_and_stop_does_not_estop() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn a_successful_voice_query_preserves_an_unrelated_direct_denial() {
+    let mut booted = boot_doc(doc(
+        Some(voice_on()), admission(1, 6, 1, 2),
+        vec![
+            trigger("go", json!({"rpm_class":"shared"}), NORMAL_RIGHTS, "reactor"),
+            voice_trigger(json!({"rpm_class":"voice"}), ALL_RIGHTS, "reactor"),
+        ],
+    ));
+    let event = Event::ExternalChannel { channel: "go".into() };
+    assert_eq!(booted.host.deliver(event.clone(), NOW), 1);
+    let owner = booted.handles[0];
+    assert!(booted.host.kernel_mut().trigger(owner, event, NOW, || true).is_none());
+    assert_eq!(booted.host.kernel().admission_charges(), (1, 1));
+    let query = VoiceGate::local().query(1, 2, "query", None, NOW).unwrap();
+    assert_eq!(booted.host.voice_indication(query, NOW).kind, VoiceAckKind::Accepted);
+    booted.host.step(NOW);
+    let denied: Vec<_> = events(&booted.host).into_iter()
+        .filter(|event| event.kind == EventKind::AdmissionDenied).collect();
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].trigger, Some(owner));
+    assert_eq!(denied[0].data["wait"], false);
+    assert_eq!(count_kind(&booted.host, &EventKind::AdmissionWait), 0);
+    assert_eq!(booted.host.kernel().admission_charges(), (2, 1));
+}
+
+#[test]
 fn voice_query_uses_reserved_voice_lane_and_sends_bounded_transcript_data_only() {
     let mut booted = boot_doc(doc(
         Some(json!({"enabled": true, "max_utterance_bytes": 24})),

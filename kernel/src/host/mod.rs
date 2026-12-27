@@ -37,7 +37,7 @@ pub mod vision_feed;
 use crate::{
     Decision, Handle, Kernel, Outcome, Ring, Turn,
     adapter::{self, Device},
-    admission::{Refusal, RefusalRecord},
+    admission::{Attempt, Refusal, RefusalNotice},
     contract::{
         ConfigEventKind, TriggerConfig,
         config::{RpmClass, SampleAt, TargetKind},
@@ -3903,7 +3903,7 @@ impl Host {
             (kernel.admission_charges().1, kernel.admission_release_epoch())
         };
         let turns = self.harness.kernel_mut().deliver(event, now, |_handle| model);
-        let refusals = self.harness.kernel_mut().take_admission_refusals();
+        let refusals = self.harness.kernel_mut().take_admission_notices();
         self.drain_event_notices();
         let started = turns.len();
         let started_handles: Vec<Handle> = turns.iter().map(Turn::source).collect();
@@ -4132,6 +4132,7 @@ impl Host {
         };
         let payload = front.payload();
         let model = self.model_configured();
+        let refused_before = self.kernel().admission_charges().1;
         let delivered = self.harness.kernel_mut().deliver_external_to(
             owner,
             &self.config.voice.channel,
@@ -4139,17 +4140,19 @@ impl Host {
             now,
             |_handle| model,
         );
-        let refusals = self.harness.kernel_mut().take_admission_refusals();
+        let refusals = self.harness.kernel_mut().take_admission_notices();
+        // Earlier sends may share this drain. Report those even if the voice
+        // lane succeeds, and park only for a refusal from this exact attempt.
+        let owner_refusal = refusals.last()
+            .filter(|r| self.kernel().admission_charges().1 != refused_before
+                && r.record.handle == owner && r.record.at_us == now)
+            .map(|r| r.record.reason);
+        if !refusals.is_empty() { self.report_admission(now, refusals); }
         let turns = match delivered {
             Ok(turns) => turns,
-            Err(_) => {
-                if !refusals.is_empty() { self.report_admission(now, refusals); }
-                return self.voice_reject_front(now, "payload_refused");
-            }
+            Err(_) => return self.voice_reject_front(now, "payload_refused"),
         };
         if turns.is_empty() {
-            let owner_refusal = refusals.iter().rev().find(|r| r.handle == owner).map(|r| r.reason);
-            if !refusals.is_empty() { self.report_admission(now, refusals); }
             if let Some(reason) = owner_refusal {
                 let kernel = self.harness.kernel();
                 let release_epoch = kernel.admission_release_epoch();
@@ -4734,7 +4737,7 @@ impl Host {
                     pass += 1;
                 }
             }
-            let refusals = self.harness.kernel_mut().take_admission_refusals();
+            let refusals = self.harness.kernel_mut().take_admission_notices();
             self.note_admission(now, refused, &sources, &refusals, releases);
             self.report_admission(now, refusals);
             self.drive(now);
@@ -4784,7 +4787,7 @@ impl Host {
         now: u64,
         refused_before: u64,
         started: &[Handle],
-        refusals: &[RefusalRecord],
+        refusals: &[RefusalNotice],
         releases: u64,
     ) {
         // An entry whose instant has come is dropped: the scheduler is offered
@@ -4795,7 +4798,9 @@ impl Host {
         if self.config.concurrency.admission.is_none() || !self.model_configured() {
             return;
         }
-        if self.harness.kernel().admission_charges().1 <= refused_before {
+        if self.harness.kernel().admission_charges().1 <= refused_before
+            || refusals.iter().all(|notice| notice.attempt == Attempt::Direct)
+        {
             return;
         }
         let kernel = self.harness.kernel();
@@ -4816,8 +4821,8 @@ impl Host {
                 let refusal = refusals
                     .iter()
                     .rev()
-                    .find(|record| record.handle == handle)
-                    .map(|record| record.reason);
+                    .find(|notice| notice.attempt != Attempt::Direct && notice.record.handle == handle)
+                    .map(|notice| notice.record.reason);
                 let at = self.admission_retry_at(now, handle, refusal);
                 let version = kernel
                     .state(handle)
@@ -4942,11 +4947,10 @@ impl Host {
     }
 
     /// Report the admission refusals the kernel made since the last report.
-    /// A due or queued item the host tries again is a wait, with the time it
-    /// has waited since it started waiting; anything else — an external
-    /// event, a signal — is denied. Fields follow `docs/OBSERVABILITY.md`.
-    fn report_admission(&mut self, now: u64, refusals: Vec<RefusalRecord>) {
-        for refusal in refusals {
+    /// Only a retryable attempt can inherit the handle's waiting time. A
+    /// direct sender gets a final denial even when a Host event is pending.
+    fn report_admission(&mut self, now: u64, refusals: Vec<RefusalNotice>) {
+        for RefusalNotice { record: refusal, attempt } in refusals {
             let handle = refusal.handle;
             let kernel = self.harness.kernel();
             let pending_since = kernel.pending_event_since_us(handle);
@@ -4958,7 +4962,7 @@ impl Host {
             let queued = kernel.slots.get(handle.slot()).is_some_and(|slot| {
                 slot.state == crate::State::PendingGrace || slot.runtime.owed > 0
             });
-            let waiting = due.is_some() || queued || pending;
+            let waiting = attempt != Attempt::Direct && (due.is_some() || queued || pending);
             let data = if waiting {
                 // The instant this handle started waiting: its due instant
                 // (only when that instant has come), or the first refusal for

@@ -48,7 +48,7 @@ pub(crate) struct Admission {
     /// dropped: the host takes them after every scheduler pass and after
     /// every `deliver`, so the queue holds at most the refusals of one pass,
     /// which the number of slots bounds.
-    refusals: VecDeque<RefusalRecord>,
+    refusals: VecDeque<RefusalNotice>,
     /// How many held lanes were released so far. A release is the condition
     /// change a wait for a concurrency or voice slot is parked on: the host
     /// records this epoch with the refusal and offers the item again as soon
@@ -102,6 +102,21 @@ pub struct RefusalRecord {
     pub handle: Handle,
     pub reason: Refusal,
     pub at_us: u64,
+}
+
+/// Keep the attempt's origin until the Host has classified the receipt.
+/// A synchronous sender and a retained broadcast can share a subscriber.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    Periodic,
+    Scheduled,
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RefusalNotice {
+    pub record: RefusalRecord,
+    pub attempt: Attempt,
 }
 
 /// The periodic model load of one instance: next slot, period, rounds left, end.
@@ -348,20 +363,19 @@ impl Admission {
         slots: &[Slot],
         h: Handle,
         now: u64,
-        timer: bool,
+        attempt: Attempt,
     ) -> Option<Lane> {
         let reason = match self.advance(now) {
             None => Refusal::Clock,
-            Some(()) => match self.choose_lane(slots, h, now, timer) {
+            Some(()) => match self.choose_lane(slots, h, now, attempt == Attempt::Periodic) {
                 Ok(lane) => return Some(lane),
                 Err(reason) => reason,
             },
         };
         self.refused += 1;
-        self.refusals.push_back(RefusalRecord {
-            handle: h,
-            reason,
-            at_us: now,
+        self.refusals.push_back(RefusalNotice {
+            record: RefusalRecord { handle: h, reason, at_us: now },
+            attempt,
         });
         None
     }
@@ -371,8 +385,8 @@ impl Admission {
         self.refusals
             .iter()
             .rev()
-            .find(|record| record.handle == h)
-            .map(|record| record.reason)
+            .find(|notice| notice.record.handle == h)
+            .map(|notice| notice.record.reason)
     }
 
     fn choose_lane(
@@ -636,6 +650,11 @@ impl Kernel {
     /// The admission refusals since the last call, oldest first: who was
     /// refused, why, and when. A kernel without limits returns none.
     pub fn take_admission_refusals(&mut self) -> Vec<RefusalRecord> {
+        self.admission
+            .as_mut()
+            .map_or(Vec::new(), |a| a.refusals.drain(..).map(|notice| notice.record).collect())
+    }
+    pub(crate) fn take_admission_notices(&mut self) -> Vec<RefusalNotice> {
         self.admission
             .as_mut()
             .map_or(Vec::new(), |a| a.refusals.drain(..).collect())
