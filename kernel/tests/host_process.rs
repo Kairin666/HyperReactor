@@ -693,6 +693,41 @@ fn registered_model_routes_dispatch_to_independent_scripts_and_reject_unknown_pa
     }
 }
 
+#[cfg(not(feature = "sqlite"))]
+#[test]
+fn standalone_operator_commands_refuse_storage_without_echoing_arguments() {
+    let dir = TempDir::new("no-archive");
+    let database = text(&dir.path().join("private-operator.sqlite"));
+    for (operation, flag, args) in [
+        ("goals", "valid", vec!["verify", "--db", &database, "--operator", "local-operator"]),
+        ("privacy", "ok", vec!["label-node", &database, "1", "--add", "health"]),
+    ] {
+        let output = Command::new(host_bin())
+            .current_dir(dir.path())
+            .arg(operation)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(EXIT_CONFIG));
+        assert!(output.stdout.is_empty());
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(!err.contains("private-operator") && !err.contains("local-operator"));
+        let prefix = format!("hr-host: {operation} error ");
+        let body: Value = serde_json::from_str(err.trim().strip_prefix(&prefix).unwrap()).unwrap();
+        assert_eq!(body["operation"], operation);
+        assert_eq!(body[flag], false);
+        assert_eq!(body["error"]["code"], "sqlite_unavailable");
+        let help = Command::new(host_bin())
+            .current_dir(dir.path())
+            .args([operation, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success() && help.stderr.is_empty());
+        assert!(String::from_utf8(help.stdout).unwrap().to_ascii_lowercase().contains("sqlite"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
 #[test]
 fn a_pure_program_configuration_runs_and_stops_gracefully() {
     let dir = TempDir::new("pure");
