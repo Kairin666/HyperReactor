@@ -815,6 +815,13 @@ impl ArchiveHost {
         }
     }
 
+    /// The writer wired into this host, for the Host's non-blocking dynamic
+    /// SQL scheduling (`Writer::visible` only). Crate-private: embedders see
+    /// writer state through the existing public probes.
+    pub(crate) fn writer(&self) -> Option<&Arc<Writer>> {
+        self.writer.as_ref()
+    }
+
     /// SQL read watermark records in decision order, oldest first. At most
     /// 256 are kept. See [`QueryWatermark`].
     pub fn query_watermarks(&self) -> Vec<QueryWatermark> {

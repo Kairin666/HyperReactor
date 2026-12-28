@@ -1839,6 +1839,9 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
             abort(host, round, &reason, now);
             return;
         }
+        // The archive accepted the point: queue it for opted-in dynamic SQL
+        // Programs. A no-op when the Host never opted in; observe only queues.
+        host.observe_sql_commit(&point);
     }
     // The archive accepted the point (or no archive is wired): now activate
     // any deferred `new`/`sleep` children against that exact point.

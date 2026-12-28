@@ -1,6 +1,6 @@
 # 动态 SQL Program（T-SQL）
 
-本文说明 `kernel/src/history.rs` 里的 `SqlRegistry`：SQL Program 在运行时受控注册、来源可变、带版本门槛、每个查询隔离调度、积压与失败可恢复。实现与本文逐条对应，测试在 `kernel/tests/sql_program.rs`（需要 `sqlite` 特性）。第 13 节说明另一条路径 `kernel/src/sql_source.rs`：为 `sql` 输入块生产文本，并对结果做带去重的变化检测，测试在 `kernel/tests/sql_source.rs`。
+本文说明 `kernel/src/history.rs` 里的 `SqlRegistry`：SQL Program 在运行时受控注册、来源可变、带版本门槛、每个查询隔离调度、积压与失败可恢复。实现与本文逐条对应，测试在 `kernel/tests/sql_program.rs`（需要 `sqlite` 特性）。第 13 节说明另一条路径 `kernel/src/sql_source.rs`：为 `sql` 输入块生产文本，并对结果做带去重的变化检测，测试在 `kernel/tests/sql_source.rs`。第 14 节记录 Host 阶段 1 的 Host-owned 只读窗口接线及其未完成边界。
 
 `history::SqlProgram` 与 `Resident::bind_sql` 的行为没有改动，见第 11 节。
 
@@ -391,3 +391,48 @@ for change in detector.poll(&subs, &reader, now) {
 - 块的 `params` 不参与查询。
 - `SqlSource` 析构不等待任何线程；仍在等待的辅助线程至多一个，持有 `Arc<Writer>` 的一个克隆。
 - 已报指纹的记忆有界，滑出窗口后可能重报一次（见 13.6）。
+
+## 14. Host 接线：阶段 1（Host-owned 只读窗口核心）
+
+本节记录 2026-12-29 的 Host 阶段 1 接线。它只覆盖 Host 自己持有的动态 SQL Program 的**注册、提交窗口、调度、状态与文本读取**；`sql` 块自动注入（阶段 2）和结果变化信号（阶段 3）**尚未实现**，不能把本节当作完整动态 SQL Program 已接入模型/配置。第 2–9 节的库语义仍是唯一来源，§13 的静态路径不变。
+
+### 14.1 入口与 opt-in
+
+- 显式 opt-in：Host 默认没有注册表（`sql_registry: None`）。只有受信 Rust 嵌入代码调用 `Host::sql_register` 并通过 Host 预检（归档已接、无 signal consumer、无 `SIGNAL_FEED_ID_OFFSET` feed）后才惰性创建注册表；该预检在库的 query 校验之前，因此首次调用即使 query 非法也可能留下一个空的 `Some`（无记录、不耗 id）。未 opt-in 时每个未停止的 `drive` 尾部仍调用 `poll_sql_registry` 做一次 `Option` 检查（有 registry 时才继续取 writer；不是“零开销”），但不 observe、不执行 `run_due` 查询；创建后即使没有 Program 也做同样的检查。没有 HostConfig 字段、JSON 配置、CLI、`tg` 或模型工具入口；未新增 bus 事件。
+- 方法（均 `#[cfg(feature = "sqlite")]`）：
+  - `Host::sql_register(source: TriggerRef, query: &str, window: u32, min_version: u64, consumers: &[Consumer]) -> Result<SqlId, Reject>`
+  - `Host::sql_revoke(id: SqlId) -> bool`
+  - `Host::sql_rebind(id: SqlId, source: TriggerRef) -> Result<(), Reject>`
+  - `Host::sql_status(id: SqlId) -> Option<SqlStatus>`
+  - `Host::sql_read(id: SqlId, consumer: Handle, feed: Feed) -> SqlRead`
+- 没有 `owner` 参数：`sql_register` 恒以 `Owner::Host` 注册；注册表用 `SqlRegistry::new(&kernel)` 的默认全拒 ACL 创建，本 Host API 无法表达 `Owner::Trigger`，更不会放宽它。`status.owner` 必为 `Owner::Host`。不提供改 query/limits/owner 的后续接口。
+- 阶段 1 **只接受普通文本消费者**：任一 `Consumer.signal == true`（含 `Consumer::both`），或 `consumer.feed` 带 `SIGNAL_FEED_ID_OFFSET`（signal-source `sql` 块的真实 Text Feed），在创建注册表、分配编号前返回 `Reject::Invalid`，不产生记录也不消耗 `SqlId`。不把注册“成功”后永不投递信号，也不把 signal-source Feed 当普通文本消费者接受。
+- 未接归档（`!archive.is_wired()`）也以 `Reject::Invalid` 拒绝；没有归档 writer 时提交永远不会进入可见窗口。
+- 失败的库检查（`Reject::Query/_`、`Reject::Limit`、`Reject::SourceUnreadable` 等）均不产生记录、不消耗 `SqlId`；编号从不复用。`sql_revoke` 对不存在/未 opt-in 返回 `false`；`sql_rebind` 对未知/未 opt-in 返回 `Reject::Unknown`；`sql_status` 返回 `None`；`sql_read` 返回 `Unknown`。
+- query 是**受信嵌入代码写死的受限只读 SELECT**，不是模型/用户提供的自由 SQL。沿用 `history::SqlRegistry` 的 `limited_select` 范围与预算（见 §5、§7–§9）：**不接收绑定参数**（`SqlRegistry` 目前只收固定 query 文本，Host 也不从外部请求取参数）；只允许白名单表/函数，只读，受步数/行/字节/单提交/积压/失败等上限约束（步数是 VM 步数预算，不保证固定墙钟超时，见 §10）。写、ATTACH、`sqlite_master`、`randomblob` 等在注册即 `Reject::Query(_)`。Host 不新增 SQL 解析面，查询只看该 Program 自己的私有窗口，不比静态路径更宽。Host 是授权根 `Owner::Host`；本 API 不向模型/Trigger 暴露，也不改变归档 Principal/clearance、ROI 或模型组装权限（注册表窗口不是归档投影，不宣称可服务非 Host owner）。
+
+### 14.2 提交与调度
+
+- `host/llm.rs::commit` 只在 `host.archive().commit(Some(round.source), point.clone())` 已返回 `Ok` 后调 `observe_sql_commit(point)`；observe 仅入队、不查询、不等盘；abort/冲突/commit 返回错误的模型轮不 observe，`archive.save` 的根/编辑节点也不 observe。
+- 调度点：`drive` 尾部仅在 `!stopped_now && !settle_only && self.estopped.is_none()` 时调用 `poll_sql_registry`（静态 `poll_sql_changes` 保留原有 `if !stopped_now` 守卫，本提交不改其语义），通过 crate-private `ArchiveHost::writer()` 取已有 `Writer`，非阻塞调用 `SqlRegistry::run_due(kernel, writer, now)`，只应用 writer 已确认可见的提交；每个 dirty Program 一次查询。commit 线程不查询，不在调度点等待 writer。
+- writer 提交后的已有 notifier 仍由 Host 安装；恢复 writer 也保持它，因此无需新增定时轮询/唤醒通道。`next_wake_us` 没有新增注册表条目；没有提交、没有 stop 时注册表不产生额外 wake。
+- 阶段 1 不调用 `SqlRegistry::signal`、不产生 Turn、不改 admission；因此没有信号 caller/命名信号语义。**Stop/estop 后不运行 registry 的 `run_due`**：已 estopped 的 settle pass 到达尾部时 `stopped_now` 仍可能是 false（该变量只记本 pass 新消费的 Stop），所以 registry 门额外显式检查 `!settle_only && estopped.is_none()`，`poll_sql_registry` 自身也复核 `estopped.is_none()`。已 observe 且 writer 已确认可见、但尚未被调度点应用的 pending 在 Stop/estop 后保持 pending：`runs`、`revision`、`last_run_us`、结果和 `sql_read` 均不推进，也不执行查询。
+- 注册表在内存中，重启不恢复；不持久化到归档/checkpoint。
+
+### 14.3 文本读取与边界
+
+- `Host::sql_read` 先拒收任何 `feed.id & SIGNAL_FEED_ID_OFFSET != 0` 的 Feed（一律 `SqlRead::Denied`，即使外部绕过注册预检），其余再走 `SqlRegistry::read(kernel, id, consumer, feed)`：必须仍是登记的 consumer Handle、登记的 Text Feed，且 `kernel.feeds(consumer)` 中存在同 id/kind 的 Feed；否则 `SqlRead::Denied`。`Ready` 给文本与版本；`VersionInsufficient` 不返回旧值；Pending/Disabled/Suspended 等按库状态返回；未知/未 opt-in 为 `Unknown`。
+- 阶段 1 **不会**把结果渲染进模型提示、不会替换/覆盖 `sql` 块、不会回退到静态 `SqlSource`，也不改变 `round_reads_sql` / archive deferral 规则。`sql_read` 只供受信嵌入代码调用；静态 `sql:` 块仍走 §13。阶段 2 如果要做块绑定，必须先定绑定语法/优先级/未 Ready 文本/是否纳入 deferral（设计文档 D3/D4），当前不存在。
+- `source == "signal"` 的 `sql` 块持有带 `SIGNAL_FEED_ID_OFFSET` 的 `Kind::Text` Feed；内核先消费 signal payload。阶段 1 在 `sql_register` 预检拒收这类 consumer（`Reject::Invalid`），`sql_read` 对这类 Feed 直接返回 `SqlRead::Denied`，不让显式读取把它漏成普通文本；它不经过本 API 的文本通道。
+- 信号（D5）留待阶段 3：当前 Host API 拒收所有 `signal:true` 以及带 `SIGNAL_FEED_ID_OFFSET` 的 consumer/Feed；没有 host-root caller 或命名 signal 契约，不伪造 Turn。
+
+### 14.4 当前未完成的用户可见面
+
+- 没有 `sql_programs` 动态注册语法；没有 `sql_programs` 运行期增删/重绑；没有模型 `sql` 工具注册。
+- 没有动态 SQL 结果进 prompt 的 `sql` 块；没有变化触发的 registry 信号；没有 `sql.registered` 等事件。
+- 因此 P1-3 仅闭合到“Host-owned 只读窗口核心”阶段；完整动态 SQL Program（阶段 2/3）与任何非 Host owner 授权仍未实现，勿把本 API 说成模型可直接使用的动态 SQL。
+
+### 14.5 测试
+
+- `kernel/tests/sql_registry_host.rs`（需要 `sqlite`）：真实 `Host` + scripted model；覆盖 opt-in 前 no-op、Host owner、signal/both 与 signal-offset Feed 预检拒收且不耗 id、受限查询拒收、consumer/feed 复核（含 offset feed 读取 Denied）、失败轮不 observe、成功提交调度后读取、`min_version` 不返回旧值、`rebind` 清空旧源窗口、`revoke` 后 Unknown；以及：持外部 SQLite 写锁时已 observe 的提交保持 `pending`/旧 `revision`/旧 `runs`/旧文本，writer 可见但未到调度点时仍不推进，`estop` 与 `StopHandle.stop()` 后的多步 settle 不推进 `runs/revision/last_run_us/result`；writer 注入失败后 pending 不丢失、恢复后只应用一次；两个 pending 提交等到都可见后由一次 `run_due` 合并（`pending 0, revision 2, runs 1, [[2]]`）；`window=2` 三次提交的查询为 `count(*), min(id), max(id)` 加 `(SELECT count(DISTINCT cp) FROM items)`，结果依次 `[[1,1,1,1]] -> [[2,1,2,2]] -> [[2,2,3,2]]`，滚动淘汰最旧 checkpoint 并核对 items 只保留仍存 checkpoint 对应的 delta 行（未断言 delta 具体内容或 trigger_id 来源标注）；`TriggerRef::exact(source)` 被 `sql_register` 接受并正常读到 `[[1]]`，经 `Host::kernel_mut().revoke(None, source, Rights::ALL, ...)` 让 pinned generation 消失后，下一次调度点把 Program 置为 `SqlState::Disabled`（reason 含 gone、`sql_read` 返回 `SqlRead::Disabled`、`sql_rebind` 返回 `Reject::Disabled`）。
+- 可达性与限定：`Host::sql_register(source: TriggerRef)` 不检查 `follows()`，把公开的 `TriggerRef::exact`/`following` 原样交库；`Owner::Host` 恒可读，所以 `Suspended`/读权撤回在本 Host 表面当前不可触发（需非 Host owner ACL）。`TriggerRef::exact` 的 pinned generation 可由 `Host::kernel_mut().revoke` 结束，已由上面的 Host 测试覆盖 exact→Disabled；`following` 跨代际/空槽可达但本文件没有专门 Host 测试（由库测试 `sql_program` 覆盖）。`archive.commit` 握手/backpressure/冲突拒绝新轮的失败路径仍未在本文件注入验证（本轮只覆盖 writer 故障与恢复，以及失败 writer 上 `commit_ready().is_err()` 的显式拒绝）。既有库测 `sql_program/sql_source` 与 Host 静态 SQL 测（`w3_stream/w6_context`）仍需独立运行确认回归；本接线尚未编译/运行，待独立验证。
