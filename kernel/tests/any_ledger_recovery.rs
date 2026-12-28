@@ -912,7 +912,7 @@ fn write_envelope(dir: &Path, payload: CheckpointPayload) {
 fn malformed_or_over_limit_any_fence_checkpoints_fail_closed_without_dropping_guards() {
     let dir = fresh_dir("bad-fences");
     let cfg = durable_tools(&dir);
-    let host = open_host(&cfg).expect("fresh durable host");
+    let mut host = open_host(&cfg).expect("fresh durable host");
     assert!(
         host.tool_handle("any").is_some(),
         "tools enabled for the durable shape"
