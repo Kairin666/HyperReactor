@@ -25,9 +25,9 @@ use hyperreactor_kernel::{
 };
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
-    process::Command,
+    process::{Command, Stdio},
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -112,14 +112,20 @@ impl OperatorWorld {
 
     /// One explicit synthetic caller invocation of the real `any` tool.
     fn send_any(&mut self, task: &str) -> TaskKey {
+        self.send_any_args(task, json!({"task": task, "count": 1, "selector": {"ids": [1]}}))
+    }
+
+    /// The same explicit invocation without a member-filtering selector.
+    /// Used after a Consumed resolution to let the ledger choose its next
+    /// eligible member; ids:[1] alone would only offer the consumed member.
+    fn send_any_unfiltered(&mut self, task: &str) -> TaskKey {
+        self.send_any_args(task, json!({"task": task, "count": 1}))
+    }
+
+    fn send_any_args(&mut self, task: &str, args: Value) -> TaskKey {
         let turn = self.turn();
         let now = self.clock.now();
-        let call = self.host.signal_tool(
-            "any",
-            &turn,
-            json!({"task": task, "count": 1, "selector": {"ids": [1]}}),
-            now + 1,
-        );
+        let call = self.host.signal_tool("any", &turn, args, now + 1);
         assert!(call.is_some(), "the any tool accepts the synthetic caller");
         assert!(pump_until(self, |world| world.host.rounds().is_empty()), "tool round settles");
         self.host.kernel_mut().fail(turn);
@@ -336,9 +342,14 @@ fn operator_resolve_released_reselects_only_explicitly_and_consumed_keeps_dedupl
     assert_eq!(world.host.any_task_stats(task).consumed, 1);
     assert_eq!(world.host.any_task_stats(task).quarantined, 0);
     assert_eq!(world.device.acts().len(), 1, "consumed resolution never replays");
-    world.send_any("consumed-lifecycle");
+    // The next explicit invocation deliberately drops the original ids:[1]
+    // selector. That selector alone would honestly offer nothing (member 1 is
+    // still deduplicated). An unfiltered / any-selector call must skip the
+    // consumed first member and choose the still-eligible second member.
+    let repeated_task = world.send_any_unfiltered("consumed-lifecycle");
+    assert_eq!(repeated_task, task, "the repeated explicit call uses the same TaskKey");
     let acts = world.device.acts();
-    assert_eq!(acts.len(), 2);
+    assert_eq!(acts.len(), 2, "Consumed kept member 1 deduplicated; the next explicit call selected member 2");
     assert_eq!(acts[1].at.as_ref().unwrap().x, 320.0, "consumed first member stayed deduplicated");
     assert_eq!(world.host.any_task_stats(task).consumed, 2);
     runtime.shutdown(&mut world.host);
@@ -522,6 +533,8 @@ fn hr_host_binary_rejects_partial_operator_opt_in_before_startup() {
         vec!["--operator-port", "0"],
         vec!["--operator-token-file", "unused.token"],
         vec!["--operator-actor", "operator-a"],
+        vec!["--operator-harness", "--self-test"],
+        vec!["--operator-port", "0", "--operator-token-file", "unused.token", "--operator-actor", "operator-a", "--operator-harness"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_hr-host"))
             .args(arguments)
@@ -533,4 +546,303 @@ fn hr_host_binary_rejects_partial_operator_opt_in_before_startup() {
         assert!(stderr.contains("operator config error"), "{stderr}");
         assert!(!stderr.contains(TOKEN), "option error never contains the secret");
     }
+}
+
+#[test]
+fn operator_slow_drip_request_line_obeys_one_absolute_three_second_deadline() {
+    let mut world = OperatorWorld::new();
+    let mut runtime = OperatorRuntime::start(&mut world.host, "operator-a", TOKEN.as_bytes().to_vec(), 0).unwrap();
+    let addr = runtime.local_addr();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("slow client connects");
+    stream.set_nodelay(true).unwrap();
+    let started = Instant::now();
+    // One request-line byte every 400ms. The old per-syscall timeout allowed
+    // each new byte to restart the wait (up to 2048 bytes). The absolute
+    // deadline expires at 3s even though bytes keep arriving before each
+    // individual syscall timeout.
+    for byte in b"POST /o" {
+        stream.write_all(&[*byte]).expect("drip one byte before the deadline");
+        thread::sleep(Duration::from_millis(400));
+    }
+    stream.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("server closes slow request with a bounded response");
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(2500), "deadline is not prematurely shortened: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "receiving more bytes must not extend the 3s absolute deadline: {elapsed:?}");
+    let reply = parse_reply(&raw);
+    assert_eq!(reply.status, 408, "{}", reply.raw);
+    assert_eq!(reply.body, json!({"ok": false, "error": "RequestTimeout"}));
+    assert!(events(&world.host, "operator.refused").is_empty(), "incomplete framing never reaches Host audit");
+    runtime.shutdown(&mut world.host);
+    drop(stream);
+}
+
+#[test]
+fn operator_slow_drip_body_obeys_the_same_absolute_three_second_deadline() {
+    let mut world = OperatorWorld::new();
+    let mut runtime = OperatorRuntime::start(&mut world.host, "operator-a", TOKEN.as_bytes().to_vec(), 0).unwrap();
+    let addr = runtime.local_addr();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("body-slow client connects");
+    stream.set_nodelay(true).unwrap();
+    let headers = format!("POST {OPERATOR_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TOKEN}\r\nX-HRT-Operator: 1\r\nContent-Length: 13\r\nConnection: close\r\n\r\n", addr.port());
+    stream.write_all(headers.as_bytes()).expect("send complete valid request headers");
+    let started = Instant::now();
+    // Valid framing names a 13-byte JSON body, but only seven bytes arrive in
+    // small pieces. The old single read_exact timeout could be kept alive by
+    // each piece; the shared absolute deadline ends the whole read at 3s.
+    for byte in b"{\"op\":\"" {
+        stream.write_all(&[*byte]).expect("drip one body byte before the deadline");
+        thread::sleep(Duration::from_millis(400));
+    }
+    stream.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("server closes slow body with bounded timeout response");
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(2500), "body deadline is not prematurely shortened: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "more body bytes must not extend the shared 3s absolute deadline: {elapsed:?}");
+    let reply = parse_reply(&raw);
+    assert_eq!(reply.status, 408, "{}", reply.raw);
+    assert_eq!(reply.body, json!({"ok": false, "error": "RequestTimeout"}));
+    assert!(events(&world.host, "operator.refused").is_empty(), "incomplete body never reaches Host audit");
+    assert!(events(&world.host, "operator.access").is_empty());
+    runtime.shutdown(&mut world.host);
+    drop(stream);
+}
+
+#[test]
+fn operator_sixteen_slow_connections_are_capped_with_503_then_release_after_deadline() {
+    let mut world = OperatorWorld::new();
+    let mut runtime = OperatorRuntime::start(&mut world.host, "operator-a", TOKEN.as_bytes().to_vec(), 0).unwrap();
+    let addr = runtime.local_addr();
+    let mut slow = Vec::new();
+    for _ in 0..16 {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("slow slot connects");
+        stream.set_nodelay(true).unwrap();
+        stream.write_all(b"P").expect("partial request line starts the worker");
+        slow.push(stream);
+    }
+    // The accept queue is ordered: after 16 accepted partial requests the 17th
+    // well-formed authorized request receives the worker-direct busy refusal.
+    let busy = send_raw(&mut world.host, &mut runtime, &world.clock, authorized(addr, TOKEN, &json!({"op":"list"})));
+    assert_eq!(busy.status, 503, "{}", busy.raw);
+    assert_eq!(busy.body, json!({"ok": false, "error": "OperatorBusy"}), "busy JSON is worker-direct and has no operation field");
+    assert!(events(&world.host, "operator.refused").is_empty(), "worker capacity refusal is not a Host-handled refusal");
+    assert!(events(&world.host, "operator.access").is_empty(), "the busy request was not handled");
+    // Each slow worker still shares its one absolute 3s read deadline. After
+    // that deadline all 16 slots drain even though clients never send more.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let recovered = loop {
+        let reply = send_raw(&mut world.host, &mut runtime, &world.clock, authorized(addr, TOKEN, &json!({"op":"list"})));
+        if reply.status != 503 { break reply; }
+        assert!(Instant::now() < deadline, "slow connections held the operator slots past the absolute read deadline");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(recovered.status, 200, "{}", recovered.raw);
+    assert_eq!(recovered.body["operation"], json!("list"));
+    assert_eq!(events(&world.host, "operator.access").len(), 1, "only the accepted request was handled and audited");
+    assert!(events(&world.host, "operator.refused").is_empty());
+    runtime.shutdown(&mut world.host);
+    drop(slow);
+}
+
+#[test]
+fn operator_reply_timeout_cancels_pending_request_before_late_host_poll_changes_anything() {
+    let mut world = OperatorWorld::new();
+    world.device.script([ActScript::uncertain("synthetic lost receipt")]);
+    let task = world.send_any("cancel-after-timeout");
+    let baseline = world.host.any_task_stats(task);
+    let baseline_quarantine = world.host.any_quarantined();
+    assert_eq!((baseline.consumed, baseline.quarantined, baseline.held), (0, 1, 0));
+    let mut runtime = OperatorRuntime::start(&mut world.host, "operator-a", TOKEN.as_bytes().to_vec(), 0).unwrap();
+    let addr = runtime.local_addr();
+    let raw = authorized(addr, TOKEN, &json!({"op":"release","task_scope":task.scope,"task_id":task.id}));
+    let (sender, receiver) = mpsc::channel::<Vec<u8>>();
+    let client = thread::spawn(move || {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("client connects for cancellation test");
+        stream.set_read_timeout(Some(Duration::from_secs(9))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.write_all(&raw).expect("send releasable request");
+        stream.flush().unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).expect("worker sends timeout refusal");
+        sender.send(bytes).expect("relay timeout response");
+    });
+    // Deliberately do not call runtime.poll while the worker waits its 5s reply
+    // budget. The valid release would clear the quarantine if Host ran it.
+    let raw_reply = receiver.recv_timeout(Duration::from_secs(9)).expect("worker reply timeout is bounded");
+    client.join().expect("timeout client thread");
+    let reply = parse_reply(&raw_reply);
+    assert_eq!(reply.status, 503, "{}", reply.raw);
+    assert_eq!(reply.body, json!({"ok": false, "error": "OperatorUnavailable"}));
+    // A stale pending item may still be in the queue. The later Host poll must
+    // observe the canceled state and skip it entirely: no 200, no ledger edit,
+    // no tool.task_released, no operator.access/operator.refused.
+    assert_eq!(runtime.poll(&mut world.host, world.clock.now()), 0, "canceled pending request is not handled");
+    let after = world.host.any_task_stats(task);
+    assert_eq!((after.consumed, after.quarantined, after.held), (baseline.consumed, baseline.quarantined, baseline.held));
+    assert_eq!(after.last_active_us, baseline.last_active_us);
+    assert_eq!(world.host.any_quarantined(), baseline_quarantine, "the later poll did not release quarantine");
+    assert_eq!(world.device.acts().len(), 1, "no replay or additional device act");
+    assert!(events(&world.host, "tool.task_released").is_empty());
+    assert!(events(&world.host, "operator.access").is_empty());
+    assert!(events(&world.host, "operator.refused").is_empty(), "the worker timeout is not a Host-refused operation");
+    let stats = send_raw(&mut world.host, &mut runtime, &world.clock, authorized(addr, TOKEN, &json!({"op":"stats","task_scope":task.scope,"task_id":task.id})));
+    assert_eq!(stats.status, 200, "the runtime remains usable after skipping the canceled item: {}", stats.raw);
+    assert_eq!(stats.body["stats"]["quarantined"], json!(1));
+    assert_eq!(events(&world.host, "operator.access").len(), 1);
+    runtime.shutdown(&mut world.host);
+}
+
+#[test]
+fn operator_framing_refusal_precedes_method_routing_and_worker_json_has_no_operation() {
+    let mut world = OperatorWorld::new();
+    let mut runtime = OperatorRuntime::start(&mut world.host, "operator-a", TOKEN.as_bytes().to_vec(), 0).unwrap();
+    let addr = runtime.local_addr();
+    let host = format!("127.0.0.1:{}", addr.port());
+    let requests = [
+        format!("GET {OPERATOR_PATH} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\nX-HRT-Operator: 1\r\nConnection: close\r\n\r\n"),
+        format!("OPTIONS {OPERATOR_PATH} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        format!("POST /estop HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\nX-HRT-Operator: 1\r\nConnection: close\r\n\r\n"),
+    ];
+    for raw in requests {
+        let reply = send_raw(&mut world.host, &mut runtime, &world.clock, raw.into_bytes());
+        assert_eq!(reply.status, 400, "{}", reply.raw);
+        assert_eq!(reply.body, json!({"ok": false, "error": "InvalidContentLength"}));
+        assert!(reply.body.get("operation").is_none(), "worker-direct refusal has no control-thread operation field");
+    }
+    assert!(events(&world.host, "operator.refused").is_empty(), "missing framing is refused before the Host thread and is not audited");
+    assert!(events(&world.host, "operator.access").is_empty());
+    assert!(!world.host.is_estopped(), "POST /estop without framing cannot stop anything");
+    assert!(world.device.acts().is_empty());
+    runtime.shutdown(&mut world.host);
+}
+
+fn harness_config(dir: &std::path::Path) -> String {
+    std::fs::create_dir_all(dir.join("browser")).unwrap();
+    std::fs::write(dir.join("page.html"), "<html><body>operator harness</body></html>").unwrap();
+    std::fs::write(dir.join("browser/adapter.mjs"), "// operator-harness selects the in-process RecordingDevice; this adapter is not launched\n").unwrap();
+    let model = dir.join("model.json");
+    std::fs::write(&model, r#"{"scripts":[[{"type":"completed"}]]}"#).unwrap();
+    let model = model.to_string_lossy().replace('\\', "/");
+    let archive = dir.join("archive.sqlite").to_string_lossy().replace('\\', "/");
+    let checkpoint = dir.join("state.json").to_string_lossy().replace('\\', "/");
+    json!({
+        "device": {"url": "page.html"},
+        "kernel": {"slots": 12},
+        "tools": {"enabled": false},
+        "panel": {"port": 0},
+        "model": {"kind": "script", "path": model},
+        "archive": {"mode": "durable", "path": archive},
+        "checkpoint": {"mode": "durable", "path": checkpoint, "fsync": "FULL"},
+        "recovery": {"on_restart": "pause"},
+        "triggers": [{
+            "slot": 0, "ring": "system", "owner": "host", "clearance": 2,
+            "content_classes": ["security", "privacy"],
+            "rights": ["fire", "renew", "commit", "inference", "hid", "tts", "view", "signal"],
+            "root_grants": [
+                {"holder": "self", "target": "self", "right": "read"},
+                {"holder": "self", "target": "self", "right": "new"},
+                {"holder": "self", "target": "self", "right": "renew"}
+            ],
+            "source": {"kind": "external", "external": {"channel": "operator-harness"}},
+            "limits": {"max_fires": 20, "expires_at_us": 99_000_000_000_000u64},
+            "target": {"kind": "llm"}, "inference": {"protocol": "functions"},
+            "input": {"blocks": [{"kind": "text", "text": "operator harness"}]},
+            "lifecycle": {"renew_mode": "auto"}
+        }]
+    }).to_string()
+}
+
+#[test]
+fn hr_host_binary_operator_harness_serves_authorized_round_and_closes_without_leaking_token() {
+    let dir = std::env::temp_dir().join(format!(
+        "hrt-operator-harness-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("host.json");
+    std::fs::write(&config_path, harness_config(&dir)).unwrap();
+    let token_path = dir.join("operator.token");
+    std::fs::write(&token_path, format!("{TOKEN}\n")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hr-host"))
+        .arg("--config").arg(&config_path)
+        .args(["--operator-port", "0", "--operator-token-file"]).arg(&token_path)
+        .args(["--operator-actor", "harness-operator", "--operator-harness", "--self-test"])
+        .env("HRT_SELF_TEST_SECONDS", "3")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn().expect("spawn real hr-host with its explicitly requested recorded-device harness");
+    let stdout = child.stdout.take().unwrap();
+    let (stdout_sender, stdout_receiver) = mpsc::channel::<String>();
+    let stdout_reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => { let _ = stdout_sender.send(line.clone()); }
+                Err(error) => { let _ = stdout_sender.send(format!("HARNESS_STDOUT_ERROR: {error}\n")); break; }
+            }
+        }
+    });
+    let stderr = child.stderr.take().unwrap();
+    let stderr_reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut text = String::new();
+        let _ = reader.read_to_string(&mut text);
+        text
+    });
+    let mut stdout_text = String::new();
+    let mut endpoint = None;
+    let announce_deadline = Instant::now() + Duration::from_secs(15);
+    while endpoint.is_none() {
+        let remaining = announce_deadline.saturating_duration_since(Instant::now());
+        let line = stdout_receiver.recv_timeout(remaining).expect("real hr-host announces run and operator endpoint");
+        stdout_text.push_str(&line);
+        if let Some(rest) = line.trim_end_matches(['\r', '\n']).strip_prefix("hr-host: operator ") {
+            endpoint = Some(rest.to_owned());
+        }
+    }
+    let endpoint = endpoint.unwrap();
+    assert!(stdout_text.contains("hr-host: run "), "run is announced before endpoint: {stdout_text}");
+    assert!(!stdout_text.contains(TOKEN), "stdout never contains the operator secret");
+    assert!(endpoint.starts_with("http://127.0.0.1:"), "endpoint is loopback only: {endpoint}");
+    let rest = endpoint.strip_prefix("http://").expect("http endpoint");
+    let (authority, route) = rest.split_once('/').expect("endpoint route");
+    assert_eq!(format!("/{route}"), OPERATOR_PATH);
+    let addr: SocketAddr = authority.parse().expect("actual loopback port in endpoint");
+    assert_eq!(addr.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect announced endpoint");
+    stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+    stream.write_all(&authorized(addr, TOKEN, &json!({"op":"list"}))).expect("send authorized list to live hr-host");
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("live loop returns a bounded operator response");
+    let reply = parse_reply(&raw);
+    assert_eq!(reply.status, 200, "{}", reply.raw);
+    assert_eq!(reply.body, json!({"ok": true, "operation": "list", "count": 0, "entries": []}));
+    loop {
+        match stdout_receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(line) => stdout_text.push_str(&line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("harness process did not finish after self-test window: {stdout_text}"),
+        }
+    }
+    stdout_reader.join().expect("stdout reader thread");
+    let status = child.wait().expect("wait for harness process");
+    let stderr_text = stderr_reader.join().expect("stderr reader thread");
+    assert!(status.success(), "harness exit {status:?}\nstdout: {stdout_text}\nstderr: {stderr_text}");
+    let summary: Value = stdout_text.lines().rev()
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())
+        .expect("final live run summary JSON");
+    assert_eq!(summary["operator"], json!(endpoint), "live summary reports only the non-secret endpoint");
+    assert!(!stdout_text.contains(TOKEN), "stdout plus summary never contain the token");
+    assert!(!stderr_text.contains(TOKEN), "stderr never contains the token");
+    assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_err(), "shutdown closed the operator listener before process exit");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -51,7 +51,7 @@ use hyperreactor_kernel::{
         PanelServerConfig, Projection, ProjectionConfig, RunManifest, SinkPump, manifest_path, new_run_id,
         valid_run_id, write_manifest,
     },
-    operator::{OperatorRuntime, OperatorStartError, read_operator_token_file},
+    operator::{OperatorRuntime, OperatorStartError, read_operator_token_file, wipe_operator_secret},
     transport::{
         ModelTransport, TransportEvent,
         testing::{ScriptedTransport, Step},
@@ -117,7 +117,7 @@ const DEVICE_HELLO_SECONDS: u64 = 60;
 /// 30 seconds for that; killing it earlier would leave the browser behind.
 const DEVICE_SHUTDOWN_SECONDS: u64 = 45;
 
-const USAGE: &str = "usage: hr-host --config <path> [--headless|--headed] [--panel-port N] [--run-id ID] [--self-test]\n       hr-host --config <path> --operator-port N --operator-token-file PATH --operator-actor NAME (explicit opt-in local operator endpoint)\n       hr-host --config <path> --recovery-check [--recovery-resume | --recovery-receipts]\n       hr-host --audit-journal-check <existing-path> [--audit-journal-max-bytes N]\n       hr-host --audit-journal-read <existing-path> [--audit-journal-after-seq N] [--audit-journal-limit M<=1000] [--audit-journal-max-bytes N]\n              [--audit-journal-kind KIND] [--audit-journal-round N] [--audit-journal-failures-only] [--audit-journal-trigger LABEL]\n              [--audit-journal-trigger-kernel N] [--audit-journal-trigger-slot N] [--audit-journal-trigger-generation N]\n       hr-host audio-file <path> [--max-chunk-bytes N]\n       hr-host audio-request --config <host.json> --wav <local.wav> --trigger <T#> --channel <channel> [--feed N] [--max-chunk-bytes N]\n       hr-host goals <apply|verify|status> --db <path> --operator <name> ... (see hr-host goals --help)\n       hr-host privacy label-node <existing-archive.sqlite> <node> [--add security,privacy,health] [--remove ...]\n       hr-host privacy label-item <existing-archive.sqlite> <node> <zero-based-pos> [--add ...] [--remove ...]\n       hr-host privacy project-visible <existing-archive.sqlite> <source-node> --allowed none|security,privacy,health --marker <explicit-redaction-marker>\n       hr-host privacy show-projection <existing-archive.sqlite> <projection-node> --allowed none|security,privacy,health";
+const USAGE: &str = "usage: hr-host --config <path> [--headless|--headed] [--panel-port N] [--run-id ID] [--self-test]\n       hr-host --config <path> --operator-port N --operator-token-file PATH --operator-actor NAME (explicit opt-in local operator endpoint)\n       hr-host --config <path> --operator-port N --operator-token-file PATH --operator-actor NAME --operator-harness --self-test (diagnostic recorded-device harness)\n       hr-host --config <path> --recovery-check [--recovery-resume | --recovery-receipts]\n       hr-host --audit-journal-check <existing-path> [--audit-journal-max-bytes N]\n       hr-host --audit-journal-read <existing-path> [--audit-journal-after-seq N] [--audit-journal-limit M<=1000] [--audit-journal-max-bytes N]\n              [--audit-journal-kind KIND] [--audit-journal-round N] [--audit-journal-failures-only] [--audit-journal-trigger LABEL]\n              [--audit-journal-trigger-kernel N] [--audit-journal-trigger-slot N] [--audit-journal-trigger-generation N]\n       hr-host audio-file <path> [--max-chunk-bytes N]\n       hr-host audio-request --config <host.json> --wav <local.wav> --trigger <T#> --channel <channel> [--feed N] [--max-chunk-bytes N]\n       hr-host goals <apply|verify|status> --db <path> --operator <name> ... (see hr-host goals --help)\n       hr-host privacy label-node <existing-archive.sqlite> <node> [--add security,privacy,health] [--remove ...]\n       hr-host privacy label-item <existing-archive.sqlite> <node> <zero-based-pos> [--add ...] [--remove ...]\n       hr-host privacy project-visible <existing-archive.sqlite> <source-node> --allowed none|security,privacy,health --marker <explicit-redaction-marker>\n       hr-host privacy show-projection <existing-archive.sqlite> <projection-node> --allowed none|security,privacy,health";
 
 /// The command line.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -125,6 +125,9 @@ struct Args {
     config: Option<PathBuf>,
     headless: Option<bool>,
     panel_port: Option<u16>,
+    /// Diagnostic-only recorded-device harness for the explicit operator plane.
+    /// Requires the complete operator opt-in and --self-test; never a browser path.
+    operator_harness: bool,
     /// Explicit local operator-plane opt-in: all three operator options are
     /// required together. Absence of `operator_port` binds no operator socket.
     operator_port: Option<u16>,
@@ -178,6 +181,21 @@ struct Args {
     audio_file: Option<PathBuf>,
     /// Optional per-chunk raw-byte bound for `audio-file` (default 16 KiB, max 64 KiB).
     audio_max_chunk_bytes: Option<usize>,
+}
+
+/// Holds a token read from disk until the explicitly enabled runtime takes it.
+/// Any early return in hr-host (prepare/device/Host failures) drops this guard
+/// and wipes the buffer rather than releasing it as-is.
+struct PendingOperatorCredentials {
+    port: u16,
+    actor: String,
+    token: Vec<u8>,
+}
+
+impl Drop for PendingOperatorCredentials {
+    fn drop(&mut self) {
+        wipe_operator_secret(&mut self.token);
+    }
 }
 
 /// `Ok(None)` means `--help` was asked for.
@@ -261,6 +279,7 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Result<Option<Args>, String
                 }
                 args.run_id = Some(id);
             }
+            "--operator-harness" => args.operator_harness = true,
             "--self-test" => args.self_test = true,
             "--recovery-check" => args.recovery_check = true,
             "--recovery-resume" => args.recovery_resume = true,
@@ -2392,6 +2411,10 @@ fn run(args: Args) -> i32 {
         eprintln!("hr-host: operator config error: the live operator endpoint cannot be combined with recovery-check or recovery-resume");
         return EXIT_CONFIG;
     }
+    if args.operator_harness && (!operator_requested || !args.self_test) {
+        eprintln!("hr-host: operator config error: --operator-harness is a diagnostic recorded-device mode requiring the complete operator opt-in and --self-test");
+        return EXIT_CONFIG;
+    }
     let host_mixed = args.config.is_some() || args.headless.is_some() || args.panel_port.is_some() || args.run_id.is_some() || args.self_test || args.recovery_check || args.recovery_resume || operator_requested;
     let filters_present = args.audit_journal_kind.is_some()
         || args.audit_journal_round.is_some()
@@ -2498,7 +2521,7 @@ fn run(args: Args) -> i32 {
     // Read the locally provisioned operator secret only after the config and
     // CLI mode checks succeeded. A partial or invalid opt-in never reaches
     // device/Host startup. No error below ever includes the token bytes.
-    let operator_credentials: Option<(u16, String, Vec<u8>)> = if operator_requested {
+    let mut operator_credentials: Option<PendingOperatorCredentials> = if operator_requested {
         let token_path = args.operator_token_file.as_deref().expect("operator options were checked as complete");
         let token = match read_operator_token_file(token_path) {
             Ok(token) => token,
@@ -2507,11 +2530,11 @@ fn run(args: Args) -> i32 {
                 return EXIT_CONFIG;
             }
         };
-        Some((
-            args.operator_port.expect("operator options were checked as complete"),
-            args.operator_actor.clone().expect("operator options were checked as complete"),
+        Some(PendingOperatorCredentials {
+            port: args.operator_port.expect("operator options were checked as complete"),
+            actor: args.operator_actor.clone().expect("operator options were checked as complete"),
             token,
-        ))
+        })
     } else {
         None
     };
@@ -2601,11 +2624,16 @@ fn run(args: Args) -> i32 {
         }
     }
 
-    let device: Arc<dyn hyperreactor_kernel::adapter::Device> = if args.recovery_check {
-        // Diagnostic/recovery probe: deterministic in-process recording device;
+    let device: Arc<dyn hyperreactor_kernel::adapter::Device> = if args.recovery_check || args.operator_harness {
+        // Diagnostic probes/harness: deterministic in-process recording device;
         // no browser/adapter process is started. The real Host, config, static
-        // adoption, recovery restore and checkpoint machinery are all used.
-        Arc::new(hyperreactor_kernel::host::testing::RecordingDevice::new(hyperreactor_kernel::host::testing::scene("https://example.com/recovery-check", 1, 1)))
+        // adoption, recovery restore, live loop and operator wiring are used.
+        let url = if args.operator_harness {
+            "https://example.com/operator-harness"
+        } else {
+            "https://example.com/recovery-check"
+        };
+        Arc::new(hyperreactor_kernel::host::testing::RecordingDevice::new(hyperreactor_kernel::host::testing::scene(url, 1, 1)))
     } else { match StdioAdapter::spawn_with(
         &prepared.node,
         &prepared.adapter_args,
@@ -2789,8 +2817,11 @@ fn run(args: Args) -> i32 {
     // control thread and bind the loopback-only listener. There is no default
     // listener, route, tool or environment fallback when the three CLI options
     // are absent. The endpoint line contains only the address, never the token.
-    let mut operator = if let Some((port, actor, token)) = operator_credentials {
-        match OperatorRuntime::start(&mut host, &actor, token, port) {
+    let mut operator = if let Some(mut credentials) = operator_credentials.take() {
+        // Ownership of the token moves from the dropping guard into start().
+        // Every failure branch there wipes its local buffer before returning.
+        let token = std::mem::take(&mut credentials.token);
+        match OperatorRuntime::start(&mut host, &credentials.actor, token, credentials.port) {
             Ok(runtime) => Some(runtime),
             Err(error) => {
                 let configuration_error = matches!(&error, OperatorStartError::InvalidActor | OperatorStartError::InvalidToken);
@@ -2850,9 +2881,12 @@ fn run(args: Args) -> i32 {
     // effect planned while the scene is still unobserved (epoch 0) would be
     // correctly rejected by S11 when the initial scene reply (epoch 1) arrives,
     // making startup timing decide whether the first model action is useful.
-    // Poll only device messages/scene observations here; no scheduler pass or
-    // effect is started. Bounded so a dead adapter still reaches the normal
-    // device_lost path.
+    // Poll device messages/scene observations and the explicitly enabled
+    // operator plane here; no scheduler pass or effect is started. Servicing
+    // operator requests during the bounded startup wait avoids turning a slow
+    // first scene into a false 503 (and a late Host poll cannot execute a
+    // client-canceled request because the pending state is atomic). Bounded so
+    // a dead adapter still reaches the normal device_lost path.
     let startup_scene_deadline = Instant::now() + Duration::from_secs(15);
     let startup_now = clock.now_us();
     while !host.scene().observed
@@ -2860,6 +2894,9 @@ fn run(args: Args) -> i32 {
         && !host.is_estopped()
         && Instant::now() < startup_scene_deadline
     {
+        if let Some(runtime) = operator.as_mut() {
+            runtime.poll(&mut host, clock.now_us());
+        }
         host.poll_device(startup_now);
         if host.scene().observed { break; }
         std::thread::sleep(Duration::from_millis(2));

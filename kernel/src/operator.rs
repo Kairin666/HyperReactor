@@ -25,8 +25,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -46,6 +47,44 @@ const MAX_OPERATOR_CONNECTIONS: usize = 16;
 const MAX_OPERATOR_PENDING: usize = 32;
 const OPERATOR_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const OPERATOR_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pending reply state. Worker timeout and Host poll race only through this
+/// compare-exchange: exactly one of them may own the request.
+const OPERATOR_PENDING_WAITING: u8 = 0;
+const OPERATOR_PENDING_HANDLED: u8 = 1;
+const OPERATOR_PENDING_CANCELED: u8 = 2;
+
+fn wipe_vec(bytes: &mut Vec<u8>) {
+    let capacity = bytes.capacity();
+    let pointer = bytes.as_mut_ptr();
+    for index in 0..capacity {
+        // SAFETY: indices 0..capacity are inside this Vec's allocation. u8 has
+        // no invalid bit patterns, including for not-yet-initialized capacity.
+        unsafe { std::ptr::write_volatile(pointer.add(index), 0); }
+    }
+    // SAFETY: every byte is initialized (zero) after the overwrite; length 0
+    // is valid. The capacity remains allocated and can then be dropped safely.
+    unsafe { bytes.set_len(0); }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+fn wipe_string(value: &mut String) {
+    // SAFETY: replacing every byte with 0 keeps the string valid UTF-8 and the
+    // following wipe_vec clears its length before normal drop.
+    wipe_vec(unsafe { value.as_mut_vec() });
+}
+
+/// Wipe a caller-owned operator token buffer before an early return or drop.
+pub fn wipe_operator_secret(bytes: &mut Vec<u8>) {
+    wipe_vec(bytes);
+}
+
+fn wipe_authorization_headers(headers: &mut Vec<(String, String)>) {
+    for (name, value) in headers.iter_mut() {
+        if name == "authorization" {
+            wipe_string(value);
+        }
+    }
+}
 
 /// Why the explicit operator runtime could not be created. No variant ever
 /// contains token bytes or a token file body.
@@ -93,10 +132,12 @@ pub fn read_operator_token_file(path: &Path) -> Result<Vec<u8>, OperatorStartErr
         ));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_OPERATOR_TOKEN_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| OperatorStartError::InvalidTokenFile("the operator token file cannot be read"))?;
+    if file.take(MAX_OPERATOR_TOKEN_FILE_BYTES + 1).read_to_end(&mut bytes).is_err() {
+        wipe_vec(&mut bytes);
+        return Err(OperatorStartError::InvalidTokenFile("the operator token file cannot be read"));
+    }
     if bytes.len() as u64 > MAX_OPERATOR_TOKEN_FILE_BYTES {
+        wipe_vec(&mut bytes);
         return Err(OperatorStartError::InvalidTokenFile(
             "the operator token must be a regular file no larger than 1024 bytes",
         ));
@@ -105,6 +146,7 @@ pub fn read_operator_token_file(path: &Path) -> Result<Vec<u8>, OperatorStartErr
         bytes.pop();
     }
     if !valid_operator_token(&bytes) {
+        wipe_vec(&mut bytes);
         return Err(OperatorStartError::InvalidToken);
     }
     Ok(bytes)
@@ -126,19 +168,25 @@ impl OperatorRuntime {
     pub fn start(
         host: &mut Host,
         actor: &str,
-        token: Vec<u8>,
+        mut token: Vec<u8>,
         port: u16,
     ) -> Result<Self, OperatorStartError> {
         if !valid_operator_token(&token) {
+            wipe_vec(&mut token);
             return Err(OperatorStartError::InvalidToken);
         }
-        let operator = host
-            .authorize_any_task_operator(actor)
-            .map_err(|_| OperatorStartError::InvalidActor)?;
+        let operator = match host.authorize_any_task_operator(actor) {
+            Ok(operator) => operator,
+            Err(_) => {
+                wipe_vec(&mut token);
+                return Err(OperatorStartError::InvalidActor);
+            }
+        };
         let server = match OperatorServer::bind(port, host.stop_handle()) {
             Ok(server) => server,
             Err(error) => {
                 let _ = host.revoke_any_task_operator(&operator);
+                wipe_vec(&mut token);
                 return Err(OperatorStartError::Bind(error.to_string()));
             }
         };
@@ -168,8 +216,25 @@ impl OperatorRuntime {
     pub fn poll(&mut self, host: &mut Host, now: u64) -> usize {
         let pending = self.server.take_pending();
         let mut handled = 0;
-        for item in pending {
-            let response = self.handle(host, item.request, now);
+        for mut item in pending {
+            // Worker reply timeout and Host poll race only through this CAS.
+            // A canceled request is dropped WITHOUT handle(), so it cannot
+            // mutate the ledger, emit tool success events, or audit access.
+            if item
+                .state
+                .compare_exchange(
+                    OPERATOR_PENDING_WAITING,
+                    OPERATOR_PENDING_HANDLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                item.request.wipe_secrets();
+                continue;
+            }
+            let response = self.handle(host, &mut item.request, now);
+            item.request.wipe_secrets();
             let _ = item.reply.send(response);
             handled += 1;
         }
@@ -181,10 +246,10 @@ impl OperatorRuntime {
     pub fn shutdown(&mut self, host: &mut Host) {
         self.server.shutdown();
         let _ = host.revoke_any_task_operator(&self.operator);
-        self.token.fill(0);
+        wipe_vec(&mut self.token);
     }
 
-    fn handle(&mut self, host: &mut Host, request: OperatorWireRequest, now: u64) -> OperatorResponse {
+    fn handle(&mut self, host: &mut Host, request: &mut OperatorWireRequest, now: u64) -> OperatorResponse {
         if request.method != "POST" {
             return self.refuse(host, now, "unknown", "MethodNotAllowed", false, None, 405);
         }
@@ -232,7 +297,6 @@ impl OperatorRuntime {
         let Some(command) = parse_operator_command(&request.body) else {
             return self.refuse(host, now, "unknown", "InvalidRequest", true, None, 400);
         };
-        let operation = command.operation();
         match command {
             OperatorCommand::List => {
                 let entries: Vec<Value> = host
@@ -403,7 +467,7 @@ impl OperatorRuntime {
 impl Drop for OperatorRuntime {
     fn drop(&mut self) {
         self.server.shutdown();
-        self.token.fill(0);
+        wipe_vec(&mut self.token);
     }
 }
 
@@ -493,18 +557,6 @@ enum OperatorCommand {
     Resolve { task: TaskKey, member: Identity, resolution: Resolution },
 }
 
-impl OperatorCommand {
-    fn operation(&self) -> &'static str {
-        match self {
-            Self::List => "list",
-            Self::Stats { .. } => "stats",
-            Self::Confirm { .. } => "confirm",
-            Self::Release { .. } => "release",
-            Self::Resolve { .. } => "resolve",
-        }
-    }
-}
-
 fn exact_fields(object: &Map<String, Value>, names: &[&'static str]) -> bool {
     object.len() == names.len() && names.iter().all(|name| object.contains_key(*name))
 }
@@ -582,6 +634,50 @@ fn unavailable_response() -> OperatorResponse {
     }
 }
 
+/// While HTTP headers are being parsed, every early return drops this guard
+/// and wipes any Authorization value instead of releasing a token buffer as-is.
+/// `take` disarms the guard when ownership moves to the pending request.
+struct WipeHeaders(Vec<(String, String)>);
+
+/// A parsed header line may itself contain the Authorization secret before it
+/// is split into an owned header value. Wipe that temporary copy on every path.
+struct SensitiveLine(String);
+
+impl Drop for SensitiveLine {
+    fn drop(&mut self) {
+        wipe_string(&mut self.0);
+    }
+}
+
+impl WipeHeaders {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn take(mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Deref for WipeHeaders {
+    type Target = Vec<(String, String)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for WipeHeaders {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for WipeHeaders {
+    fn drop(&mut self) {
+        wipe_authorization_headers(&mut self.0);
+    }
+}
+
 struct OperatorWireRequest {
     method: String,
     target: String,
@@ -589,9 +685,18 @@ struct OperatorWireRequest {
     body: Vec<u8>,
 }
 
+impl OperatorWireRequest {
+    fn wipe_secrets(&mut self) {
+        wipe_authorization_headers(&mut self.headers);
+    }
+}
+
 struct OperatorPending {
     request: OperatorWireRequest,
     reply: mpsc::SyncSender<OperatorResponse>,
+    /// WAITING -> HANDLED (Host poll owns execution) or WAITING -> CANCELED
+    /// (reply timeout/shutdown owns refusal). Exactly one transition succeeds.
+    state: Arc<AtomicU8>,
 }
 
 struct OperatorShared {
@@ -622,8 +727,20 @@ impl OperatorShared {
     }
 
     fn drain_unavailable(&self) {
-        for pending in self.take_pending() {
-            let _ = pending.reply.send(unavailable_response());
+        for mut pending in self.take_pending() {
+            let claimed = pending
+                .state
+                .compare_exchange(
+                    OPERATOR_PENDING_WAITING,
+                    OPERATOR_PENDING_CANCELED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok();
+            pending.request.wipe_secrets();
+            if claimed {
+                let _ = pending.reply.send(unavailable_response());
+            }
         }
     }
 }
@@ -727,10 +844,30 @@ enum BoundedLine {
     Bytes(Vec<u8>),
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<BoundedLine> {
+fn read_timeout_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "operator request read deadline expired")
+}
+
+/// Read one bounded line against the SAME absolute deadline. `SO_RCVTIMEO` is
+/// only a per-syscall timeout: every fresh fill of the BufReader recomputes the
+/// remaining wall-clock budget before it can block. Receiving one byte does
+/// not reset or extend that budget.
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    stream: &TcpStream,
+    max: usize,
+    deadline: Instant,
+) -> std::io::Result<BoundedLine> {
     let mut line: Vec<u8> = Vec::new();
     loop {
+        if !set_read_deadline(stream, deadline) || Instant::now() >= deadline {
+            return Err(read_timeout_error());
+        }
         let available = reader.fill_buf()?;
+        // A read racing the deadline is not allowed to make a late line valid.
+        if Instant::now() >= deadline {
+            return Err(read_timeout_error());
+        }
         if available.is_empty() {
             return Ok(if line.is_empty() { BoundedLine::Eof } else { BoundedLine::Bytes(line) });
         }
@@ -748,6 +885,33 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<
             return Ok(BoundedLine::Bytes(line));
         }
     }
+}
+
+/// Read the declared body against the same absolute deadline. `read_exact`
+/// would retain the first syscall timeout across all its partial reads; this
+/// loop recomputes the remaining budget before every read instead.
+fn read_body_before_deadline(
+    reader: &mut BufReader<TcpStream>,
+    stream: &TcpStream,
+    body: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let mut offset = 0;
+    while offset < body.len() {
+        if !set_read_deadline(stream, deadline) {
+            return Err(read_timeout_error());
+        }
+        match reader.read(&mut body[offset..]) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "operator request body ended early")),
+            Ok(read) => offset += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err(read_timeout_error());
+    }
+    Ok(())
 }
 
 fn set_read_deadline(stream: &TcpStream, deadline: Instant) -> bool {
@@ -782,22 +946,16 @@ fn serve_operator_connection(stream: TcpStream, shared: Arc<OperatorShared>) {
     let deadline = Instant::now() + OPERATOR_IO_TIMEOUT;
     let Ok(reader_stream) = stream.try_clone() else { return; };
     let mut reader = BufReader::new(reader_stream);
-    let request_line = loop {
-        if !set_read_deadline(&stream, deadline) {
-            let _ = write_json_response(&mut stream, 408, &json!({"ok": false, "error": "RequestTimeout"}));
+    let request_line = match read_bounded_line(&mut reader, &stream, MAX_OPERATOR_REQUEST_LINE_BYTES, deadline) {
+        Ok(BoundedLine::Eof) => return,
+        Ok(BoundedLine::TooLong) => {
+            let _ = write_json_response(&mut stream, 414, &json!({"ok": false, "error": "RequestLineTooLong"}));
             return;
         }
-        match read_bounded_line(&mut reader, MAX_OPERATOR_REQUEST_LINE_BYTES) {
-            Ok(BoundedLine::Eof) => return,
-            Ok(BoundedLine::TooLong) => {
-                let _ = write_json_response(&mut stream, 414, &json!({"ok": false, "error": "RequestLineTooLong"}));
-                return;
-            }
-            Ok(BoundedLine::Bytes(bytes)) => break bytes,
-            Err(_) => {
-                let _ = write_json_response(&mut stream, 408, &json!({"ok": false, "error": "RequestTimeout"}));
-                return;
-            }
+        Ok(BoundedLine::Bytes(bytes)) => bytes,
+        Err(_) => {
+            let _ = write_json_response(&mut stream, 408, &json!({"ok": false, "error": "RequestTimeout"}));
+            return;
         }
     };
     let Ok(request_line) = String::from_utf8(request_line) else {
@@ -823,14 +981,10 @@ fn serve_operator_connection(stream: TcpStream, shared: Arc<OperatorShared>) {
     };
     let method = method.to_owned();
     let target = target.to_owned();
-    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut headers = WipeHeaders::new();
     let mut header_bytes = request_line.len();
     loop {
-        if !set_read_deadline(&stream, deadline) {
-            let _ = write_json_response(&mut stream, 408, &json!({"ok": false, "error": "RequestTimeout"}));
-            return;
-        }
-        match read_bounded_line(&mut reader, MAX_OPERATOR_HEADER_BYTES) {
+        match read_bounded_line(&mut reader, &stream, MAX_OPERATOR_HEADER_BYTES, deadline) {
             Ok(BoundedLine::TooLong) => {
                 let _ = write_json_response(&mut stream, 400, &json!({"ok": false, "error": "HeadersTooLarge"}));
                 return;
@@ -845,11 +999,17 @@ fn serve_operator_connection(stream: TcpStream, shared: Arc<OperatorShared>) {
                     let _ = write_json_response(&mut stream, 400, &json!({"ok": false, "error": "HeadersTooLarge"}));
                     return;
                 }
-                let Ok(line) = String::from_utf8(bytes) else {
-                    let _ = write_json_response(&mut stream, 400, &json!({"ok": false, "error": "BadRequest"}));
-                    return;
+                let raw_line = match String::from_utf8(bytes) {
+                    Ok(line) => line,
+                    Err(error) => {
+                        let mut rejected = error.into_bytes();
+                        wipe_vec(&mut rejected);
+                        let _ = write_json_response(&mut stream, 400, &json!({"ok": false, "error": "BadRequest"}));
+                        return;
+                    }
                 };
-                let line = line.trim_end_matches(['\r', '\n']);
+                let sensitive_line = SensitiveLine(raw_line);
+                let line = sensitive_line.0.trim_end_matches(['\r', '\n']);
                 if line.is_empty() {
                     break;
                 }
@@ -858,11 +1018,12 @@ fn serve_operator_connection(stream: TcpStream, shared: Arc<OperatorShared>) {
                     return;
                 };
                 let name = name.trim().to_ascii_lowercase();
-                let value = value.trim().to_owned();
+                let mut value = value.trim().to_owned();
                 if name.is_empty()
                     || !name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_'))
                     || value.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
                 {
+                    wipe_string(&mut value);
                     let _ = write_json_response(&mut stream, 400, &json!({"ok": false, "error": "BadRequest"}));
                     return;
                 }
@@ -874,7 +1035,7 @@ fn serve_operator_connection(stream: TcpStream, shared: Arc<OperatorShared>) {
             }
         }
     }
-    let Some(content_length) = parse_content_length(&headers) else {
+    let Some(content_length) = parse_content_length(&headers.0) else {
         let _ = write_json_response(&mut stream, 400, &json!({"ok": false, "error": "InvalidContentLength"}));
         return;
     };
@@ -892,26 +1053,36 @@ fn serve_operator_connection(stream: TcpStream, shared: Arc<OperatorShared>) {
                 Ok(read) => remaining -= read,
             }
         }
+        if remaining > 0 && Instant::now() >= deadline {
+            let _ = write_json_response(&mut stream, 408, &json!({"ok": false, "error": "RequestTimeout"}));
+            return;
+        }
         let _ = write_json_response(&mut stream, 413, &json!({"ok": false, "error": "BodyTooLarge"}));
         return;
     }
     let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        if !set_read_deadline(&stream, deadline) || reader.read_exact(&mut body).is_err() {
-            let _ = write_json_response(&mut stream, 408, &json!({"ok": false, "error": "RequestTimeout"}));
-            return;
-        }
+    if content_length > 0
+        && read_body_before_deadline(&mut reader, &stream, &mut body, deadline).is_err()
+    {
+        let _ = write_json_response(&mut stream, 408, &json!({"ok": false, "error": "RequestTimeout"}));
+        return;
     }
     if Instant::now() >= deadline {
         let _ = write_json_response(&mut stream, 408, &json!({"ok": false, "error": "RequestTimeout"}));
         return;
     }
+    // Ownership of parsed headers moves into the pending request. Disarm the
+    // parsing guard only now; all earlier returns above already wiped it.
+    let headers = headers.take();
+    let state = Arc::new(AtomicU8::new(OPERATOR_PENDING_WAITING));
     let (reply, receiver) = mpsc::sync_channel::<OperatorResponse>(1);
     let pending = OperatorPending {
         request: OperatorWireRequest { method, target, headers, body },
         reply,
+        state: state.clone(),
     };
-    if shared.submit(pending).is_err() {
+    if let Err(mut rejected) = shared.submit(pending) {
+        rejected.request.wipe_secrets();
         let _ = write_json_response(&mut stream, 503, &json!({"ok": false, "error": "OperatorBusy"}));
         return;
     }
@@ -919,7 +1090,40 @@ fn serve_operator_connection(stream: TcpStream, shared: Arc<OperatorShared>) {
         Ok(response) => {
             let _ = write_operator_response(&mut stream, &response);
         }
-        Err(_) => {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            match state.compare_exchange(
+                OPERATOR_PENDING_WAITING,
+                OPERATOR_PENDING_CANCELED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    // Cancel won: Host poll will see CANCELED and skip handle(),
+                    // so the 503 is truthful: no ledger/event change occurred.
+                    let _ = write_json_response(&mut stream, 503, &json!({"ok": false, "error": "OperatorUnavailable"}));
+                }
+                Err(OPERATOR_PENDING_HANDLED) => {
+                    // Host claimed ownership just before the timeout. Never
+                    // report 503 for work that may already be executing: wait
+                    // for and relay the authoritative Host-thread response.
+                    match receiver.recv() {
+                        Ok(response) => {
+                            let _ = write_operator_response(&mut stream, &response);
+                        }
+                        Err(_) => {
+                            let _ = write_json_response(&mut stream, 503, &json!({"ok": false, "error": "OperatorUnavailable"}));
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Shutdown drain won the cancel and owns the unavailable reply.
+                    if let Ok(response) = receiver.recv_timeout(Duration::from_millis(100)) {
+                        let _ = write_operator_response(&mut stream, &response);
+                    }
+                }
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
             let _ = write_json_response(&mut stream, 503, &json!({"ok": false, "error": "OperatorUnavailable"}));
         }
     }
