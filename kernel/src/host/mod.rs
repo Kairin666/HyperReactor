@@ -5508,12 +5508,18 @@ impl Host {
         // its stream, a commit that can run — gets the next instant. It became
         // advanceable inside the step that ended, and nothing outside the host
         // will wake the loop for it.
-        if self
-            .llm_rounds
-            .iter()
-            .any(|round| round.can_advance(self.harness.kernel()))
-        {
-            offer(now.saturating_add(1));
+        for round in &self.llm_rounds {
+            if round.can_advance(self.harness.kernel()) {
+                offer(now.saturating_add(1));
+                break;
+            }
+            // An open parent stream or a pending commit can be completely
+            // idle while a child owes a reply. No external wake is guaranteed.
+            if round.aborted.is_none() {
+                for at in round.pending_calls.iter().filter_map(|call| call.deadline) {
+                    offer(at);
+                }
+            }
         }
         if let Some(at) = macro_host::next_wake_us(self, now) {
             offer(at);

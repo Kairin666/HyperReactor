@@ -995,11 +995,13 @@ fn start_call(
             // A call / selector / program invocation that the kernel accepted
             // is a real control action. A refused call stays pure.
             round.pure_view = false;
+            let timeout_ms = host.config().programs.call_timeout_ms;
             round.pending_calls.push(PendingCall {
                 seq: queued.intent.seq,
                 queued: queued.clone(),
                 reply,
-                deadline: None,
+                deadline: (timeout_ms > 0)
+                    .then(|| now.saturating_add(timeout_ms.saturating_mul(1_000))),
             });
         }
         None => round.refuse(queued, "the call was not authorized or could not be delivered"),

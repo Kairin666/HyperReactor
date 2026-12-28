@@ -1572,42 +1572,26 @@ fn poll_calls(host: &mut Host, round: &mut ModelRound, now: u64) {
     } else {
         None
     };
-    let timeout_ms = host.config.programs.call_timeout_ms;
     let mut pending = std::mem::take(&mut round.pending_calls);
-    let mut done = Vec::new();
-    let mut keep = Vec::new();
-    for mut call in pending.drain(..) {
-        let turn = match (round.turn.as_ref(), taken.as_ref()) {
-            (Some(turn), _) | (None, Some(turn)) => turn,
-            (None, None) => {
-                keep.push(call);
-                continue;
-            }
+    pending.retain(|call| {
+        let Some(turn) = round.turn.as_ref().or(taken.as_ref()) else {
+            return true;
         };
-        let deadline = call.deadline.or_else(|| {
-            (timeout_ms > 0).then(|| now.saturating_add(timeout_ms.saturating_mul(1000)))
-        });
-        call.deadline = deadline;
         match call.reply.poll(host.kernel(), turn) {
             crate::signals::Poll::Returned(value) => {
                 round.tool_result(&call.queued, value);
-                done.push(call.seq);
             }
             crate::signals::Poll::Cancelled => {
                 round.refuse(&call.queued, "the call was cancelled before it answered");
-                done.push(call.seq);
             }
-           crate::signals::Poll::Pending => {
-               if deadline.is_some_and(|deadline| now >= deadline) {
-                    round.refuse(&call.queued, "the call did not answer in time");
-                    done.push(call.seq);
-                } else {
-                    keep.push(call);
-                }
+            crate::signals::Poll::Pending if call.deadline.is_some_and(|at| now >= at) => {
+                round.refuse(&call.queued, "the call did not answer in time");
             }
+            crate::signals::Poll::Pending => return true,
         }
-    }
-    round.pending_calls = keep;
+        false
+    });
+    round.pending_calls = pending;
     if let Some(turn) = taken {
         intents::give_back(host, round, turn, now);
     }
