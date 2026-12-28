@@ -427,13 +427,17 @@ impl ProgramCtx {
     fn read_frame(&mut self, roi: Option<Roi>, pin: bool) -> Option<(Arc<StoredFrame>, Option<u64>)> {
         let call = self.next_ticket();
         self.send(ProgramRequest::Frame { call, roi, pin }).ok()?;
+        // A matching refusal is a completed read that returned no frame. It
+        // must unwind immediately; returning None from `take` would make
+        // wait_for park the response and keep waiting for this same call id.
         self.wait_for(call, |response| match response {
             ProgramResponse::Frame { call: id, frame, generation } if id == call => {
-                frame.map(|frame| (frame, generation))
+                Some(frame.map(|frame| (frame, generation)))
             }
             _ => None,
         })
         .ok()
+        .flatten()
     }
 
     /// Pin the exact snapshot authorized by this round's VIEW and feeds. The
@@ -1069,9 +1073,9 @@ fn latest_frame_max_age_ms(config: Option<&crate::contract::TriggerConfig>) -> u
             declared = Some(declared.map_or(validity, |old| old.min(validity)));
         }
     }
-    declared
-        .unwrap_or_else(|| crate::contract::config::LatestWindow::default().max_age_ms)
-        .saturating_mul(1_000)
+    // Keep the declared unit (milliseconds); the single read gate converts it
+    // to the clock's microseconds exactly once.
+    declared.unwrap_or_else(|| crate::contract::config::LatestWindow::default().max_age_ms)
 }
 
 /// One runner of program rounds.
