@@ -40,9 +40,9 @@
 | `op` | 必需字段（除 `op` 外） | Host 调用/语义 |
 | --- | --- | --- |
 | `list` | 无 | `Host::any_quarantined()`，按账本既有顺序列出全部当前隔离项，数量受 64×64 上限约束 |
-| `stats` | `task_scope`, `task_id` | `Host::any_task_stats(TaskKey)` 只读；全零且 `last_active_us=null` 的统一零值视为 `404 UnknownTask` |
-| `confirm` | `task_scope`, `task_id` | `Host::any_task_confirm(capability, task, now)`；成功发既有 `tool.task_confirmed`，有 quarantine/held/无 consumed 时按核心枚举拒绝 |
-| `release` | `task_scope`, `task_id` | `Host::any_task_release(capability, task, now)`；成功发既有 `tool.task_released`；有 held 时 `InFlight` 且不动账本 |
+| `stats` | `task_scope`, `task_id` | `Host::any_task_stats(TaskKey)` + `Host::any_task_in_flight(TaskKey)` 只读：`consumed`/`quarantined`/`last_active_us` 取自前者，`held` 取后者（**所有 Scene** 的存活预留数，含旧 Scene 尚未结算者）；仅当 `consumed==0`、`quarantined==0`、`held==0` 且 `last_active_us==null` 才视为 `404 UnknownTask` |
+| `confirm` | `task_scope`, `task_id` | `Host::any_task_confirm(capability, task, now)`；成功发既有 `tool.task_confirmed`；`held`/`InFlight` 覆盖所有 Scene 的活预留（见 §5），有 quarantine 或无 consumed 时按核心枚举拒绝 |
+| `release` | `task_scope`, `task_id` | `Host::any_task_release(capability, task, now)`；成功发既有 `tool.task_released`；任一 Scene 有 held 时 `InFlight` 且不动账本 |
 | `resolve` | `task_scope`, `task_id`, `member_namespace`, `member_object`, `member_generation`, `resolution: "released" \| "consumed"` | `Host::any_task_resolve_quarantine(capability, task, identity, Resolution, now)`；只处理指定 task 下 quarantined 的该 identity，成功发既有 `tool.quarantine_resolved` |
 
 所有 ID 为 JSON 整数且必须由 `Value::as_u64()` 精确落入 `u64`；task 身份是 `TaskKey{scope,id}`（id 为既有 task hash），member 身份是 `Identity{namespace,object,generation}`。wire 层不接收原始 task 文本，调用者自行按 `host::program::tools::task_hash` 计算 task id。
@@ -50,7 +50,7 @@
 ### 响应
 
 - 成功统一 HTTP 200 `{"ok":true,"operation":"...",...}`：
-  - `stats`: `task_scope`,`task_id`,`stats:{consumed,quarantined,held,last_active_us}`。
+  - `stats`: `task_scope`,`task_id`,`stats:{consumed,quarantined,held,last_active_us}`；`held` 是 operator 视图的**跨所有 Scene** 存活预留数，不是 `LedgerStats.held` 的当前 Scene 子集。
   - `list`: `count`,`entries:[{task_scope,task_id,member_namespace,member_object,member_generation,quarantine_reason,since_us}]`；`quarantine_reason` 是既有事件同形闭集 `uncertain` / `success_without_device_success` / `no_device_report` / `unconfirmed`。
   - `confirm`: `decision:"Confirmed"`,`consumed`。
   - `release`: `decision:"Released"`,`consumed`,`quarantined`。
@@ -62,13 +62,15 @@
 
 ## 5. 处置语义（严格复用 #161）
 
-- `confirm` 只在无 quarantine、无 in-flight 且有 consumed 时成功；有隔离时返回 `Quarantined` 且账本不变。成功只是把该逻辑 task 的 consumed key 释放，之后新的显式调用可以重新使用同一 TaskKey；不会发设备动作。
+- **跨 Scene 的 `InFlight` 口径（N1 修复）。** 场景切换/`seal_scene` 后，旧 Scene 的 reservation 在回执或超时按 `Stale` 结算前仍是活预留；它不进入新 Scene 的隔离，也不计入 `LedgerStats.held`。operator 的 `confirm` / `release` 在到期检查之后按该 TaskKey 在**所有 Scene** 的存活 reservation 守门：只要仍有一个（包括旧 Scene 的）未结算，就返回 `409 InFlight`，不清 recovered consumed/quarantined、不写账本、不发 `tool.task_confirmed`/`tool.task_released` 成功事件。旧 Scene 预留按回执或超时结算为 `Stale` 后不再计入，此时显式处置才可清 recovered 围栏。核心 `Host::any_task_stats(task).held` / `LedgerStats.held` 仍只数当前 active Scene（同时用于新 Scene 的 reserve/quarantine capacity，旧 Scene 预留不会阻塞新 Scene 预留）；`Host::any_task_in_flight(task)` 与 operator HTTP `stats.held` 返回跨所有 Scene 的存活数，二者口径不同且均有明确 API/字段，绝不出现 operator `stats.held=0` 而 gate 报 `InFlight`。
+- `confirm` 只在无 quarantine、无**任何 Scene** 的 in-flight 预留且有 consumed 时成功；有活预留（任意 Scene）时优先返回 `InFlight`，否则有隔离时返回 `Quarantined`，均不改变账本。成功只是把该逻辑 task 的 consumed key 释放，之后新的显式调用可以重新使用同一 TaskKey；不会发设备动作。
 - `resolve Released` 只解除该 member 的隔离。**不会自动重试/重放**：必须下一次显式 `any` 调用才可重新选同一 member。`resolve Consumed` 把该次不确定结果记作已发生并继续去重：下一次显式调用跳过该 member，选下一个。
-- `release` 在有 live reservation 时始终 `InFlight` 且不修改账本、不发事件；ledger 到期/回执先按既有规则处理。成功清除该 task 的 consumed/quarantine，发既有 `tool.task_released`，不重放。
+- `release` 在任一 Scene 有 live reservation 时始终 `InFlight` 且不修改账本、不发事件；ledger 到期/回执先按既有规则处理。成功清除该 task 的 consumed/quarantine，发既有 `tool.task_released`，不重放。
 - 所有已由 Host 处理的成功/拒绝均走现有 bus（没有第二账本）：成功读/处置追加 `operator.access`（`actor`,`operation`,`result:"ok"`,可有 task/decision）；所有控制线程拒绝追加 `operator.refused`（`operation`,`reason`,`authenticated`，已认证时带 `actor` 与 task 数值）。被 reply 超时取消而跳过的 pending、worker framing/容量/读取超时拒绝均不追加任何 operator 事件、不调用 Host、不改账本。事件不含 token、Authorization、请求体原文或自由文本。生命周期成功另外保留原 `tool.task_confirmed` / `tool.task_released` / `tool.quarantine_resolved` / `tool.quarantined` 事件；durable audit/journal 对 `Other` kind 的脱敏规则照旧。
 
 ## 6. 验证入口与边界
 
 - Headless 合成集成测试：`cargo test --manifest-path kernel/Cargo.toml --test any_operator_control -- --test-threads=1`（recording device + 合成候选/External caller；无 Provider/Chrome）。覆盖真实 loopback TCP 的：未启用时无 operator 审计/控制效果且正常 quarantine 保持；真实 `hr-host` 二进制拒绝不完整 opt-in 且 stdout 为空；**真实 `hr-host --operator-harness --self-test` 进程用 RecordingDevice 启动、announce 不含 token 的 loopback endpoint、授权 `list` 得 200、最终摘要/标准输出/stderr 不含 token、退出后 listener 已关闭**；授权 stats/list 的 reason/since；有 quarantine 的 confirm 得 `Quarantined`；resolve Released 不自动重放、下一次同 selector 显式调用才重选；resolve Consumed 保持去重（下一次**无过滤/包含第二成员**的显式调用跳过已消费 member1 选 member2，证明不是只靠 ids:[1] 把第二次调用挡空）；release held 得 `InFlight`、成功发 `tool.task_released`；坏 token/缺 header/坏 Host/Origin/坏 schema/未知 task/超长 body、缺 Content-Length 的 GET/OPTIONS/POST estop 拒绝；**逐字节慢滴请求行在绝对 3 秒 deadline 返回 408、16 条慢连接填满后合法请求先 503 OperatorBusy、deadline 后自动恢复 200；pending reply 等 5 秒超时回 503 后迟到 Host poll 返回 0 且账本/quarantine/last_active/acts/审计无变化**；审计事件不含秘密。
+- N1 回归（`kernel/tests/any_ledger_recovery.rs` 的 `operator_in_flight_gates_cover_sealed_scene_reservations_of_recovered_fences`）：durable Host 写入两个 consumed 任务 → 新 Host 恢复 sticky consumed 围栏 → 新 Scene 为同 TaskKey 发起并 hold 预留 → 切到下一 Scene 但旧 Scene 预留仍未结算 → 真实 loopback `stats` 报 `held=1`/`consumed=1`，`confirm` 与 `release` 都 409 `InFlight`，核心 `LedgerStats.held=0` 而 recovered consumed 保留且无成功事件/设备动作 → 旧预留回执按 `Stale` 结算后才 `confirm` 成功清掉第一把围栏；另一把用同样窗口验证 `release` 成功，均不重放。
 - 该套测试是控制面黑盒（raw TCP bytes）加真实 Host/RecordingDevice 的 headless harness；二进制正例走真实 `hr-host` 的 `--operator-harness --self-test` 诊断路径和实际 live loop（不是只调用库 runtime）。它没有运行 Chrome、真实 Provider 或真实 OS 输入，也不替代独立安全审查/CI/最终树验证；完整浏览器场景仍需单独 live 验证。
 - 剩余边界：这是 async 的既有 bus 审计，不是独立 durable operator 账本；启用前的拒绝（进程未监听）不产生事件；worker 直接拒绝未审计如上。token 文件的操作系统 ACL/轮换由部署者负责；本模块只做有界读取、常量时间比较与自愿的进程内缓冲覆写，不承诺清除 OS/硬件/分配器副本。本切片不实现 Any ledger 的 checkpoint 恢复（另属 W5-4），不改变 quarantine/reason/TTL/Claim 规则。

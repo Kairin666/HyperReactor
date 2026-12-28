@@ -248,7 +248,10 @@ pub struct ReservationInfo {
 pub struct LedgerStats {
     pub consumed: usize,
     pub quarantined: usize,
-    /// Reservations in flight for this key in the current scene.
+    /// Reservations in flight for this key in the current active scene. Kept
+    /// scene-scoped for reserve capacity and core stats compatibility; operator
+    /// gates and the operator HTTP `stats.held` count cover every scene instead
+    /// (`Host::any_task_in_flight`).
     pub held: usize,
     pub last_active_us: Option<u64>,
 }
@@ -442,6 +445,16 @@ impl DynamicState {
         self.reservations
             .iter()
             .filter(|(_, r)| r.task == task && Some(r.scene) == scene)
+            .count()
+    }
+    /// Reservations for this task in every scene, including old-scene leases
+    /// retained until receipt or timeout after a scene switch/seal. Operator
+    /// disposition gates use this count; reserve capacity and `held` stay
+    /// current-scene. Callers apply expiry first when they need a live gate.
+    fn held_any(&self, task: TaskKey) -> usize {
+        self.reservations
+            .iter()
+            .filter(|(_, r)| r.task == task)
             .count()
     }
     fn blocked(&self, task: TaskKey, id: Identity) -> bool {
@@ -897,12 +910,14 @@ impl DynamicState {
         released
     }
 
-    /// Release only when no live reservation for this key remains. Checking and
-    /// dropping happen under the one ledger lock, so a late in-flight effect
-    /// cannot race a key release and begin sharing that key with a new task.
+    /// Release only when no live reservation for this key remains in any scene
+    /// (old-scene reservations are still live until receipt or timeout).
+    /// Checking and dropping happen under the one ledger lock, so a late
+    /// in-flight effect cannot race a key release and begin sharing that key
+    /// with a new task.
     fn release_if_idle(&mut self, task: TaskKey, now: u64) -> IdleRelease {
         self.expire(now);
-        if self.held(task) > 0 {
+        if self.held_any(task) > 0 {
             return IdleRelease::InFlight;
         }
         let Some(ledger) = self.tasks.get(&task) else {
@@ -921,14 +936,15 @@ impl DynamicState {
     }
 
     /// The host confirms the logical task succeeded. A key with an undecided
-    /// member cannot be confirmed; release it explicitly instead.
+    /// member or any live reservation in any scene cannot be confirmed; release
+    /// it explicitly instead.
     fn confirm(&mut self, task: TaskKey, now: u64) -> bool {
         self.expire(now);
         let undecided = self
             .tasks
             .get(&task)
             .is_some_and(|l| !l.quarantined.is_empty())
-            || self.held(task) > 0;
+            || self.held_any(task) > 0;
         !undecided && self.release(task, now)
     }
 }
@@ -1312,6 +1328,17 @@ impl TargetSet {
         });
         entries
     }
+    /// Recorded live reservations for `task` across every scene, including
+    /// old-scene leases retained after a scene switch/seal. This is the count
+    /// used by operator confirm/release gates and the operator HTTP stats view;
+    /// `ledger_stats(task).held` intentionally remains current-scene only.
+    /// Read-only: callers that need a live gate apply expiry under the lock
+    /// first via the mutating operator paths.
+    pub(crate) fn held_any(&self, task: TaskKey) -> usize {
+        self.ledger()
+            .map_or(0, |d| d.held_any(task))
+    }
+
     pub fn ledger_stats(&self, task: TaskKey) -> LedgerStats {
         let Some(d) = self.ledger() else {
             return LedgerStats::default();

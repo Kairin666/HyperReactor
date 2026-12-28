@@ -24,15 +24,19 @@ use hyperreactor_kernel::{
         testing::{ActScript, RecordingDevice, scene},
     },
     obs::EventKind,
+    operator::{OPERATOR_PATH, OperatorRuntime},
     security::{Mode, Rule},
     targets::{LedgerStats, QuarantineReason, Resolution, Scene, TaskKey},
     triggers::Event,
 };
 use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 const NOW: u64 = 2_000_000;
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
@@ -1047,4 +1051,320 @@ fn malformed_or_over_limit_any_fence_checkpoints_fail_closed_without_dropping_gu
     assert_eq!(recovered.any_quarantined().len(), 0);
     drop(recovered);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------------------
+// N1 regression: operator InFlight covers old-scene reservations retained
+// after a scene switch/seal, including while a recovered consumed fence is
+// still pinning the task key. Exercised through the real loopback operator
+// HTTP control plane (stats / confirm / release), not just Host internals.
+// ---------------------------------------------------------------------------
+
+const N1_OPERATOR_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+struct OperatorReply {
+    status: u16,
+    body: Value,
+    raw: String,
+}
+
+fn parse_operator_reply(raw: &[u8]) -> OperatorReply {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("HTTP header terminator");
+    let head = std::str::from_utf8(&raw[..split]).expect("ASCII HTTP headers");
+    let status = head
+        .lines()
+        .next()
+        .expect("status line")
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse::<u16>()
+        .expect("numeric status");
+    let body: Value = serde_json::from_slice(&raw[split + 4..]).expect("JSON response body");
+    OperatorReply {
+        status,
+        body,
+        raw: String::from_utf8_lossy(raw).into_owned(),
+    }
+}
+
+/// One real loopback operator request. Host/runtime stay on the test thread;
+/// a small client thread sends the authorized bytes and waits for the reply.
+fn operator_command(
+    host: &mut Host,
+    runtime: &mut OperatorRuntime,
+    clock: &ManualClock,
+    command: Value,
+) -> OperatorReply {
+    let addr: SocketAddr = runtime.local_addr();
+    let body = serde_json::to_vec(&command).expect("serialize operator command");
+    let mut raw = format!(
+        "POST {OPERATOR_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nAuthorization: Bearer {N1_OPERATOR_TOKEN}\r\nX-HRT-Operator: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        addr.port(),
+        body.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(&body);
+    let (sender, receiver) = mpsc::channel::<Vec<u8>>();
+    let client = thread::spawn(move || {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .expect("connect to loopback operator endpoint");
+        stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.write_all(&raw).expect("write complete operator request");
+        stream.flush().unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).expect("read complete operator response");
+        sender.send(bytes).expect("relay operator response to control thread");
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let raw = loop {
+        runtime.poll(host, clock.now());
+        match receiver.try_recv() {
+            Ok(raw) => break raw,
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                panic!("operator client disconnected without a response")
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "operator request was not answered by the Host control thread"
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+    client.join().expect("operator client thread");
+    parse_operator_reply(&raw)
+}
+
+fn operator_cmd_for_task(op: &str, task: TaskKey) -> Value {
+    json!({"op": op, "task_scope": task.scope, "task_id": task.id})
+}
+
+#[test]
+fn operator_in_flight_gates_cover_sealed_scene_reservations_of_recovered_fences() {
+    let dir = fresh_dir("n1-operator-inflight");
+    let cfg = durable_tools(&dir);
+    let mut original = World::open(cfg.clone(), dir.clone(), None);
+    let caller = original.caller;
+    original.candidates(1);
+    selector_send(
+        &mut original,
+        json!({"task":"n1-recovered-confirm","count":1,"selector":{"ids":[1]}}),
+    );
+    selector_send(
+        &mut original,
+        json!({"task":"n1-recovered-release","count":1,"selector":{"ids":[1]}}),
+    );
+    let confirm_key = lifecycle_task("n1-recovered-confirm");
+    let release_key = lifecycle_task("n1-recovered-release");
+    for key in [confirm_key, release_key] {
+        let stats = original.host.any_task_stats(key);
+        assert_eq!((stats.consumed, stats.quarantined), (1, 0), "pre-checkpoint consumed fence: {stats:?}");
+    }
+    let saved_at = original.clock.now();
+    original.host.checkpoint_now().expect("write recovered-fence baseline");
+    drop(original);
+
+    let mut world = World::open(cfg.clone(), dir.clone(), Some(caller));
+    assert_eq!(world.acts().len(), 0, "restore never replays the pre-checkpoint clicks");
+    world.clock.set(saved_at + 10_000);
+    world.candidates(2);
+    world.step();
+    for key in [confirm_key, release_key] {
+        assert_eq!(world.host.any_task_stats(key).consumed, 1, "recovered consumed fence survived the new Scene");
+        assert_eq!(world.host.any_task_in_flight(key), 0);
+    }
+    world.host.resume_recovered(caller).expect("resume restored caller explicitly");
+    let any_tool = world.host.tool_handle("any").expect("restored any tool binding");
+    world.host.resume_recovered(any_tool).expect("resume restored any tool explicitly");
+
+    // A new-scene (epoch 2) reservation for the recovered consumed task. It is
+    // held in flight by the device, so no host receipt can have settled it.
+    world.device.hold_acts(true);
+    let turn_confirm = world.turn();
+    let start_confirm = world.clock.now();
+    let (_round, _reply) = world
+        .host
+        .signal_tool(
+            "any",
+            &turn_confirm,
+            json!({"task":"n1-recovered-confirm","count":1,"selector":{"ids":[2]}}),
+            start_confirm + 1,
+        )
+        .expect("the new-scene reservation round starts");
+    assert!(
+        pump_until(&mut world, |world| world.device.held_tickets().len() == 1),
+        "the new-scene action is held without a host receipt"
+    );
+    assert_eq!(world.host.any_task_stats(confirm_key).held, 1, "same-scene core held remains unchanged");
+    assert_eq!(world.host.any_task_in_flight(confirm_key), 1, "same-scene all-scene held agrees");
+    let acts_confirm_reserved = world.acts().len();
+
+    // Switch to epoch 3 while the epoch-2 reservation R stays in flight. The
+    // sticky recovered consumed fence survives, while core held becomes 0.
+    world.clock.set(world.clock.now() + 10_000);
+    world.candidates(3);
+    world.step();
+    let core = world.host.any_task_stats(confirm_key);
+    assert_eq!(core.consumed, 1, "recovered fence survives the sealed-scene window");
+    assert_eq!(core.quarantined, 0);
+    assert_eq!(core.held, 0, "core LedgerStats.held remains current-scene only");
+    assert_eq!(world.host.any_task_in_flight(confirm_key), 1, "old-scene reservation is still live");
+
+    let mut runtime = OperatorRuntime::start(
+        &mut world.host,
+        "n1-operator",
+        N1_OPERATOR_TOKEN.as_bytes().to_vec(),
+        0,
+    )
+    .expect("explicit loopback operator runtime");
+    let stats = operator_command(
+        &mut world.host,
+        &mut runtime,
+        &world.clock,
+        operator_cmd_for_task("stats", confirm_key),
+    );
+    assert_eq!(stats.status, 200, "{}", stats.raw);
+    assert_eq!(stats.body["stats"]["held"], json!(1), "operator HTTP stats.held reports the sealed-scene reservation");
+    assert_eq!(stats.body["stats"]["consumed"], json!(1));
+    assert_eq!(stats.body["stats"]["quarantined"], json!(0));
+
+    let confirm = operator_command(
+        &mut world.host,
+        &mut runtime,
+        &world.clock,
+        operator_cmd_for_task("confirm", confirm_key),
+    );
+    assert_eq!(confirm.status, 409, "{}", confirm.raw);
+    assert_eq!(confirm.body["ok"], json!(false));
+    assert_eq!(confirm.body["operation"], json!("confirm"));
+    assert_eq!(confirm.body["error"], json!("InFlight"));
+    let release = operator_command(
+        &mut world.host,
+        &mut runtime,
+        &world.clock,
+        operator_cmd_for_task("release", confirm_key),
+    );
+    assert_eq!(release.status, 409, "{}", release.raw);
+    assert_eq!(release.body["ok"], json!(false));
+    assert_eq!(release.body["operation"], json!("release"));
+    assert_eq!(release.body["error"], json!("InFlight"));
+    assert_eq!(world.host.any_task_stats(confirm_key).consumed, 1, "refused confirm/release leave the recovered fence untouched");
+    assert_eq!(world.host.any_task_in_flight(confirm_key), 1);
+    assert_eq!(world.acts().len(), acts_confirm_reserved, "refused operator calls never act");
+    assert!(lifecycle_events(&world, "tool.task_confirmed").is_empty(), "no false confirm success event");
+    assert!(lifecycle_events(&world, "tool.task_released").is_empty(), "no false release success event");
+
+    // The old-scene click finishes; its host receipt settles the reservation as
+    // Stale: no consumption, no quarantine, no replay, and still no fence loss.
+    world.device.start_acts();
+    assert!(pump_until(&mut world, |world| world.host.rounds().is_empty()), "the held synthetic click completes");
+    world.host.kernel_mut().fail(turn_confirm);
+    let unsettled = lifecycle_events(&world, "tool.receipt_unsettled");
+    assert_eq!(unsettled.len(), 1, "the old-scene success receipt is reported unsettled: {unsettled:?}");
+    assert_eq!(unsettled[0]["disposition"], json!("Stale"), "the old-scene reservation settles as Stale: {unsettled:?}");
+    assert_eq!(world.host.any_task_in_flight(confirm_key), 0, "Stale settlement removes the old-scene reservation");
+    let after_stale = world.host.any_task_stats(confirm_key);
+    assert_eq!((after_stale.consumed, after_stale.quarantined, after_stale.held), (1, 0, 0), "Stale receipt keeps the recovered fence and never quarantines into the new scene");
+    assert_eq!(world.acts().len(), acts_confirm_reserved, "Stale settlement never replays the click");
+
+    // Only now may the explicit operator confirm clear recovered consumed X.
+    let confirmed = operator_command(
+        &mut world.host,
+        &mut runtime,
+        &world.clock,
+        operator_cmd_for_task("confirm", confirm_key),
+    );
+    assert_eq!(confirmed.status, 200, "{}", confirmed.raw);
+    assert_eq!(confirmed.body["ok"], json!(true));
+    assert_eq!(confirmed.body["operation"], json!("confirm"));
+    assert_eq!(confirmed.body["decision"], json!("Confirmed"));
+    assert_eq!(confirmed.body["consumed"], json!(1));
+    let cleared = world.host.any_task_stats(confirm_key);
+    assert_eq!((cleared.consumed, cleared.quarantined, cleared.held, cleared.last_active_us), (0, 0, 0, None));
+    assert_eq!(world.host.any_task_in_flight(confirm_key), 0);
+    let confirm_events = lifecycle_events(&world, "tool.task_confirmed");
+    assert_eq!(confirm_events.len(), 1, "{confirm_events:?}");
+    assert_eq!(confirm_events[0]["actor"], json!("n1-operator"));
+    assert_eq!(confirm_events[0]["task_id"], json!(confirm_key.id));
+    assert_eq!(confirm_events[0]["consumed"], json!(1));
+    assert_eq!(world.acts().len(), acts_confirm_reserved, "confirm never replays the consumed click");
+
+    // Second recovered consumed key for the release path: reserve in epoch 3,
+    // switch to epoch 4 while R2 stays in flight, refuse release, settle Stale,
+    // then release clears the recovered consumed fence without any action.
+    let turn_release = world.turn();
+    let start_release = world.clock.now();
+    let (_round, _reply) = world
+        .host
+        .signal_tool(
+            "any",
+            &turn_release,
+            json!({"task":"n1-recovered-release","count":1,"selector":{"ids":[2]}}),
+            start_release + 1,
+        )
+        .expect("the second new-scene reservation round starts");
+    assert!(pump_until(&mut world, |world| world.device.held_tickets().len() == 1), "the second new-scene action is held");
+    assert_eq!(world.host.any_task_stats(release_key).held, 1);
+    let acts_release_reserved = world.acts().len();
+    world.clock.set(world.clock.now() + 10_000);
+    world.candidates(4);
+    world.step();
+    let core = world.host.any_task_stats(release_key);
+    assert_eq!((core.consumed, core.quarantined, core.held), (1, 0, 0), "release task keeps recovered fence with current-scene held=0");
+    assert_eq!(world.host.any_task_in_flight(release_key), 1);
+    let release_inflight = operator_command(
+        &mut world.host,
+        &mut runtime,
+        &world.clock,
+        operator_cmd_for_task("release", release_key),
+    );
+    assert_eq!(release_inflight.status, 409, "{}", release_inflight.raw);
+    assert_eq!(release_inflight.body["operation"], json!("release"));
+    assert_eq!(release_inflight.body["error"], json!("InFlight"));
+    assert_eq!(world.host.any_task_stats(release_key).consumed, 1, "refused release leaves recovered consumed untouched");
+    assert_eq!(world.host.any_task_in_flight(release_key), 1);
+    assert!(lifecycle_events(&world, "tool.task_released").is_empty(), "refused release emits no success event");
+    assert_eq!(world.acts().len(), acts_release_reserved);
+
+    world.device.start_acts();
+    assert!(pump_until(&mut world, |world| world.host.rounds().is_empty()), "the second held synthetic click completes");
+    world.host.kernel_mut().fail(turn_release);
+    let unsettled = lifecycle_events(&world, "tool.receipt_unsettled");
+    assert_eq!(unsettled.len(), 2, "both old-scene receipts are reported unsettled: {unsettled:?}");
+    assert_eq!(unsettled[1]["disposition"], json!("Stale"), "the second old-scene reservation settles as Stale: {unsettled:?}");
+    assert_eq!(world.host.any_task_in_flight(release_key), 0);
+    let after_stale = world.host.any_task_stats(release_key);
+    assert_eq!((after_stale.consumed, after_stale.quarantined, after_stale.held), (1, 0, 0), "Stale settlement keeps the second recovered fence");
+    assert_eq!(world.acts().len(), acts_release_reserved);
+
+    let released = operator_command(
+        &mut world.host,
+        &mut runtime,
+        &world.clock,
+        operator_cmd_for_task("release", release_key),
+    );
+    assert_eq!(released.status, 200, "{}", released.raw);
+    assert_eq!(released.body["ok"], json!(true));
+    assert_eq!(released.body["operation"], json!("release"));
+    assert_eq!(released.body["decision"], json!("Released"));
+    assert_eq!(released.body["consumed"], json!(1));
+    assert_eq!(released.body["quarantined"], json!(0));
+    let cleared = world.host.any_task_stats(release_key);
+    assert_eq!((cleared.consumed, cleared.quarantined, cleared.held, cleared.last_active_us), (0, 0, 0, None));
+    assert_eq!(world.host.any_task_in_flight(release_key), 0);
+    let release_events = lifecycle_events(&world, "tool.task_released");
+    assert_eq!(release_events.len(), 1, "{release_events:?}");
+    assert_eq!(release_events[0]["actor"], json!("n1-operator"));
+    assert_eq!(release_events[0]["task_id"], json!(release_key.id));
+    assert_eq!(release_events[0]["consumed"], json!(1));
+    assert_eq!(release_events[0]["quarantined"], json!(0));
+    assert_eq!(world.acts().len(), acts_release_reserved, "release never replays an effect");
+
+    runtime.shutdown(&mut world.host);
+    world.cleanup();
 }
