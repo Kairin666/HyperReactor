@@ -552,6 +552,12 @@ fn effect_intent(
             });
             if let Some(state) = host.round_mut(round.id) {
                 state.bind_effect_id(round.stream, call_id, effect_id);
+                if let Some(id) = &queued.call_id {
+                    state.function_effects.insert(effect_id, super::round::FunctionEffect {
+                        call_id: id.clone(),
+                        device: None,
+                    });
+                }
             }
             round.actions += 1;
             // An effect accepted by the kernel is a real action; a refused

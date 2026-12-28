@@ -811,6 +811,41 @@ fn nothing_is_emitted_until_the_arguments_are_complete() {
 }
 
 #[test]
+fn a_sealed_item_needs_a_nonempty_identity_for_its_receipt() {
+    for id in ["", "   "] {
+        let mut parser = FunctionsParser::new();
+        let step = seal(&mut parser, 0, id, "click", r#"{"x":1,"y":2}"#);
+        assert!(step.intents().is_empty());
+        assert_eq!(step.error(), Some(&ParseError::Malformed));
+    }
+}
+
+#[test]
+fn a_sealed_item_cannot_be_rebound_to_a_second_call() {
+    let args = r#"{"x":1,"y":2}"#;
+    for announced in [false, true] {
+        let mut parser = FunctionsParser::new();
+        if announced {
+            let added = Event::ItemAdded(json!({
+                "type":"function_call","id":"fc_1","call_id":"call_1","name":"click"
+            }));
+            assert!(parser.feed(1, &added).is_ok());
+        }
+        let first = seal(&mut parser, 2, "fc_1", "click", args);
+        assert_eq!(first.intents().len(), 1);
+        let rebound = item_done(json!({
+            "type":"function_call","id":"fc_1","call_id":"call_2","name":"click","arguments":args
+        }));
+        let next = parser.feed(3, &rebound);
+        assert!(
+            next.intents().is_empty(),
+            "unexpected second action for announced={announced}"
+        );
+        assert_eq!(next.error(), Some(&ParseError::Conflict));
+    }
+}
+
+#[test]
 fn a_sealed_call_is_never_emitted_twice() {
     let arguments = r#"{"action":{"speak":{"text":"hello"}}}"#;
     let item = json!({"type": "function_call", "call_id": "c1", "name": "", "arguments": arguments});

@@ -14,7 +14,7 @@ use crate::{
     tools::Stream,
     triggers::Target,
 };
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Where a child round came from inside a macro step. The macro itself has no
 /// round of its own; `parent_round` is the round that invoked the step.
@@ -128,6 +128,14 @@ impl EffectLedger {
     }
 }
 
+/// A direct Functions call awaiting stream collection. A device receipt can
+/// distinguish rejection from uncertainty even when both fail in the kernel.
+#[derive(Debug)]
+pub(super) struct FunctionEffect {
+    pub call_id: String,
+    pub device: Option<crate::checkpoint::DeviceOutcome>,
+}
+
 /// One in-flight round.
 #[derive(Debug)]
 pub struct RoundState {
@@ -155,6 +163,8 @@ pub struct RoundState {
     /// call id). The id is assigned once when the effect is queued and never
     /// reused when this round opens a second stream.
     pub effect_ids: Vec<(Stream, u32, u64)>,
+    /// Provider calls on the current stream, keyed by stable round effect id.
+    pub(super) function_effects: BTreeMap<u64, FunctionEffect>,
     /// Monotonic microseconds the scheduler emitted the round at.
     pub fired_us: u64,
     /// The scheduled opportunity/arrival this round serves. Validity anchors here.
@@ -446,6 +456,7 @@ impl RoundTable {
             },
             ledger: EffectLedger::default(),
             effect_ids: Vec::new(),
+            function_effects: BTreeMap::new(),
             fired_us: turn.fired_us(),
             opportunity_us: turn.opportunity_us(),
             evidence_us: None,

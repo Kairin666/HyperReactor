@@ -523,6 +523,65 @@ fn cleanup(path: &PathBuf) {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn direct_function_receipts_survive_archive_and_follow() {
+    let scripts = vec![
+        vec![call("say", "speak", r#"{"text":"ready"}"#), completed()],
+        vec![completed()],
+    ];
+    let mut world = World::new(HostConfig::default(), scripts, ProgramRegistry::new());
+    let mut config = text_trigger("m");
+    config.input.tools.tail = vec!["speak".into()];
+    config.context.follow = true;
+    let handle = world.register(0, config);
+    for _ in 0..2_000 {
+        world.step(0);
+        if world.host.scene().observed {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    assert!(world.host.scene().observed);
+    world.deliver("m");
+    world.settle();
+    assert_eq!(
+        world.events(EventKind::EffectApplied).len(),
+        1,
+        "{:?} {:?}",
+        world.refusals(),
+        world.events(EventKind::EffectRejected)
+    );
+    let head = world
+        .host
+        .archive()
+        .head(Some(handle))
+        .expect("visible commit");
+    let archived: Vec<Value> = world
+        .host
+        .harness_mut()
+        .archive_mut()
+        .unwrap()
+        .load(head)
+        .unwrap()
+        .items()
+        .cloned()
+        .collect();
+    world.deliver("m");
+    world.settle();
+    let requests = world.transport.requests();
+    for input in [&archived, &requests[1].input] {
+        let pair = input
+            .iter()
+            .filter(|item| item["call_id"] == "say")
+            .collect::<Vec<_>>();
+        assert_eq!(pair.len(), 2, "one persisted call and result: {pair:?}");
+        assert_eq!(pair[0]["type"], "function_call");
+        assert_eq!(pair[1]["type"], "function_call_output");
+        let result: Value = serde_json::from_str(pair[1]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(result, serde_json::json!({"status":"applied"}));
+    }
+}
+
+#[test]
 fn model_entry_keep_and_edit_create_new_nodes_and_the_next_round_reads_them() {
     let scripts = vec![
         vec![TransportEvent::TextDelta("alpha".to_owned()), completed()],
