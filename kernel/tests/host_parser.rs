@@ -1059,6 +1059,74 @@ fn a_tool_named_after_an_operation_takes_its_own_parameters() {
 }
 
 #[test]
+fn functions_macro_reference_matches_published_labels_and_positive_versions() {
+    let max = "x".repeat(64);
+    for id in [
+        "click_t2",
+        "run-task.v1@7",
+        &max,
+        &format!("{max}@4294967295"),
+    ] {
+        let args = json!({"id":id,"args":["input",1]});
+        let mut parser = FunctionsParser::new();
+        let intents = seal(&mut parser, 0, "m", "macro", &args.to_string())
+            .into_result()
+            .unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(
+            intents[0].kind,
+            IntentKind::Macro {
+                id: id.into(),
+                args: vec![json!("input"), json!(1)]
+            }
+        );
+        assert_eq!(
+            first(&json!({"macro":args}).to_string()).unwrap(),
+            intents[0].kind
+        );
+    }
+}
+
+#[test]
+fn functions_macro_reference_rejects_bad_pins_and_extra_fields() {
+    for id in [
+        "",
+        "@2",
+        "a@",
+        "a@0",
+        "a@01",
+        "a@+1",
+        "a@-1",
+        "a@v1",
+        "a@1@2",
+        "a@4294967296",
+        "a@ 1",
+        "a/b",
+        "a b",
+        "a\\b",
+        "a:1",
+        &"a".repeat(65),
+    ] {
+        let result = first(&json!({"macro":{"id":id}}).to_string());
+        assert_eq!(result, Err(ParseError::Malformed), "{id}");
+    }
+    for args in [
+        json!({"id":"a","version":1}),
+        json!({"id":"a","arg":[1]}),
+        json!({"id":"a","args":null}),
+    ] {
+        let mut parser = FunctionsParser::new();
+        assert!(
+            matches!(
+                seal(&mut parser, 0, "m", "macro", &args.to_string()).into_result(),
+                Err(ParseError::Malformed)
+            ),
+            "{args}"
+        );
+    }
+}
+
+#[test]
 fn edit_tool_schema_is_an_argument_object_with_required_ops_array() {
     let tools = hyperreactor_kernel::host::assembly::core_tools();
     let edit = tools

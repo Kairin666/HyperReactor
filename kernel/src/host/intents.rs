@@ -233,7 +233,11 @@ fn dispatch(host: &mut Host, round: &mut ModelRound, queued: Queued, now: u64) {
     // call id. That lifecycle marker stays acceptable; a forged `end` tool call
     // has a call id and is refused like every other non-run tool.
     let protocol_end = queued.call_id.is_none() && matches!(&kind, IntentKind::End);
-    if selector_only && !matches!(&kind, IntentKind::Macro { .. }) && !protocol_end {
+    if selector_only
+        && !protocol_end
+        && !(matches!(&kind, IntentKind::Macro { .. })
+            && queued.call_id.as_deref().is_some_and(|id| round.parser.is_selector_run(id)))
+    {
         let tool = llm::intent_name(&queued.intent);
         round.sealed.insert(queued.intent.seq, Sealed::Other);
         round.refuse(&queued, &format!("tool `{tool}` is not offered in this macro selector round; only `run` may choose an advertised macro"));

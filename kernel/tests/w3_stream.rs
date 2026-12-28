@@ -2609,9 +2609,8 @@ fn model_wait_barrier_holds_for_a_running_macro_before_stream_completion() {
         model_trigger("caller", Protocol::Functions, vec!["speak"]),
     );
     let rich: Value = serde_json::from_str(DEFINE_RICH_EXAMPLE).unwrap();
-    let mut def: hyperreactor_kernel::macros::MacroDef =
+    let def: hyperreactor_kernel::macros::MacroDef =
         serde_json::from_value(rich["macro"].clone()).unwrap();
-    def.id = "clickT2".into();
     rig.host
         .macro_runner_mut()
         .publish_approved(def, rig.now)
@@ -2621,7 +2620,7 @@ fn model_wait_barrier_holds_for_a_running_macro_before_stream_completion() {
         .grant(
             None,
             Principal::Trigger(trigger),
-            "clickT2",
+            "click_t2",
             1,
             Level::Use,
             rig.now,
@@ -2631,7 +2630,7 @@ fn model_wait_barrier_holds_for_a_running_macro_before_stream_completion() {
     rig.fire("caller");
     assert!(rig.until(|r| r.requests().len() == 1));
     let sink = rig.transport.sink(0);
-    assert!(sink.send(args_done("macro", "macro", json!({"id":"clickT2"}))));
+    assert!(sink.send(args_done("macro", "macro", json!({"id":"click_t2"}))));
     assert!(sink.send(args_done("wait", "wait", json!({"ms":1}))));
     assert!(sink.send(args_done("say", "speak", json!({"text":"finished"}))));
     assert!(rig.until(|r| r.device.held_tickets().len() == 1));
@@ -2654,6 +2653,89 @@ fn model_wait_barrier_holds_for_a_running_macro_before_stream_completion() {
     assert!(rig.until(|r| r.host.llm_rounds().is_empty()));
     assert_eq!(rig.requests().len(), 1);
     assert_eq!(rig.device.acts().len(), 1);
+}
+
+#[test]
+fn functions_macro_reference_runs_the_pinned_version_and_rechecks_its_grant() {
+    use hyperreactor_kernel::host::assembly::DEFINE_RICH_EXAMPLE;
+    for (id, change, expected_x) in [
+        ("click_t2", "", Some(30.0)),
+        ("click_t2@1", "", Some(10.0)),
+        ("click_t2@3", "", None),
+        ("click_t2@1", "revoke", None),
+        ("click_t2@1", "retire", None),
+        ("click_t2", "revoke_latest", None),
+    ] {
+        let mut rig = ManualRig::new(vec![], ProgramRegistry::new());
+        let mut config = model_trigger("caller", Protocol::Functions, vec![]);
+        config.output.macros = vec!["click_t2".into()];
+        let t2 = rig.register(1, Ring::Reactor, config);
+        let mut rich: Value = serde_json::from_str(DEFINE_RICH_EXAMPLE).unwrap();
+        let mut grants = vec![];
+        for (version, x) in [(1, 10), (2, 30)] {
+            rich["macro"]["version"] = json!(version);
+            rich["macro"]["steps"][0]["body"]["args"]["x"] = json!(x);
+            let def = serde_json::from_value(rich["macro"].clone()).unwrap();
+            let runner = rig.host.macro_runner_mut();
+            runner.publish_approved(def, rig.now).unwrap();
+            grants.push(
+                runner
+                    .grant(
+                        None,
+                        Principal::Trigger(t2),
+                        "click_t2",
+                        version,
+                        Level::Use,
+                        rig.now,
+                    )
+                    .unwrap(),
+            );
+        }
+        rig.fire("caller");
+        assert!(rig.until(|r| r.requests().len() == 1));
+        assert!(
+            rig.requests()[0]
+                .tools
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|tool| tool["name"] == "macro")
+        );
+        let runner = rig.host.macro_runner_mut();
+        match change {
+            "retire" => {
+                runner.retire(None, "click_t2", 1, rig.now).unwrap();
+            }
+            "revoke" => {
+                runner.revoke(None, grants[0]).unwrap();
+            }
+            "revoke_latest" => {
+                runner.revoke(None, grants[1]).unwrap();
+            }
+            _ => {}
+        }
+        let sink = rig.transport.sink(0);
+        assert!(sink.send(args_done("macro", "macro", json!({"id":id}))));
+        assert!(sink.send(args_done("renew", "renew", json!({}))));
+        assert!(sink.send(done()));
+        assert!(rig.until(|r| r.host.llm_rounds().is_empty() || r.requests().len() > 1));
+        assert_eq!(rig.requests().len(), 1, "{id} {change}");
+        let acts = rig.device.acts();
+        assert_eq!(
+            acts.len(),
+            usize::from(expected_x.is_some()),
+            "{id} {change} {:?}",
+            rig.refused()
+        );
+        assert_eq!(rig.events("macro.finished").len(), acts.len());
+        if let Some(x) = expected_x {
+            assert_eq!(acts[0].op, hyperreactor_kernel::adapter::ActOp::Click);
+            assert_eq!(acts[0].at.map(|p| (p.x, p.y)), Some((x, 20.0)));
+            assert!(rig.refused().is_empty());
+        } else {
+            assert_eq!(rig.refused().len(), 1, "{id} {change}");
+        }
+    }
 }
 
 #[test]
