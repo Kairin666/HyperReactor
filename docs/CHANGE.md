@@ -282,7 +282,13 @@ former 1 ms clamp: no attempt at `t1+1 ms`, one retry at `t1+1 s`, one per absol
 All four assertions drive only `ManualClock`/explicit `Host::step(now)`; the shared
 `World::build_with_config` setup still uses its pre-existing 2 ms helper loop to establish the
 scene, but no admission deadline or assertion depends on wall sleep, Chrome, a provider or
-credentials.
+credentials. The first regression also holds its model streams with `ScriptedTransport`
+`Step::Block`: otherwise a background scripted worker can finish the reserve's text-only
+periodic round inside the final `Host.step`, entering `PendingGrace`; the same-step Grace
+confirmation consumes one admission lane even though it does not count as a fire. That CI
+scheduling race made the aggregate `(charged, refused)` read `(5, 3)` instead of `(4, 3)` while
+T2's fires, waits, ticks and parked no-spin assertions were unchanged. Holding the streams
+removes the unrelated timing charge rather than relaxing those assertions.
 The reserved voice lane is for external voice owners.
 
 Run `npm run test:browser -- wave2_p07_real_chrome` with local Chrome for two real adapter

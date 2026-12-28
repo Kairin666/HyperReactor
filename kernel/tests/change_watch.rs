@@ -668,7 +668,8 @@ fn a_waiting_change_coalesces_without_recharging_and_rechecks_burst_or_revoke() 
 /// refund, so the wait parks on the absolute base-rate fallback recorded at
 /// that refusal; the earlier wait start and reason-transfer ledger survive.
 /// This is the kernel/Host shape behind W1 run1's per-minute admission.wait
-/// storm, driven entirely by a manual clock (no wall sleeps or provider).
+/// storm, driven by a manual clock with held scripted model streams (no timed
+/// assertion depends on wall sleeps or a provider).
 #[test]
 fn projection_refused_frame_change_after_lane_release_parks_until_absolute_fallback() {
     use hyperreactor_kernel::{Decision, contract::config::ExternalSpec, host::config::AdmissionConfig};
@@ -686,7 +687,13 @@ fn projection_refused_frame_change_after_lane_release_parks_until_absolute_fallb
         marks.lock().unwrap().push(1);
         Ok(())
     })));
-    let mut world = World::build_with_config(replies, None, Some(programs), 8, 8 * 1024 * 1024, cfg);
+    // Hold both model streams. Otherwise a scripted worker can finish the
+    // reserve's periodic round inside the final Host.step; its silent outcome
+    // enters PendingGrace, whose confirmation consumes one admission lane in
+    // the same step. That wall-scheduling race changes only the total charge
+    // counter (4 -> 5) and is unrelated to parking or to T2's no-spin contract.
+    let held_models = ScriptedTransport::repeating(vec![Step::Block]);
+    let mut world = World::build_with_config(replies, Some(held_models), Some(programs), 8, 8 * 1024 * 1024, cfg);
     let now0 = world.clock.now();
     let mut low = config(1, 0, 600, 0, NoiseFilter::Off);
     low.schedule.priority = 10;
@@ -862,7 +869,7 @@ fn projection_refused_frame_change_after_lane_release_parks_until_absolute_fallb
     assert!(events.iter().any(|e| e.kind == EventKind::RoundStarted && e.trigger == Some(t2) && e.at_us == after_expiry),
         "T2 starts on the bounded retry after the stored fallback and its starts' expiry: {events:?}");
     assert_eq!(world.host.kernel().state(t2).unwrap().fires(), 1);
-    assert_eq!(world.host.kernel().admission_charges(), (4, 3), "T2 and the now-due reserve each charge once, no refusal");
+    assert_eq!(world.host.kernel().admission_charges(), (4, 3), "T2 and the one due reserve tick each consume a lane once; held model streams add no timing-dependent Grace charge");
     assert_eq!(tick_waits(&events), 3, "an admitted retry emits no new admission_wait tick");
     assert_eq!(world.host.kernel().tick_ledger(t2).unwrap().ticks_admission_refused, 3,
         "the tick refusal count equals the three real frame-change refusals");
