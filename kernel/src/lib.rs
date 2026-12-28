@@ -421,6 +421,8 @@ pub struct Kernel {
     slots: Vec<Slot>,
     tools: tools::Tools,
     programs: std::collections::HashMap<u64, programs::Program>,
+    /// Host wake hint for new work or a permit returned to a waiting program.
+    program_queue_epoch: u64,
     sequence: u64,
     /// Latest monotonic timestamp the host injected. Stamps turns that carry no
     /// trigger of their own.
@@ -457,6 +459,7 @@ impl Kernel {
             id,
             tools: tools::Tools::default(),
             programs: Default::default(),
+            program_queue_epoch: 0,
             slots: vec![Slot::default(); capacity],
             sequence: 0,
             clock: 0,

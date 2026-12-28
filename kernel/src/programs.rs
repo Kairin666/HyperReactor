@@ -160,7 +160,11 @@ impl Kernel {
         if let Some(id) = t.target.program_id()
             && let Some(p) = self.programs.get_mut(&id)
         {
+            let running = p.running.len();
             p.running.retain(|&(_, seq, _, _)| seq != t.sequence);
+            if p.running.len() != running && !p.pending.is_empty() {
+                self.program_queue_epoch = self.program_queue_epoch.wrapping_add(1);
+            }
         }
     }
 
@@ -251,6 +255,7 @@ impl Kernel {
         } else {
             p.pending.push_back(item);
         }
+        self.program_queue_epoch = self.program_queue_epoch.wrapping_add(1);
         Ok(old.map(|i| {
             self.fail(i.turn);
             i.event

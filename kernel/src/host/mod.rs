@@ -5309,6 +5309,9 @@ impl Host {
                 preroll.clear();
             }
         }
+        // Runners dequeue before serving worker calls and releasing permits.
+        // A child or a newly unblocked lane can miss this pass.
+        let queue_epoch = self.kernel().program_queue_epoch;
         if !stopped_now {
             macro_host::pump(self, now);
             let mut runners = std::mem::take(&mut self.runners);
@@ -5383,6 +5386,14 @@ impl Host {
         // waiting for, or a state change may have made a wait stale; the
         // next pass sees the reconciled table.
         self.prune_deferred(now);
+        // A still-blocked queue alone must never keep the loop awake. Recheck
+        // through normal admission, cancellation and stop handling next pass.
+        if !stopped_now
+            && !self.queued.is_empty()
+            && self.kernel().program_queue_epoch != queue_epoch
+        {
+            self.wake();
+        }
     }
 
     /// The earliest instant at which the host has something to do *by itself*.

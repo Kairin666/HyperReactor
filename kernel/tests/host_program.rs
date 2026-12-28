@@ -1137,6 +1137,194 @@ fn a_worker_distinguishes_calls_signals_and_host_payloads_without_trusting_json(
 }
 
 #[test]
+fn program_queue_wake_for_a_child_call_from_a_running_program() {
+    check_nested_program_wake(NestedProgram::Call);
+}
+
+#[test]
+fn program_queue_wake_for_a_child_signal_from_a_running_program() {
+    check_nested_program_wake(NestedProgram::Signal);
+}
+
+#[test]
+fn program_queue_wake_rechecks_a_grant_revoked_after_enqueue() {
+    check_nested_program_wake(NestedProgram::RevokeCall);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NestedProgram {
+    Call,
+    Signal,
+    RevokeCall,
+}
+
+// As in Host::run, consume a worker notification before stepping. The
+// generation seen by that step must change before the loop can run again.
+fn notified_program_step(world: &mut World, mut seen: u64, done: impl Fn(&World) -> bool) -> u64 {
+    let stop = world.host.stop_handle();
+    let limit = Instant::now() + WAIT_LIMIT;
+    while !done(world) {
+        assert!(Instant::now() < limit, "worker event missing");
+        stop.wait(Some(limit.saturating_duration_since(Instant::now())), seen);
+        assert_ne!(stop.generation(), seen, "worker did not wake the host");
+        seen = stop.generation();
+        world.host.step(world.clock.now());
+    }
+    seen
+}
+
+fn check_nested_program_wake(case: NestedProgram) {
+    let call = case != NestedProgram::Signal;
+    let target = Arc::new(Mutex::new(None));
+    let child = target.clone();
+    let (start, rx) = std::sync::mpsc::channel();
+    let gate = Mutex::new(rx);
+    let parent = ProgramSpec::new(91, limits()).entry(EntrySpec {
+        name: "parent".into(),
+        access: Access::Exclusive,
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(Arc::new(move |ctx| {
+            gate.lock().unwrap().recv_timeout(WAIT_LIMIT).unwrap();
+            if call {
+                let to = child.lock().unwrap().unwrap();
+                let reply = ctx
+                    .call_and_wait(to, json!({}))
+                    .map_err(|e| format!("{e:?}"))?;
+                assert_eq!(reply["program"], "p17");
+            } else {
+                assert_eq!(ctx.signal("child", json!({})).unwrap(), 1);
+                // Do not let the parent's own Finish wake the host.
+                gate.lock().unwrap().recv_timeout(WAIT_LIMIT).unwrap();
+            }
+            Ok(())
+        })),
+    });
+    let mut world = World::build(vec![parent], |c| c.programs.call_timeout_ms = 0);
+    let parent = world
+        .register(0, to_function(external("start"), 91, "parent"))
+        .unwrap();
+    let source = if call {
+        callable_signal()
+    } else {
+        signal("child")
+    };
+    let child = world
+        .register(1, to_function(source, 17, "predict"))
+        .unwrap();
+    *target.lock().unwrap() = Some(child);
+    if call {
+        let entry = world.host.kernel().resolve(17, "predict").unwrap();
+        assert!(world.host.kernel_mut().set_call_grant(parent, entry, true));
+    }
+    world.host.deliver(
+        Event::ExternalChannel {
+            channel: "start".into(),
+        },
+        world.clock.now(),
+    );
+    let stop = world.host.stop_handle();
+    let seen = stop.generation();
+    start.send(()).unwrap();
+    let seen = notified_program_step(&mut world, seen, |w| {
+        w.events(EventKind::ProgramEnqueued).len() == 2
+    });
+    assert_eq!(world.events(EventKind::ProgramStarted).len(), 1);
+    if case == NestedProgram::RevokeCall {
+        let entry = world.host.kernel().resolve(17, "predict").unwrap();
+        assert!(world.host.kernel_mut().set_call_grant(parent, entry, false));
+    }
+    assert_ne!(
+        stop.generation(),
+        seen,
+        "child admitted but the host could sleep until {:?}",
+        world.host.next_wake_us()
+    );
+    let seen = if !call {
+        let seen = notified_program_step(&mut world, seen, |w| {
+            !w.events(EventKind::ProgramFinished).is_empty()
+        });
+        start.send(()).unwrap();
+        seen
+    } else {
+        seen
+    };
+    notified_program_step(&mut world, seen, |w| w.host.rounds().is_empty());
+    let finished = world.events(EventKind::ProgramFinished);
+    if case == NestedProgram::RevokeCall {
+        assert!(world.entries().is_empty());
+        assert_eq!(world.events(EventKind::ProgramStarted).len(), 1);
+        let cancelled = world.events(EventKind::ProgramCancelled);
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(
+            cancelled[0].round,
+            world.events(EventKind::ProgramEnqueued)[1].round
+        );
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].data["status"], "failed");
+        return;
+    }
+    assert_eq!(world.entries().len(), 1);
+    assert_eq!(world.entries()[0].source, child);
+    assert_eq!(finished.len(), 2);
+    assert!(
+        finished
+            .iter()
+            .all(|event| event.data["status"] == "finished")
+    );
+}
+
+#[test]
+fn program_queue_wake_when_an_exclusive_predecessor_returns() {
+    let mut world = World::build(vec![], |c| c.programs.call_timeout_ms = 0);
+    world.gate.store(false, Ordering::SeqCst);
+    let stop = world.host.stop_handle();
+    let mut senders = Vec::new();
+    for (slot, name) in ["first", "second"].into_iter().enumerate() {
+        senders.push(
+            world
+                .register(slot, to_function(external(name), 21, "predict_one"))
+                .unwrap(),
+        );
+        world.host.deliver(
+            Event::ExternalChannel {
+                channel: name.into(),
+            },
+            world.clock.now(),
+        );
+    }
+    world.pump_until_entries(1);
+    assert_eq!(world.events(EventKind::ProgramEnqueued).len(), 2);
+    assert_eq!(world.events(EventKind::ProgramStarted).len(), 1);
+    let seen = stop.generation();
+    world.pump(3);
+    assert_eq!(
+        stop.generation(),
+        seen,
+        "a blocked queue must not wake itself repeatedly"
+    );
+    world.gate.store(true, Ordering::SeqCst);
+    let seen = notified_program_step(&mut world, seen, |w| {
+        !w.events(EventKind::ProgramFinished).is_empty()
+    });
+    assert!(
+        world.events(EventKind::ProgramStarted).len() == 2 || stop.generation() != seen,
+        "lane released with an eligible program pending until {:?}",
+        world.host.next_wake_us()
+    );
+    notified_program_step(&mut world, seen, |w| w.host.rounds().is_empty());
+    assert_eq!(world.events(EventKind::ProgramFinished).len(), 2);
+    assert_eq!(
+        world
+            .entries()
+            .iter()
+            .map(|entry| entry.source)
+            .collect::<Vec<_>>(),
+        senders
+    );
+}
+
+#[test]
 fn program_call_result_reports_unanswered_failure_to_a_program_caller() {
     use hyperreactor_kernel::host::program::ProgramError;
 
