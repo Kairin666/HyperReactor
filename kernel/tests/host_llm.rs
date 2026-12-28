@@ -7745,7 +7745,18 @@ fn request_cache_shadow_skips_protocol_instructions_without_changing_output() {
     assert_eq!(cached.len(), 2);
     let instructions = cached[0].instructions.as_deref().expect("Compact carries protocol instructions");
     assert!(instructions.contains("Raw grammar"), "{instructions}");
-    assert_eq!(cached[0].tool_choice.as_deref(), Some("none"));
+    // Contract: only Functions Triggers receive a function tool catalog.
+    // Compact/Symbols are text protocols; host registration clears the core
+    // names for them (`host::assembly::core_tool_names_for`), so a normal
+    // Compact round carries no `tools`. `Profile::request_with_renewal`
+    // (kernel/src/inference.rs) writes `tool_choice: "none"` only when it
+    // carries a non-empty tools array, so without tools neither key is sent
+    // (docs/HOST-LLM.md tool menu; docs/MACROS.md R1-a; docs/BUDGET.md).
+    assert!(cached[0].tools.is_none(), "Compact carries no function tools: {:?}", cached[0].tools);
+    assert!(cached[0].tool_choice.is_none(), "no tool_choice without tools: {:?}", cached[0].tool_choice);
+    // The same contract must hold with shadow validation off.
+    assert!(baseline[0].tools.is_none(), "baseline carries no function tools: {:?}", baseline[0].tools);
+    assert!(baseline[0].tool_choice.is_none(), "baseline has no tool_choice without tools: {:?}", baseline[0].tool_choice);
     assert_eq!(shadow_without_clock(cached), shadow_without_clock(baseline));
 }
 
