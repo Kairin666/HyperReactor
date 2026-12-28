@@ -98,3 +98,15 @@ cargo run --locked --offline --release --all-features --manifest-path kernel/Car
 | Kernel Program 回报 `rejected=1` 且 `dispatched=0` | 检查派发前的最终守卫和 `effect.rejected` 事件。到达设备桥前的否决不会产生设备票据。 |
 
 真实浏览器 P03 Estop 物理释放语义见 [OBSERVABILITY.md](OBSERVABILITY.md) 第 8 节；多轮 JSONL 与 manifest 见该文第 6 节。
+
+## 4. AnyMatching 隔离处置（W5-3，显式本机 operator 控制面）
+
+默认关闭：普通 `hr-host --config ...` 不创建任何 operator 监听、路由或 capability。只在确实需要人工确认/解除隔离时，显式配置全部三个选项（actor 须为有界 ASCII token；token 文件只存高熵秘密，不要放进 argv/日志/仓库）：
+
+```powershell
+hr-host --config <host.json> --operator-port 17392 --operator-token-file C:\private\operator.token --operator-actor local-admin
+```
+
+预期 stdout 有 `hr-host: operator http://127.0.0.1:17392/operator/v1`（不含 token），最后摘要含 `operator` 端点。只在本机用 native 客户端向该端点发送明文 HTTP（**仅回环，不是 HTTPS**） `POST /operator/v1`：`Authorization: Bearer <文件内容>`、`X-HRT-Operator: 1`、`Host: 127.0.0.1:17392`，且**不要发送 `Origin`**。请求体仅封闭 JSON，如 `{"op":"list"}`、`{"op":"stats","task_scope":0,"task_id":<hash>}`、`{"op":"confirm",...}`、`{"op":"release",...}`、`{"op":"resolve","task_scope":0,"task_id":<hash>,"member_namespace":1,"member_object":1,"member_generation":1,"resolution":"released"}`。不要用浏览器/面板代发，也不要把它当 `/estop`。
+
+典型处置：看到 `tool.quarantined`（记录 `task_scope/task_id/member_* / quarantine_reason/since_us`）→ `stats`/`list` 核对 → 有隔离时 `confirm` 会得 `409 Quarantined`，须先 `resolve` 具体 member；`resolve Released` 只解除隔离，**下一次显式 any 调用**才可能重选；`resolve Consumed` 记为已发生并继续去重；`release` 若仍有在途得 `409 InFlight`，无在途成功才发 `tool.task_released`，绝不重放。成功另有 `operator.access`，拒绝有 `operator.refused`（既有 bus/AuditIndex）；`operator.refused` 在 durable 审计归 failure。完整协议/安全边界/验证命令见 [OPERATOR-CONTROL.md](OPERATOR-CONTROL.md)。
