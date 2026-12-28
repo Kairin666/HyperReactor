@@ -112,7 +112,7 @@ pub enum Sealed {
     Effect,
     /// An intent that needed the turn and ran on it while the stream was open.
     Turn,
-    /// An intent that needs the turn and waits for the committing phase.
+    /// A command waiting for commit, or an action awaiting a dependency.
     Deferred,
     /// Text, a barrier, the end marker or a renewal.
     Other,
@@ -265,6 +265,11 @@ impl ModelRound {
     /// device receipt has nothing to offer here; those producers wake the
     /// loop themselves.
     pub fn can_advance(&self, kernel: &crate::Kernel) -> bool {
+        if matches!(self.state, ModelState::Streaming | ModelState::Draining)
+            && intents::can_resume_effects(kernel, self)
+        {
+            return true;
+        }
         match self.state {
             // A stream that still has events queued can take the next one in
             // the next step. The queue is visible, so this is not a poll: the
@@ -1142,7 +1147,7 @@ fn pump_round(host: &mut Host, id: RoundId, now: u64) {
             // A call answers while the stream is open: its receipt is the
             // call's tool result, and the effects that waited for it run.
             poll_calls(host, &mut round, now);
-            release_after_calls(host, &mut round, now);
+            intents::resume_effects(host, &mut round, now);
             host.dispatch_effects(now);
             sync_timeline(host, &mut round, now);
             report_undispatched_rejections(host, &mut round, now);
@@ -1160,7 +1165,7 @@ fn pump_round(host: &mut Host, id: RoundId, now: u64) {
             }
             release_barriers(host, &mut round, now);
             poll_calls(host, &mut round, now);
-            release_after_calls(host, &mut round, now);
+            intents::resume_effects(host, &mut round, now);
             host.dispatch_effects(now);
             sync_timeline(host, &mut round, now);
             report_undispatched_rejections(host, &mut round, now);
@@ -1593,17 +1598,6 @@ fn poll_calls(host: &mut Host, round: &mut ModelRound, now: u64) {
     round.pending_calls = keep;
     if let Some(turn) = taken {
         intents::give_back(host, round, turn, now);
-    }
-}
-
-/// Run the effects that waited for a call to answer, once no call is pending.
-/// An effect that waits for the committing phase stays where it is.
-fn release_after_calls(host: &mut Host, round: &mut ModelRound, now: u64) {
-    if round.pending_calls.is_empty() && !round.after_deferred.is_empty() {
-        let waiting: Vec<Queued> = std::mem::take(&mut round.after_deferred);
-        for queued in waiting {
-            intents::apply_stream(host, round, queued, now);
-        }
     }
 }
 

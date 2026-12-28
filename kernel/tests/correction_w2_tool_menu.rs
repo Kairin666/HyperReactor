@@ -888,6 +888,118 @@ fn a_stale_menu_after_revocation_cannot_invoke_the_tool() {
 }
 
 #[test]
+fn deferred_action_order_requires_a_successful_direct_action_before_a_selector() {
+    use hyperreactor_kernel::host::testing::ActScript;
+    for (name, args) in [
+        ("any", r#"{"ids":[1],"count":1,"after":[1]}"#),
+        ("track", r#"{"id":1,"after":[1]}"#),
+    ] {
+        for failed in [true, false] {
+            let mut rig = Rig::new(
+                Ring::Reactor,
+                ALL_TAIL,
+                true,
+                vec![vec![
+                    call("first", "click", r#"{"x":5,"y":6}"#),
+                    call("pick", name, args),
+                    call("last", "speak", r#"{"text":"picked","after":[2]}"#),
+                    completed(),
+                ]],
+                Default::default(),
+            );
+            // The Any target exists. A missing track also exercises refusal
+            // in a child that was allowed to start.
+            if name == "any" {
+                audit_candidates(&mut rig);
+            }
+            if failed {
+                rig.device
+                    .script([ActScript::rejected("first action failed")]);
+            }
+            rig.fire_and_settle();
+            let events = rig.host.bus().snapshot(0);
+            let programs = events
+                .iter()
+                .filter(|e| e.kind == EventKind::ProgramStarted)
+                .count();
+            assert_eq!(programs, usize::from(!failed), "{name} failed={failed}");
+            let picked = !failed && name == "any";
+            assert_eq!(rig.device.acts().len(), if picked { 2 } else { 1 });
+            assert_eq!(rig.output.spoken().len(), usize::from(picked));
+            assert_eq!(rig.refused(), if picked { 0 } else { 2 });
+        }
+    }
+}
+
+#[test]
+fn deferred_action_order_waits_for_a_selector_started_on_a_reopened_stream() {
+    use hyperreactor_kernel::host::testing::ActScript;
+    for applied in [true, false] {
+        let child = json!({
+            "source":{"kind":"external","external":{"channel":"later"}},
+            "limits":{"max_fires":10,"expires_at_us":10000000},
+            "input":{"blocks":[{"kind":"text","text":"later"}]},
+            "lifecycle":{"renew_mode":"auto"}
+        });
+        let mut rig = Rig::new(
+            Ring::System,
+            ALL_TAIL,
+            true,
+            vec![vec![
+                call(
+                    "create",
+                    "tg",
+                    &json!({"cmd":format!("new self {child}")}).to_string(),
+                ),
+                call("pick", "any", r#"{"ids":[1],"count":1,"after":[1]}"#),
+                call("last", "speak", r#"{"text":"confirmed","after":[2]}"#),
+                completed(),
+            ]],
+            Default::default(),
+        );
+        audit_candidates(&mut rig);
+        rig.device.hold_acts(true);
+        rig.deliver();
+        for _ in 0..2000 {
+            rig.now += 1_000;
+            rig.host.step(rig.now);
+            if !rig.device.held_tickets().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        assert_eq!(rig.device.held_tickets().len(), 1);
+        for _ in 0..20 {
+            rig.now += 1_000;
+            rig.host.step(rig.now);
+        }
+        assert!(rig.output.spoken().is_empty());
+        assert!(rig.host.llm_rounds().iter().any(|r| {
+            r.reopened && !r.pending_calls.is_empty() && !r.can_advance(rig.host.kernel())
+        }));
+        let ticket = rig.device.held_tickets()[0];
+        let result = if applied {
+            ActScript::applied()
+        } else {
+            ActScript::uncertain("no receipt")
+        };
+        assert!(rig.device.answer_held(ticket, result));
+        assert!(rig.drive_until(|_| true));
+        assert_eq!(rig.device.acts().len(), 1);
+        assert_eq!(rig.output.spoken().len(), usize::from(applied));
+        assert_eq!(
+            rig.host
+                .bus()
+                .snapshot(0)
+                .iter()
+                .filter(|e| e.kind == EventKind::ProgramStarted)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn selector_budget_is_not_refunded_when_the_child_finds_no_member() {
     let mut rig = Rig::new(
         Ring::Reactor,
