@@ -323,9 +323,14 @@ impl OperatorRuntime {
             }
             OperatorCommand::Stats { task } => {
                 let stats = host.any_task_stats(task);
+                // Operator-visible held count covers every scene: old-scene
+                // reservations retained after switch/seal still gate confirm and
+                // release as InFlight until they settle Stale/timeout. Core
+                // Host::any_task_stats(task).held remains current-scene only.
+                let held = host.any_task_in_flight(task);
                 if stats.consumed == 0
                     && stats.quarantined == 0
-                    && stats.held == 0
+                    && held == 0
                     && stats.last_active_us.is_none()
                 {
                     return self.refuse(host, now, "stats", "UnknownTask", true, Some(task), 404);
@@ -341,7 +346,7 @@ impl OperatorRuntime {
                         "stats": {
                             "consumed": stats.consumed,
                             "quarantined": stats.quarantined,
-                            "held": stats.held,
+                            "held": held,
                             "last_active_us": stats.last_active_us,
                         },
                     }),

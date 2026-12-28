@@ -16,6 +16,14 @@
 
 在 Rust 中直接构造 `SlotCheckpoint` 的调用方需要提供 `denied_entries`。新建且从未撤权的槽位可传 `Vec::new()`。复制已有状态时保留原值。
 
+## AnyMatching 恢复围栏（`host.any_fences`）
+
+durable Host 唯一的动态 AnyMatching 账本把已消费、隔离和未决租约写入可选字段 `host.any_fences`（fence 格式 `version=1`）。没有该字段的旧 checkpoint 按空 Any 围栏恢复；没有围栏时新 Host 省略字段，保持旧检查点字节形状。快照只含数值 `TaskKey`/`Identity` 哈希、状态/原因/进入时间/最后活动时间/过期时间与计数，不含任务原文、候选标签/坐标、帧或像素。
+
+恢复是 fail-closed 的：已消费保持已消费；隔离保持原 `member/reason/since_us`；checkpoint 时仍 in-flight/pending 的 any 租约没有已证实的宿主回执，一律恢复为 `Uncertain` 隔离（`since_us = captured_us`），不重建 lease、不重新选择、不重放，也不当作 `Released`。恢复出的围栏是 sticky：首次/新的 Scene 观测、`seal_scene`、对象号重现、空闲 TTL、任务键淘汰以及再次 checkpoint 都不清除，也不会自动 `confirm`/`release`。operator `confirm`/`release` 的 `InFlight` 门覆盖所有 Scene 的存活 reservation：新 Scene 中同 TaskKey 的预留或切换/封存后旧 Scene 尚未回执/超时的预留都会阻止提前清除 recovered consumed/quarantined，直到预留按回执或超时结算为 `Stale`。必须由新 Host 重新 `authorize_any_task_operator` 后显式 `any_task_confirm`（仅无隔离的 consumed 键）、`any_task_release` 或 `any_task_resolve_quarantine`（`Consumed` 结果仍为 sticky consumed；`Released` 允许下一次显式调用重选，解析本身不重放）。旧进程签发的 `AnyTaskOperator` 不随检查点持久化，在新 Host 上返回 `Unauthorized`。恢复不重发 `tool.quarantined`；通过 `RecoveryReport.restored_any_{tasks,consumed,quarantined,pending}`、`Host::any_task_stats`、`any_task_in_flight`、`any_task_quarantined` 与 `any_quarantined` 查看（`any_task_stats.held` 仅当前 active Scene，`any_task_in_flight` 与 operator HTTP `stats.held` 覆盖所有 Scene）。
+
+上限：fence 格式固定任务键 64、每任务 consumed 4096、每任务 quarantine 与 pending 去重后 64、pending 4096、快照 20MiB，并在恢复时再对照 live `LedgerLimits`。未知版本、重复 task/member/pending、空任务条目、超限或坏 schema 在 `decode_envelope`、`Host::try_new` 与只读 `--recovery-check` 均安全拒绝，不截断、不改写旧 checkpoint。存在围栏时旧版读取器会拒绝新增字段；回退请保留兼容备份。整个 checkpoint 仍受全局 32MiB 上限约束。字段与生命周期语义见 [ANYMATCHING.md](ANYMATCHING.md) 第 9 节，集成覆盖见 `kernel/tests/any_ledger_recovery.rs`。
+
 ## 1. 配置：最小 durable 组合
 
 `checkpoint.mode=durable` 需要显式 `checkpoint.path`、`checkpoint.fsync="FULL"` 与 durable `archive.path`（`archive.mode="durable"`），两者不能是同一文件。`recovery.on_restart` 只实现 `"pause"`；`"resume_rebased"` 会被配置校验拒绝。缺省 `checkpoint.mode="off"` 时不创建路径、不写文件，`Host::checkpoint_now()` 返回错误且没有 I/O。
@@ -132,6 +140,7 @@ cargo test --locked --offline --manifest-path kernel/Cargo.toml --release --all-
 cargo test --locked --offline --manifest-path kernel/Cargo.toml --release --all-features --test recovery_hrhost -- --test-threads=1
 cargo test --locked --offline --manifest-path kernel/Cargo.toml --release --all-features --test recovery_operator_contract -- --test-threads=1
 cargo test --locked --offline --manifest-path kernel/Cargo.toml --release --all-features --test recovery_process -- --test-threads=1
+cargo test --locked --offline --manifest-path kernel/Cargo.toml --release --all-features --test any_ledger_recovery -- --test-threads=1
 ```
 
 它们验证 durable roundtrip、恢复后 paused、显式 resume、撤权/宏生命周期、真 `hr-host --recovery-check` 只读字节不变子进程、self-test 不可续标记/引导、`resume_rebased` 拒绝、以及真实子进程硬杀后的去重/不重放。恢复指南本身不承诺重放旧效果来“补齐”副作用。

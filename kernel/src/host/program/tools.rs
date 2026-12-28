@@ -443,11 +443,7 @@ impl ToolState {
     /// The any-click set, created on first use over the whole viewport.
     /// Later calls return the same set and its one ledger, updating the
     /// region and snapshot age in place when either parameter changed.
-    pub fn any_set(&mut self, region: Roi, max_age_us: u64) -> Arc<TargetSet> {
-        if let Some(set) = &self.any_set {
-            set.reconfigure(region, max_age_us);
-            return set.clone();
-        }
+    fn build_any_set(&self, region: Roi, max_age_us: u64) -> Arc<TargetSet> {
         let candidates = self.candidates.clone();
         let source = move |_now: u64| -> Option<Observation> {
             let guard = candidates.lock().unwrap_or_else(PoisonError::into_inner);
@@ -466,9 +462,53 @@ impl ToolState {
             LedgerLimits::new(2_000_000, 60_000_000),
         )
         .unwrap_or_else(|| TargetSet::new(region, max_age_us));
-        let set = Arc::new(set);
+        Arc::new(set)
+    }
+
+    pub fn any_set(&mut self, region: Roi, max_age_us: u64) -> Arc<TargetSet> {
+        if let Some(set) = &self.any_set {
+            set.reconfigure(region, max_age_us);
+            return set.clone();
+        }
+        let set = self.build_any_set(region, max_age_us);
         self.any_set = Some(set.clone());
         set
+    }
+
+    /// Export the bounded recovery-fence snapshot for this host's one dynamic
+    /// AnyMatching ledger. `None` means no Any set exists or it holds nothing.
+    pub(crate) fn export_any_fences(
+        &self,
+        captured_us: u64,
+    ) -> Result<Option<crate::checkpoint::AnyFenceCheckpoint>, String> {
+        self.any_set
+            .as_ref()
+            .map_or(Ok(None), |set| set.checkpoint_export(captured_us))
+    }
+
+    /// Restore recovered AnyMatching fences into a fresh set before the first
+    /// scene/candidate observation. Until that first scene sync reconfigures the
+    /// real viewport/age, the set uses the full coordinate range; no observation
+    /// exists yet, so the placeholder cannot select a member.
+    pub(crate) fn restore_any_fences(
+        &mut self,
+        snapshot: Option<&crate::checkpoint::AnyFenceCheckpoint>,
+        max_age_us: u64,
+    ) -> Result<(), String> {
+        let Some(snapshot) = snapshot else {
+            return Ok(());
+        };
+        snapshot.validate()?;
+        if snapshot.tasks.is_empty() && snapshot.pending.is_empty() {
+            return Ok(());
+        }
+        if self.any_set.is_some() {
+            return Err("AnyMatching checkpoint fences cannot replace an existing ledger".to_owned());
+        }
+        let set = self.build_any_set(crate::targets::unrestricted_region(), max_age_us);
+        set.checkpoint_restore(snapshot)?;
+        self.any_set = Some(set);
+        Ok(())
     }
 
     /// Sync an already-created any-click set with the host's current viewport

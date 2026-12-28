@@ -156,9 +156,22 @@ impl Host {
 
     /// Read-only ledger statistics for one logical AnyMatching task. Zero with
     /// `last_active_us: None` also describes a key with no retained record.
+    /// `held` is the current-scene reservation count (reserve capacity view);
+    /// use [`Host::any_task_in_flight`] for the all-scene operator gate count.
     pub fn any_task_stats(&self, task: TaskKey) -> LedgerStats {
         self.any_lifecycle_set()
             .map_or_else(LedgerStats::default, |set| set.ledger_stats(task))
+    }
+
+    /// Recorded live AnyMatching reservations for one task across every scene,
+    /// including old-scene reservations retained after a scene switch/seal
+    /// until their receipt or timeout settles as `Stale`. Operator `confirm` /
+    /// `release` gates and operator HTTP `stats.held` use this count; core
+    /// [`Host::any_task_stats`] keeps its `held` field current-scene only.
+    /// Read-only: mutating operator calls apply expiry first under the ledger
+    /// lock before gating.
+    pub fn any_task_in_flight(&self, task: TaskKey) -> usize {
+        self.any_lifecycle_set().map_or(0, |set| set.held_any(task))
     }
 
     /// Quarantined members of one logical task, oldest first. Fails closed:
@@ -177,8 +190,10 @@ impl Host {
     /// Confirm a logical task only after the operator has verified its effects.
     /// This releases the key (including its consumed identities), so a later
     /// invocation naming the same key starts a new logical task. It is never
-    /// called automatically for a successful stream. Refused while any member is
-    /// in flight or quarantined.
+    /// called automatically for a successful stream. Refused `InFlight` first
+    /// while a reservation for the key is live in any scene (old-scene
+    /// reservations retained after switch/seal still count); otherwise
+    /// `Quarantined` while any member is quarantined.
     pub fn any_task_confirm(
         &mut self,
         operator: &AnyTaskOperator,
@@ -213,7 +228,7 @@ impl Host {
             return Ok(AnyTaskDecision::Confirmed { consumed });
         }
         let after = set.ledger_stats(task);
-        Err(if after.held > 0 {
+        Err(if set.held_any(task) > 0 {
             AnyTaskRefusal::InFlight
         } else if after.quarantined > 0 {
             AnyTaskRefusal::Quarantined
@@ -224,7 +239,8 @@ impl Host {
 
     /// Release an operator-confirmed-as-void task key: clears consumed and
     /// quarantined members. Fails closed while any reservation for the key is
-    /// still in flight; timeouts are applied first. Releasing never replays an
+    /// still in flight in any scene (including old-scene reservations retained
+    /// after switch/seal); timeouts are applied first. Releasing never replays an
     /// effect and unlike confirmation it does not claim the effect happened.
     pub fn any_task_release(
         &mut self,
