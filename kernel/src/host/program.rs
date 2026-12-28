@@ -1378,13 +1378,13 @@ impl InProcRunner {
                 timeout,
             };
             let error = spec(&mut ctx).err();
+            // The pool notifies the host once the ticket is terminal, even
+            // when a panic or queued cancellation prevented this message.
             let _ = ctx.tx.send(WorkerRequest::Program(ProgramRequest::Finish {
                 renew: ctx.renew,
                 reply: ctx.reply.clone(),
                 error,
             }));
-            // The host may be asleep waiting for this program.
-            (ctx.wake)();
         };
         let ticket = match self.pool.as_ref().map(|pool| pool.spawn_long(task, token.clone())) {
             Some(Ok(ticket)) => Some(ticket),
@@ -1825,7 +1825,10 @@ impl InProcRunner {
             let deadline = *running
                 .detach_at_us
                 .get_or_insert(now.saturating_add(IN_PROCESS_CANCEL_GRACE_US));
-            if running.finished.is_none() && now >= deadline {
+            if now >= deadline
+                && let (Some(ticket), Some(pool)) = (running.ticket, self.pool.as_ref())
+                && pool.cancel_or_detach(ticket)
+            {
                 // An in-process thread cannot be killed. Stop waiting forever:
                 // report the real limitation, fail the turn, and leave the
                 // detached body without a kernel turn so it cannot produce a
@@ -1846,9 +1849,16 @@ impl InProcRunner {
         // once. Every terminal state means the body is gone, whether or not
         // it sent `Finish`.
         if let (Some(ticket), Some(pool)) = (running.ticket, self.pool.as_ref()) {
-            match pool.poll(ticket) {
+            match pool.poll_with_wake(ticket, Some(&host.stop.inner)) {
                 Ok(Some(Outcome::Queued | Outcome::Running)) => {}
-                Ok(Some(Outcome::Finished { .. })) => running.ticket = None,
+                Ok(Some(Outcome::Finished { .. })) => {
+                    running.ticket = None;
+                    // The task can finish between serve() and the first poll.
+                    // Its ordered Finish is now queued but was not observed.
+                    if running.finished.is_none() {
+                        host.wake();
+                    }
+                }
                 Ok(Some(Outcome::Panicked(message))) => {
                     running.ticket = None;
                     running.finished = Some(Finish {
@@ -1894,7 +1904,9 @@ impl InProcRunner {
                 }
             }
         }
-        let finished = running.finished.is_some();
+        // Finish can race the final pool bookkeeping. Retain the ticket
+        // until its terminal result is consumed exactly once.
+        let finished = running.finished.is_some() && running.ticket.is_none();
         let drained = running.effects.is_empty();
         if !finished || !drained {
             return false;

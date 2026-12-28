@@ -2046,7 +2046,12 @@ fn a_warm_pool_creates_no_thread_for_a_new_invocation() {
 
 #[test]
 fn a_panicking_program_fails_its_round_once_and_leaves_nothing_running() {
-    let boom: ProgramBody = Arc::new(|_ctx: &mut ProgramCtx| panic!("boom"));
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    let boom: ProgramBody = Arc::new(move |_ctx: &mut ProgramCtx| {
+        gate.lock().unwrap().recv_timeout(WAIT_LIMIT).unwrap();
+        panic!("boom")
+    });
     let mut world = World::build(
         vec![ProgramSpec::new(22, limits()).entry(EntrySpec {
             name: "boom".to_owned(),
@@ -2055,7 +2060,7 @@ fn a_panicking_program_fails_its_round_once_and_leaves_nothing_running() {
             rights: Rights::ALL,
             body: Body::Thread(boom),
         })],
-        |_| {},
+        |config| config.programs.call_timeout_ms = 0,
     );
     world.register(0, to_function(external("frames"), 22, "boom")).unwrap();
     world.host.deliver(
@@ -2064,8 +2069,17 @@ fn a_panicking_program_fails_its_round_once_and_leaves_nothing_running() {
         },
         NOW,
     );
-    world.pump_until_event(EventKind::ProgramFinished);
-    pump_until_idle(&mut world);
+    // A panic bypasses ProgramRequest::Finish. Without its own notification
+    // the terminal ticket could sit unnoticed until the Trigger expires.
+    let stop = world.host.stop_handle();
+    let seen = stop.generation();
+    release.send(()).unwrap();
+    wait_condition("pool recorded the panic", || {
+        world.host.program_pool_metrics().unwrap().panicked == 1
+    });
+    stop.wait(Some(WAIT_LIMIT), seen);
+    assert_ne!(seen, stop.generation(), "terminal panic did not wake the host");
+    world.host.step(NOW);
     let finished = world.events(EventKind::ProgramFinished);
     assert_eq!(finished.len(), 1, "one terminal state, handed out once");
     assert_eq!(finished[0].data["status"], json!("failed"));
