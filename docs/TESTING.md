@@ -92,8 +92,9 @@ keep failed runs; neither measurement establishes real time to first action.
 G-Perf measurement line. It reuses the synthetic prepared-image fixture and
 drives the public Host -> built-in HTTP -> recording backend path; it does not
 use a GPU, cloud, network or real model. Configurations are `T0` (light
-control), `T1` (hot eight-image same-origin), `T2` (fresh origin forced miss),
-`T3` (cold process), `T5-hit` and `T5-miss` (paired immediate light ping).
+control), `T1` (eight-image same-origin; controlled hot only with
+`--freeze-host-clock` plus warmup), `T2` (fresh origin forced miss),
+`T3` (cold process), `T5-hit` and `T5-miss` (paired sequential light ping).
 Classes come from the Trigger handle and a unique prompt marker, not body
 length.
 
@@ -111,13 +112,35 @@ diagnostic for the encoded-body hit path, not production clock semantics. The
 pilot does not claim a P99 target; formal release runs need 5 independent
 processes x 10,000 observations per configuration.
 
-`T_local_finish` is the real Probe time when the synchronous EventObserver sees
-`round.finished`/`round.aborted` minus the real time before that leg's deliver
-call. `T_ser` is the Recorder.open real time minus the same start. `T_quiescent`
-is the first real time after the terminal event when Host rounds are empty,
-bridge outstanding is zero, transport `in_flight` and `lanes_busy` are zero,
-and the archive has made every write visible. After a host step, harness waits
-call the existing `HttpTransport::wait_quiescent(remaining)` and
+### Instrument modes, timing fields and failure exit
+
+`--observer-mode auto` is the default: it resolves to `lean` for timing runs
+and `full` when `--events` or `--stage-probe` is requested, so diagnostics
+never silently lose their event log. `--observer-mode full|lean` and
+`--lean-observer` select explicitly. `lean` skips EventLog allocation and
+returns irrelevant events before any clock read or mutex, while keeping the
+terminal / round-start / committed / first-token / first-action bookkeeping raw
+needs. `full` records an EventLog row and clock read for every event; it is the
+only mode accepted with `--events` or `--stage-probe` (explicit lean plus
+either is a CLI error). Raw and meta record the resolved `observer_mode`.
+Lean and full are different instruments: never mix their numbers in one
+comparison, and use the same mode for both arms.
+
+`--stage-probe PATH` writes one JSONL row per measured iteration
+(`gperf-stage-probe-v1`) with EventObserver receipt timestamps for existing
+events relative to heavy/light start. It is harness-observable stage timing
+(trigger/round/effect/terminal plus `round.timeline`), not internal
+kernel-function probe points; rows are buffered and written after the measured
+loop. Use it in small diagnostic windows, not as a formal arm.
+
+Timing is always from real Probe time. `T_local_finish` is the synchronous
+EventObserver time at `round.finished`/`round.aborted` minus the real time just
+before that leg's `Host::deliver`. `T_ser` is `Recorder.open` real time minus
+the same start. `T_quiescent` is the first real time after the terminal event
+when Host rounds are empty, bridge outstanding is zero, transport `in_flight`
+and `lanes_busy` are zero, and the archive has made every write visible. After
+a host step, harness waits call the existing
+`HttpTransport::wait_quiescent(remaining)` and
 `ArchiveHost::await_writes(remaining)` with one shared `--timeout-ms` deadline,
 then recheck the full predicate; only residual Host/device work uses the Host
 StopHandle notification. No fixed sleep or 100 ms polling bound is used. Raw
@@ -127,6 +150,61 @@ A deadline expiry records `quiescent=false` and `quiescence_timeout=true`,
 keeps the raw row and makes the process exit 1; it is not a completed cleanup.
 Old pilot quiescent columns taken before this fix are diagnostic only and are
 not precise idle times.
+
+Sample schema is `gperf-sample-v2`; every added field is optional/defaulted so
+v1 raw still loads in `--summarize`. Additive fields:
+
+- Prep and cycle: `prep_started_us` is taken at iteration start before
+  force_miss staging, open-counter reset and stat snapshots; `prep_us =
+  started_us - prep_started_us`; `prep_inclusive_finish_us = finished_us -
+  prep_started_us`; `iteration_cycle_us = quiescent_at_us - prep_started_us`
+  (null when quiescence timed out). Forced-miss staging is therefore not
+  silently outside all reported cost. One-time run costs are itemized in meta
+  as `fixture_prepare_us` and `host_setup_us`; `run_wall_us` covers Probe
+  creation through Host drop. The primary series stays `local_finish_us`.
+- T5 pair: `pair_arrival_offset_us = light.started_us - heavy.started_us`,
+  `pair_complete_us = max(heavy.finished, light.finished) - heavy.started_us`
+  (only when both terminals exist), and `pair_arrival_planned_offset_us`. By
+  default light is delivered immediately after heavy's synchronous deliver
+  returns, so the offset depends on that duration and is now recorded.
+  `--pair-arrival-offset-us N` (paired configs only) waits until
+  heavy.started + N when still ahead, so actual >= planned and both are in raw.
+  This remains a synchronous sequential pair: it does not prove simultaneous
+  arrival or open-loop load.
+- First token/action: `first_token_us` / `first_action_us` are observer real
+  times of `round.first_token` / `round.first_action` minus the leg start.
+  `ttfa_us` and `opportunity_ttfa_us` are kernel `round.timeline` host-clock
+  anchors (`sent_us -> first_action_us`, `opportunity_us -> first_action_us`)
+  and are populated only on a real (non-frozen) host clock when an action
+  exists. Missing stamps remain null. The DONE_SSE recording backend has no
+  tokens or action, so these are null; `T_local_finish` is the primary local
+  completion proxy and no TTFA is claimed. These local fields are never
+  Provider TTFA.
+- Cache expectation: `cache_expectation` is ineligible | dynamic | observed |
+  hit_required | miss_required. Only hit_required (T1/T5-hit with
+  `--freeze-host-clock`) and miss_required (T2/T5-miss) rows make
+  `cache_expected_ok=false` a hard failure. Real-clock T1/T5-hit are dynamic
+  and classified only from raw hits/misses. `warmup_hit_confirmed` and
+  `hot_arm_eligible` (freeze + hit config + warmup hit) remain in meta; a
+  controlled hit arm needs freeze plus warmup and strict rows.
+
+Summary schema is `gperf-summary-v2`. Per class it records `tasks`,
+`completed`, `non_completed`, `outcomes`, per-metric `coverage`
+(`{present, missing}`), and nearest-rank quantiles whose `n` is that metric's
+denominator (never silently tasks). `local_finish_us` keeps failed rows that
+have a terminal stamp. `failed` and `failure_reasons` mark any non-completed
+outcome (`aborted`, `deliver_refused`, `timeout`, `unfinished`, ...), verify
+failure, quiescent timeout, missing `local_finish_us`, completed row missing
+`ser_us`, or strict cache mismatch. The same rule drives process exit 1, as
+do a missing row / row-count mismatch / harness abort; `--summarize` exits 1
+when any run has `failed`. Failed rows stay in raw and denominators: no
+filtering, winsorizing or rerun-to-green.
+
+ABBA/BAAB stays an external runner responsibility: one process and `run_id`
+is one arm slot; GPerf does not schedule or label arms itself. Predeclare the
+arm order outside raw, keep every slot, and compare only same-mode, same-config,
+same-toolchain runs. No threshold is changed here and no 1ms result is
+asserted.
 
 ## Measure durable Host steps
 
