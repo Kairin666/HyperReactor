@@ -1951,7 +1951,7 @@ impl Kernel {
         {
             return Vec::new();
         }
-        self.signal_subscribers(name).into_iter().filter_map(|to| {
+        let mut children: Vec<Turn> = self.signal_subscribers(name).into_iter().filter_map(|to| {
             // A builtin consumes the arguments as a device operation. Require
             // the same live device rights and revocable grant as a direct send.
             // Let fire_config diagnose unavailable targets, including stale pins.
@@ -1963,7 +1963,19 @@ impl Kernel {
             let mut child = self.fire_config(to, event, now, caller.depth + 1, || model, false, None)?;
             Self::record_sender(&mut child, caller.source, Some(payload));
             Some(child)
-        }).collect()
+        }).collect();
+        // A signal fans out to Programs, Functions and Kernel builtins alike.
+        // Once the sending Program has consumed frame evidence, every child
+        // (and through its own sends, every grandchild) inherits the caller's
+        // earliest anchor, absolute deadline and issuance generation. An
+        // evidence-free Program keeps its ordinary signal path unchanged.
+        if caller.has_frame_evidence() {
+            let issued_generation = caller.evidence_generation();
+            for child in &mut children {
+                crate::signals::propagate_caller_evidence(caller, child, issued_generation);
+            }
+        }
+        children
     }
 
     /// A turn emits a named signal. Every contract instance subscribed to the

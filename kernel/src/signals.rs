@@ -267,6 +267,36 @@ impl Reply {
         }
     }
 }
+
+/// Carry a caller's earliest frame observation, absolute action deadline and
+/// issuance generation onto a Program child. Every value only tightens: a
+/// child that already holds earlier evidence keeps it, and a later read can
+/// never re-arm or upgrade the inherited provenance.
+pub(crate) fn propagate_caller_evidence(
+    caller: &Turn,
+    child: &mut Turn,
+    issued_generation: Option<u64>,
+) {
+    if let Some(deadline) = caller.action_deadline_us() {
+        let at = caller.evidence_us().unwrap_or(caller.opportunity_us());
+        let oldest = child.evidence_us().map_or(at, |old| old.min(at));
+        let until = child
+            .evidence_deadline_us()
+            .map_or(deadline, |old| old.min(deadline));
+        child.set_evidence(Some(oldest), Some(until));
+    } else if let Some(at) = caller.evidence_us() {
+        let oldest = child.evidence_us().map_or(at, |old| old.min(at));
+        let until = child.evidence_deadline_us();
+        child.set_evidence(Some(oldest), until);
+    }
+    if let Some(generation) = issued_generation {
+        let held = child
+            .evidence_generation()
+            .map_or(generation, |old| old.min(generation));
+        child.set_evidence_generation(Some(held));
+    }
+}
+
 impl Kernel {
     /// Pin the exact snapshot now. Caller authority is rechecked at send time.
     pub fn frame_ref(&self, caller: &Turn, pool: &FramePool) -> Option<ResourceRef> {
@@ -597,7 +627,15 @@ impl Kernel {
         // just its capture-age deadline: validity and inherited deadlines from
         // an upstream call are both already folded into action_deadline_us.
         let effective_deadline = caller.action_deadline_us();
-        if resource.is_some() && effective_deadline.is_some_and(|deadline| now >= deadline) {
+        // A Program that already spent frame evidence cannot evade its hard
+        // deadline by issuing a plain call with no frame resource. Resource
+        // calls keep their existing gate; evidence-free RPC/model paths do not
+        // enter this branch.
+        let tainted_program = caller.has_frame_evidence()
+            && matches!(caller.target(), Target::Program(_) | Target::Function(_));
+        if (resource.is_some() || tainted_program)
+            && effective_deadline.is_some_and(|deadline| now >= deadline)
+        {
             return None;
         }
         let issued_generation = resource
@@ -647,28 +685,15 @@ impl Kernel {
             return None;
         }
         let mut child = deliver(self)?;
+        // A delegated frame carries the caller's evidence. So does any plain
+        // Program call issued by a tainted invocation: the child inherits the
+        // earliest capture anchor, absolute action deadline and issuance
+        // generation, never a later or weaker value. Evidence-free callers do
+        // not enter this propagation path.
+        if resource.is_some() || tainted_program {
+            propagate_caller_evidence(caller, &mut child, issued_generation);
+        }
         if resource.is_some() {
-            // A delegated frame carries the caller's evidence: the oldest
-            // capture anchor and the absolute action deadline (evidence age
-            // and validity combined). The child cannot outlive either, and
-            // its own actions become Stale at that deadline.
-            if let Some(deadline) = effective_deadline {
-                let at = caller.evidence_us().unwrap_or(caller.opportunity_us());
-                let oldest = child.evidence_us().map_or(at, |old| old.min(at));
-                let until = child
-                    .evidence_deadline_us()
-                    .map_or(deadline, |old| old.min(deadline));
-                child.set_evidence(Some(oldest), Some(until));
-            }
-            // Keep the issuance generation explicit. An old-scene reference
-            // can never be laundered into the scene current at dispatch time;
-            // later fresh reads keep the earliest generation (min).
-            if let Some(generation) = issued_generation {
-                let held = child
-                    .evidence_generation()
-                    .map_or(generation, |old| old.min(generation));
-                child.set_evidence_generation(Some(held));
-            }
             // One root per source generation. Revocation sets a flag without
             // walking queues. The child keeps its own trigger and route guards.
             let root = self.slots[caller.source.slot]

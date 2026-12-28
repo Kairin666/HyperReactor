@@ -1592,3 +1592,336 @@ fn parent_validity_truncates_the_deadline_inherited_by_a_frame_child() {
     assert!(fx.device.acts().is_empty(), "the Stale child action reached no device");
     fx.host.shutdown();
 }
+
+#[test]
+fn tainted_program_call_and_signal_refuse_after_the_evidence_deadline() {
+    use hyperreactor_kernel::contract::config::KERNEL_PROGRAM_ID;
+
+    let gate = Arc::new(AtomicBool::new(false));
+    let parent_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let child_runs = Arc::new(Mutex::new(0usize));
+    let child_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let parent_gate = gate.clone();
+    let parent_log_body = parent_log.clone();
+    let parent_child = child_cell.clone();
+    let child_count = child_runs.clone();
+    let child_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        *child_count.lock().unwrap() += 1;
+        ctx.reply(json!({"unexpected": true}));
+        Ok(())
+    });
+    let parent_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        if ctx.latest_frame().is_none() {
+            return Err("the parent could not read the fresh latest frame".to_owned());
+        }
+        parent_log_body.lock().unwrap().push("read".to_owned());
+        while !parent_gate.load(Ordering::SeqCst) && !ctx.cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let signal_result = match ctx.signal("tainted", json!({"secret": "SIGNAL_PAYLOAD_MUST_NOT_REACH_AUDIT"})) {
+            Ok(delivered) => format!("signal:{delivered}"),
+            Err(error) => format!("signal-refused:{error:?}"),
+        };
+        parent_log_body.lock().unwrap().push(signal_result);
+        let child = parent_child.lock().unwrap().expect("child register was stored");
+        match ctx.call(child, json!({"secret": "CALL_ARGUMENT_MUST_NOT_REACH_AUDIT"})) {
+            Ok(ticket) => {
+                let answer = ctx.wait_call(ticket);
+                parent_log_body.lock().unwrap().push(format!("call-started:{answer:?}"));
+            }
+            Err(error) => parent_log_body.lock().unwrap().push(format!("call-refused:{error:?}")),
+        }
+        parent_log_body.lock().unwrap().push("done".to_owned());
+        Ok(())
+    });
+    let mut programs = ProgramRegistry::new();
+    programs.install(program_spec(PROGRAM, Body::Thread(parent_body)));
+    programs.install(program_spec(PROGRAM + 1, Body::Thread(child_body)));
+    let mut fx = Fixture::with_programs(programs);
+    let source = fx.register("go", Vec::new());
+    let child = fx.host.register(
+        1,
+        Ring::Reactor,
+        Rights::ALL,
+        Arc::new(to_function(signal("tainted"), PROGRAM + 1, "run")),
+        fx.clock.now(),
+    ).expect("Program signal subscriber registers");
+    *child_cell.lock().unwrap() = Some(child);
+    fx.host.register(
+        2,
+        Ring::Reactor,
+        Rights::ALL,
+        Arc::new(to_function(signal("tainted"), KERNEL_PROGRAM_ID, "capture")),
+        fx.clock.now(),
+    ).expect("Kernel builtin signal subscriber registers");
+    let child_entry = fx.host.kernel().resolve(PROGRAM + 1, "run").expect("child entry exists");
+    let builtin_entry = fx.host.kernel().resolve(KERNEL_PROGRAM_ID, "capture").expect("builtin entry exists");
+    assert!(fx.host.kernel_mut().set_call_grant(source, child_entry, true));
+    assert!(fx.host.kernel_mut().set_call_grant(source, builtin_entry, true));
+
+    let fresh = Arc::new(frame(1, 1, NOW));
+    fx.host.frames().publish_in_scene(fresh, fx.host.scene().generation);
+    start_probe(&mut fx, "go");
+    let wall = Instant::now() + WAIT_LIMIT;
+    while !parent_log.lock().unwrap().iter().any(|line| line == "read") {
+        assert!(Instant::now() < wall, "the parent did not report its fresh read");
+        let now = fx.clock.advance(100);
+        fx.host.step(now);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let deadline = NOW + 1_000 * MS;
+    assert!(fx.clock.now() < deadline, "the parent read before its default evidence deadline");
+    let baseline = fx.host.bus().snapshot(0).last().map_or(0, |event| event.seq);
+    fx.clock.set(deadline);
+    gate.store(true, Ordering::SeqCst);
+    let wall = Instant::now() + WAIT_LIMIT;
+    while !parent_log.lock().unwrap().iter().any(|line| line == "done") {
+        assert!(Instant::now() < wall, "the tainted parent did not finish its stale egress attempts");
+        fx.host.step(deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let log = parent_log.lock().unwrap().clone();
+    assert!(log.iter().any(|line| line == "signal:0"), "stale signal delivered no child: {log:?}");
+    assert!(log.iter().any(|line| line.starts_with("call-refused:") && line.contains("stale_frame_evidence")), "stale plain call returned CallFailed(stale_frame_evidence): {log:?}");
+    assert!(!log.iter().any(|line| line.starts_with("call-started:")), "the refused call must not return a started ticket: {log:?}");
+    assert_eq!(*child_runs.lock().unwrap(), 0, "neither a Program signal subscriber nor a call child ran");
+    assert!(fx.device.acts().is_empty(), "no stale egress reached the device");
+
+    let after = fx.host.bus().snapshot(baseline);
+    assert_eq!(after.iter().filter(|event| event.kind == EventKind::RoundStarted).count(), 0, "no child or builtin round started");
+    assert_eq!(after.iter().filter(|event| event.kind == EventKind::EffectQueued).count(), 0, "no effect was queued");
+    let refusals: Vec<_> = after.iter().filter(|event| event.kind == EventKind::Other("intent.refused".to_owned())).collect();
+    assert_eq!(refusals.len(), 2, "one audit per refused plain Call and Signal: {refusals:?}");
+    let mut ops: Vec<&str> = refusals.iter().map(|event| event.data["op"].as_str().unwrap_or_default()).collect();
+    ops.sort_unstable();
+    assert_eq!(ops, ["call", "signal"]);
+    for event in &refusals {
+        assert_eq!(event.trigger, Some(source));
+        assert_eq!(event.data["reason"], "stale_frame_evidence");
+        assert!(event.data["seq"].is_u64(), "the refusal names its worker request sequence: {:?}", event.data);
+        let serialized = event.data.to_string();
+        assert!(!serialized.contains("SECRET") && !serialized.contains("MUST_NOT_REACH_AUDIT") && !serialized.contains("secret"), "call arguments or signal payload leaked into audit: {serialized}");
+    }
+    for event in &after {
+        let serialized = event.data.to_string();
+        assert!(!serialized.contains("CALL_ARGUMENT_MUST_NOT_REACH_AUDIT") && !serialized.contains("SIGNAL_PAYLOAD_MUST_NOT_REACH_AUDIT"), "refused payload leaked into a later event: {serialized}");
+    }
+    fx.host.shutdown();
+}
+
+#[test]
+fn evidence_free_program_call_and_signal_keep_their_ordinary_paths() {
+    let parent_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let child_calls = Arc::new(Mutex::new(0usize));
+    let signal_runs = Arc::new(Mutex::new(0usize));
+    let child_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let parent_log_body = parent_log.clone();
+    let parent_child = child_cell.clone();
+    let called = child_calls.clone();
+    let child_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        *called.lock().unwrap() += 1;
+        ctx.reply(json!({"ok": true, "ask": ctx.args().get("ask").cloned()}));
+        Ok(())
+    });
+    let signalled = signal_runs.clone();
+    let signal_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        *signalled.lock().unwrap() += 1;
+        ctx.reply(json!({"signal": true}));
+        Ok(())
+    });
+    let parent_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        let delivered = ctx.signal("plain", json!({"mode": "control"})).map_err(|error| format!("{error:?}"))?;
+        parent_log_body.lock().unwrap().push(format!("signal:{delivered}"));
+        let child = parent_child.lock().unwrap().expect("child register was stored");
+        let ticket = ctx.call(child, json!({"ask": true})).map_err(|error| format!("{error:?}"))?;
+        let answer = ctx.wait_call(ticket).map_err(|error| format!("{error:?}"))?;
+        parent_log_body.lock().unwrap().push(format!("reply:{answer}"));
+        parent_log_body.lock().unwrap().push("done".to_owned());
+        Ok(())
+    });
+    let mut programs = ProgramRegistry::new();
+    programs.install(program_spec(PROGRAM, Body::Thread(parent_body)));
+    programs.install(program_spec(PROGRAM + 1, Body::Thread(child_body)));
+    programs.install(program_spec(PROGRAM + 2, Body::Thread(signal_body)));
+    let mut fx = Fixture::with_programs(programs);
+    let source = fx.register("go", Vec::new());
+    let mut child_config = to_function(callable_signal(), PROGRAM + 1, "run");
+    child_config.source.call_only = Some(true);
+    let child = fx.host.register(
+        1,
+        Ring::Reactor,
+        Rights::ALL,
+        Arc::new(child_config),
+        fx.clock.now(),
+    ).expect("call-only child registers");
+    *child_cell.lock().unwrap() = Some(child);
+    fx.host.register(
+        2,
+        Ring::Reactor,
+        Rights::ALL,
+        Arc::new(to_function(signal("plain"), PROGRAM + 2, "run")),
+        fx.clock.now(),
+    ).expect("plain signal subscriber registers");
+    let entry = fx.host.kernel().resolve(PROGRAM + 1, "run").expect("child entry exists");
+    assert!(fx.host.kernel_mut().set_call_grant(source, entry, true));
+    start_probe(&mut fx, "go");
+    let wall = Instant::now() + WAIT_LIMIT;
+    while !parent_log.lock().unwrap().iter().any(|line| line == "done") {
+        assert!(Instant::now() < wall, "the evidence-free Program did not finish ordinary RPC");
+        fx.host.step(fx.clock.now());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let log = parent_log.lock().unwrap().clone();
+    assert!(log.iter().any(|line| line == "signal:1"), "ordinary signal started its subscriber: {log:?}");
+    assert!(log.iter().any(|line| line.contains("\"ok\":true") && line.contains("\"ask\":true")), "ordinary call returned its reply: {log:?}");
+    assert_eq!(*child_calls.lock().unwrap(), 1);
+    assert_eq!(*signal_runs.lock().unwrap(), 1);
+    let refused = fx.host.bus().snapshot(0).into_iter().filter(|event| event.kind == EventKind::Other("intent.refused".to_owned())).count();
+    assert_eq!(refused, 0, "an untainted Program path meets no new refusal gate");
+    fx.host.shutdown();
+}
+
+#[test]
+fn tainted_plain_call_and_signal_children_inherit_the_deadline_through_grandchildren() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let parent_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let b_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let c_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let b_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let c_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let parent_gate = gate.clone();
+    let parent_log_body = parent_log.clone();
+    let parent_b = b_cell.clone();
+    let parent_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        if ctx.latest_frame().is_none() {
+            return Err("the parent could not read the fresh latest frame".to_owned());
+        }
+        parent_log_body.lock().unwrap().push("read".to_owned());
+        let delivered = ctx.signal("observe", json!({"from": "parent"})).map_err(|error| format!("{error:?}"))?;
+        parent_log_body.lock().unwrap().push(format!("signal:{delivered}"));
+        let b = parent_b.lock().unwrap().expect("B register was stored");
+        let ticket = ctx.call(b, json!({"from": "parent"})).map_err(|error| format!("{error:?}"))?;
+        parent_log_body.lock().unwrap().push("called".to_owned());
+        let reply = ctx.wait_call(ticket).map_err(|error| format!("{error:?}"))?;
+        parent_log_body.lock().unwrap().push(format!("reply:{reply}"));
+        parent_log_body.lock().unwrap().push("done".to_owned());
+        Ok(())
+    });
+    let b_gate = gate.clone();
+    let b_log_body = b_log.clone();
+    let b_c = c_cell.clone();
+    let b_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        b_log_body.lock().unwrap().push("entered".to_owned());
+        let c = b_c.lock().unwrap().expect("C register was stored");
+        let ticket = ctx.call(c, json!({"from": "B"})).map_err(|error| format!("{error:?}"))?;
+        let reply = ctx.wait_call(ticket).map_err(|error| format!("{error:?}"))?;
+        b_log_body.lock().unwrap().push(format!("wait:{reply}"));
+        while !b_gate.load(Ordering::SeqCst) && !ctx.cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let status = match ctx.act(Action::Click { x: 41, y: 42 }) {
+            Ok(status) => format!("{status:?}"),
+            Err(error) => format!("{error:?}"),
+        };
+        b_log_body.lock().unwrap().push(format!("status:{status}"));
+        b_log_body.lock().unwrap().push("done".to_owned());
+        ctx.reply(json!({"b_status": status}));
+        Ok(())
+    });
+    let c_gate = gate.clone();
+    let c_log_body = c_log.clone();
+    let c_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        c_log_body.lock().unwrap().push("entered".to_owned());
+        while !c_gate.load(Ordering::SeqCst) && !ctx.cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let status = match ctx.act(Action::Click { x: 43, y: 44 }) {
+            Ok(status) => format!("{status:?}"),
+            Err(error) => format!("{error:?}"),
+        };
+        c_log_body.lock().unwrap().push(format!("status:{status}"));
+        c_log_body.lock().unwrap().push("done".to_owned());
+        ctx.reply(json!({"c_status": status}));
+        Ok(())
+    });
+    let s_gate = gate.clone();
+    let s_log_body = s_log.clone();
+    let s_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        s_log_body.lock().unwrap().push("entered".to_owned());
+        while !s_gate.load(Ordering::SeqCst) && !ctx.cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let status = match ctx.act(Action::Click { x: 45, y: 46 }) {
+            Ok(status) => format!("{status:?}"),
+            Err(error) => format!("{error:?}"),
+        };
+        s_log_body.lock().unwrap().push(format!("status:{status}"));
+        s_log_body.lock().unwrap().push("done".to_owned());
+        ctx.reply(json!({"s_status": status}));
+        Ok(())
+    });
+    let mut programs = ProgramRegistry::new();
+    programs.install(program_spec(PROGRAM, Body::Thread(parent_body)));
+    programs.install(program_spec(PROGRAM + 1, Body::Thread(b_body)));
+    programs.install(program_spec(PROGRAM + 2, Body::Thread(c_body)));
+    programs.install(program_spec(PROGRAM + 3, Body::Thread(s_body)));
+    let mut fx = Fixture::with_programs(programs);
+    let source = fx.register("go", Vec::new());
+    let mut b_config = to_function(callable_signal(), PROGRAM + 1, "run");
+    b_config.source.call_only = Some(true);
+    let mut c_config = to_function(callable_signal(), PROGRAM + 2, "run");
+    c_config.source.call_only = Some(true);
+    let b = fx.host.register(1, Ring::Reactor, Rights::ALL, Arc::new(b_config), fx.clock.now()).expect("call-only B registers");
+    let c = fx.host.register(2, Ring::Reactor, Rights::ALL, Arc::new(c_config), fx.clock.now()).expect("call-only C registers");
+    fx.host.register(3, Ring::Reactor, Rights::ALL, Arc::new(to_function(signal("observe"), PROGRAM + 3, "run")), fx.clock.now()).expect("S registers");
+    *b_cell.lock().unwrap() = Some(b);
+    *c_cell.lock().unwrap() = Some(c);
+    let entry_b = fx.host.kernel().resolve(PROGRAM + 1, "run").expect("B entry exists");
+    let entry_c = fx.host.kernel().resolve(PROGRAM + 2, "run").expect("C entry exists");
+    assert!(fx.host.kernel_mut().set_call_grant(source, entry_b, true));
+    assert!(fx.host.kernel_mut().set_call_grant(b, entry_c, true));
+    let fresh = Arc::new(frame(1, 1, NOW));
+    fx.host.frames().publish_in_scene(fresh, fx.host.scene().generation);
+    start_probe(&mut fx, "go");
+    let wall = Instant::now() + WAIT_LIMIT;
+    while !(parent_log.lock().unwrap().iter().any(|line| line == "called")
+        && b_log.lock().unwrap().iter().any(|line| line == "entered")
+        && c_log.lock().unwrap().iter().any(|line| line == "entered")
+        && s_log.lock().unwrap().iter().any(|line| line == "entered"))
+    {
+        assert!(Instant::now() < wall, "the plain call/signal chain did not start before the deadline");
+        let now = fx.clock.advance(100);
+        fx.host.step(now);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let deadline = NOW + 1_000 * MS;
+    assert!(fx.clock.now() < deadline, "all three plain children started before the inherited deadline");
+    let started_before = fx.host.bus().snapshot(0).into_iter().filter(|event| event.kind == EventKind::RoundStarted).count();
+    assert_eq!(started_before, 4, "root, called child, its grandchild and the signal child each have a real round");
+    fx.clock.set(deadline + 1);
+    gate.store(true, Ordering::SeqCst);
+    let wall = Instant::now() + WAIT_LIMIT;
+    while !(parent_log.lock().unwrap().iter().any(|line| line == "done")
+        && b_log.lock().unwrap().iter().any(|line| line == "done")
+        && c_log.lock().unwrap().iter().any(|line| line == "done")
+        && s_log.lock().unwrap().iter().any(|line| line == "done"))
+    {
+        assert!(Instant::now() < wall, "an inherited child did not settle its action after the deadline");
+        fx.host.step(deadline + 1);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let p = parent_log.lock().unwrap().clone();
+    let b_seen = b_log.lock().unwrap().clone();
+    let c_seen = c_log.lock().unwrap().clone();
+    let s_seen = s_log.lock().unwrap().clone();
+    assert!(p.iter().any(|line| line == "signal:1"), "the pre-deadline ordinary signal was delivered: {p:?}");
+    assert!(p.iter().any(|line| line.starts_with("reply:") && line.contains("b_status")), "the called child replied before completing its inherited action: {p:?}");
+    assert!(c_seen.iter().any(|line| line.starts_with("status:") && line.contains("Stale")), "grandchild C must be Stale after inherited deadline: {c_seen:?}");
+    assert!(b_seen.iter().any(|line| line.starts_with("status:") && line.contains("Stale")), "plain called child B must be Stale after inherited deadline: {b_seen:?}");
+    assert!(s_seen.iter().any(|line| line.starts_with("status:") && line.contains("Stale")), "plain signal child S must be Stale after inherited deadline: {s_seen:?}");
+    assert!(fx.device.acts().is_empty(), "Stale children and grandchild reached no device act");
+    let started_after = fx.host.bus().snapshot(0).into_iter().filter(|event| event.kind == EventKind::RoundStarted).count();
+    assert_eq!(started_after, 4, "settling the stale actions started no extra child round");
+    fx.host.shutdown();
+}

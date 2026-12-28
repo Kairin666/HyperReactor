@@ -1057,6 +1057,11 @@ impl Host {
     }
 }
 
+/// Stable Program-response reason when a tainted invocation tries to emit a
+/// Call or Signal after its frame evidence (or scene provenance) is no longer
+/// live. The audit event carries this and the op, never call arguments/payload.
+const STALE_FRAME_EVIDENCE: &str = "stale_frame_evidence";
+
 /// Effective age limit for an ordinary latest-frame read. Declared latest
 /// windows and the Trigger validity can only tighten the contract default:
 /// an undeclared age is the contract's default latest window (1000 ms), never
@@ -1713,6 +1718,24 @@ impl InProcRunner {
                 return;
             }
         };
+        // Reading a frame taints every outbound side effect of this Program
+        // turn. Frame-carrying requests already had their own gate below; plain
+        // Call and ordinary Signal (including Kernel builtins) must pass the
+        // same absolute-deadline, generation and change-sample gate before a
+        // child, round or device intent can be created. An evidence-free turn
+        // never enters this branch. Effect keeps its Stale settlement path.
+        let evidence_guarded = matches!(
+            &request,
+            ProgramRequest::CallFrame { .. } | ProgramRequest::ForwardFrame { .. }
+        ) || (matches!(
+            &request,
+            ProgramRequest::Call { .. } | ProgramRequest::Signal { .. }
+        ) && running.turn.as_ref().is_some_and(crate::Turn::has_frame_evidence));
+        let evidence_stale = accepting
+            && evidence_guarded
+            && running.turn.as_ref().is_some_and(|turn| {
+                !host.program_evidence_live(running.round, turn, now)
+            });
         match request {
             ProgramRequest::Effect { call, action } => {
                 let op = action.builtin();
@@ -1764,8 +1787,19 @@ impl InProcRunner {
             ProgramRequest::Signal { call, name, payload } => {
                 // Keep the sending turn alive through admission. Host broadcasts
                 // may wait and coalesce, but a worker gets a final count here.
-                let model = host.model_configured();
-                let delivered = if let Some(turn) = running.turn.as_ref().filter(|_| accepting) {
+                let delivered = if evidence_stale {
+                    // Refuse before subscriber lookup, builtin dispatch or any
+                    // child round. Name and payload are not part of the audit.
+                    host.bus().emit(
+                        now,
+                        EventKind::Other("intent.refused".to_owned()),
+                        Some(running.source),
+                        Some(running.round.get()),
+                        json!({"seq": call, "op": "signal", "reason": STALE_FRAME_EVIDENCE}),
+                    );
+                    0
+                } else if let Some(turn) = running.turn.as_ref().filter(|_| accepting) {
+                    let model = host.model_configured();
                     let children = host.kernel_mut().program_signal(turn, &name, &payload, now, model);
                     let count = children.len();
                     for child in children {
@@ -1804,6 +1838,29 @@ impl InProcRunner {
             ProgramRequest::Call { call, to, .. }
             | ProgramRequest::CallFrame { call, to, .. }
             | ProgramRequest::ForwardFrame { call, to, .. } => {
+                if evidence_stale {
+                    let op = match &request {
+                        ProgramRequest::Call { .. } => "call",
+                        ProgramRequest::CallFrame { .. } => "call_with_frame",
+                        ProgramRequest::ForwardFrame { .. } => "forward_frame",
+                        _ => unreachable!(),
+                    };
+                    // No callee is selected and no child or reply pending is
+                    // created. Arguments, target and any frame never enter the
+                    // audit record.
+                    host.bus().emit(
+                        now,
+                        EventKind::Other("intent.refused".to_owned()),
+                        Some(running.source),
+                        Some(running.round.get()),
+                        json!({"seq": call, "op": op, "reason": STALE_FRAME_EVIDENCE}),
+                    );
+                    let _ = running.tx.send(ProgramResponse::CallFailed {
+                        call,
+                        reason: STALE_FRAME_EVIDENCE.to_owned(),
+                    });
+                    return;
+                }
                 let model = host.model_configured();
                 let outcome = running.turn.as_mut().filter(|_| accepting).and_then(|turn| {
                     // Require a pixel consumer registered by the host. A JSON

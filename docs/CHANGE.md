@@ -178,6 +178,23 @@ Trigger age limits to this invocation. A subsequent effect waiting for a resourc
 Later captures and repeat reads cannot refresh that deadline. Unread samples and failed
 reads add no limit to the program's actions.
 
+Reading either `change_frame()` or a latest frame taints the whole Program invocation,
+not only its frame requests. Once its evidence is no longer live (at the absolute
+deadline, after an observed scene identity change or after the triggering sample has
+been invalidated/replaced), an ordinary `signal` delivers zero and emits a payload-free
+`intent.refused` with reason `stale_frame_evidence`; an ordinary `call` returns
+`CallFailed` with that reason and the same audit event. No subscriber, builtin intent,
+child round or effect is created, and arguments are not copied into the audit record.
+Effects keep their existing `Stale` settlement and real receipts. Reply, text and renew
+are not widened into side effects by this taint rule.
+
+Before the deadline, every plain Program call and every Program signal fan-out child
+(Program, Function or Kernel builtin) inherits the caller's earliest evidence anchor,
+absolute action deadline and issued generation before `dispatch_turn` starts. A grandchild
+inherits through its own call or signal, taking minima only: it can neither revive an
+older ancestor's provenance nor extend it with a later frame. Evidence-free Programs
+retain ordinary periodic RPC, call and model paths unchanged.
+
 When the host detects a new scene generation, it expires program input still waiting
 for dispatch. A program that read the old change sample also gets `Stale` for new
 input based on that invocation, even if the page returns to its previous URL. A DOM
