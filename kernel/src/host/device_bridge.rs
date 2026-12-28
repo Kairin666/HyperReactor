@@ -180,19 +180,14 @@ struct Pending {
     sent_at: u64,
     source: Handle,
     round: Option<RoundId>,
-    /// Event/audit attribution only; device ownership/policy keeps `round`.
+    /// Event/audit attribution only. Never used to assign an input owner.
     attributed_round: Option<RoundId>,
     effect_id: u64,
     op: &'static str,
     kind: PendingKind,
     /// Macro attribution when the pending request was a macro step effect.
     macro_origin: Option<MacroEffectOrigin>,
-    /// The key or button this act presses or releases, when it is one of the
-    /// hold/release acts the bridge tracks.
-    held: Option<Held>,
-    /// True for an explicit key/button release: its held entry is only removed
-    /// when the device confirms it, never at send time.
-    release_held: bool,
+    input: Option<PendingInput>,
     /// Set once this act has been named in a `cancel` request so two cleanup
     /// paths (stream cancel and round release) never withdraw it twice.
     cancelled: bool,
@@ -270,6 +265,13 @@ struct Refusal {
     macro_origin: Option<MacroEffectOrigin>,
 }
 
+/// Only the runner that submitted the effect can name a program input
+/// owner. Watching a stream for settlement or audit confers no ownership.
+struct LocalEffect {
+    stream: Stream,
+    input_owner: Option<RoundId>,
+}
+
 /// The device bridge of one host.
 pub struct DeviceBridge {
     device: Arc<dyn Device>,
@@ -282,7 +284,7 @@ pub struct DeviceBridge {
     session: Option<u64>,
     receipts: VecDeque<DeviceRecord>,
     /// Streams of local program effects the bridge collects once they settle.
-    local: Vec<Stream>,
+    local: Vec<LocalEffect>,
     /// Settled local effects a caller has not taken yet.
     settled: Vec<(Stream, Status)>,
     /// Effect streams whose terminal receipt was an uncertain device outcome.
@@ -307,9 +309,11 @@ pub struct DeviceBridge {
     candidate_tickets: Vec<adapter::Ticket>,
     /// Tickets of outstanding host-issued captures (pre-roll or the vision feed).
     capture_tickets: Vec<adapter::Ticket>,
-    /// Inputs each round is holding, so that aborting one round releases only
-    /// its own keys and buttons.
+    /// Applied or uncertain holds. Unanswered holds live in `pending`.
     held: Vec<(Option<RoundId>, Held)>,
+    /// A cleanup waiting for another hold's result or a retry after failure.
+    /// An inactive owner must never block the next owner's cleanup.
+    deferred_releases: Vec<(Option<RoundId>, Held)>,
     /// Macro step effects this bridge has been told about before dispatch.
     /// Entries stay until the owning invocation finishes so every lifecycle
     /// event and the final unknown outcome can still be attributed.
@@ -329,6 +333,21 @@ pub struct DeviceBridge {
 enum Held {
     Key(String),
     Button(MouseButton),
+}
+
+#[derive(Debug, Clone)]
+struct PendingInput {
+    owner: Option<RoundId>,
+    input: Held,
+    action: InputAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputAction {
+    Hold,
+    /// A best-effort release may have preceded the actual key/button down.
+    HoldDuringCleanup,
+    Release,
 }
 
 /// The scene identity the bridge has seen reported by the host, plus the
@@ -400,6 +419,7 @@ impl DeviceBridge {
             candidate_tickets: Vec::new(),
             capture_tickets: Vec::new(),
             held: Vec::new(),
+            deferred_releases: Vec::new(),
             macro_effects: Vec::new(),
             releases: Vec::new(),
             scene_seen: None,
@@ -581,8 +601,16 @@ impl DeviceBridge {
     /// Track a local program effect so that the bridge collects it as soon as
     /// its single call reaches a terminal state.
     pub fn track_local(&mut self, stream: Stream) {
-        if !self.local.contains(&stream) {
-            self.local.push(stream);
+        self.track_effect(stream, None);
+    }
+
+    pub(super) fn track_program_effect(&mut self, stream: Stream, owner: RoundId) {
+        self.track_effect(stream, Some(owner));
+    }
+
+    fn track_effect(&mut self, stream: Stream, input_owner: Option<RoundId>) {
+        if !self.local.iter().any(|entry| entry.stream == stream) {
+            self.local.push(LocalEffect { stream, input_owner });
         }
     }
 
@@ -750,11 +778,9 @@ impl DeviceBridge {
         purpose: &'static str,
         now: u64,
     ) -> Option<adapter::Ticket> {
-        let keys = keys.filter(|keys| !keys.is_empty());
-        let buttons = buttons.filter(|buttons| !buttons.is_empty());
-        // Both helpers use `None` for "lift everything still held". That is
-        // only meaningful for an emergency stop; an ordinary round release
-        // with nothing recorded sends nothing.
+        // None releases every held input of that kind. Preserve explicit
+        // empty lists so a keys-only release never touches another round's
+        // buttons (and vice versa). Only estop requests both wildcards.
         let all = keys.is_none() && buttons.is_none();
         if all && purpose != "estop" {
             return None;
@@ -808,7 +834,6 @@ impl DeviceBridge {
                 closed,
                 estopped,
                 candidates,
-                held,
                 macro_effects,
                 local,
                 local_events,
@@ -831,7 +856,6 @@ impl DeviceBridge {
                 closed: closed.is_some(),
                 estopped: *estopped,
                 candidates,
-                held,
                 scene_history,
                 stream_plan,
                 scene: ctx.scene,
@@ -997,26 +1021,71 @@ impl DeviceBridge {
     /// releases were sent (0 or 1).
     ///
     /// The round's unstarted acts are cancelled first, so a hold that has not
-    /// begun cannot press a key after the release has gone out. The held
-    /// entries are cleared here (the round is over); the adapter's own
-    /// `released` list is matched against the tracked release and recorded as
-    /// `input.released`, or re-queued and reported as `input.release_failed`.
+    /// begun cannot press a key after the release has gone out. A hold
+    /// already running gets a best-effort release now and a second check
+    /// when its receipt arrives. Each release has its own device receipt.
     pub fn release_for(&mut self, round: Option<RoundId>, now: u64) -> usize {
         if let Some(id) = round {
             self.cancel_pending_round(id);
         }
+        let mut inputs = Vec::new();
+        for pending in &mut self.pending {
+            if let Some(change) = &mut pending.input
+                && change.owner == round
+                && change.action == InputAction::Hold
+            {
+                change.action = InputAction::HoldDuringCleanup;
+                inputs.push(change.input.clone());
+            }
+        }
+        for entries in [&mut self.held, &mut self.deferred_releases] {
+            entries.retain(|(owner, input)| {
+                if *owner != round {
+                    return true;
+                }
+                inputs.push(input.clone());
+                false
+            });
+        }
+        self.release_inputs(round, inputs, now)
+    }
+
+    fn defer_release(&mut self, owner: Option<RoundId>, input: Held) {
+        if !self.deferred_releases.iter().any(|(_, held)| *held == input) {
+            self.deferred_releases.push((owner, input));
+        }
+    }
+
+    fn release_inputs(
+        &mut self,
+        round: Option<RoundId>,
+        inputs: impl IntoIterator<Item = Held>,
+        now: u64,
+    ) -> usize {
         let mut keys = Vec::new();
         let mut buttons = Vec::new();
-        self.held.retain(|(owner, input)| {
-            if *owner != round {
-                return true;
+        for input in inputs {
+            // The adapter holds one physical key/button, even if multiple
+            // rounds pressed it. A live owner will release it when done.
+            if self.held.iter().any(|(_, held)| *held == input) {
+                continue;
             }
+            // Another round may still acquire it. If that request fails,
+            // its rejection must resume the original owner's cleanup.
+            if self.pending.iter().any(|p| {
+                p.input.as_ref().is_some_and(|change| {
+                    change.action == InputAction::Hold && change.input == input
+                })
+            }) {
+                self.defer_release(round, input);
+                continue;
+            }
+            self.deferred_releases.retain(|(_, held)| *held != input);
             match input {
-                Held::Key(name) => keys.push(name.clone()),
-                Held::Button(button) => buttons.push(*button),
+                Held::Key(name) => keys.push(name),
+                Held::Button(button) => buttons.push(button),
             }
-            false
-        });
+        }
         if keys.is_empty() && buttons.is_empty() {
             return 0;
         }
@@ -1048,6 +1117,7 @@ impl DeviceBridge {
         self.estopped = true;
         self.cancel_pending();
         self.held.clear();
+        self.deferred_releases.clear();
         self.device.estop(reason);
         // The adapter also releases on its own estop channel. The explicit
         // full release is kept as a second line for adapters that only latch
@@ -1101,10 +1171,10 @@ impl DeviceBridge {
                     // tries again; never count them as lifted.
                     if !release.all {
                         for key in &release.keys {
-                            self.held.push((release.round, Held::Key(key.clone())));
+                            self.defer_release(release.round, Held::Key(key.clone()));
                         }
                         for button in &release.buttons {
-                            self.held.push((release.round, Held::Button(*button)));
+                            self.defer_release(release.round, Held::Button(*button));
                         }
                     }
                     ctx.bus.emit(
@@ -1259,6 +1329,36 @@ impl DeviceBridge {
         count
     }
 
+    fn settle_input(&mut self, change: PendingInput, event: &EventKind, now: u64) {
+        let PendingInput { owner, input, action } = change;
+        match action {
+            InputAction::Release => {
+                // A rejected or uncertain lift still needs cleanup.
+                if *event == EventKind::EffectApplied {
+                    self.held.retain(|(id, held)| *id != owner || *held != input);
+                    self.deferred_releases.retain(|(_, held)| *held != input);
+                }
+            }
+            _ if *event == EventKind::EffectRejected => {
+                // Leave any earlier successful hold by this owner intact.
+                if let Some(index) = self.deferred_releases.iter().position(|(_, held)| *held == input) {
+                    let (id, held) = self.deferred_releases.swap_remove(index);
+                    self.release_inputs(id, [held], now);
+                }
+            }
+            InputAction::HoldDuringCleanup => {
+                self.release_inputs(owner, [input], now);
+            }
+            InputAction::Hold => {
+                self.deferred_releases.retain(|(_, held)| *held != input);
+                let claim = (owner, input);
+                if !self.estopped && !self.held.contains(&claim) {
+                    self.held.push(claim);
+                }
+            }
+        }
+    }
+
     fn settle(
         &mut self,
         kernel: &mut Kernel,
@@ -1267,25 +1367,17 @@ impl DeviceBridge {
         settlement: Settlement,
     ) {
         let Settlement {
-            pending,
+            mut pending,
             success,
             event,
             detail,
         } = settlement;
-        // The device's receipt decides what the bridge may still believe is
-        // held. A hold it rejected never went down; a release it did not apply
-        // leaves the input held so a later release can try again.
-        if let Some(input) = &pending.held {
-            if pending.release_held {
-                if event == EventKind::EffectApplied {
-                    self.held.retain(|(owner, held)| !(*owner == pending.round && held == input));
-                }
-            } else if event == EventKind::EffectRejected {
-                self.held.retain(|(owner, held)| !(*owner == pending.round && held == input));
-            }
+        if let Some(change) = pending.input.take() {
+            self.settle_input(change, &event, now);
         }
         let local_stream = pending.kernel.stream();
-        if self.local.contains(&local_stream)
+        let is_local = self.local.iter().any(|entry| entry.stream == local_stream);
+        if is_local
             && matches!(event, EventKind::EffectApplied | EventKind::EffectRejected | EventKind::EffectUncertain)
         {
             self.local_events.push((local_stream, event.clone()));
@@ -1298,13 +1390,11 @@ impl DeviceBridge {
             EventKind::EffectRejected => self.stats.rejected += 1,
             _ => self.stats.uncertain += 1,
         }
-        if event == EventKind::EffectUncertain {
-            let stream = pending.kernel.stream();
-            if (self.local.contains(&stream) || self.watched_local.contains(&stream))
-                && !self.unknown_local.contains(&stream)
-            {
-                self.unknown_local.push(stream);
-            }
+        if event == EventKind::EffectUncertain
+            && (is_local || self.watched_local.contains(&local_stream))
+            && !self.unknown_local.contains(&local_stream)
+        {
+            self.unknown_local.push(local_stream);
         }
         let outcome = match event {
             EventKind::EffectApplied => DeviceOutcome::Applied,
@@ -1375,7 +1465,7 @@ impl DeviceBridge {
         now: u64,
     ) -> Vec<(Stream, Status)> {
         let mut settled = Vec::new();
-        self.local.retain(|stream| match kernel.collect_local(*stream) {
+        self.local.retain(|LocalEffect { stream, .. }| match kernel.collect_local(*stream) {
             Ok(status) => {
                 settled.push((*stream, status));
                 false
@@ -1457,14 +1547,13 @@ struct SubmitState<'a> {
     closed: bool,
     estopped: bool,
     candidates: &'a [adapter::Candidate],
-    held: &'a mut Vec<(Option<RoundId>, Held)>,
     scene_history: &'a VecDeque<(u64, ScenePoint)>,
     stream_plan: &'a mut Vec<(Stream, ScenePoint)>,
     scene: &'a SceneState,
     rounds: &'a mut RoundTable,
     bus: &'a EventBus,
     macro_effects: &'a mut Vec<MacroEffectState>,
-    local: &'a Vec<Stream>,
+    local: &'a [LocalEffect],
     local_events: &'a mut Vec<(Stream, EventKind)>,
 }
 
@@ -1755,7 +1844,7 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
             if let Some(r) = round.and_then(|id| state.rounds.get_mut(id)) {
                 r.ledger.applied += 1;
             }
-            if state.local.contains(&stream) {
+            if state.local.iter().any(|entry| entry.stream == stream) {
                 state.local_events.push((stream, EventKind::EffectApplied));
             }
             let mut data = json!({"effect_id": effect_id, "op": translated.op});
@@ -1780,20 +1869,25 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
                 DeviceRequest::Capture(_) => PendingKind::Capture,
                 _ => PendingKind::Release,
             };
-            // The input this act presses, or releases, is recorded on the
-            // pending entry. A hold becomes "held" only provisionally: if the
-            // device rejects it, settlement drops it again. A release keeps
-            // its held entry until the device confirms it was applied.
-            let (held, release_held) = match &job.action {
-                Action::HoldKey { code } => (Some(Held::Key(key_name(*code))), false),
+            // Use only a direct round or a runner-registered owner. The
+            // device's receipt decides which holds need eventual cleanup.
+            let track = |input, action| PendingInput {
+                owner: round.or_else(|| {
+                    state.local.iter().find(|entry| entry.stream == stream)?.input_owner
+                }),
+                input,
+                action,
+            };
+            let input = match &job.action {
+                Action::HoldKey { code } => Some(track(Held::Key(key_name(*code)), InputAction::Hold)),
                 Action::HoldButton { button } => {
-                    (Some(Held::Button(mouse_button(*button))), false)
+                    Some(track(Held::Button(mouse_button(*button)), InputAction::Hold))
                 }
-                Action::KeyUp { code } => (Some(Held::Key(key_name(*code))), true),
+                Action::KeyUp { code } => Some(track(Held::Key(key_name(*code)), InputAction::Release)),
                 Action::ButtonUp { button } => {
-                    (Some(Held::Button(mouse_button(*button))), true)
+                    Some(track(Held::Button(mouse_button(*button)), InputAction::Release))
                 }
-                _ => (None, false),
+                _ => None,
             };
             let ticket = state.device.send(request, at);
             state.pending.push(Pending {
@@ -1807,15 +1901,9 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
                 op: translated.op,
                 kind,
                 macro_origin: macro_origin.clone(),
-                held: held.clone(),
-                release_held,
+                input,
                 cancelled: false,
             });
-            if let Some(input) = &held
-                && !release_held
-            {
-                state.held.push((round, input.clone()));
-            }
             state.stats.dispatched += 1;
             *state.sent += 1;
             let mut data = json!({"effect_id": effect_id, "op": translated.op, "ticket": ticket.get()});
@@ -1857,7 +1945,7 @@ fn refuse(state: &mut SubmitState<'_>, refusal: Refusal) -> Submission {
             r.ledger.rejected += 1;
         }
     }
-    if state.local.contains(&stream) {
+    if state.local.iter().any(|entry| entry.stream == stream) {
         state.local_events.push((stream, EventKind::EffectRejected));
     }
     let mut data = json!({"effect_id": effect_id, "op": op, "reason": reason});

@@ -505,8 +505,8 @@ impl RoundTable {
     }
 
     /// Ledger/event attribution for any effect stream owned by a round,
-    /// including program local effect streams. Device planned/held/release
-    /// policy keeps using `by_stream` so program behavior is unchanged.
+    /// including program local effect streams. Device policy uses `by_stream`.
+    /// The program runner registers input ownership separately at submission.
     pub fn effect_round(&self, stream: Stream) -> Option<RoundId> {
         self.by_stream(stream).or_else(|| {
             self.rounds

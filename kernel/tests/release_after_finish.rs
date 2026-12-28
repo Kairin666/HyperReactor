@@ -37,10 +37,11 @@ fn a_normal_model_round_finishes_and_releases_its_held_key_and_button() {
             })
             .collect();
         assert_eq!(releases.len(), 1, "exactly one tracked release: {releases:?}");
-        assert_eq!(releases[0].keys, want_key.map(|s| vec![s.to_owned()]));
+        // Omitting a category would release every input of that kind.
+        assert_eq!(releases[0].keys, Some(want_key.into_iter().map(str::to_owned).collect()));
         assert_eq!(
             releases[0].buttons,
-            want_button.map(|_| vec![MouseButton::Left])
+            Some(want_button.into_iter().map(|_| MouseButton::Left).collect())
         );
         assert!(
             rig.drive_until(|rig| !rig.host.bus().snapshot(0).iter().all(|e| e.kind != EventKind::Other("input.released".to_owned()))),
