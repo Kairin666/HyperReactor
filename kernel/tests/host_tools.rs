@@ -3405,26 +3405,23 @@ fn any_new_scene_observation_before_old_lease_expiry_still_sweeps_the_old_lease_
             new_now + 1,
         )
         .expect("the new-scene task starts despite the old lease");
-    assert!(
-        pump_until(&mut world, |world| world.device.held_tickets().len() == 2),
-        "the new-scene action is also held by the recording device",
-    );
     let new_task = lifecycle_task("new-scene-task");
-    let new_stats = world.host.any_task_stats(new_task);
-    assert_eq!((new_stats.consumed, new_stats.quarantined, new_stats.held), (0, 0, 1), "{new_stats:?}");
-    assert_eq!(world.acts().len(), 2);
-    let new_stream = world
-        .host
-        .rounds()
-        .get(new_round)
-        .and_then(|state| state.stream)
-        .expect("the new-scene round has its stream");
-    let new_reservation = set.reservation(new_stream).expect("new-scene lease is recorded");
-    assert_eq!(new_reservation.scene, Scene { namespace: 0, epoch: 2 });
-    let new_expires = new_reservation.expires_us;
-    assert!(new_expires > old_expires, "the new lease is still live at the old deadline");
-    assert!(world.clock.now() < old_expires);
+    // The second caller legally opens a second any round, but the kernel's
+    // Claim::Click is global: the old Started click still owns it while the
+    // recording device holds its ticket. The new click must queue, not create
+    // a second held ticket. Wait for both rounds to exist, then assert that
+    // serialization instead of inventing concurrent physical clicks.
+    assert!(
+        pump_until(&mut world, |world| world.host.rounds().len() >= 2),
+        "the second caller's any round is admitted while its click waits for Click claim",
+    );
+    assert_eq!(world.acts().len(), 1, "the queued new-scene click has not reached the device");
+    assert_eq!(world.device.held_tickets().len(), 1, "only the old click is held by the device");
+    assert!(world.clock.now() < old_expires, "the new round opened before the old lease deadline");
 
+    // Let the old lease expire while its device click is still held. The
+    // stale ledger timeout is independent from the kernel Click claim: the old
+    // reservation is discarded, but the device claim remains until its receipt.
     let delta = old_expires.saturating_sub(world.clock.now());
     let late = world.clock.advance(delta);
     assert_eq!(late, old_expires);
@@ -3433,16 +3430,80 @@ fn any_new_scene_observation_before_old_lease_expiry_still_sweeps_the_old_lease_
         set.reservation(old_stream).is_none(),
         "the old-scene reservation expired and was swept stale after the new observation",
     );
-    assert!(set.reservation(new_stream).is_some(), "the live new-scene lease is not swept early");
     let after_old = world.host.any_task_stats(old_task);
     assert_eq!((after_old.consumed, after_old.quarantined, after_old.held), (0, 0, 0), "{after_old:?}");
-    assert_eq!(world.host.any_task_stats(new_task).held, 1);
     assert!(world.host.any_quarantined().is_empty());
     assert!(
         lifecycle_events(&world, "tool.quarantined").is_empty(),
-        "the old-scene timeout must not be announced as a current-scene quarantine",
+        "the old-scene stale timeout must not be announced as quarantine",
     );
-    assert_eq!(world.acts().len(), 2, "neither lease was retried or replayed");
+    assert_eq!(world.acts().len(), 1, "the stale timeout does not retry or replay the old click");
+    assert_eq!(world.device.held_tickets().len(), 1, "the old device claim is still outstanding");
+
+    // Refresh the same epoch2 observation at its current capture time. The new
+    // round has been waiting almost a full lease TTL behind the old claim; a
+    // fresh listing keeps its eventual prediction inside max_age. This is a
+    // same-scene refresh only (no new transition, no task reset).
+    world.host.tools_mut().set_candidates(
+        &fresh,
+        Scene { namespace: 0, epoch: 2 },
+        old_expires,
+        1.0,
+    );
+
+    // Completing the old click now releases the kernel Click claim. Its late
+    // receipt settles against a reservation already removed as Stale (reported
+    // as unsettled, never quarantined), and only then may the queued new-scene
+    // click reach the device and establish its own live reservation.
+    world.device.start_acts();
+    assert!(
+        pump_until(&mut world, |world| {
+            world.acts().len() == 2 && world.device.held_tickets().len() == 1
+        }),
+        "after the old device receipt releases Click, the queued new-scene click reaches the device",
+    );
+    let new_stats = world.host.any_task_stats(new_task);
+    assert_eq!((new_stats.consumed, new_stats.quarantined, new_stats.held), (0, 0, 1), "{new_stats:?}");
+    let new_stream = world
+        .host
+        .rounds()
+        .get(new_round)
+        .and_then(|state| state.stream)
+        .expect("the queued new-scene round has its stream once dispatched");
+    let new_reservation = set.reservation(new_stream).expect("new-scene lease is recorded once dispatched");
+    assert_eq!(new_reservation.scene, Scene { namespace: 0, epoch: 2 });
+    assert_eq!(
+        new_reservation.state,
+        hyperreactor_kernel::targets::ReservationState::Started,
+    );
+    let new_expires = new_reservation.expires_us;
+    assert!(new_expires > old_expires, "the new lease is still live at the old deadline");
+    assert!(
+        set.reservation(old_stream).is_none(),
+        "the old reservation stays gone after its late device receipt",
+    );
+    assert_eq!(world.host.any_task_stats(new_task).held, 1);
+    let old_after_late = world.host.any_task_stats(old_task);
+    assert_eq!(
+        (old_after_late.consumed, old_after_late.quarantined, old_after_late.held),
+        (0, 0, 0),
+        "the old stale lease is not revived or quarantined by its late receipt: {old_after_late:?}",
+    );
+    assert!(world.host.any_quarantined().is_empty());
+    assert!(
+        lifecycle_events(&world, "tool.quarantined").is_empty(),
+        "neither the stale timeout nor its late receipt announces quarantine",
+    );
+    let unsettled: Vec<_> = world
+        .host
+        .bus()
+        .snapshot(0)
+        .into_iter()
+        .filter(|event| event.kind == EventKind::Other("tool.receipt_unsettled".to_owned()))
+        .collect();
+    assert_eq!(unsettled.len(), 1, "the old late receipt is reported as unsettled, not settled");
+    assert_eq!(unsettled[0].data["disposition"], json!("Unknown"));
+    assert_eq!(world.acts().len(), 2, "one old click plus one new-scene click, with no replay");
     world.host.kernel_mut().fail(new_turn);
     world.host.kernel_mut().fail(turn);
 }
