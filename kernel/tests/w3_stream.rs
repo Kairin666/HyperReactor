@@ -2768,6 +2768,36 @@ fn register_model_callee(rig: &mut ManualRig, parent: Handle, slot: usize) {
 }
 
 #[test]
+fn control_function_receipts_keep_refused_outcomes_false() {
+    let mut rig = ManualRig::new(vec![], ProgramRegistry::new());
+    let mut config = model_trigger("caller", Protocol::Functions, vec!["speak"]);
+    config.output.free_text = false;
+    config.output.lifecycle = vec!["pause".into()];
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    rig.register(0, Ring::System, config);
+    rig.fire("caller");
+    assert!(rig.until(|r| r.requests().len() == 1));
+    let sink = rig.transport.sink(0);
+    assert!(sink.send(args_done("hidden", "text", json!({"text":"hidden"}))));
+    assert!(sink.send(args_done("no", "renew", json!({}))));
+    assert!(sink.send(args_done(
+        "dependent",
+        "speak",
+        json!({"text":"blocked","after":[2]})
+    )));
+    assert!(rig.until(|r| r.refused().len() == 3));
+    let round = &rig.host.llm_rounds()[0];
+    assert!(!round.renew);
+    for seq in 1..=3 {
+        assert!(round.refused.contains(&seq));
+        assert_eq!(round.outcomes.get(&seq), Some(&false));
+    }
+    assert!(sink.send(done()));
+    assert!(rig.until(|r| r.host.llm_rounds().is_empty()));
+    assert!(rig.spoken().is_empty());
+}
+
+#[test]
 fn model_wait_barrier_holds_for_a_running_macro_before_stream_completion() {
     use hyperreactor_kernel::host::assembly::DEFINE_RICH_EXAMPLE;
     let mut rig = ManualRig::new(vec![], ProgramRegistry::new());
@@ -2812,10 +2842,19 @@ fn model_wait_barrier_holds_for_a_running_macro_before_stream_completion() {
             .iter()
             .any(|round| round.barrier.is_some() && !round.pending_macros.is_empty())
     );
+    let wait_receipts = |rig: &ManualRig| {
+        rig.host.llm_rounds()[0]
+            .output
+            .iter()
+            .filter(|item| item["type"] == "function_call_output" && item["call_id"] == "wait")
+            .count()
+    };
+    assert_eq!(wait_receipts(&rig), 0);
     rig.device.hold_acts(false);
     rig.device.start_acts();
     assert!(rig.until(|r| !r.spoken().is_empty()));
     assert_eq!(rig.spoken(), ["finished"]);
+    assert_eq!(wait_receipts(&rig), 1);
     assert!(sink.send(args_done("renew", "renew", json!({}))));
     assert!(sink.send(done()));
     assert!(rig.until(|r| r.host.llm_rounds().is_empty()));

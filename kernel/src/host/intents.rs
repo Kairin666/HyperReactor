@@ -261,6 +261,7 @@ fn dispatch(host: &mut Host, round: &mut ModelRound, queued: Queued, now: u64) {
             if round.config.as_ref().is_none_or(|c| c.output.free_text) {
                 round.text.push(text.clone());
                 round.push_text(&text);
+                round.control_result(queued.call_id, "accepted");
             } else {
                 round.refuse(&queued, "free text is not allowed in this round");
             }
@@ -270,15 +271,18 @@ fn dispatch(host: &mut Host, round: &mut ModelRound, queued: Queued, now: u64) {
             round.barrier = Some(Barrier {
                 before: round.calls.len(),
             });
+            round.wait_call_id = queued.call_id;
         }
         IntentKind::End => {
             round.sealed.insert(queued.intent.seq, Sealed::Other);
             round.ended = true;
+            round.control_result(queued.call_id, "ended");
         }
         IntentKind::Renew => {
             round.sealed.insert(queued.intent.seq, Sealed::Other);
             if lifecycle_allows(round, "renew") {
                 round.renew = true;
+                round.control_result(queued.call_id, "requested");
             } else {
                 round.refuse(&queued, "renew is not allowed in this round");
             }

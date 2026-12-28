@@ -143,6 +143,8 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 
 ## 4. 意图到内核的映射
 
+已提交的 Functions 历史为每次显式控制调用保留一条同 `call_id` 的 `function_call_output`。成功时 `text` 返回 `accepted`，`wait` 在前置工作终结并放行时返回 `settled`，`end` 返回 `ended`，`renew` 返回 `requested`。这些值位于输出 JSON 的 `status` 字段。`requested` 仅表示已提出请求，最终续订结果以轮次结束事件为准。被拒绝的调用返回错误。协议隐式结束、Compact 和 Symbols 的成功控制指令不新增工具回执。
+
 | 意图 | 处理 |
 |---|---|
 | `Effect`（click / dblclick / fill / press / key_down / key_up / hold_key / hold_button / move / scroll / hover / focus / virtual_click / speak / display / announce / capture） | 翻译成内核动作线格式并 `tool_chunk`；`after` 映射到本轮已入队的调用编号，引用非效果意图的 `after` 视为已满足；被拒绝的前置意图使后继拒绝 |
@@ -156,8 +158,8 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 | `Macro` / `Define` / `Publish` | `intents::macro_intent` 转交 `host/macro_host.rs`：`define` 发布旧形状或完整 `MacroDef` 版本（Ring 1 可发布，Ring 2 被注册表拒绝），按宿主风险策略复核 `high_risk`，由发布者向目标 Trigger 授予版本钉死的 `use` 权限并给 Symbols 下环绑定字符；`macro` 调用宏注册表并在步骤完成/取消后把回执写回调用轮次。详见 `docs/MACROS.md` 第 11 节 |
 | `Text` | 仅在 `output.free_text` 为真时进入本轮输出与分支。关闭时也会过滤 `response.output_item.done` 携带的完整 `message`，保留工具调用和回执配对。Compact 和 Symbols 的指令增量仍按协议处理 |
 | `Wait` | 暂存后续意图，等此前的动作、子调用、宏和需取回本轮后处理的操作全部终结，再按原序放行。若还要求前置动作成功，需显式指定 `after` |
-| `End` | 本轮结束：不再接受新命令（解析器关闭），进入排空 |
-| `Renew` | 续订来源 Trigger |
+| `End` | 解析器停止接受新命令，本轮进入排空 |
+| `Renew` | 请求续订来源 Trigger，结束本轮时由内核按权限、续订模式和剩余次数裁定 |
 | `View` | 仅 Functions 的 `view` 核心工具：原始参数交给 `host::view::Host::view_intent`，按当前配置快照、`VIEW` 权限、路由图像能力、参数边界与纯观察上限校验。接受后为本 Trigger 的下一次实际模型轮预约临时观察；下一轮 recipe 用保留的 view feed 替换配置 capture feeds，缺帧/预算/能力不支持时显式失败，不静默回退；提交时剥离临时图与注解并保留短省略说明。详见 `docs/ACTIVE-VISION.md` |
 
 **边界（硬）**：`output.actions`（动作白名单，接受适配器名与内核入口名）、`output.macros`、`output.lifecycle`（tg 行映射到 `fire/renew/pause/resume/stop/delete/copy/new`，非生命周期动词在白名单非空时被拒）、`output.max_actions`。越界意图不执行，返回简短错误回执，并发射 `intent.refused` 事件。

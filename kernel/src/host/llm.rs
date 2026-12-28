@@ -216,6 +216,8 @@ pub struct ModelRound {
     /// Whether each sealed intent that needs the turn succeeded.
     pub outcomes: BTreeMap<u64, bool>,
     pub barrier: Option<Barrier>,
+    /// Explicit Functions wait to acknowledge when this barrier opens.
+    pub wait_call_id: Option<String>,
     pub pending_calls: Vec<PendingCall>,
     /// Free text the model produced, when the configuration allows it.
     pub text: Vec<String>,
@@ -329,6 +331,18 @@ impl ModelRound {
     /// Append a tool result to the branch, paired with its call.
     pub fn tool_result(&mut self, queued: &Queued, value: Value) {
         self.outcomes.insert(queued.intent.seq, true);
+        self.push_receipt(queued, value);
+    }
+
+    /// A protocol end marker and text-protocol controls have no tool call.
+    /// Keep those controls silent in the next request.
+    pub(super) fn control_result(&mut self, call_id: Option<String>, status: &str) {
+        if let Some(id) = call_id {
+            push_function_result(&mut self.output, &id, json!({"status": status}));
+        }
+    }
+
+    fn push_receipt(&mut self, queued: &Queued, value: Value) {
         if let Some(call_id) = &queued.call_id {
             push_function_result(&mut self.output, call_id, value);
         } else {
@@ -357,7 +371,7 @@ impl ModelRound {
             intent_name(&queued.intent),
             reason.to_owned(),
         ));
-        self.tool_result(queued, value);
+        self.push_receipt(queued, value);
     }
 
     /// Append model text to the branch as an assistant message.
@@ -929,6 +943,7 @@ fn start_at(host: &mut Host, id: RoundId, now: u64, compaction_depth: u8) {
         sealed: BTreeMap::new(),
         outcomes: BTreeMap::new(),
         barrier: None,
+        wait_call_id: None,
         pending_calls: Vec::new(),
         text: Vec::new(),
             renew: false,
@@ -2271,6 +2286,8 @@ fn release_barriers(host: &mut Host, round: &mut ModelRound, now: u64) {
         return;
     }
     round.barrier = None;
+    let wait = round.wait_call_id.take();
+    round.control_result(wait, "settled");
     let held = std::mem::take(&mut round.held);
     for queued in held {
         intents::apply_stream(host, round, queued, now);

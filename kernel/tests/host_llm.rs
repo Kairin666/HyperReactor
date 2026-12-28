@@ -1076,6 +1076,115 @@ fn direct_function_result(input: &[serde_json::Value], id: &str) -> serde_json::
 }
 
 #[test]
+fn control_function_receipts_pair_explicit_tools_once_in_the_next_request() {
+    for allowed in [true, false] {
+        let mut fixture = Fixture::new(vec![
+            vec![
+                call("text_id", "text", r#"{"text":"control text"}"#),
+                call("action_id", "click", r#"{"x":3,"y":5}"#),
+                call("wait_id", "wait", r#"{"ms":1}"#),
+                call("wait_again", "wait", r#"{"ms":2}"#),
+                call("renew_id", "renew", "{}"),
+                call("end_id", "end", "{}"),
+                completed(),
+            ],
+            vec![completed()],
+        ]);
+        let mut config = model(Protocol::Functions);
+        config.lifecycle.renew_mode = RenewMode::Auto;
+        config.output.free_text = allowed;
+        if !allowed {
+            config.output.lifecycle = vec!["pause".into()];
+        }
+        config.context.follow = true;
+        fixture.register(0, Ring::Reactor, config);
+        for _ in 0..2 {
+            assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+            fixture.settle();
+        }
+        assert_eq!(fixture.acts().len(), 1);
+        let requests = fixture.transport.requests();
+        let input = &requests[1].input;
+        assert_eq!(
+            input
+                .iter()
+                .filter(|v| v["type"] == "function_call")
+                .count(),
+            6
+        );
+        for (id, status) in [
+            ("action_id", "applied"),
+            ("wait_id", "settled"),
+            ("wait_again", "settled"),
+            ("end_id", "ended"),
+        ] {
+            assert_eq!(direct_function_result(input, id), json!({"status":status}));
+        }
+        for (id, status) in [("text_id", "accepted"), ("renew_id", "requested")] {
+            let receipt = direct_function_result(input, id);
+            if allowed {
+                assert_eq!(receipt, json!({"status":status}));
+            } else {
+                assert!(receipt["error"].is_string(), "{receipt}");
+            }
+        }
+        assert_eq!(
+            input
+                .iter()
+                .filter(|v| v["type"] == "function_call_output")
+                .count(),
+            6
+        );
+        assert_eq!(
+            input
+                .iter()
+                .any(|v| v["role"] == "assistant"
+                    && v["content"].to_string().contains("control text")),
+            allowed
+        );
+        #[cfg(feature = "sqlite")]
+        {
+            use hyperreactor_kernel::{
+                history::{Archive, Op::Keep},
+                inference::Protocol as WireProtocol,
+                prompt::CachePoint,
+            };
+            let mut archive = Archive::open(":memory:").unwrap();
+            let point = CachePoint::committed(
+                input.clone(),
+                requests[1].tools.clone().unwrap_or_default(),
+                WireProtocol::Functions,
+            )
+            .unwrap();
+            let id = archive.save(&point).unwrap();
+            let edited = archive.edit(id, &[Keep(input.len())]).unwrap();
+            assert_eq!(archive.load(edited).unwrap().items().count(), input.len());
+        }
+    }
+}
+
+#[test]
+fn control_function_receipts_skip_the_implicit_end_marker() {
+    let mut fixture = Fixture::new(vec![vec![completed()], vec![completed()]]);
+    let mut config = model(Protocol::Functions);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    config.context.follow = true;
+    fixture.register(0, Ring::Reactor, config);
+    for _ in 0..2 {
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        fixture.settle();
+    }
+    let requests = fixture.transport.requests();
+    assert!(
+        requests[1]
+            .input
+            .iter()
+            .all(|item| item["type"] != "function_call_output"
+                && !item.to_string().contains("[host]"))
+    );
+}
+
+#[test]
 fn direct_function_receipts_reject_a_declared_call_reused_as_an_item_alias() {
     use hyperreactor_kernel::transport::{MapStatus, ResponseMapper, SseFrame};
     let mut mapper = ResponseMapper::new();
