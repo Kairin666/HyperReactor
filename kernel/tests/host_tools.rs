@@ -3385,7 +3385,16 @@ fn any_new_scene_observation_before_old_lease_expiry_still_sweeps_the_old_lease_
 
     // A new explicit task in the new scene is independent of the old lease,
     // even on the same member identity. The old scene lease remains recorded.
-    let new_turn = world.turn();
+    // The original caller turn is still active and the default External caller
+    // admits only one in-flight round, so this concurrent task uses a second
+    // legitimately registered External caller rather than exceeding that gate.
+    let second_caller = register_external_model(
+        &mut world.host,
+        1,
+        "caller-new-scene",
+        world.clock.now(),
+    );
+    let new_turn = turn_for(&mut world, second_caller, "caller-new-scene");
     let new_now = world.clock.now();
     let (new_round, _new_reply) = world
         .host
@@ -3435,5 +3444,75 @@ fn any_new_scene_observation_before_old_lease_expiry_still_sweeps_the_old_lease_
     );
     assert_eq!(world.acts().len(), 2, "neither lease was retried or replayed");
     world.host.kernel_mut().fail(new_turn);
+    world.host.kernel_mut().fail(turn);
+}
+
+#[test]
+fn any_direct_scene_injection_expiry_does_not_announce_quarantine_discarded_by_same_refresh() {
+    let mut world = World::new();
+    world.candidates();
+    world.device.hold_acts(true);
+    let turn = world.turn();
+    let now = world.clock.now();
+    let (round, _reply) = world
+        .host
+        .signal_tool(
+            "any",
+            &turn,
+            json!({"task":"injected-scene-old","count":1,"selector":{"ids":[1]}}),
+            now + 1,
+        )
+        .expect("the old direct-injection scene lease starts");
+    assert!(
+        pump_until(&mut world, |world| world.device.held_tickets().len() == 1),
+        "the old direct-injection lease reaches the device and is held as Started",
+    );
+    let old_task = lifecycle_task("injected-scene-old");
+    let region = world.host.scene().viewport_roi().expect("a viewport");
+    let age = world.host.candidate_max_age_us();
+    let set = world.host.tools_mut().any_set(region, age);
+    let stream = world
+        .host
+        .rounds()
+        .get(round)
+        .and_then(|state| state.stream)
+        .expect("the old-scene round has its stream");
+    let expires = set.reservation(stream).expect("old lease is recorded").expires_us;
+    assert!(world.clock.now() < expires);
+    assert_eq!(world.host.any_task_stats(old_task).held, 1);
+
+    // Public compatibility injection changes the snapshot to a new Scene
+    // without the real BridgeEvent path that seals the ledger. No Host pass
+    // or operator call has observed the old lease expiry yet.
+    world.clock.set(expires);
+    let fresh = vec![roi_candidate(1, 100, 100, 40, 20), roi_candidate(2, 300, 200, 40, 20)];
+    world.host.tools_mut().set_candidates(
+        &fresh,
+        Scene { namespace: 0, epoch: 2 },
+        expires,
+        1.0,
+    );
+    assert_eq!(world.host.scene().epoch, 1, "direct injection does not update Host scene state");
+
+    // One Host pass refreshes: old lease expiry (epoch1) queues a timeout
+    // quarantine, then the same refresh accepts epoch2 and clears old tasks.
+    // The cleared entry must not be announced after the new snapshot is live.
+    world.host.step(expires);
+    let snapshot = set.snapshot().expect("new injected observation is live after the refresh");
+    assert_eq!(snapshot.scene, Scene { namespace: 0, epoch: 2 });
+    assert!(set.reservation(stream).is_none(), "the old-scene lease expired in this refresh");
+    let stats = world.host.any_task_stats(old_task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 0, 0), "{stats:?}");
+    assert!(world.host.any_quarantined().is_empty(), "the discarded old quarantine is not queryable");
+    let announced = lifecycle_events(&world, "tool.quarantined");
+    assert!(
+        announced.is_empty(),
+        "a quarantine discarded by the same refresh must not be broadcast: {announced:?}",
+    );
+    assert_eq!(world.acts().len(), 1, "the old-scene work is neither retried nor replayed");
+    assert!(
+        world.host.next_wake_us().is_none_or(|at| at > expires),
+        "the discarded old-scene quarantine leaves no wake or stale deadline",
+    );
     world.host.kernel_mut().fail(turn);
 }

@@ -192,10 +192,10 @@ const SAFE_NUMBER_BOOL_FIELDS: &[&str] = &[
 const SAFE_TOKEN_FIELDS: &[&str] = &[
     "action", "actor", "branch", "function", "holder", "id", "kind", "level", "op", "origin",
     "program", "source", "status", "target", "to", "verb", "via", "from",
-    // AnyMatching quarantine decision enum (consumed/released) and the
-    // dedicated closed quarantine-cause enum (never the free-text `reason`).
+    // AnyMatching quarantine decision enum (consumed/released). The dedicated
+    // closed quarantine-cause enum is handled separately below, never through
+    // this generic safe-token copy.
     "resolution",
-    "quarantine_reason",
 ];
 
 /// The only allowed projections for `quarantine_reason`.
@@ -240,6 +240,19 @@ fn project(event: &ObsEvent) -> AuditRecord {
                     .map(outcome_category)
                     .unwrap_or_else(|| "other".to_owned());
                 safe.insert("outcome".to_owned(), json!(text));
+                continue;
+            }
+            // Closed quarantine-cause enum, normalized at projection time as
+            // well as durable readback: a forged/future raw token is omitted
+            // rather than copied into a record the validator would reject.
+            // Legal tokens are preserved exactly (they are part of the audit
+            // contract); invalid/non-string values never reach AuditRecord data.
+            if key == "quarantine_reason" {
+                if let Some(text) = value.as_str()
+                    && QUARANTINE_REASONS.contains(&text)
+                {
+                    safe.insert("quarantine_reason".to_owned(), json!(text));
+                }
                 continue;
             }
             if key == "path" {
@@ -726,8 +739,30 @@ mod tests {
             assert_eq!(validate_redacted_record(&record), Ok(()));
         }
 
-        // Durable-journal readback must reject an invented token under the
-        // closed quarantine-cause enum, not just any merely-safe token.
+        // Projection itself enforces the same closed enum as readback: a
+        // forged raw token is not a merely-safe generic field and is omitted
+        // before it can poison a durable journal line.
+        let invalid_raw = project(&event(
+            EventKind::Other("tool.quarantined".to_owned()),
+            json!({
+                "task_id": 5u64,
+                "quarantine_reason": "guessed",
+                "since_us": 1u64,
+            }),
+        ));
+        assert!(invalid_raw.failure, "the event kind remains an uncertain failure");
+        assert!(invalid_raw.data.get("quarantine_reason").is_none());
+        assert_eq!(invalid_raw.data["task_id"], json!(5));
+        assert_eq!(validate_redacted_record(&invalid_raw), Ok(()));
+        let non_string = project(&event(
+            EventKind::Other("tool.quarantined".to_owned()),
+            json!({"quarantine_reason": 7, "since_us": 1u64}),
+        ));
+        assert!(non_string.data.get("quarantine_reason").is_none());
+        assert_eq!(validate_redacted_record(&non_string), Ok(()));
+
+        // The validator additionally rejects a hand-edited durable record that
+        // already carries an invented token, even with a valid checksum.
         let valid = project(&event(
             EventKind::Other("tool.quarantined".to_owned()),
             json!({"quarantine_reason": "uncertain", "since_us": 1u64}),

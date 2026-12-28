@@ -365,3 +365,102 @@ impl Host {
         }
     }
 }
+
+#[cfg(test)]
+mod capacity_host_tests {
+    use super::*;
+    use crate::host::{HostDeps, ManualClock, config::HostConfig, testing::RecordingDevice};
+    use crate::roi::Roi;
+    use crate::targets::{LedgerLimits, Scene};
+    use crate::tracking::Identity;
+    use std::collections::HashSet;
+
+    fn quarantine_events(host: &Host) -> Vec<Value> {
+        host.bus()
+            .snapshot(0)
+            .into_iter()
+            .filter_map(|event| {
+                (event.kind == EventKind::Other("tool.quarantined".to_owned()))
+                    .then_some(event.data)
+            })
+            .collect()
+    }
+
+    /// Host-level full-capacity guard: seed every legal task/member slot
+    /// (64×64=4096), then verify one Host pass publishes each entry exactly
+    /// once, repeated passes add no duplicate or scan noise, and resident
+    /// quarantine offers no wake. This is correctness at max Q, not a
+    /// wall-clock performance benchmark; O(K) drain is a code-structure property.
+    #[test]
+    fn host_publishes_exactly_full_capacity_4096_quarantine_notices_once_without_wake() {
+        let mut config = HostConfig::default();
+        config.observability.bus_capacity = 16_384;
+        let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+        let now = 1_000_000u64;
+        deps.clock = Arc::new(ManualClock::new(now));
+        let mut host = Host::new(config, deps);
+        let region = Roi::new(0, 0, 800, 600).expect("test viewport");
+        let set = host.tools_mut().any_set(region, 2_000_000);
+        let scene = Scene {
+            namespace: 1,
+            epoch: 1,
+        };
+        let limits = LedgerLimits::new(2_000_000, 60_000_000);
+        assert_eq!((limits.task_limit, limits.quarantine_limit), (64, 64));
+        let total = limits.task_limit * limits.quarantine_limit;
+        for task_index in 0..limits.task_limit {
+            let task = TaskKey {
+                scope: 21,
+                id: task_index as u64,
+            };
+            for member_index in 0..limits.quarantine_limit {
+                assert!(
+                    set.seed_quarantine_for_test(
+                        task,
+                        Identity {
+                            namespace: 1,
+                            object: member_index as u64 + 1,
+                            generation: 1,
+                        },
+                        scene,
+                        now + task_index as u64,
+                    ),
+                    "legal slot task {task_index} member {member_index} enters quarantine",
+                );
+            }
+        }
+        assert_eq!(host.any_quarantined().len(), total, "Q is exactly the 4096 ledger capacity");
+        assert!(quarantine_events(&host).is_empty(), "seeding only queues; the Host has not drained");
+        assert_eq!(host.any_lifecycle_wake_us(now), None, "quarantine has no timeout wake");
+
+        host.drain_any_quarantine_events(now);
+        let events = quarantine_events(&host);
+        assert_eq!(events.len(), total, "one tool.quarantined per queued entry");
+        let unique: HashSet<(u64, u64)> = events
+            .iter()
+            .map(|event| {
+                (
+                    event["task_id"].as_u64().expect("task id"),
+                    event["member_object"].as_u64().expect("member object"),
+                )
+            })
+            .collect();
+        assert_eq!(unique.len(), total, "no task/member announcement is duplicated or omitted");
+        assert!(events
+            .iter()
+            .all(|event| event["quarantine_reason"] == json!("uncertain")));
+        assert_eq!(host.any_quarantined().len(), total, "all announced entries remain queryable");
+
+        for step in 1..=8u64 {
+            host.advance_any_lifecycle(now + step);
+            assert_eq!(
+                quarantine_events(&host).len(),
+                total,
+                "steady Host pass {step} does not re-announce resident quarantine",
+            );
+        }
+        assert_eq!(host.any_quarantined().len(), total);
+        assert_eq!(host.any_lifecycle_wake_us(now + 8), None);
+        assert_eq!(set.next_deadline_us(now + 8), None);
+    }
+}

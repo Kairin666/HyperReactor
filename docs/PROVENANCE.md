@@ -49,7 +49,7 @@
 Host 只把事件投影为以下结构，不存原始 `ObsEvent.data`：
 
 - **允许的数值/布尔字段**：版本、计数、feed/frame id、root/parent round、invocation、step、effect id、准入等待数值、时间戳字段、direct/cascaded/renew/drained/uncertain 等固定结构字段；关键字段白名单见 `audit_index.rs`。
-- **允许的标识/枚举 token**：action/actor/branch/function/holder/id/kind/level/op/origin/program/source/status/target/to/verb/via/from，以及 AnyMatching 的 `resolution` 和专用闭集 `quarantine_reason(uncertain|success_without_device_success|no_device_report|unconfirmed)`（只接受短 ASCII 标识，否则不保留；隔离原因不复用自由文本 `reason`）。`stream/frame_ids/child_rounds` 只接受数值数组。
+- **允许的标识/枚举 token**：action/actor/branch/function/holder/id/kind/level/op/origin/program/source/status/target/to/verb/via/from，以及 AnyMatching 的 `resolution` 和专用闭集 `quarantine_reason(uncertain|success_without_device_success|no_device_report|unconfirmed)`（隔离原因不复用自由文本 `reason`；投影时即按该四值闭集归一，合法值精确保留，非法或非字符串值直接省略、不写入 `AuditRecord` 或 durable journal，读回 validator 另对伪造的已存记录 fail-closed）。`stream/frame_ids/child_rounds` 只接受数值数组。
 - **配置变更**：只保留 `version, actor, paths[]`；`paths` 是从原 `changes[]` 投影出的字段路径（如 `input.blocks[0].text`），**不保存 before/after 值**。原始事件仍可带值供面板/调试，但 trace 永不返回。
 - **错误/原因**：`reason`/`error` 的原始自由文本永不保留；经闭集关键词映射为固定类别（permission、revoked、withdrawn、timeout、cancelled、estop、admission、budget、quota、invalid、transport、provider、assembly、scene、refused、rejected、failed、error、other 等）。相同原因可能归为较粗类别，这是有意的隐私边界，不能用于精确诊断原文。
 - **绝不允许**：模型输出/页面/SQL/工具参数原文、图片数据、完整 before/after 值、上下文 item、密钥或授权头。宏事件的 `value`、`steps` 明细、`usage` 对象不保存；只保留顶层 `invocation/id/version/kind/outcome/root_round/parent_round/origin/started_us/...` 等归因结构。`outcome` 只保留首标识符（`Failed(Timeout)` -> `Failed`，`Done(...)` -> `Done`）。
