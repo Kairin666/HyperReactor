@@ -1387,7 +1387,8 @@ fn handle_event(
         }
         other => {
             let call_id = sealing_call_id(&other);
-            let item = item_of(&other);
+            let free_text = fields.config.as_ref().is_none_or(|c| c.output.free_text);
+            let item = item_of(&other, free_text);
             let mapped = map_event(&other);
             let output = !matches!(
                 other,
@@ -1412,7 +1413,7 @@ fn handle_event(
             if let TransportEvent::TextDelta(text) = &other {
                 match fields.protocol {
                     Protocol::Functions => {
-                        if fields.config.as_ref().is_none_or(|c| c.output.free_text) {
+                        if free_text {
                             fields.text.push(text.clone());
                             push_text_into(fields.output, text);
                         }
@@ -2453,12 +2454,17 @@ fn sealing_call_id(event: &TransportEvent) -> Option<String> {
     }
 }
 
-/// The raw output item an event carries, when it is one the branch keeps.
-fn item_of(event: &TransportEvent) -> Option<Value> {
+/// Keep call pairs independently of the text policy. A provider may send
+/// the entire message again at item completion, even without text deltas.
+fn item_of(event: &TransportEvent, free_text: bool) -> Option<Value> {
     match event {
         TransportEvent::ItemDone(value) => {
             let item = parser_item(value);
-            matches!(item["type"].as_str(), Some("function_call" | "message" | "tool_search_call")).then(|| item.clone())
+            match item["type"].as_str() {
+                Some("function_call" | "tool_search_call") => Some(item.clone()),
+                Some("message") if free_text => Some(item.clone()),
+                _ => None,
+            }
         }
         TransportEvent::FunctionArgsDone {
             call_id,

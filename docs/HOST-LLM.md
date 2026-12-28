@@ -154,7 +154,7 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 | `Edit` / `Sql` | 本基线没有接上下文归档，返回明确错误回执 |
 | `Program` | 按名字或编号在 `ProgramRegistry` 里找修订，再找绑定该修订的实例并投递；找不到时错误回执 |
 | `Macro` / `Define` / `Publish` | `intents::macro_intent` 转交 `host/macro_host.rs`：`define` 发布旧形状或完整 `MacroDef` 版本（Ring 1 可发布，Ring 2 被注册表拒绝），按宿主风险策略复核 `high_risk`，由发布者向目标 Trigger 授予版本钉死的 `use` 权限并给 Symbols 下环绑定字符；`macro` 调用宏注册表并在步骤完成/取消后把回执写回调用轮次。详见 `docs/MACROS.md` 第 11 节 |
-| `Text` | 仅在 `output.free_text` 为真时进入本轮输出与分支 |
+| `Text` | 仅在 `output.free_text` 为真时进入本轮输出与分支。关闭时也会过滤 `response.output_item.done` 携带的完整 `message`，保留工具调用和回执配对。Compact 和 Symbols 的指令增量仍按协议处理 |
 | `Wait` | 屏障：记录此刻已入队的调用数，其后的意图全部暂存；前置调用全部终结后按原顺序重放 |
 | `End` | 本轮结束：不再接受新命令（解析器关闭），进入排空 |
 | `Renew` | 续订来源 Trigger |
