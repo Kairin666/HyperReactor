@@ -900,6 +900,13 @@ pub struct Host {
     sql_change_wait: SqlChangeWait,
     #[cfg(feature = "sqlite")]
     sql_signal_seq: u64,
+    /// Opt-in Host-owned dynamic SQL Programs over source commit windows.
+    /// `None` until the trusted embedding host calls `sql_register`; the
+    /// registry's default ACL denies every non-Host owner and this Host API
+    /// has no path that can name one. The static `sql_programs` path and its
+    /// `ChangeDetector` remain separate.
+    #[cfg(feature = "sqlite")]
+    sql_registry: Option<crate::history::SqlRegistry>,
     rounds: RoundTable,
     scene: SceneState,
     bridge: DeviceBridge,
@@ -1319,6 +1326,8 @@ impl Host {
             sql_change_wait: SqlChangeWait::default(),
             #[cfg(feature = "sqlite")]
             sql_signal_seq: 0,
+            #[cfg(feature = "sqlite")]
+            sql_registry: None,
             rounds: RoundTable::new(),
             scene: SceneState::new(),
             bridge,
@@ -2398,6 +2407,139 @@ impl Host {
     #[cfg(feature = "sqlite")]
     pub fn archive_mut(&mut self) -> &mut crate::archive_host::ArchiveHost {
         &mut self.archive
+    }
+
+    /// Register a Host-owned dynamic SQL Program over `source`'s committed
+    /// delta window. This is the explicit opt-in entry for a trusted Rust
+    /// embedding host.
+    ///
+    /// Ownership is always `Owner::Host`; there is no caller-supplied owner.
+    /// The registry is created on first use with its default deny-all ACL for
+    /// Trigger owners, and no configuration, CLI, model or tool path reaches
+    /// these methods. `query` is a fixed, trusted caller-supplied read-only
+    /// SELECT over the registry's private window; it takes no binding
+    /// parameters and is checked by the same restricted `limited_select`
+    /// surface and budgets as the library API. Non-SELECT/write/ATTACH/
+    /// disallowed-function queries are refused before a record or id exists.
+    ///
+    /// Phase 1 accepts text-only consumers. Any consumer with `signal: true`
+    /// is refused with `Reject::Invalid` before the registry is created or an
+    /// id is consumed: the Host has no live Program/Function caller turn and
+    /// no named-signal contract for the registry signal path yet. A Host
+    /// without a wired archive is refused the same way because commits could
+    /// never become visible to the registry.
+    ///
+    /// Registration/validation runs before anything is recorded; `Reject`
+    /// leaves no record and consumes no id. Ids are never reused; use
+    /// `sql_revoke` to drop one, or `sql_rebind` to change its source without
+    /// changing its id.
+    #[cfg(feature = "sqlite")]
+    pub fn sql_register(
+        &mut self,
+        source: crate::history::TriggerRef,
+        query: &str,
+        window: u32,
+        min_version: u64,
+        consumers: &[crate::history::Consumer],
+    ) -> Result<crate::history::SqlId, crate::history::Reject> {
+        if !self.archive.is_wired() || consumers.iter().any(|consumer| consumer.signal) {
+            return Err(crate::history::Reject::Invalid);
+        }
+        if self.sql_registry.is_none() {
+            self.sql_registry = Some(crate::history::SqlRegistry::new(self.harness.kernel()));
+        }
+        self.sql_registry
+            .as_mut()
+            .expect("the registry was initialized above")
+            .register(
+                source,
+                query,
+                window,
+                min_version,
+                consumers,
+                crate::history::Owner::Host,
+            )
+    }
+
+    /// Trusted Host entry to drop a dynamic SQL Program and its window.
+    /// Returns false when there is no such registration, including before the
+    /// explicit opt-in. This never touches the static `sql_programs` path.
+    #[cfg(feature = "sqlite")]
+    pub fn sql_revoke(&mut self, id: crate::history::SqlId) -> bool {
+        match self.sql_registry.as_mut() {
+            Some(registry) => registry.revoke(id),
+            None => false,
+        }
+    }
+
+    /// Point a Host-owned dynamic SQL Program at another source Trigger. A
+    /// different generation empties its window and recomputes the baseline;
+    /// the same permission and query limits as registration apply. An unknown
+    /// id, or a registry that was never opted in, is `Reject::Unknown`; a
+    /// disabled Program is `Reject::Disabled`.
+    #[cfg(feature = "sqlite")]
+    pub fn sql_rebind(
+        &mut self,
+        id: crate::history::SqlId,
+        source: crate::history::TriggerRef,
+    ) -> Result<(), crate::history::Reject> {
+        match self.sql_registry.as_mut() {
+            Some(registry) => registry.rebind(crate::history::Owner::Host, id, source),
+            None => Err(crate::history::Reject::Unknown),
+        }
+    }
+
+    /// Observable state of one Host-owned dynamic SQL Program. `None` when
+    /// the id is unknown or the registry was never opted in.
+    #[cfg(feature = "sqlite")]
+    pub fn sql_status(&self, id: crate::history::SqlId) -> Option<crate::history::SqlStatus> {
+        self.sql_registry
+            .as_ref()
+            .and_then(|registry| registry.status(id))
+    }
+
+    /// Read a registered text consumer's result through the same handle/feed
+    /// rechecks as the library API (`Ready`, `VersionInsufficient`, `Pending`,
+    /// `Denied`, `Disabled`, `Unknown`). `Unknown` also covers no registry
+    /// having been opted in. This does not render into a prompt: phase 1 has no
+    /// dynamic SQL-block binding and the static `sql:` path is unchanged.
+    #[cfg(feature = "sqlite")]
+    pub fn sql_read(
+        &self,
+        id: crate::history::SqlId,
+        consumer: Handle,
+        feed: crate::prompt::Feed,
+    ) -> crate::history::SqlRead {
+        match self.sql_registry.as_ref() {
+            Some(registry) => registry.read(self.harness.kernel(), id, consumer, feed),
+            None => crate::history::SqlRead::Unknown,
+        }
+    }
+
+    /// Queue one successfully accepted archive commit for opted-in dynamic SQL
+    /// Programs. Called only after `ArchiveHost::commit` accepted `point`; it
+    /// records no query and never blocks. A no-op before explicit opt-in.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn observe_sql_commit(&mut self, point: &Arc<crate::prompt::CachePoint>) {
+        if let Some(registry) = self.sql_registry.as_mut() {
+            registry.observe(point);
+        }
+    }
+
+    /// Scheduling point for opted-in dynamic SQL Programs. `run_due` applies
+    /// only commits already visible to the archive writer and evaluates each
+    /// dirty Program once; it is non-blocking and returns ids (not turns).
+    /// Phase 1 never calls the registry's `signal`; the same stop guard as the
+    /// static SQL poll controls when this runs.
+    #[cfg(feature = "sqlite")]
+    fn poll_sql_registry(&mut self, now: u64) {
+        let Some(registry) = self.sql_registry.as_mut() else {
+            return;
+        };
+        let Some(writer) = self.archive.writer() else {
+            return;
+        };
+        let _ = registry.run_due(self.harness.kernel(), writer, now);
     }
 
     /// The last budget-triggered compaction plan reported for `trigger`
@@ -5368,6 +5510,8 @@ impl Host {
         if !stopped_now {
             #[cfg(feature = "sqlite")]
             self.poll_sql_changes(now);
+            #[cfg(feature = "sqlite")]
+            self.poll_sql_registry(now);
         }
         // Model/macro/runtime pumps above may have created or rewritten a
         // frame_change Trigger after the early pump_change_watch pass (dynamic
