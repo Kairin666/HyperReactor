@@ -9,6 +9,7 @@
 //! never blocks on a device or a model, and never reads a system clock inside
 //! a step: monotonic microseconds are injected (`Host::step(now)`).
 pub mod assembly;
+pub mod assembly_cache;
 pub mod audit_index;
 pub mod audit_journal;
 pub mod goals;
@@ -968,6 +969,9 @@ pub struct Host {
     /// Bounded reuse of immutable materialized prepared-image/text commit suffixes
     /// (no mutable history access is shared; see host::assembly::CommitSuffixCache).
     suffix_cache: assembly::CommitSuffixCache,
+    /// Opt-in shadow validation of request_cache inside production assembly:
+    /// a candidate is compared with the authoritative request and never sent.
+    request_cache_shadow: assembly_cache::RequestCacheShadow,
     /// Trusted embedding staging bound to one Trigger incarnation and its
     /// current configuration version. Key = (kernel, slot, generation, version).
     staged: HashMap<(Handle, u64), assembly::PreparedInputs>,
@@ -1359,6 +1363,7 @@ impl Host {
             window: crate::timing::Window::new(samples),
             prepared: assembly::PreparedInputs::new(),
             suffix_cache: assembly::CommitSuffixCache::default(),
+            request_cache_shadow: assembly_cache::RequestCacheShadow::default(),
             staged: HashMap::new(),
             image_evidence: HashMap::new(),
             program_output: HashMap::new(),

@@ -448,7 +448,7 @@ if let Some(point) = branch.clone() {
 
   `follow=false` 下若宿主根本不想让 Edit 生效，应在 `intents.rs` 拒绝该意图，而不是只跳过 `retarget_prompt_from`（否则归档已发布但前缀未动，回执会误导）。本指南采用“Edit 永远生效；`follow` 只决定提交后是否沿本轮提交点推进”。
 - **归档头与分支**：编辑节点 E 是 `parent=NULL、edited_from=来源、edited_into=旧分支根`；提交点 C 以 E 为父，`Archive::chain(C) = [E, C]`，`branch_of(C) = E`（普通节点取 parent 链根）。旧节点仍在旧分支，旧前缀对象不变；E 记着 `edited_into=旧分支根`。这一结构与 `browser.rs` 的编辑后提交一致，但会触发 §10.7 的 `history.rs` 既有 ACL 缺口（见下）。
-- **请求缓存（D9）**：仓库已有 `request_cache::AssemblyCache`，其键是 `request_cache::SegmentKey { kind: SegmentKind, version: u64, readers: Readable }`（`get(kind, version, readers)`；`SegmentKind::{System, History, Tools}`），`Segment::build` 按 `version` 缓存且不会核对内容。当前基线 `host/assembly.rs` 尚未调用它（由 P1-F 接入）；接入时：
+- **请求缓存（D9）**：仓库已有 `request_cache::AssemblyCache`，其键是 `request_cache::SegmentKey { kind: SegmentKind, version: u64, readers: Readable }`（`get(kind, version, readers)`；`SegmentKind::{System, History, Tools}`），`Segment::build` 按 `version` 缓存且不会核对内容。当前 `host/assembly.rs` 只在默认关闭的 opt-in 影子校验（`docs/REQUEST-ASSEMBLY.md` 第 10 节；历史版本按 `CachePoint` 的 `Arc` 身份分配，未切快路径）中调用它；真正接入时：
   - `SegmentKind::History` 的 `version` 必须由前缀身份决定（例如用归档节点号：普通提交点用其节点 id，编辑前缀用 `outcome.node`），不能只用 Trigger 配置版本或轮次号；否则编辑后的新内容会命中旧前缀的缓存条目。
   - `retarget_prompt_from` / `rebase_turn` 后若沿用旧 version 方案，必须在重定向处调用 `cache.invalidate(SegmentKind::History)`（或 `prune_to` 只保留当前链版本）；`cache` 的具体归属按 P1-F 的集成位置。
   - 旧前缀与旧缓存条目本身仍有效（不可变），只是不能服务给新分支；`outcome.prefix` 带 `(archive.key, outcome.node)` 存储标记，之后 `commit_branch` 的新点以它为父，`Archive::save` 只追加新点并挂到编辑节点下。

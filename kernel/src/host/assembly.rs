@@ -1218,6 +1218,9 @@ fn assemble_with<R>(
     // shared HTTP serialization existed. No slots are built then restored.
     let shared_images = allow_shared && transport.supports_shared_dispatch(&provider, &model);
     let route = format!("{provider}/{model}");
+    // Provider tool-forwarding policy used only by the opt-in request_cache
+    // shadow validation. The authoritative request below is unchanged by it.
+    let send_tools = super::assembly_cache::provider_send_tools(&host.config, &provider, &model);
     // Resolve the route before any input is prepared or any stream is opened.
     // A mismatch is refused here and never silently falls back to a default
     // provider or another endpoint.
@@ -1375,6 +1378,7 @@ fn assemble_with<R>(
     // images. The latency recorder at commit uses the same final image load.
     let mut load = expected_image_load(recipe, &prepared, &unsupported_notes);
     let mut attempts = 0u8;
+    let mut shadow_candidate: Option<super::assembly_cache::PreparedShadow> = None;
     let (body, input, tools, suffix_blocks, commit_suffix, image_load, report, degradations, slots, evidence_us, evidence_deadline_us, used_images) = loop {
         attempts += 1;
         let key = host
@@ -1804,6 +1808,36 @@ fn assemble_with<R>(
                 &parts,
                 &stale_signal_feeds,
             );
+            // Opt-in shadow validation: build the same final request through
+            // request_cache and compare it with the authoritative request the
+            // host still sends. This never replaces the request; see
+            // host::assembly_cache and docs/REQUEST-ASSEMBLY.md section 10.
+            // The volatile round notice is not in `parts` (it was removed above)
+            // and is appended by host::llm after assembly, so it is in neither side.
+            if host.request_cache_shadow_enabled() {
+                let plain_report = estimate(&path, &parts, tool_defs, max_output, &limits);
+                let (suffix_for_shadow, suffix_ineligible) = match shadow_suffix_blocks(&parts) {
+                    Ok(blocks) => (Some(blocks), None),
+                    Err(reason) => (None, Some(reason)),
+                };
+                shadow_candidate = super::assembly_cache::prepare_shadow(host, super::assembly_cache::ShadowAttempt {
+                    model: &model,
+                    effort: Some(effort_name(effort)),
+                    max_output,
+                    tool_choice: body["tool_choice"].as_str(),
+                    send_tools,
+                    instructions: body["instructions"].as_str(),
+                    tools: tool_defs,
+                    tools_present: tools.is_some(),
+                    reader: source.slot() as u32,
+                    shared_images,
+                    recipe: recipe.as_ref(),
+                    suffix: suffix_for_shadow,
+                    suffix_ineligible,
+                    plain_report: &plain_report,
+                    limits: &limits,
+                });
+            }
             let mut slots = ImageSlots::new(suffix_index.unwrap_or_default());
             let suffix_value = suffix_item(parts, &mut slots, shared_images);
             let suffix_blocks = suffix_value
@@ -1842,6 +1876,9 @@ fn assemble_with<R>(
     let mut request = DispatchRequest::new(request, slots);
     if let Err(reason) = transport.check_dispatch(&mut request) {
         return Err(AssemblyError::RouteRejected(reason));
+    }
+    if let Some(candidate) = shadow_candidate {
+        super::assembly_cache::finish_shadow(host, candidate, &request.request, send_tools);
     }
     Ok(Assembled {
         request: finish(request),
@@ -2310,6 +2347,41 @@ fn suffix_parts(item: &mut Value, prepared: &RoundInputs<'_>, resolved_origins: 
             _ => None,
         })
         .collect()
+}
+
+/// Borrow the final host suffix parts as `request_cache` suffix blocks for the
+/// shadow validation. `Err` names a shape the cache module's wire layout cannot
+/// represent exactly; such rounds keep the authoritative path unchanged.
+fn shadow_suffix_blocks(parts: &[SuffixPart]) -> Result<Vec<crate::request_cache::SuffixBlock<'_>>, &'static str> {
+    use crate::request_cache::SuffixBlock;
+    let mut blocks = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            SuffixPart::Text { text, pinned } => blocks.push(SuffixBlock::Text {
+                text: text.as_str(),
+                pinned: *pinned,
+            }),
+            SuffixPart::Image { url, width, height, pinned, origin, annotations, .. } => {
+                if !annotations.is_empty() {
+                    return Err("annotated images are not cache-representable");
+                }
+                let detail = origin.as_ref().and_then(|origin| origin.detail);
+                if detail.is_some() {
+                    return Err("an image detail hint is not cache-representable");
+                }
+                let real_url: &str = origin.as_ref().map_or(url.as_str(), AsRef::as_ref);
+                blocks.push(SuffixBlock::Image {
+                    url: real_url,
+                    width: *width,
+                    height: *height,
+                    pinned: *pinned,
+                });
+            }
+            SuffixPart::Notice { .. } => return Err("a volatile notice is not cacheable"),
+            SuffixPart::Audio { .. } => return Err("audio suffix parts are not cache-representable"),
+        }
+    }
+    Ok(blocks)
 }
 fn suffix_item(parts: Vec<SuffixPart>, slots: &mut ImageSlots, shared_images: bool) -> Option<Value> {
     if parts.is_empty() {

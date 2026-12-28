@@ -7651,3 +7651,172 @@ fn evidence_precompute_follow_true_history_still_resolves_through_the_host_hash_
     assert!(rejected.is_empty(), "{rejected:?}");
     cancel_all_manual_rounds(&mut fixture);
 }
+
+// ---------------------------------------------------------------------------
+// request_cache shadow wiring (host::assembly_cache)
+// ---------------------------------------------------------------------------
+
+fn shadow_drive_protocol(
+    protocol: Protocol,
+    shadow: bool,
+    rounds: usize,
+) -> (
+    Vec<ModelRequest>,
+    hyperreactor_kernel::host::assembly_cache::RequestCacheShadowStats,
+) {
+    let mut fixture = Fixture::repeating(vec![completed()]);
+    fixture.host.enable_request_cache_shadow(shadow);
+    let mut config = model(protocol);
+    config.limits.max_fires = Some(10);
+    // Keep a silent completion Running so each external fire is exactly one round.
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    fixture.register(0, Ring::Reactor, config);
+    for _ in 0..rounds {
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1, "one external fire starts one round");
+        fixture.settle();
+    }
+    let stats = fixture.host.request_cache_shadow_stats();
+    (fixture.transport.requests(), stats)
+}
+
+/// Remove only the volatile clock line host::llm appends after assembly so the
+/// remaining owned request can be compared between runs.
+fn shadow_without_clock(mut requests: Vec<ModelRequest>) -> Vec<ModelRequest> {
+    for request in &mut requests {
+        for item in &mut request.input {
+            if let Some(content) = item.get_mut("content").and_then(|value| value.as_array_mut()) {
+                content.retain(|part| {
+                    !part["text"].as_str().is_some_and(|text| text.starts_with("[HR_CLOCK]"))
+                });
+            }
+        }
+    }
+    requests
+}
+
+#[test]
+fn request_cache_shadow_matches_authoritative_wire_bytes_and_budget_across_rounds() {
+    let (baseline, off) = shadow_drive_protocol(Protocol::Functions, false, 3);
+    let (cached, on) = shadow_drive_protocol(Protocol::Functions, true, 3);
+    assert!(!off.enabled);
+    assert_eq!((off.eligible, off.matches, off.mismatches, off.ineligible), (0, 0, 0, 0), "{off:?}");
+    assert_eq!(on.eligible, 3, "{on:?}");
+    assert_eq!(on.matches, 3, "each candidate matched the authoritative wire body and budget: {on:?}");
+    assert_eq!(on.mismatches, 0, "{on:?}");
+    assert_eq!(on.errors, 0, "{on:?}");
+    assert_eq!(on.ineligible, 0, "{on:?}");
+    assert_eq!(on.assemblies, 3, "{on:?}");
+    assert!(on.hits >= 3, "root and earlier checkpoint segments are reused on later rounds: {on:?}");
+    assert!(on.builds >= 4, "one history delta per round plus the first catalog build: {on:?}");
+    assert_eq!(on.reestimates, 0, "{on:?}");
+    assert_eq!(on.caches, 1, "one cache for one model name: {on:?}");
+    assert_eq!(baseline.len(), 3);
+    assert_eq!(cached.len(), 3);
+    let clocks: Vec<&str> = cached
+        .iter()
+        .filter_map(|request| {
+            request.input.last()?.get("content")?.as_array()?.last()?.get("text")?.as_str()
+        })
+        .filter(|text| text.starts_with("[HR_CLOCK]"))
+        .collect();
+    assert_eq!(clocks.len(), 3, "every round carries its clock notice: {clocks:?}");
+    assert!(clocks[0] != clocks[1] && clocks[1] != clocks[2], "the volatile notice changes per round: {clocks:?}");
+    assert_eq!(
+        shadow_without_clock(cached),
+        shadow_without_clock(baseline),
+        "the cache candidate never changes the request that reaches the transport",
+    );
+}
+
+#[test]
+fn request_cache_shadow_skips_protocol_instructions_without_changing_output() {
+    let (baseline, off) = shadow_drive_protocol(Protocol::Compact, false, 2);
+    let (cached, on) = shadow_drive_protocol(Protocol::Compact, true, 2);
+    assert!(!off.enabled);
+    assert!(on.enabled);
+    assert_eq!(on.eligible, 0, "Compact instructions are not cache-representable: {on:?}");
+    assert_eq!(on.ineligible, 2, "{on:?}");
+    assert_eq!(on.assemblies, 0, "{on:?}");
+    assert_eq!(on.hits + on.builds, 0, "nothing was cached for an ineligible round: {on:?}");
+    assert!(
+        on.last_ineligible.as_deref().is_some_and(|reason| reason.contains("instructions")),
+        "{on:?}"
+    );
+    assert_eq!(cached.len(), 2);
+    let instructions = cached[0].instructions.as_deref().expect("Compact carries protocol instructions");
+    assert!(instructions.contains("Raw grammar"), "{instructions}");
+    assert_eq!(cached[0].tool_choice.as_deref(), Some("none"));
+    assert_eq!(shadow_without_clock(cached), shadow_without_clock(baseline));
+}
+
+#[test]
+fn request_cache_shadow_counts_a_mismatch_falls_back_and_recovers() {
+    let mut fixture = Fixture::repeating(vec![completed()]);
+    fixture.host.enable_request_cache_shadow(true);
+    let mut config = model(Protocol::Functions);
+    config.limits.max_fires = Some(10);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    fixture.register(0, Ring::Reactor, config);
+    assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+    fixture.settle();
+    let first = fixture.host.request_cache_shadow_stats();
+    assert_eq!((first.eligible, first.matches, first.mismatches, first.errors), (1, 1, 0, 0), "{first:?}");
+    assert!(fixture.host.poison_request_cache_shadow_for_test(), "one cached segment was replaced under its old version");
+    let poisoned = fixture.host.request_cache_shadow_stats();
+    assert!(poisoned.collisions >= 1, "segment_verified reported the content collision: {poisoned:?}");
+    assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+    fixture.settle();
+    let fallback = fixture.host.request_cache_shadow_stats();
+    assert_eq!((fallback.eligible, fallback.matches, fallback.mismatches, fallback.errors), (2, 1, 1, 0), "{fallback:?}");
+    assert!(
+        fallback.last_mismatch.as_deref().is_some_and(|reason| reason.contains("bytes differ")),
+        "{fallback:?}"
+    );
+    assert_eq!(fixture.transport.requests().len(), 2, "the mismatching round was still sent on the authoritative path");
+    assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+    fixture.settle();
+    let recovered = fixture.host.request_cache_shadow_stats();
+    assert_eq!(
+        (recovered.eligible, recovered.matches, recovered.mismatches, recovered.errors),
+        (3, 2, 1, 0),
+        "the poisoned cache was cleared and the next round matched again: {recovered:?}",
+    );
+    let requests = fixture.transport.requests();
+    assert_eq!(requests.len(), 3, "every round was dispatched");
+    let tools = requests[1].tools.as_ref().expect("Functions sends its tool catalog");
+    assert!(tools.iter().any(|tool| tool["name"] == "click"), "the mismatch round carried the normal catalog");
+    assert!(requests[1].instructions.is_none());
+    assert!(
+        !requests[1]
+            .input
+            .iter()
+            .any(|item| item.to_string().contains("poisoned cached segment")),
+        "no candidate content may reach the authoritative request",
+    );
+}
+
+#[test]
+fn request_cache_shadow_scopes_segments_per_reader_and_never_cross_shares() {
+    let mut fixture = Fixture::repeating(vec![completed()]);
+    fixture.host.enable_request_cache_shadow(true);
+    for slot in 0..2 {
+        let mut config = model(Protocol::Functions);
+        config.limits.max_fires = Some(10);
+        config.lifecycle.renew_mode = RenewMode::Auto;
+        fixture.register(slot, Ring::Reactor, config);
+    }
+    assert_eq!(fire(&mut fixture.host, fixture.now), 2, "both external Triggers start");
+    fixture.settle();
+    let first = fixture.host.request_cache_shadow_stats();
+    assert_eq!((first.eligible, first.matches, first.mismatches, first.errors), (2, 2, 0, 0), "{first:?}");
+    assert_eq!(first.hits, 0, "reader 1 must not reuse reader 0's segment: {first:?}");
+    assert!(first.builds >= 4, "each reader builds its own history and catalog segments: {first:?}");
+    assert_eq!(fixture.transport.requests().len(), 2);
+    assert_eq!(fire(&mut fixture.host, fixture.now), 2);
+    fixture.settle();
+    let second = fixture.host.request_cache_shadow_stats();
+    assert_eq!((second.eligible, second.matches, second.mismatches, second.errors), (4, 4, 0, 0), "{second:?}");
+    assert!(second.hits >= 4, "each reader reuses only its own cached segments: {second:?}");
+    assert!(second.builds > first.builds, "each reader adds only its new checkpoint delta: {second:?}");
+    assert_eq!(fixture.transport.requests().len(), 4);
+}

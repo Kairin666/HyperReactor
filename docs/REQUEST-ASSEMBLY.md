@@ -1,6 +1,6 @@
 # 请求组装缓存与公平性（T-ASSEMBLY / P1-G）
 
-本文说明 `kernel/src/request_cache.rs`：按版本共享不可变片段、增量维护上下文预算、只处理后缀差量的请求组装缓存，以及一个带背压的组装队列。本模块是独立模块，**没有接入 `kernel/src/host/assembly.rs`**；接入由宿主核心负责人（性能线）后续完成，第 6 节给出接入指南。
+本文说明 `kernel/src/request_cache.rs`：按版本共享不可变片段、增量维护上下文预算、只处理后缀差量的请求组装缓存，以及一个带背压的组装队列。本模块是独立模块，**默认不参与出站请求**；`kernel/src/host/assembly.rs` 已有一个默认关闭的 opt-in 影子校验接线（`Host::enable_request_cache_shadow`，见第 10 节），尚未切快路径、不声称性能收益；完整接入指南见第 6 节。
 
 代码位置：
 
@@ -222,7 +222,7 @@ if let Some(result) = ticket.try_take() { /* 交给传输层 */ }
 
 ## 8. 已知问题与没做的项
 
-- **未接入 `host/assembly.rs`**（按简报由宿主核心负责人完成），第 6 节是接入指南。
+- **尚未切请求快路径**：`host/assembly.rs` 目前只有默认关闭的 opt-in 影子校验（第 10 节）；出站仍走原组装路径，第 6 节是后续接入指南。
 - **后缀里的图片 URL 每轮仍要序列化**。P1-F 交付"已序列化图块"后，应当让后缀块直接携带预序列化片段（与 `Segment` 同思路），本模块尚未提供该变体；届时缓存行的 P50 还会明显下降。
 - **版本由调用方保证**：同一键对应同一内容，`segment()` 不校验，版本用错会得到旧内容而不是报错；`segment_verified()` 能查出来，但它每次多一次序列化。
 - **不做 provider 校验**：模型白名单、effort 白名单、输出上限仍由宿主或传输层负责（见 4.2）。
@@ -239,3 +239,21 @@ if let Some(result) = ticket.try_take() { /* 交给传输层 */ }
 - resolve 克隆到 prompt 的图片 URL 由分配指针登记 origin（只是本轮自己刚移动的 String allocation 身份，不读内容启发式），`suffix_parts` 优先用该 origin 取 prepared 元数据，避免对每张几百 KB 的 data URL 做全串比较；未登记/空 URL 仍回退原来的 nth-occurrence URL 相等规则，重复 URL 各用自己的注解。
 - 权限/omission/预算/degradations/tool33/CachePoint包含/内容与测试均未改；当时没有新增长命缓存、token、失效面。仅解决“每轮额外深拷贝和全串比较”；hard P99<1ms 仍未达（见 PERF M3 9D 与证据 REPORT）。
 - **Phase12 后续（local candidate）：** 为进一步去掉重复 identical 轮里 `materialize` 的约312µs/4.8MB URL复制，`CachePoint.delta` 内部改为不可变 `Arc<Value>`，并增加每 Host 最多2项的 `CommitSuffixCache`：只对 prepared images+小文本的 commit suffix，且仍存活的同一 `PreparedBlock`/detail/note/text（Weak身份验证）命中时复用既有 owned `Value` 的 Arc；首次及不同/audio/literal suffix仍全新materialize。缓存只读共享，不新增可变别名；wire/持久化JSON、读回、rewind/compaction/edit/ephemeral view语义不变。仍是本地实验候选、非最终性能认证。
+
+## 10. 宿主影子接线（opt-in 正确性阶段）
+
+`kernel/src/host/assembly_cache.rs` 在 `host/assembly.rs` 的最终 `parts` 处（volatile `Notice` 已剔除、尚未 `suffix_item`）接入 `AssemblyCache`，由 `Host::enable_request_cache_shadow(true)` 显式开启，**默认关闭**；`Host::request_cache_shadow_stats()` 返回 `RequestCacheShadowStats`。候选请求与权威 `ModelRequest` 逐字节对照（`transport::build_body` 的序列化），并与 `BudgetSummary::from_report(host.estimate(...))` 的全部字段对照（段号除外，按每段 items/tokens 对照）。一致只计 `matches`；任何不一致计 `mismatches`、记录首个差异并清空影子缓存，下一轮从输入重建。候选**永不发送**：返回 transport 的仍是原有 `ModelRequest`/`DispatchRequest`（含 shared-image slots 与 `host::llm` 之后追加的 clock/Grace notice）。本阶段只验证正确性，不改变热路径，没有性能数字。
+
+键与版本（宿主负责，缓存不校验内容）：
+
+- **历史**：每个活链 `CachePoint` 的 `Arc` 身份（`Weak` 验证 + 单调版本号）；新检查点→新版本，未变的祖先复用；每轮 `prune_to(History, 仍有存活 CachePoint 的版本)`（保留兄弟 Trigger/reader 仍存活的检查点，不按单条链裁剪）。`retarget_prompt`/重建换 `Arc` 即新版本，不以链上下标当版本。空 delta 是空片段，不写字节。
+- **工具目录**：对实际传给该 provider 的 `tools` 数组按序列化字节做内容寻址；哈希命中还要逐字节等于保存的 witness 才复用版本，哈希碰撞分配新版本。core/advanced/search/point.core/executor_only/routes/现场授权等变化改变目录字节时，版本随之改变。每轮 `prune_to(Tools, &[当前版本])`。
+- **reader**：`readers = Readable::of(turn.source().slot())` 写进每个 `SegmentKey`，不同 reader 不共享条目；`slot >= 64` 判 ineligible，不放宽范围。
+- **请求头与后缀不缓存**：model、effort、max_output、tool_choice、send_tools、tools 顺序/内容、suffix 文本/图片顺序都取本轮最终值。同一 model 名一份 `AssemblyCache`；模型限制由 `Parts.limits` 传入并在变化时 `reestimate`。
+- **volatile 内容不进 key**：`round_notice` 的 clock/Grace 行在候选构造前已从 `parts` 剔除，对照的 `ModelRequest` 也取 `host::llm` 追加 notice 之前的权威请求；两侧都不含 notice。
+
+首版保守判 ineligible（只计数并保留原路径）：protocol `instructions`（Compact/Symbols 的语法/续订提示不在缓存线格式中）、shared-dispatch 图片槽、audio 后缀、带 annotations 的图片、带 `detail` 提示的图片、显式空 `tools` 数组（缓存省略空目录，宿主会写 `[]`）、reader id ≥64、`send_tools=false` 但目录非空、缓存 `assemble` 拒错。
+
+测试位于 `kernel/tests/host_llm.rs` 末尾 `request_cache_shadow_*`：多轮 Functions 的 builds→hits 与 bytes+budget 全等（开/关影子在归一化 clock 后请求相同，clock 每轮不同）；Compact 指令轮不缓存不改输出；`poison_request_cache_shadow_for_test` 在旧版本下换入错误内容→mismatch→清缓存→下一轮恢复 matches 且权威请求正常发送；两个 reader 首批 `hits==0`、随后各自只复用自身。库级 `kernel/tests/request_cache.rs` 原测试不变。
+
+未做/风险：尚无快路径（候选字节不交给传输层，无性能收益）；HTTP 默认走 shared-dispatch，目前整轮判 ineligible，真实 HTTP 轮覆盖还需先表示槽位/URL 等价；`request_cache` 的 suffix 线格式不支持 detail/annotations/audio/instructions，要覆盖需扩展 `SuffixBlock`/布局并重跑字节等价测试；影子对照用同名 `ProviderConfig`（按宿主配置推 `send_tools`，无 models/输出上限）以 `transport::build_body` 生成期望字节，若真实 `ModelTransport` 与 `HostConfig` 不一致会得到 mismatch 回退而不会错发。
