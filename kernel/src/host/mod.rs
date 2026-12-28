@@ -58,7 +58,7 @@ use device_bridge::{BridgeContext, BridgeEvent, DeviceBridge, NullOutput, Output
 use llm::ModelRound;
 use preroll::PreRoll;
 use program::{tools, FrameStore, InProcRunner, ProgramRegistry, ProgramRunner, ToolState};
-use round::{Phase, RoundId, RoundKind, RoundOriginHint, RoundState, RoundTable};
+use round::{ManagedInputEvidence, Phase, RoundId, RoundKind, RoundOriginHint, RoundState, RoundTable};
 use scene::SceneState;
 use foldhash::quality::RandomState as FoldHashState;
 #[cfg(test)]
@@ -3814,6 +3814,29 @@ impl Host {
 
     pub fn round_mut(&mut self, id: RoundId) -> Option<&mut RoundState> {
         self.rounds.get_mut(id)
+    }
+
+    /// Mirror evidence adopted by a successful managed auto-attach onto the
+    /// exact queued round the deployer just released. `event` is the
+    /// host-owned invocation reference returned by `Deployer::last_event`;
+    /// it is not an authorization token. Returns the updated round id, or
+    /// `None` when a runner already adopted the round out of the host table
+    /// (that owner mirrors the evidence on its own `RoundState`). The Turn
+    /// remains the final action gate either way.
+    pub fn record_managed_input_evidence(
+        &mut self,
+        program: u64,
+        event: u64,
+        adopted: ManagedInputEvidence,
+    ) -> Option<RoundId> {
+        let id = self
+            .queued
+            .iter()
+            .find(|(queued_program, _, queued_event, _)| *queued_program == program && *queued_event == event)
+            .map(|(_, round, _, _)| *round)?;
+        let round = self.rounds.get_mut(id)?;
+        round.merge_managed_evidence(adopted);
+        Some(id)
     }
 
     /// Stop tracking a round whose turn the host no longer owns.

@@ -1020,7 +1020,7 @@ mod managed_host {
             Host,
             config::{HostConfig, PlannedTrigger},
             program::{ManagedRunner, ProgramRunner},
-            round::RoundId,
+            round::{RoundId, RoundState},
         },
         managed::{CallId, DeployPolicy, Deployer, Phase, Report, Runtime, SubmissionId, TrustLevel},
         obs::EventKind,
@@ -1047,6 +1047,10 @@ mod managed_host {
         event: u64,
         /// The deadline already asked the deployer to cancel the call.
         cancelling: bool,
+        /// The round state moved out of the Host when this runner adopted it.
+        /// A successful managed auto-attach mirrors its adopted evidence here,
+        /// so the runner can report the same action deadline as the live Turn.
+        state: RoundState,
     }
 
     pub struct ManagedHost {
@@ -1330,6 +1334,7 @@ mod managed_host {
                         call: None,
                         event,
                         cancelling: false,
+                        state: round,
                     });
                     self.state.open.fetch_add(1, Ordering::SeqCst);
                 }
@@ -1492,6 +1497,18 @@ mod managed_host {
                 .runner
                 .deployer_mut()
                 .next_from_host_checked(host, now, |_, event, error| dropped.push((event, error)));
+            // This runner adopted the round out of the Host table before the
+            // deployer dispatched it. Mirror the evidence actually adopted by
+            // a successful auto-attach onto that moved RoundState.
+            let adopted = self.runner.deployer().last_adopted_evidence();
+            let adopted_event = self.runner.deployer().last_event();
+            if let (Some(adopted), Some(event)) = (adopted, adopted_event)
+                && let Some(round) = self.open.iter_mut().find(|round| {
+                    round.call.is_none() && round.event == event
+                })
+            {
+                round.state.merge_managed_evidence(adopted);
+            }
             let dropped_count = dropped.len();
             // A stale invocation the lane skipped is named by its event
             // reference, not by its position: end exactly that round.
@@ -1594,8 +1611,19 @@ mod managed_host {
                         Phase::Compiling | Phase::Starting | Phase::Stopping | Phase::Draining
                     )
             });
-            (self.state.waiting() > 0 || !self.open.is_empty() || settling)
-                .then(|| self.now.saturating_add(super::MANAGED_POLL_US))
+            let poll = (self.state.waiting() > 0 || !self.open.is_empty() || settling)
+                .then(|| self.now.saturating_add(super::MANAGED_POLL_US));
+            // The adopted RoundState carries any inherited evidence and now the
+            // evidence actually adopted by managed auto-attach. Offer its
+            // effective action deadline to Host::next_wake_us just like an
+            // ordinary registered round; the fixed poll remains the fallback.
+            let evidence_deadline = self.open.iter()
+                .filter_map(|round| round.state.action_deadline_us())
+                .min();
+            match (poll, evidence_deadline) {
+                (Some(poll), Some(evidence)) => Some(poll.min(evidence)),
+                (poll, evidence) => poll.or(evidence),
+            }
         }
 
         fn shutdown(&mut self, host: &mut Host) {
