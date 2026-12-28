@@ -95,6 +95,11 @@ impl ModelTransport for ScriptedTransport {
             .or_else(|| self.repeat.clone());
         thread::spawn(move || play(script, cancel, sink));
     }
+
+    fn sends_tools(&self, _provider: &str, _model: &str) -> Option<bool> {
+        // The test double records the ModelRequest as given; no wire filtering.
+        Some(true)
+    }
 }
 
 fn play(script: Option<Arc<[Step]>>, cancel: CancelToken, sink: EventSink) {

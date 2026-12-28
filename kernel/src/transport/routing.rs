@@ -210,6 +210,13 @@ impl ModelTransport for ModelRouter {
             .is_some_and(|route| route.transport.supports_shared_dispatch(provider, model))
     }
 
+    fn sends_tools(&self, provider: &str, model: &str) -> Option<bool> {
+        // Ask the route's real transport, not its routing config: an embedded
+        // custom transport may serialize under a different policy.
+        self.route(provider, model)
+            .and_then(|route| route.transport.sends_tools(provider, model))
+    }
+
     fn check_dispatch(&self, req: &mut super::DispatchRequest) -> Result<(), String> {
         self.checked_route(&req.request)?.transport.check_dispatch(req)
     }

@@ -1175,6 +1175,65 @@ fn requests_outside_the_contract_are_refused() {
     );
 }
 
+#[test]
+fn sends_tools_reports_the_real_transport_policy_and_unknown_as_none() {
+    use hyperreactor_kernel::transport::{ModelCapabilities, ModelRoute, ModelRouter};
+
+    struct UnknownPolicy;
+    impl ModelTransport for UnknownPolicy {
+        fn stream_into(
+            &self,
+            _req: ModelRequest,
+            _cancel: CancelToken,
+            _sink: hyperreactor_kernel::transport::EventSink,
+        ) {
+        }
+    }
+
+    // A custom transport that does not override the method inherits the
+    // conservative default: its tool-forwarding policy is unknown, not true.
+    assert_eq!(UnknownPolicy.sends_tools("test", "test-model"), None);
+
+    for send_tools in [true, false] {
+        let provider = ProviderConfig { send_tools, ..test_provider() };
+        let (http, _shared) = fake_for(
+            provider.clone(),
+            Behavior::Body(Vec::new()),
+            LaneLimits::default(),
+        );
+        // HTTP answers from the provider config its worker really serializes.
+        assert_eq!(http.sends_tools("test", "test-model"), Some(send_tools));
+        assert_eq!(http.sends_tools("elsewhere", "test-model"), None);
+
+        // The scripted double records the ModelRequest as given: its wire has tools.
+        let scripted = ScriptedTransport::new(Vec::new());
+        assert_eq!(scripted.sends_tools("any-provider", "any-model"), Some(true));
+
+        // A router asks the transport on the selected route; the routing
+        // provider config cannot declare a policy for an unknown transport.
+        let http = Arc::new(http);
+        let router = ModelRouter::new(vec![ModelRoute::new(
+            provider,
+            ModelCapabilities::default(),
+            http.clone(),
+        )]);
+        assert_eq!(router.sends_tools("test", "test-model"), Some(send_tools));
+        assert_eq!(router.sends_tools("elsewhere", "test-model"), None);
+
+        let unknown: Arc<dyn ModelTransport + Send + Sync> = Arc::new(UnknownPolicy);
+        let unknown_route = ModelRouter::new(vec![ModelRoute::new(
+            test_provider(),
+            ModelCapabilities::default(),
+            unknown,
+        )]);
+        assert_eq!(
+            unknown_route.sends_tools("test", "test-model"),
+            None,
+            "a route whose transport does not declare a policy stays unknown"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lanes, cancellation and the credential
 // ---------------------------------------------------------------------------

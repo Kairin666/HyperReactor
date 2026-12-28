@@ -787,6 +787,11 @@ impl ModelTransport for HttpTransport {
         true
     }
 
+    fn sends_tools(&self, provider: &str, _model: &str) -> Option<bool> {
+        // The transport owns the provider config its worker serializes with.
+        (provider == self.provider.name).then_some(self.provider.send_tools)
+    }
+
     fn check_dispatch(&self, req: &mut DispatchRequest) -> Result<(), String> {
         // dispatch_body checks route, effort, tools and output cap, not input.
         self.check_request(&req.request)

@@ -220,13 +220,13 @@ HTTP 和路由发送前还会检查工具策略。若 `send_tools=false`，请�
 
 ## 9. 测试与夹具
 
-`kernel/tests/transport.rs` 共 69 个测试（默认特性下 68 个，feature `ureq` 下多 1 个），全部离线。分类计数由 `documented_test_counts_match_the_test_file` 核对。
+`kernel/tests/transport.rs` 共 70 个测试（默认特性下 69 个，feature `ureq` 下多 1 个），全部离线。分类计数由 `documented_test_counts_match_the_test_file` 核对。
 
 | 分类 | 数量 |
 |---|---:|
 | SSE 解析与映射 | 28 |
 | 逐字节切分 | 4 |
-| 请求体 | 3 |
+| 请求体 | 4 |
 | lane 与复用 | 22 |
 | 取消 | 5 |
 | 脚本化传输 | 2 |
@@ -237,7 +237,7 @@ HTTP 和路由发送前还会检查工具策略。若 `send_tools=false`，请�
 - **逐字节切分**：每个夹具按 1 字节、7 字节、固定种子随机块（1–64 字节）解析，结果与整块一致；UTF-8 夹具在每个切分点各解析一次。
 - **归档回放**：`kernel/benchmarks/*.jsonl` 每行是一条试验摘要（`deltas` 的文本与到达时间、`done_us`、token 用量），不是原始 SSE。`testing::archive_record_to_sse` 只用记录里有的字段重建流：按顺序的 `response.output_text.delta` 和一个带 `response.usage` 的 `response.completed`，不补 `[DONE]`，不补任何记录里没有的事件。正式 36 条解析出 216 个 `response.output_text.delta` 和 36 个 `response.completed`；预试 17 条解析出 15 个 delta 和 17 个 `response.completed`，其中 13 条没有文本。两条文件全部 53 条都能解析；解析不了的记录会写明原因，测试断言没有。
 - **lane 与复用**：顺序复用、并发各占一条、空闲 lane 上限、迟到取消不打断下一条请求、取消与完成竞争、连接阶段的取消、失败丢弃 lane、接收端丢弃、请求被拒、预热、lane 上限与忙时失败、等待中的请求拿到释放的 lane、等待中的请求可取消、密钥不出现在 Debug 与错误里（含 feature `ureq` 下的 1 例）。
-- **取消**、**请求体**、**脚本化传输**、**文档一致性**：内存流取消、传输层取消、请求前取消、阻塞脚本取消与令牌语义；请求体字段、供应端差异、契约外的请求；脚本按请求播放与重复；事件表与测试计数同文档一致。
+- **取消**、**请求体**、**脚本化传输**、**文档一致性**：内存流取消、传输层取消、请求前取消、阻塞脚本取消与令牌语义；请求体字段、供应端差异、契约外的请求、`ModelTransport::sends_tools` 的默认/HTTP/Scripted/Router 策略声明与未知策略；脚本按请求播放与重复；事件表与测试计数同文档一致。
 
 夹具清单（`kernel/tests/fixtures/sse/`）：`text`、`tool_call`、`tool_item_done`、`reasoning`、`failed`、`error`、`incomplete`、`truncated`、`cut`、`multiline`、`unknown`、`utf8`、`cancel`、`done_only`、`event_line`。
 
