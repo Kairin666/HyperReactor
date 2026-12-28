@@ -3561,8 +3561,20 @@ impl Host {
     pub fn begin_round(&mut self, turn: Turn, now: u64) -> RoundId {
         let source = turn.source();
         let grace = turn.is_grace();
+        // A program call carrying a pinned frame hands the caller's evidence
+        // bounds to the child. Seed the host round with the same bounds and the
+        // scene generation at dispatch so a later scene move expires its inputs.
+        let inherited_evidence = (turn.evidence_us(), turn.evidence_deadline_us());
+        let scene_generation = self.scene.generation;
         let origin = self.pending_round_origin.take();
         let id = self.rounds.begin(turn, now);
+        if inherited_evidence.0.is_some()
+            && let Some(round) = self.rounds.get_mut(id)
+        {
+            round.evidence_us = inherited_evidence.0;
+            round.evidence_deadline_us = inherited_evidence.1;
+            round.evidence_generation = Some(scene_generation);
+        }
         // Capture the event cursor before this round's first event is emitted.
         // ModelRound starts from it instead of scanning the whole bus history.
         let bus_start_seq = self.bus.latest_seq();

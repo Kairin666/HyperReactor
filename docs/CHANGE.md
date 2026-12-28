@@ -167,6 +167,32 @@ bounded media timeline and never replace the program publisher. A program that n
 the triggering pixels should use `change_frame()`. Delegated call frames still use
 `received_frame()`. Managed workers have no new interface.
 
+### Reading the latest frame in a local program
+
+`latest_frame()`, `frame_roi(roi)` and `pin_frame(roi)` share one host read gate. Each read
+requires the active invocation, live VIEW and the declared capture region, and returns
+`None` unless the published frame's scene epoch and publication generation match the
+current scene. The host clock must not be earlier than the frame's `captured_us`, and the
+age (`now - captured_us`) must not exceed the effective limit: the earliest
+`window.latest.max_age_ms` among the round's declared capture feeds and its
+`validity.max_age_ms`, if any. When the round declares no latest window, the contract's
+default `LatestWindow` age of 1000 ms applies; an undeclared age is never unbounded.
+
+A successful read binds the frame's capture time and the earlier of the feed and Trigger
+age limits to the invocation, exactly like a successful `change_frame()` read. Later
+`submit`/`act` calls inherit that hard deadline and only pass the remaining TTL to the
+device; repeat successful reads take the earlier capture time and deadline and cannot
+refresh actions already queued. A scene generation change expires queued program inputs
+and makes new inputs based on the old read `Stale`.
+
+`pin_frame` is subject to the same gate, and `call_with_frame` refuses a pin once its
+evidence deadline passed or its scene generation moved. Frame-carrying calls propagate
+the caller's evidence anchor and deadline to the child invocation; `received_frame()` and
+`received_tiles()` return `None` after that deadline or after a scene generation change,
+and `forward_frame` refuses to relay then. Delegation cannot extend the lifetime of an
+old capture. Captures requested in an older scene generation are dropped when their
+reply arrives and neither enter the timeline nor replace the program publisher.
+
 ### Permissions, lifecycle and anchors
 
 - A watcher subscriber exists only while its Trigger is live, not stopped, status is Running/PendingGrace/

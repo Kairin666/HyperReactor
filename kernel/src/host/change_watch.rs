@@ -660,9 +660,12 @@ impl Host {
     }
 
     pub(super) fn change_sample_moved(&self, id: super::RoundId) -> bool {
-        self.rounds.get(id)
-            .and_then(|round| round.change_sample.as_ref())
-            .is_some_and(|sample| sample.generation != self.scene.generation)
+        let Some(round) = self.rounds.get(id) else { return false; };
+        round.evidence_generation.is_some_and(|generation| generation != self.scene.generation)
+            || round
+                .change_sample
+                .as_ref()
+                .is_some_and(|sample| sample.generation != self.scene.generation)
     }
 
     /// A worker supplies neither a frame id nor a feed id. Only directed
@@ -675,6 +678,7 @@ impl Host {
     ) -> Option<Arc<StoredFrame>> {
         let round = self.rounds.get(id)?;
         let sample = round.change_sample.as_ref()?;
+        let sample_generation = sample.generation;
         let kernel = self.kernel();
         if sample.generation != self.scene.generation
             || round.source != turn.source()
@@ -721,6 +725,7 @@ impl Host {
         turn.set_evidence(Some(oldest), Some(deadline));
         round.evidence_us = Some(oldest);
         round.evidence_deadline_us = Some(deadline);
+        round.evidence_generation = Some(sample_generation);
         Some(frame)
     }
 

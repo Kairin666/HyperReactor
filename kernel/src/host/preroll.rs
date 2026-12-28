@@ -247,6 +247,10 @@ struct Slot {
     lead_us: u64,
     /// Adapter ticket once the request was made.
     ticket: Option<adapter::Ticket>,
+    /// Scene generation in which the capture request was issued. A reply
+    /// that arrives after the scene moved belongs to the old scene and is
+    /// never stored or published as the new scene's frame.
+    generation: u64,
     settled: bool,
     /// The capture of this instant started after the deadline.
     late: bool,
@@ -1663,6 +1667,7 @@ impl PreRoll {
                             scale: adapter_scale(feed),
                             lead_us,
                             ticket: None,
+                            generation: 0,
                             settled: false,
                             late: false,
                             remedial: false,
@@ -1748,6 +1753,7 @@ impl PreRoll {
             scale: adapter_scale(feed),
             lead_us: 0,
             ticket: None,
+            generation: 0,
             settled: false,
             late: false,
             remedial: false,
@@ -1883,6 +1889,7 @@ impl PreRoll {
             let ticket = host.bridge_mut().request_capture(request, now);
             self.slots[index].ticket = Some(ticket);
             self.slots[index].expected = expected;
+            self.slots[index].generation = host.scene().generation;
         }
         // Once every instant of an unsubmitted block has a capture ticket
         // (only the last reply is outstanding), warm the persistent pool.
@@ -2548,6 +2555,23 @@ impl PreRoll {
             return;
         };
         let slot = self.slots[index];
+        if slot.generation != scene.generation {
+            // The capture request was issued in an older scene. Its reply
+            // must not enter the timeline or the program publisher under the
+            // new epoch, even if its timestamp would still pass the age gate.
+            let current = &mut self.slots[index];
+            current.ticket = None;
+            current.settled = true;
+            current.rearm = false;
+            bus.emit(
+                now,
+                EventKind::FrameDropped,
+                Some(slot.trigger),
+                None,
+                json!({"feed": slot.feed.to_string(), "reason": "scene changed"}),
+            );
+            return;
+        }
         self.last_ingest_us = Some(now);
         self.slots[index].ticket = None;
         let captured = if reply.started_us == 0 {
@@ -2792,13 +2816,13 @@ impl PreRoll {
 
     /// Publish only ordinary captures. The newest timeline entry can be a
     /// private change sample, including when the watcher has no subscribers left.
-    pub fn publish_latest(&mut self, _host: &Host) {
+    pub fn publish_latest(&mut self, host: &Host) {
         let Some(frame) = &self.latest else { return; };
         if self.published == Some(frame.id) || !self.shared.contains_key(&frame.id) {
             return;
         }
         self.published = Some(frame.id);
-        self.frames.publish(frame.clone());
+        self.frames.publish_in_scene(frame.clone(), host.scene().generation);
     }
 
     /// The prepared block of one trigger, version, deadline and feed. A block
@@ -3153,6 +3177,11 @@ impl PreRoll {
     /// Drop everything prepared against an older scene generation.
     pub fn invalidate(&mut self, generation: u64, now: u64, bus: &EventBus) {
         self.generation = generation;
+        // The newest ordinary capture belonged to the previous scene. A new
+        // capture under this generation is needed before it can be published
+        // again; a late old reply is rejected by the slot generation check.
+        self.latest = None;
+        self.published = None;
         // Input observed in another scene is never drawn on this scene's
         // frames; the scene generation is also checked per event on read.
         self.interactions.retain(|record| record.scene == generation);

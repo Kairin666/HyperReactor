@@ -551,6 +551,17 @@ impl Kernel {
         }
         let mut child = deliver(self)?;
         if resource.is_some() {
+            // A delegated frame carries the caller's capture evidence. The
+            // child inherits the same age anchor and deadline, and its own
+            // actions become Stale when that evidence expires.
+            if let Some(deadline) = caller.evidence_deadline_us() {
+                let at = caller.evidence_us().unwrap_or(caller.opportunity_us());
+                let oldest = child.evidence_us().map_or(at, |old| old.min(at));
+                let until = child
+                    .evidence_deadline_us()
+                    .map_or(deadline, |old| old.min(deadline));
+                child.set_evidence(Some(oldest), Some(until));
+            }
             // One root per source generation. Revocation sets a flag without
             // walking queues. The child keeps its own trigger and route guards.
             let root = self.slots[caller.source.slot]
