@@ -908,6 +908,7 @@ fn program_output_overlap_keeps_the_newer_publication_in_the_next_request() {
         LateOutput::Text,
         LateOutput::Empty,
         LateOutput::Error,
+        LateOutput::Panic,
         LateOutput::AfterEdit,
     ] {
         check_overlapping_program_output(late);
@@ -934,6 +935,7 @@ enum LateOutput {
     Text,
     Empty,
     Error,
+    Panic,
     OtherProducer,
     AfterEdit,
     AfterExpiry,
@@ -956,6 +958,7 @@ fn check_overlapping_program_output(late: LateOutput) {
             }
             match late {
                 Error => return Err("older error".into()),
+                Panic => panic!("older panic"),
                 Empty => {}
                 _ => ctx.text("older chunk"),
             }
@@ -1105,6 +1108,150 @@ fn check_overlapping_program_output(late: LateOutput) {
         world.settle();
         let next = suffix_text(&world.transport.requests()[1]);
         assert!(next.contains("new result") && !next.contains("older"));
+    }
+}
+
+#[test]
+fn program_output_panic_discards_partial_text_and_keeps_host_diagnostics_local() {
+    let text = read_program_output(
+        Arc::new(|ctx| {
+            ctx.text("incomplete result");
+            // The host consumes this request after the text, before the panic.
+            let _ = ctx.latest_frame();
+            panic!("private panic message")
+        }),
+        true,
+    );
+    assert!(
+        text.contains("[program program:17.report] failed:"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("incomplete result") && !text.contains("private panic message"),
+        "{text}"
+    );
+}
+
+#[test]
+fn program_output_panic_without_text_replaces_a_previous_result_after_an_edit() {
+    use hyperreactor_kernel::contract::ConfigVersion;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let first = AtomicBool::new(true);
+    let registry = program_reporter_with(Arc::new(move |ctx| {
+        if first.swap(false, Ordering::SeqCst) {
+            ctx.text("previous successful result");
+            return Ok(());
+        }
+        panic!("private panic message")
+    }));
+    let mut world = World::new(HostConfig::default(), vec![vec![completed()]], registry);
+    let mut config = program_trigger_for("prog", 17, "report");
+    let producer = world.register(1, config.clone());
+    let reader = world.register(
+        0,
+        model_trigger("read", vec![program_block("program:17.report")]),
+    );
+    world.host.allow_root(reader, producer, "read").unwrap();
+    world.deliver("prog");
+    world.settle();
+    config.output.free_text = false;
+    world
+        .host
+        .kernel_mut()
+        .replace_config(
+            producer,
+            Arc::new(config),
+            ConfigVersion::new(2).unwrap(),
+            world.now,
+        )
+        .unwrap();
+    world.deliver("prog");
+    world.settle();
+    let aborted = world.events(EventKind::RoundAborted);
+    assert_eq!(aborted.len(), 1);
+    assert!(
+        aborted[0].data["reason"]
+            .as_str()
+            .unwrap()
+            .contains("private panic message")
+    );
+    world.deliver("read");
+    world.settle();
+    let text = suffix_text(&world.transport.requests()[0]);
+    assert!(
+        text.contains("[program program:17.report] failed: details withheld"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("previous successful result") && !text.contains("private panic message"),
+        "{text}"
+    );
+}
+
+#[test]
+fn program_output_timeout_discards_partial_text_even_if_the_body_returns_ok() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    let registry = program_reporter_with(Arc::new(move |ctx| {
+        ctx.text("incomplete result");
+        gate.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(ctx.cancelled());
+        Ok(())
+    }));
+    let mut host = HostConfig::default();
+    host.programs.call_timeout_ms = 1000;
+    let mut world = World::new(host, vec![vec![completed()], vec![completed()]], registry);
+    let producer = world.register(1, program_trigger_for("prog", 17, "report"));
+    let reader = world.register(
+        0,
+        model_trigger("read", vec![program_block("program:17.report")]),
+    );
+    world.host.allow_root(reader, producer, "read").unwrap();
+    world.deliver("prog");
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !world
+        .host
+        .rounds()
+        .iter()
+        .any(|round| round.text.iter().any(|s| s == "incomplete result"))
+    {
+        assert!(Instant::now() < limit, "the worker did not publish text");
+        world.step(0);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    world.step(1_000_000);
+    let cancelled = world.events(EventKind::ProgramCancelled);
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].data["reason"], "timeout");
+    // Read while the worker is still blocked, before its cancellation grace
+    // expires. The host cannot wait for a Finish to hide incomplete data.
+    world.deliver("read");
+    while world.transport.requests().is_empty() {
+        assert!(Instant::now() < limit, "no model read during cancellation");
+        world.step(0);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(world.events(EventKind::ProgramFinished).is_empty());
+    release.send(()).unwrap();
+    world.settle();
+    assert_eq!(
+        world.events(EventKind::ProgramFinished)[0].data["status"],
+        "cancelled"
+    );
+    world.deliver("read");
+    world.settle();
+    let requests = world.transport.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let text = suffix_text(request);
+        assert!(
+            text.contains("[program program:17.report] failed: details withheld")
+                && !text.contains("incomplete result"),
+            "{text}"
+        );
     }
 }
 
