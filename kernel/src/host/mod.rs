@@ -8,6 +8,7 @@
 //! The host is the single writer. It never sleeps on the scheduling thread,
 //! never blocks on a device or a model, and never reads a system clock inside
 //! a step: monotonic microseconds are injected (`Host::step(now)`).
+pub mod any_lifecycle;
 pub mod assembly;
 pub mod audit_index;
 pub mod audit_journal;
@@ -915,6 +916,8 @@ pub struct Host {
     runners: Vec<Box<dyn ProgramRunner>>,
     frames: Arc<FrameStore>,
     tools: ToolState,
+    /// Host-local, revocable capabilities for explicit AnyMatching task disposition.
+    any_operators: Vec<any_lifecycle::AnyTaskOperator>,
     /// Last observation shared with host-installed declarative guard callbacks.
     guard_runtime: Arc<guards::GuardRuntime>,
     /// Host-driven production candidate feed (adapter `candidates` replies).
@@ -1332,6 +1335,7 @@ impl Host {
             runners,
             frames,
             tools: ToolState::new(),
+            any_operators: Vec::new(),
             guard_runtime: Arc::new(guards::GuardRuntime::new()),
             candidate_feed: CandidateFeed::default(),
             vision: vision_feed::VisionFeed::default(),
@@ -1610,7 +1614,11 @@ impl Host {
             .by_stream(stream)
             .and_then(|id| self.rounds.get(id))
             .is_some_and(|round| round.ledger.uncertain > 0);
+        let quarantined_before = self.tools.any_quarantine_entries();
         let settlement = self.tools.settle_any(stream, status, uncertain, now);
+        // A receipt may have just quarantined a member (unknown outcome, success
+        // without a device success report). Publish it before any caller action.
+        self.report_new_any_quarantines(&quarantined_before, now);
         if !matches!(
             settlement,
             Some(crate::targets::Disposition::Consumed)
@@ -4596,6 +4604,10 @@ impl Host {
         self.last_step_now = Some(now);
         self.retry_same_instant = repeated_now;
         self.now = now;
+        // AnyMatching lifecycle housekeeping belongs to the trusted host pass:
+        // observe each accepted candidate change and expire leases/idle tasks
+        // even when no new tool call or device receipt arrives.
+        self.advance_any_lifecycle(now);
         self.expire_views(now);
         // A tg grant/revoke the Harness recorded since the last pass (for
         // example a direct Harness::tg call between steps) takes effect in the
@@ -5424,6 +5436,9 @@ impl Host {
         if let Some(at) = self.scheduler_deadline() {
             offer(at);
         }
+        if let Some(at) = self.any_lifecycle_wake_us(now) {
+            offer(at);
+        }
         if let Some(at) = self.harness.kernel().next_pending_event_deadline_us() {
             offer(at);
         }
@@ -5721,6 +5736,10 @@ impl Host {
             let max_age_us = self.candidate_max_age_us();
             self.tools.sync_any_set(region, max_age_us);
         }
+        // Apply the scene hook to the existing ledger as well. The snapshot was
+        // withdrawn above, so this records expiry now and cannot accept stale
+        // members; a fresh new-Scene observation is refreshed in at publication.
+        self.advance_any_lifecycle(now);
         self.candidate_feed.next_due_us = now;
         self.reset_vision(now, "scene changed");
         self.reset_change_watch_scene(now, !initial_observation);
@@ -6219,6 +6238,10 @@ impl Host {
                         "namespace": ADAPTER_CANDIDATE_NAMESPACE,
                     }),
                 );
+                // Every accepted DOM observation is a refresh boundary. In
+                // particular, an absence between two publications is seen here
+                // rather than skipped until some later reservation happens.
+                self.advance_any_lifecycle(now);
             }
             Err(error) => {
                 self.candidate_feed.next_due_us = now.saturating_add(interval_us);

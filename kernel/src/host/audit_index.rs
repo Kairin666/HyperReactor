@@ -175,6 +175,15 @@ const SAFE_NUMBER_BOOL_FIELDS: &[&str] = &[
     "renew",
     "drained",
     "uncertain",
+    // AnyMatching lifecycle projections: numeric task/member keys and counts.
+    "task_scope",
+    "task_id",
+    "member_namespace",
+    "member_object",
+    "member_generation",
+    "since_us",
+    "consumed",
+    "quarantined",
 ];
 
 /// Fields that are host-generated identifiers or enum-like names. The
@@ -183,6 +192,8 @@ const SAFE_NUMBER_BOOL_FIELDS: &[&str] = &[
 const SAFE_TOKEN_FIELDS: &[&str] = &[
     "action", "actor", "branch", "function", "holder", "id", "kind", "level", "op", "origin",
     "program", "source", "status", "target", "to", "verb", "via", "from",
+    // AnyMatching quarantine decision enum (consumed/released).
+    "resolution",
 ];
 
 /// Redact one event through the same whitelist used by the in-memory index.

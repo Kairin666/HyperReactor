@@ -269,6 +269,20 @@ pub struct Swept {
     pub tasks: usize,
 }
 
+/// What an atomic host-side release of an idle task key did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IdleRelease {
+    /// The key was released; these consumed/quarantined entries were dropped.
+    Released {
+        consumed: usize,
+        quarantined: usize,
+    },
+    /// A reservation for the key is still live. Nothing was changed.
+    InFlight,
+    /// There is no active set or the key holds nothing to release.
+    Empty,
+}
+
 struct Reservation {
     task: TaskKey,
     member: Identity,
@@ -728,6 +742,29 @@ impl DynamicState {
         released
     }
 
+    /// Release only when no live reservation for this key remains. Checking and
+    /// dropping happen under the one ledger lock, so a late in-flight effect
+    /// cannot race a key release and begin sharing that key with a new task.
+    fn release_if_idle(&mut self, task: TaskKey, now: u64) -> IdleRelease {
+        self.expire(now);
+        if self.held(task) > 0 {
+            return IdleRelease::InFlight;
+        }
+        let Some(ledger) = self.tasks.get(&task) else {
+            return IdleRelease::Empty;
+        };
+        let consumed = ledger.consumed.len();
+        let quarantined = ledger.quarantined.len();
+        if consumed == 0 && quarantined == 0 {
+            return IdleRelease::Empty;
+        }
+        self.release(task, now);
+        IdleRelease::Released {
+            consumed,
+            quarantined,
+        }
+    }
+
     /// The host confirms the logical task succeeded. A key with an undecided
     /// member cannot be confirmed; release it explicitly instead.
     fn confirm(&mut self, task: TaskKey, now: u64) -> bool {
@@ -939,6 +976,13 @@ impl TargetSet {
     pub fn release_task(&self, task: TaskKey, now: u64) -> bool {
         self.ledger().is_some_and(|mut d| d.release(task, now))
     }
+    /// Host-only atomic variant of `release_task`: refuses while this key still
+    /// has a live reservation, so an effect that may yet land can never share a
+    /// key with a newly released/reselected task. Timeouts are applied first
+    /// under the same lock. Returns the counts the release actually dropped.
+    pub(crate) fn release_task_if_idle(&self, task: TaskKey, now: u64) -> IdleRelease {
+        self.ledger().map_or(IdleRelease::Empty, |mut d| d.release_if_idle(task, now))
+    }
     /// The host confirms the logical task succeeded, which releases its key.
     /// Fails while the key has an in-flight or quarantined member, and when the
     /// key holds nothing to release.
@@ -949,6 +993,70 @@ impl TargetSet {
     pub fn sweep(&self, now: u64) -> Swept {
         self.ledger()
             .map_or_else(Swept::default, |mut d| d.expire(now))
+    }
+    /// Earliest future host instant at which `sweep` changes this ledger: a live
+    /// reservation lease expires, or an idle task key's consumed identities are
+    /// reclaimed. A quarantined member never expires, so it contributes no wake.
+    pub fn next_deadline_us(&self, now: u64) -> Option<u64> {
+        let d = self.ledger()?;
+        let mut next = None;
+        let mut offer = |at: u64| {
+            if at > now {
+                next = Some(next.map_or(at, |current: u64| current.min(at)));
+            }
+        };
+        for (_, reservation) in &d.reservations {
+            offer(reservation.expires);
+        }
+        let ttl = d.limits.task_ttl_us;
+        let scene = d.scene;
+        for (task, ledger) in &d.tasks {
+            if ledger.consumed.is_empty() {
+                continue;
+            }
+            let undecided = !ledger.quarantined.is_empty()
+                || d.reservations
+                    .iter()
+                    .any(|(_, r)| r.task == *task && Some(r.scene) == scene);
+            if !undecided
+                && let Some(due) = ledger
+                    .last_active
+                    .checked_add(ttl)
+                    .and_then(|at| at.checked_add(1))
+            {
+                offer(due);
+            }
+        }
+        next
+    }
+    /// All quarantined members with their task keys, sorted deterministically.
+    /// Host-only observer input for lifecycle events; still read-only.
+    pub(crate) fn quarantine_entries(&self) -> Vec<(TaskKey, QuarantinedMember)> {
+        let Some(d) = self.ledger() else {
+            return Vec::new();
+        };
+        let mut entries: Vec<(TaskKey, QuarantinedMember)> = d
+            .tasks
+            .iter()
+            .flat_map(|(task, ledger)| {
+                ledger
+                    .quarantined
+                    .values()
+                    .copied()
+                    .map(move |member| (*task, member))
+            })
+            .collect();
+        entries.sort_by_key(|(task, member)| {
+            (
+                task.scope,
+                task.id,
+                member.since_us,
+                member.id.namespace,
+                member.id.object,
+                member.id.generation,
+            )
+        });
+        entries
     }
     pub fn ledger_stats(&self, task: TaskKey) -> LedgerStats {
         let Some(d) = self.ledger() else {

@@ -154,3 +154,12 @@ fn run(
 - 已消费按成员实例记账：间隔之后回来的同一身份是不同成员。
 - 空闲 TTL 到期后，同一任务键可以再次操作此前已消费的成员；宿主应把 TTL 设得比预期轮次间隔长，并让确认窗口短于 TTL。
 - 设备适配器、真实页面和 `tools.rs` 的回执模型没有改动：内核仍然只有布尔回执，不确定状态由宿主通过 `receipt` 表达。
+
+## 9. 生产 Host 接线
+
+生产 `Host` 只用 `ToolState` 持有的同一个动态 `TargetSet`，由 `kernel/src/host/any_lifecycle.rs` 接线：
+
+- **刷新。** 每个 `Host::step` 开始先对账本 `refresh(now)`；正式候选回复被 `ingest_candidates` 接受并发布后立即刷新（这样两次发布之间的消失/重现会被当作 gap）；`on_scene_changed` 也刷新旧账本（候选已撤回时 source 返回 `None`，保留最后快照但不服务成员，首次新 `Scene` 观测发布后清掉旧任务账本）。
+- **到点清扫。** 每个 `Host::step` 在刷新后 `sweep(now)`；`Host::next_wake_us` 通过 `TargetSet::next_deadline_us(now)` 合并最早的租约到期和空闲已消费任务的 TTL 截止时刻，因此没有新的工具调用或设备回执时，宿主也会在租约到期醒来并执行隔离。隔离项不参与到期唤醒，直到显式处置或场景重置。
+- **确认与释放由显式操作者驱动。** 宿主不会在成功回执后自动调用 `confirm_task`：成功只消费成员；同任务键继续保持去重。可信嵌入方先 `Host::authorize_any_task_operator(actor)` 获取只属于该 `Host` 的 `AnyTaskOperator`（可用 `revoke_any_task_operator` 撤销），再调用 `Host::any_task_confirm` / `Host::any_task_release` / `Host::any_task_resolve_quarantine`。这些能力只在本 Host 有效，不是模型工具、CLI 或面板 HTTP 入口。`confirm` 需无在途/隔离项，成功后清空已消费（之后同键的新调用是新逻辑任务）；`release` 在同一锁内检查无活预留（有则 `InFlight`，避免旧效果与重用竞态），然后清空已消费与隔离；`resolve_quarantine` 把某隔离成员记为 `Consumed`（继续去重）或 `Released`（下一次显式调用可重选，解析本身不重放）。库的原始 `release_task` 仍保留原语义；Host 的更强门禁使用宿主内部原子方法。
+- **观察。** `Host::any_task_stats`、`Host::any_task_quarantined`、`Host::any_quarantined` 提供有界统计/只读枚举。新隔离项通过 `tool.quarantined` 事件观察；显式动作成功分别发 `tool.task_confirmed`、`tool.task_released`、`tool.quarantine_resolved`，包含 actor、任务/成员结构化标识和原因/处置；拒绝不伪造事件。字段与拒绝枚举见 `docs/HOST.md` 第 7 节。
