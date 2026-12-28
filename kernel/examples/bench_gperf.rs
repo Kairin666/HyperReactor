@@ -37,21 +37,24 @@
 //! clock and lock a small state map. That work is inside T_local_finish. Lean
 //! has no per-event event counter, so meta observed_events is null (full
 //! reports the EventLog count). Full records every event for diagnostics;
-//! never mix or pool modes. Sample v3 adds verify_required, cache/transport
-//! delta scopes, leg_requests/leg_finished, pair_metrics_owner and run
-//! completeness fields (run_rows_expected / run_row_ordinal); v1/v2 raw still
-//! loads. Sample v2 additions (prep/cycle timing, T5 pair timing,
-//! first-token/action/ttfa and cache_expectation) remain. Pair metrics are
-//! stored only on the primary/heavy row; cache_*_delta is per leg (light rows
-//! zero), requests/completed/failed/cancelled_delta stay whole-iteration
-//! totals. --backend-mode done is the default completion-only local SSE; text,
-//! action and fail are scripted local diagnostic paths for first_token,
-//! first_action/ttfa and a real aborted round (never Provider measurements).
-//! A row fails on a non-completed outcome (aborted, deliver_refused, timeout,
-//! unfinished, or a round.finished whose kernel outcome was not Continued),
-//! missing required metric, fail-closed verify/cache signals, or a missing raw
-//! file member; raw rows remain in the denominator. T_local_finish is the
-//! primary local completion proxy, not first action or Provider TTFA.
+//! never mix or pool modes. Sample v4 adds per-row backend_mode and requires
+//! explicit observer_mode, cache/transport delta scopes, leg facts, pair owner
+//! and run completeness fields; v1/v2/v3 raw still load, but only known
+//! schemas v1-v4 are accepted (anything else is schema_unknown). Sample v2/v3
+//! additions (prep/cycle timing, T5 pair timing, first-token/action/ttfa,
+//! cache_expectation, verify_required and delta scopes) remain. Pair metrics
+//! are stored only on the primary/heavy row (v4 owner primary|light|none);
+//! cache_*_delta is per leg (light rows zero), requests/completed/failed/
+//! cancelled_delta stay whole-iteration totals. --backend-mode done is the
+//! default completion-only local SSE; text, action and fail are scripted local
+//! diagnostic paths for first_token, first_action/ttfa and a real aborted
+//! round (never Provider measurements); a run/pool may not mix backend modes.
+//! A row fails on an unknown schema, a non-completed outcome (aborted,
+//! deliver_refused, timeout, unfinished, or a round.finished whose kernel
+//! outcome was not Continued), missing required metric, fail-closed
+//! verify/cache signals, or a missing raw file member; raw rows remain in the
+//! denominator. T_local_finish is the primary local completion proxy, not
+//! first action or Provider TTFA.
 //!
 //! This is a pilot/diagnostic tool, not proof of G-Perf-1/2 acceptance. It does
 //! not use a GPU, cloud, network or real model, and it does not claim P99<1ms.
@@ -107,13 +110,29 @@ data: {"type":"response.completed","response":{"status":"completed","output":[{"
 "#;
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const SAMPLE_SCHEMA_V1: &str = "gperf-sample-v1";
-#[cfg(test)]
 const SAMPLE_SCHEMA_V2: &str = "gperf-sample-v2";
-const SAMPLE_SCHEMA: &str = "gperf-sample-v3";
-const SUMMARY_SCHEMA: &str = "gperf-summary-v3";
-const OFFLINE_SUMMARY_SCHEMA: &str = "gperf-offline-summary-v3";
-const META_SCHEMA: &str = "gperf-run-meta-v3";
+const SAMPLE_SCHEMA_V3: &str = "gperf-sample-v3";
+const SAMPLE_SCHEMA: &str = "gperf-sample-v4";
+const SUMMARY_SCHEMA: &str = "gperf-summary-v4";
+const OFFLINE_SUMMARY_SCHEMA: &str = "gperf-offline-summary-v4";
+const META_SCHEMA: &str = "gperf-run-meta-v4";
 const MAX_PAIR_ARRIVAL_OFFSET_US: u64 = 1_000_000;
+
+fn known_schema(schema: &str) -> bool {
+    [
+        SAMPLE_SCHEMA_V1,
+        SAMPLE_SCHEMA_V2,
+        SAMPLE_SCHEMA_V3,
+        SAMPLE_SCHEMA,
+    ]
+    .contains(&schema)
+}
+
+/// v3 and v4 rows carry the fail-closed verify signal and run-completeness
+/// fields. v1/v2 are the historical schemas without them.
+fn completeness_schema(schema: &str) -> bool {
+    schema == SAMPLE_SCHEMA_V3 || schema == SAMPLE_SCHEMA
+}
 
 struct Timer(Arc<Probe>);
 impl Clock for Timer {
@@ -1244,7 +1263,7 @@ struct Sample {
     #[serde(default)]
     cache_expectation: Option<String>,
     // ---- gperf-sample-v3 additive fields; v1/v2 raw still deserialize ----
-    /// Whether this run passed --verify. v3 requires Some(false) on timed runs
+    /// Whether this run passed --verify. v3/v4 require Some(false) on timed runs
     /// and Some(true) with verify_ok==Some(true) on verify runs. Absent on v1/v2.
     #[serde(default)]
     verify_required: Option<bool>,
@@ -1268,13 +1287,18 @@ struct Sample {
     #[serde(default)]
     pair_metrics_owner: Option<String>,
     /// Total measured raw rows this run announced it would write
-    /// (count * legs). v3 offline checks this against the rows it actually saw.
+    /// (count * legs). v3/v4 offline checks this against the rows it actually saw.
     #[serde(default)]
     run_rows_expected: Option<u64>,
-    /// Zero-based ordinal of this row in the run's measured stream. v3 offline
-    /// requires the ordinals to cover 0..rows.len() exactly once.
+    /// Zero-based ordinal of this row in the run's measured stream. v3/v4
+    /// offline requires the ordinals to cover 0..rows.len() exactly once.
     #[serde(default)]
     run_row_ordinal: Option<u64>,
+    // ---- gperf-sample-v4 additive field; v1/v2/v3 raw still deserialize ----
+    /// Scripted local backend that produced this row: done | text | action | fail.
+    /// v4 requires this and offline rejects mixing different values in a run/pool.
+    #[serde(default)]
+    backend_mode: Option<String>,
 }
 
 struct IterResult {
@@ -1420,6 +1444,7 @@ struct Bench {
     timeout: Duration,
     frozen_now_us: Option<u64>,
     observer_mode: ObserverMode,
+    backend_mode: BackendMode,
     pair_arrival_offset_us: Option<u64>,
 }
 
@@ -1706,7 +1731,7 @@ impl Bench {
                 "hit_required" | "miss_required" => Some(false),
                 _ => None,
             };
-            // Cache deltas are per leg for v3: only the cache-eligible primary
+            // Cache deltas are per leg for v3/v4: only the cache-eligible primary
             // row owns them; paired light rows are zero because they never
             // look up the body cache. Transport deltas stay iteration totals
             // and are marked transport_delta_scope="iteration".
@@ -1729,8 +1754,14 @@ impl Bench {
             let leg_finished = terminal
                 .as_ref()
                 .is_some_and(|terminal| terminal.kind == "round.finished");
-            let pair_metrics_owner =
-                (is_primary && self.config.paired()).then(|| "primary".to_owned());
+            // v4 owner is always explicit: primary | light | none. "none" marks
+            // an unpaired row (or a pair whose metrics are absent because no
+            // terminal was reached); light rows may never carry pair values.
+            let pair_metrics_owner = Some(if self.config.paired() {
+                if is_primary { "primary" } else { "light" }.to_owned()
+            } else {
+                "none".to_owned()
+            });
             let (images, verify_ok, verify_error) = match open {
                 Some(open) => (open.images, open.verify_ok, open.verify_error.clone()),
                 None => (None, None, None),
@@ -1818,6 +1849,7 @@ impl Bench {
                 // raw; warmup rows never carry offline completeness metadata.
                 run_rows_expected: None,
                 run_row_ordinal: None,
+                backend_mode: Some(self.backend_mode.as_str().to_owned()),
             }
         };
 
@@ -2063,6 +2095,13 @@ fn metric_coverage(tasks: usize, quantiles: &Quantiles) -> MetricCoverage {
     }
 }
 
+/// Only the four known schemas are accepted. Anything else is a hard
+/// schema_unknown row failure, never a silent legacy fallback for verify or
+/// run-completeness checks (cache already required an expectation for non-v1).
+fn schema_problem(row: &Sample) -> Option<&'static str> {
+    (!known_schema(&row.schema)).then_some("schema_unknown")
+}
+
 fn strict_cache_expectation(row: &Sample) -> bool {
     matches!(
         row.cache_expectation.as_deref(),
@@ -2070,16 +2109,18 @@ fn strict_cache_expectation(row: &Sample) -> bool {
     )
 }
 
-/// None means the verify signal is acceptable for this row. v3 carries
+/// None means the verify signal is acceptable for this row. v3/v4 carry
 /// verify_required on every row: it must exist, verify_required=true requires
 /// verify_ok=Some(true), and verify_required=false must not claim a result.
 /// v1/v2 had no verify_required; they keep the old explicit verify_ok=false
-/// check only, so old raw is not reclassified without evidence.
+/// check only, so old raw is not reclassified without evidence. Unknown
+/// schemas are rejected separately by schema_problem (they never reach a
+/// legacy verify exemption).
 fn verify_problem(row: &Sample) -> Option<&'static str> {
     if row.verify_ok == Some(false) {
         return Some("verify_failed");
     }
-    if row.schema == SAMPLE_SCHEMA {
+    if completeness_schema(&row.schema) {
         match row.verify_required {
             None => return Some("verify_required_missing"),
             Some(true) if row.verify_ok != Some(true) => return Some("verify_missing_required"),
@@ -2090,7 +2131,7 @@ fn verify_problem(row: &Sample) -> Option<&'static str> {
     None
 }
 
-/// None means the cache signal is acceptable. v2/v3 require an explicit
+/// None means the cache signal is acceptable. v2/v3/v4 require an explicit
 /// cache_expectation on every row; only v1 may omit it as legacy_unknown.
 /// hit_required/miss_required require cache_expected_ok=Some(true): a missing
 /// signal is a failure, not a pass. Strict expectations on ineligible rows and
@@ -2120,12 +2161,14 @@ fn cache_signal_problem(row: &Sample) -> Option<&'static str> {
     }
 }
 
-/// One row is a harness failure unless it is a completed, quiescent row with
-/// its local_finish and ser timings present, a valid verify signal, and a
-/// satisfied cache signal where one is required. Non-completed outcomes
-/// (aborted, deliver_refused, timeout, unfinished, kernel_stale, ...) fail.
+/// One row is a harness failure unless it has a known schema, is a completed,
+/// quiescent row with its local_finish and ser timings present, a valid verify
+/// signal, and a satisfied cache signal where one is required. Non-completed
+/// outcomes (aborted, deliver_refused, timeout, unfinished, kernel_stale, ...)
+/// fail.
 fn row_is_failure(row: &Sample) -> bool {
     row.outcome != "completed"
+        || schema_problem(row).is_some()
         || verify_problem(row).is_some()
         || cache_signal_problem(row).is_some()
         || row.quiescence_timeout
@@ -2168,6 +2211,7 @@ struct ClassSummary {
     verify_failures: usize,
     verify_missing_required: usize,
     verify_signal_invalid: usize,
+    unknown_schema_rows: usize,
     quiescent_timeouts: usize,
     completed_missing_ser: usize,
     failed: bool,
@@ -2182,6 +2226,7 @@ struct RunSummary {
     samples: usize,
     iterations: usize,
     observer_modes: Vec<String>,
+    backend_modes: Vec<String>,
     classes: BTreeMap<String, ClassSummary>,
     failed: bool,
     failure_reasons: Vec<String>,
@@ -2218,8 +2263,25 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
         let first_action = value_pairs(&class_rows, |row| row.first_action_us);
         let ttfa = value_pairs(&class_rows, |row| row.ttfa_us);
         let opportunity_ttfa = value_pairs(&class_rows, |row| row.opportunity_ttfa_us);
-        let pair_complete = value_pairs(&class_rows, |row| row.pair_complete_us);
-        let pair_arrival = value_pairs(&class_rows, |row| row.pair_arrival_offset_us);
+        // Pair metrics belong to the primary/heavy row only. v3/v4 already
+        // leave light rows null; legacy v2 raw duplicated the same pair on
+        // both rows, so ignore light-class copies here as well. That makes the
+        // summary's unique-pair n correct even for old v2 while raw v2 remains
+        // documented as duplicated.
+        let pair_complete = value_pairs(&class_rows, |row| {
+            if row.class == "light" {
+                None
+            } else {
+                row.pair_complete_us
+            }
+        });
+        let pair_arrival = value_pairs(&class_rows, |row| {
+            if row.class == "light" {
+                None
+            } else {
+                row.pair_arrival_offset_us
+            }
+        });
         let local_finish_us = quantiles(&local);
         let ser_us = quantiles(&serialization);
         let quiescent_us = quantiles(&quiet);
@@ -2319,6 +2381,10 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
                 _ => {}
             }
         }
+        let unknown_schema_rows = class_rows
+            .iter()
+            .filter(|row| schema_problem(row).is_some())
+            .count();
         let quiescent_timeouts: usize = class_rows
             .iter()
             .filter(|row| row.quiescence_timeout || !row.quiescent)
@@ -2344,6 +2410,9 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
         }
         if verify_signal_invalid > 0 {
             failure_reasons.push(format!("verify_signal_invalid={verify_signal_invalid}"));
+        }
+        if unknown_schema_rows > 0 {
+            failure_reasons.push(format!("schema_unknown={unknown_schema_rows}"));
         }
         if quiescent_timeouts > 0 {
             failure_reasons.push(format!("quiescent_timeouts={quiescent_timeouts}"));
@@ -2411,6 +2480,7 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
                 verify_failures,
                 verify_missing_required,
                 verify_signal_invalid,
+                unknown_schema_rows,
                 quiescent_timeouts,
                 completed_missing_ser,
                 failed,
@@ -2443,6 +2513,19 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
     if observer_modes.len() > 1 {
         run_failure_reasons.push(format!("mixed_observer_modes={}", observer_modes.len()));
     }
+    let backend_modes: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            row.backend_mode
+                .clone()
+                .unwrap_or_else(|| "legacy_unknown".into())
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if backend_modes.len() > 1 {
+        run_failure_reasons.push(format!("mixed_backend_modes={}", backend_modes.len()));
+    }
     let schemas: std::collections::BTreeSet<&str> =
         rows.iter().map(|row| row.schema.as_str()).collect();
     if schemas.len() > 1 {
@@ -2460,6 +2543,7 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
         samples: rows.len(),
         iterations: iterations.len(),
         observer_modes,
+        backend_modes,
         classes,
         failed: !run_failure_reasons.is_empty(),
         failure_reasons: run_failure_reasons,
@@ -2594,23 +2678,118 @@ struct OfflineSummary {
     failure_reasons: Vec<String>,
 }
 
-/// v3 raw states its full expected row count and each row's ordinal. Offline
-/// must reject a truncated, duplicated or metadata-stripped v3 member rather
-/// than treating the observed rows as the denominator. v1/v2 raw predates
-/// these fields and is not retroactively judged by them (their docs say legacy).
+/// v4 metadata is not optional interpretation: a row without backend_mode,
+/// observer_mode, delta scopes, leg facts or an explicit pair owner must not
+/// silently fall back to legacy_unknown. Missing, invalid and
+/// ownership-inconsistent values become run failures here.
+fn v4_metadata_problems(v4_rows: &[&Sample]) -> Vec<String> {
+    let paired_config = |row: &Sample| matches!(row.config.as_str(), "T5-hit" | "T5-miss");
+    let round_finished_outcome = |outcome: &str| {
+        matches!(
+            outcome,
+            "completed"
+                | "kernel_stale"
+                | "kernel_stopped"
+                | "kernel_schedule_grace"
+                | "kernel_not_continued"
+                | "kernel_outcome_missing"
+        )
+    };
+    let mut missing_backend_mode = 0usize;
+    let mut invalid_backend_mode = 0usize;
+    let mut missing_observer_mode = 0usize;
+    let mut invalid_observer_mode = 0usize;
+    let mut missing_cache_scope = 0usize;
+    let mut invalid_cache_scope = 0usize;
+    let mut missing_transport_scope = 0usize;
+    let mut invalid_transport_scope = 0usize;
+    let mut missing_leg_fields = 0usize;
+    let mut invalid_leg_fields = 0usize;
+    let mut missing_pair_owner = 0usize;
+    let mut invalid_pair_owner = 0usize;
+    for row in v4_rows {
+        match row.backend_mode.as_deref() {
+            Some("done" | "text" | "action" | "fail") => {}
+            Some(_) => invalid_backend_mode += 1,
+            None => missing_backend_mode += 1,
+        }
+        match row.observer_mode.as_deref() {
+            Some("lean" | "full") => {}
+            Some(_) => invalid_observer_mode += 1,
+            None => missing_observer_mode += 1,
+        }
+        match row.cache_delta_scope.as_deref() {
+            Some("leg") => {}
+            Some(_) => invalid_cache_scope += 1,
+            None => missing_cache_scope += 1,
+        }
+        match row.transport_delta_scope.as_deref() {
+            Some("iteration") => {}
+            Some(_) => invalid_transport_scope += 1,
+            None => missing_transport_scope += 1,
+        }
+        match row.leg_requests {
+            Some(count) if count == row.open_count => {}
+            Some(_) => invalid_leg_fields += 1,
+            None => missing_leg_fields += 1,
+        }
+        match row.leg_finished {
+            Some(finished) if finished == round_finished_outcome(&row.outcome) => {}
+            Some(_) => invalid_leg_fields += 1,
+            None => missing_leg_fields += 1,
+        }
+        let has_pair_fields = row.pair_complete_us.is_some()
+            || row.pair_arrival_offset_us.is_some()
+            || row.pair_arrival_planned_offset_us.is_some();
+        match row.pair_metrics_owner.as_deref() {
+            Some("primary") if paired_config(row) && row.class != "light" => {}
+            Some("light") if paired_config(row) && row.class == "light" && !has_pair_fields => {}
+            Some("none") if !paired_config(row) && !has_pair_fields => {}
+            Some("primary" | "light" | "none") => invalid_pair_owner += 1,
+            Some(_) => invalid_pair_owner += 1,
+            None => missing_pair_owner += 1,
+        }
+    }
+    let mut problems = Vec::new();
+    for (label, count) in [
+        ("missing_backend_mode", missing_backend_mode),
+        ("invalid_backend_mode", invalid_backend_mode),
+        ("missing_observer_mode", missing_observer_mode),
+        ("invalid_observer_mode", invalid_observer_mode),
+        ("missing_cache_delta_scope", missing_cache_scope),
+        ("invalid_cache_delta_scope", invalid_cache_scope),
+        ("missing_transport_delta_scope", missing_transport_scope),
+        ("invalid_transport_delta_scope", invalid_transport_scope),
+        ("missing_leg_fields", missing_leg_fields),
+        ("invalid_leg_fields", invalid_leg_fields),
+        ("missing_pair_metrics_owner", missing_pair_owner),
+        ("invalid_pair_metrics_owner", invalid_pair_owner),
+    ] {
+        if count > 0 {
+            problems.push(format!("{label}={count}"));
+        }
+    }
+    problems
+}
+
+/// v3/v4 raw state the full expected row count and each row's ordinal; v4
+/// additionally requires the interpretation metadata checked above. Offline
+/// rejects truncated, duplicated or metadata-stripped members rather than
+/// treating the observed rows as the denominator. v1/v2 raw predates these
+/// fields and is not retroactively judged by them (their docs say legacy).
 fn run_completeness_problems(rows: &[Sample]) -> Vec<String> {
     let mut problems = Vec::new();
-    let v3_rows: Vec<&Sample> = rows
+    let complete_rows: Vec<&Sample> = rows
         .iter()
-        .filter(|row| row.schema == SAMPLE_SCHEMA)
+        .filter(|row| completeness_schema(&row.schema))
         .collect();
-    if v3_rows.is_empty() {
+    if complete_rows.is_empty() {
         return problems;
     }
     let mut expected_values = std::collections::BTreeSet::new();
     let mut ordinals = std::collections::BTreeSet::new();
     let mut missing_metadata = 0usize;
-    for row in &v3_rows {
+    for row in &complete_rows {
         match (row.run_rows_expected, row.run_row_ordinal) {
             (Some(expected), Some(ordinal)) => {
                 expected_values.insert(expected);
@@ -2630,7 +2809,7 @@ fn run_completeness_problems(rows: &[Sample]) -> Vec<String> {
             expected_values.len()
         ));
     }
-    let observed = v3_rows.len() as u64;
+    let observed = complete_rows.len() as u64;
     if let Some(expected) = expected_values.into_iter().next()
         && expected != observed
     {
@@ -2647,6 +2826,14 @@ fn run_completeness_problems(rows: &[Sample]) -> Vec<String> {
             "row_ordinals_invalid=unique_{}_of_{observed}",
             ordinals.len()
         ));
+    }
+    let v4_rows: Vec<&Sample> = complete_rows
+        .iter()
+        .copied()
+        .filter(|row| row.schema == SAMPLE_SCHEMA)
+        .collect();
+    if !v4_rows.is_empty() {
+        problems.extend(v4_metadata_problems(&v4_rows));
     }
     problems
 }
@@ -2971,6 +3158,7 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
         timeout,
         frozen_now_us: opts.freeze_host_clock.then_some(1_000_000_000),
         observer_mode,
+        backend_mode: opts.backend_mode,
         pair_arrival_offset_us: opts.pair_arrival_offset_us,
     };
 
@@ -3245,11 +3433,11 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
             "T_quiescent is the first observed real time with empty Host rounds, zero bridge outstanding requests, transport in_flight=0 and lanes_busy=0, and archive writes ready; it is observed after the terminal event by direct HttpTransport::wait_quiescent + ArchiveHost::await_writes calls and host steps, with one shared safety deadline.",
             "Quiescence waiting never sleeps for a fixed interval. durations are recorded in quiescence_waits (transport_idle_us, archive_visible_us, host_stop_us, calls, sequence); a deadline expiry records quiescent=false/quiescence_timeout=true, keeps the sample, and makes the process exit 1.",
             "Waiting for the terminal event uses the host StopHandle notification with the same shared deadline; fixed sleep is not part of any task timestamp.",
-            "prep_us = started_us - prep_started_us covers per-iteration force_miss staging, open-counter reset and stat snapshots; prep_inclusive_finish_us explicitly includes prep through terminal and iteration_cycle_us covers prep through quiescence. One-time run costs are in meta fixture_prepare_us and host_setup_us; run_wall_us covers Probe creation through Host drop. T5 pair_arrival_offset_us = light.started-heavy.started, pair_arrival_planned_offset_us is the requested bounded minimum (<=1s and <=timeout), pair_complete_us is first arrival to both terminals. Pair metrics are stored once on the primary/heavy row (pair_metrics_owner=primary); light rows are null, so n counts unique pairs. T5 remains a synchronous closed-loop sequential pair; the planned offset is only a busy-wait lower bound (actual >= planned) and is not natural simultaneous arrival or open-loop load.",
-            "first_token_us/first_action_us are observer real timestamps of round.first_token/round.first_action minus the leg start. ttfa_us/opportunity_ttfa_us come from round.timeline kernel host-clock anchors and only when the host clock is not frozen and a first action exists. Missing stamps stay null and are never inferred. backend_mode done has no tokens/action (first_token/action/ttfa all null); backend_mode text emits tokens; backend_mode action emits a non-element-bound move pointer tool call then completion (click is element-bound and this fixture has no scene element) for local first_action/ttfa positive-path diagnostics; backend_mode fail emits response.failed and is expected to abort/exit 1. These are local scripted harness measures, never Provider TTFA.",
+            "prep_us = started_us - prep_started_us covers per-iteration force_miss staging, open-counter reset and stat snapshots; prep_inclusive_finish_us explicitly includes prep through terminal and iteration_cycle_us covers prep through quiescence. One-time run costs are in meta fixture_prepare_us and host_setup_us; run_wall_us covers Probe creation through Host drop. T5 pair_arrival_offset_us = light.started-heavy.started, pair_arrival_planned_offset_us is the requested bounded minimum (<=1s and <=timeout), pair_complete_us is first arrival to both terminals. Pair metrics are stored once on the primary/heavy row (v4 pair_metrics_owner=primary for paired primary, light for paired light, none for unpaired); light rows are null, so n counts unique pairs, and the summary also ignores legacy v2 light-class copies. T5 remains a synchronous closed-loop sequential pair; the planned offset is only a busy-wait lower bound (actual >= planned) and is not natural simultaneous arrival or open-loop load.",
+            "first_token_us/first_action_us are observer real timestamps of round.first_token/round.first_action minus the leg start. ttfa_us/opportunity_ttfa_us come from round.timeline kernel host-clock anchors and only when the host clock is not frozen and a first action exists. Missing stamps stay null and are never inferred. backend_mode done has no tokens/action (first_token/action/ttfa all null); backend_mode text emits tokens; backend_mode action emits a non-element-bound move pointer tool call then completion (click is element-bound and this fixture has no scene element) for local first_action/ttfa positive-path diagnostics; backend_mode fail emits response.failed and is expected to exit 1: on zero/default-zero-warmup configs it writes round.aborted raw rows, while T1/T5-hit default warmup 16 aborts during warmup before raw creation (exit 1, no raw rows). backend_mode is persisted on every v4 row; offline rejects mixed_backend_modes and missing/invalid v4 backend_mode. These are local scripted harness measures, never Provider TTFA.",
             "observer_mode lean is a reduced observer, NOT observer-off and not product-only latency: there is no per-event atomic/counter, no EventLog and no allocation/clock/lock for events that do not feed raw fields, but the synchronous EventObserver callback still runs for every event, and round start/commit/first-token/first-action/round.timeline/terminal events still read the Probe clock and lock a small map. That overhead is inside T_local_finish. full records EventLog for every event for --events/--stage-probe. Meta observed_events is null for lean because it is not counted without per-event work; observer_event_log_records is 0 for lean. Lean and full are different instruments; never mix them in one comparison or pool. --stage-probe is harness-observable EventObserver stage stamps, not internal kernel-function probes.",
-            "Summary/exit failed and failure_reasons cover any non-completed outcome (aborted/deliver_refused/timeout/unfinished, and kernel_stale/kernel_stopped/kernel_schedule_grace/kernel_not_continued/kernel_outcome_missing when round.finished did not report Continued), verify failure/missing/invalid signals, quiescent timeout, missing local_finish, completed row missing ser, strict cache expectation mismatch or missing signal, unknown/missing cache expectations, and empty raw files / mixed configs, observer modes or sample schemas in a run or pool. v3 requires verify_required and cache_expectation; v1 legacy raw is exempt from missing-signal fail-closed and only explicit verify_ok=false / present strict expectation mismatches fail. Metric coverage records present/missing per class and quantile n is the metric denominator, not tasks. Failed rows stay in raw and denominator.",
-            "v3 raw delta scopes: cache_*_delta are per leg (light/ineligible rows are zero; cache_delta_scope=leg); requests_delta/completed_delta/failed_delta/cancelled_delta are whole-iteration transport totals shared by paired rows (transport_delta_scope=iteration), so do not sum them across rows. leg_requests/leg_finished carry per-leg facts. transport_final and class cache sums use only cache-eligible rows. Every measured v3 row carries run_rows_expected=count*legs and run_row_ordinal=0..n-1; offline per-run completeness requires both on every v3 row, one consistent expected value, observed count==expected and exact ordinals, so truncated/duplicated/metadata-stripped v3 raw cannot exit green. v1/v2 have no such fields and remain legacy.",
+            "Summary/exit failed and failure_reasons cover any non-completed outcome (aborted/deliver_refused/timeout/unfinished, and kernel_stale/kernel_stopped/kernel_schedule_grace/kernel_not_continued/kernel_outcome_missing when round.finished did not report Continued), unknown schemas (schema_unknown), missing/invalid v4 metadata (backend_mode/observer_mode/delta scopes/leg facts/pair owner), verify failure/missing/invalid signals, quiescent timeout, missing local_finish, completed row missing ser, strict cache expectation mismatch or missing signal, unknown/missing cache expectations, and empty raw files / mixed configs, observer modes, backend modes or sample schemas in a run or pool. v3/v4 require verify_required and cache_expectation; v1 legacy raw is exempt from missing-signal fail-closed and only explicit verify_ok=false / present strict expectation mismatches fail. Metric coverage records present/missing per class and quantile n is the metric denominator, not tasks. Failed rows stay in raw and denominator.",
+            "v4 raw delta/interpretation metadata: cache_*_delta are per leg (light/ineligible rows are zero; cache_delta_scope=leg); requests_delta/completed_delta/failed_delta/cancelled_delta are whole-iteration transport totals shared by paired rows (transport_delta_scope=iteration), so do not sum them across rows. leg_requests must equal open_count and leg_finished must match round.finished outcomes; v4 requires valid observer_mode, backend_mode, scopes and explicit pair_metrics_owner (primary paired non-light | light paired light with null pair fields | none unpaired with null pair fields). Missing/invalid values fail offline with missing_*/invalid_* reasons; v3 rows remain compatible without these v4-only requirements. transport_final and class cache sums use only cache-eligible rows. Every measured v3/v4 row carries run_rows_expected=count*legs and run_row_ordinal=0..n-1; offline per-run completeness requires both on every v3/v4 row, one consistent expected value, observed count==expected and exact ordinals, so truncated/duplicated/metadata-stripped v3/v4 raw cannot exit green. v1/v2 have no such fields and remain legacy.",
             "This is pilot/diagnostic data only: no GPU, no cloud, no network, no real model; it is not evidence that P99<1ms is met. Formal 5-process x 10k runs remain required.",
             "Classes come from trigger handle and a unique prompt marker, not body length. A marker outside the first 512 body bytes triggers a counted full-body scan (recorder_fallback_full_scans).",
         ],
@@ -3399,11 +3587,13 @@ mod harness_contract_tests {
         sample.verify_required = Some(false);
         sample.cache_delta_scope = Some("leg".into());
         sample.transport_delta_scope = Some("iteration".into());
+        sample.open_count = 1;
         sample.leg_requests = Some(1);
         sample.leg_finished = Some(true);
-        sample.pair_metrics_owner = None;
+        sample.pair_metrics_owner = Some("none".into());
         sample.run_rows_expected = Some(1);
         sample.run_row_ordinal = Some(0);
+        sample.backend_mode = Some("done".into());
         sample
     }
 
@@ -3493,7 +3683,7 @@ mod harness_contract_tests {
         let mut rows = vec![clean_sample("heavy", 100, 40), second, third];
         normalize_run_rows(&mut rows);
         let summary = summarize_run(&rows, "run-1", "T1");
-        assert_eq!(summary.schema, "gperf-summary-v3");
+        assert_eq!(summary.schema, SUMMARY_SCHEMA);
         assert!(summary.failed);
         assert_eq!(summary.samples, 3);
         assert_eq!(summary.iterations, 1);
@@ -3630,6 +3820,7 @@ mod harness_contract_tests {
             "pair_metrics_owner",
             "run_rows_expected",
             "run_row_ordinal",
+            "backend_mode",
         ] {
             object.remove(key);
         }
@@ -3673,6 +3864,7 @@ mod harness_contract_tests {
             "pair_metrics_owner",
             "run_rows_expected",
             "run_row_ordinal",
+            "backend_mode",
         ] {
             v2object.remove(key);
         }
@@ -4533,5 +4725,287 @@ mod harness_contract_tests {
         )
         .unwrap_err();
         assert!(over_timeout.contains("<= --timeout-ms"), "{over_timeout}");
+    }
+
+    #[test]
+    fn mixed_backend_modes_are_rejected_in_run_and_pool() {
+        let done = clean_sample("light", 100, 50);
+        let mut action = clean_sample("light", 120, 55);
+        action.task_id = "T1-000001-light".into();
+        action.iteration = 1;
+        action.backend_mode = Some("action".into());
+        action.first_action_us = Some(200);
+        let mut rows = vec![done, action];
+        normalize_run_rows(&mut rows);
+
+        let summary = summarize_run(&rows, "run-1", "T1");
+        assert!(summary.failed);
+        assert_eq!(
+            summary.backend_modes,
+            vec!["action".to_string(), "done".to_string()]
+        );
+        assert!(
+            summary
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "mixed_backend_modes=2"),
+            "{:?}",
+            summary.failure_reasons
+        );
+
+        let dir = temp_test_dir("mixed-backends");
+        let mixed_path = dir.join("done-plus-action.jsonl");
+        write_rows(&mixed_path, &rows);
+        let mixed = summarize_files(&[mixed_path]).unwrap();
+        assert!(mixed.failed);
+        assert!(mixed.runs[0].failed);
+        assert!(
+            mixed
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "run[run-1]: mixed_backend_modes=2")
+        );
+        assert!(
+            mixed
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "pooled: mixed_backend_modes=2")
+        );
+
+        let mut all_done = rows.clone();
+        all_done[1].backend_mode = Some("done".into());
+        let all_done_path = dir.join("all-done.jsonl");
+        write_rows(&all_done_path, &all_done);
+        let green = summarize_files(&[all_done_path]).unwrap();
+        assert!(!green.failed, "{:?}", green.failure_reasons);
+
+        // Deleting backend_mode from every v4 row cannot turn the pool into a
+        // legacy_unknown success: v4 metadata is required in the same gate.
+        let mut stripped = all_done;
+        for row in &mut stripped {
+            row.backend_mode = None;
+        }
+        let stripped_path = dir.join("stripped-backend.jsonl");
+        write_rows(&stripped_path, &stripped);
+        let missing = summarize_files(&[stripped_path]).unwrap();
+        assert!(missing.failed);
+        assert!(
+            missing
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "run[run-1]: missing_backend_mode=2"),
+            "{:?}",
+            missing.failure_reasons
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_schema_and_missing_v4_verify_fail_closed() {
+        for schema in [
+            SAMPLE_SCHEMA_V1,
+            SAMPLE_SCHEMA_V2,
+            SAMPLE_SCHEMA_V3,
+            SAMPLE_SCHEMA,
+        ] {
+            assert!(known_schema(schema), "{schema}");
+        }
+        assert!(!known_schema("gperf-sample-v99"));
+
+        let mut unknown = clean_sample("heavy", 100, 50);
+        unknown.schema = "gperf-sample-v99".into();
+        unknown.verify_required = None;
+        unknown.verify_ok = None;
+        assert!(schema_problem(&unknown).is_some());
+        assert!(row_is_failure(&unknown));
+        assert_eq!(exit_code_for_rows(&[unknown.clone()]), 1);
+        let summary = summarize_run(&[unknown], "run-1", "T1");
+        assert!(summary.failed);
+        let class = summary.classes.get("heavy").expect("heavy class");
+        assert_eq!(class.unknown_schema_rows, 1);
+        assert!(
+            class
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "schema_unknown=1"),
+            "{:?}",
+            class.failure_reasons
+        );
+
+        for schema in [SAMPLE_SCHEMA, SAMPLE_SCHEMA_V3] {
+            let mut row = clean_sample("heavy", 100, 50);
+            row.schema = schema.into();
+            row.verify_required = None;
+            row.verify_ok = None;
+            assert_eq!(exit_code_for_rows(&[row.clone()]), 1, "{schema}");
+            let summary = summarize_run(&[row], "run-1", "T1");
+            assert!(summary.failed, "{schema}");
+            let class = summary.classes.get("heavy").expect("heavy class");
+            assert_eq!(class.unknown_schema_rows, 0, "{schema}");
+            assert_eq!(class.verify_signal_invalid, 1, "{schema}");
+            assert!(
+                class
+                    .failure_reasons
+                    .iter()
+                    .any(|reason| reason == "verify_signal_invalid=1"),
+                "{schema}: {:?}",
+                class.failure_reasons
+            );
+        }
+    }
+
+    #[test]
+    fn v4_metadata_is_required_and_validated_by_run_completeness() {
+        let base = clean_sample("heavy", 100, 50);
+        assert!(run_completeness_problems(&[base]).is_empty());
+
+        let cases: Vec<(&str, fn(&mut Sample))> = vec![
+            ("missing_backend_mode=1", |s| s.backend_mode = None),
+            ("invalid_backend_mode=1", |s| {
+                s.backend_mode = Some("bogus".into())
+            }),
+            ("missing_observer_mode=1", |s| s.observer_mode = None),
+            ("invalid_observer_mode=1", |s| {
+                s.observer_mode = Some("auto".into())
+            }),
+            ("missing_cache_delta_scope=1", |s| {
+                s.cache_delta_scope = None
+            }),
+            ("invalid_cache_delta_scope=1", |s| {
+                s.cache_delta_scope = Some("iteration".into())
+            }),
+            ("missing_transport_delta_scope=1", |s| {
+                s.transport_delta_scope = None
+            }),
+            ("invalid_transport_delta_scope=1", |s| {
+                s.transport_delta_scope = Some("leg".into())
+            }),
+            ("missing_leg_fields=1", |s| s.leg_requests = None),
+            ("invalid_leg_fields=1", |s| s.leg_requests = Some(2)),
+            ("missing_leg_fields=1", |s| s.leg_finished = None),
+            ("invalid_leg_fields=1", |s| s.leg_finished = Some(false)),
+            ("missing_pair_metrics_owner=1", |s| {
+                s.pair_metrics_owner = None
+            }),
+            ("invalid_pair_metrics_owner=1", |s| {
+                s.pair_metrics_owner = Some("bogus".into())
+            }),
+            ("invalid_pair_metrics_owner=1", |s| {
+                s.pair_metrics_owner = Some("light".into())
+            }),
+            ("invalid_pair_metrics_owner=1", |s| {
+                s.pair_metrics_owner = Some("primary".into())
+            }),
+        ];
+        for (expected, mutate) in cases {
+            let mut row = clean_sample("heavy", 100, 50);
+            mutate(&mut row);
+            let reasons = run_completeness_problems(&[row]);
+            assert!(
+                reasons.iter().any(|reason| reason == expected),
+                "{expected}: {reasons:?}"
+            );
+        }
+
+        let mut primary = clean_sample("heavy", 100, 50);
+        primary.config = "T5-miss".into();
+        primary.pair_metrics_owner = Some("primary".into());
+        primary.pair_complete_us = Some(900);
+        primary.pair_arrival_offset_us = Some(100);
+        primary.pair_arrival_planned_offset_us = Some(100);
+        assert!(run_completeness_problems(&[primary.clone()]).is_empty());
+
+        let mut light = clean_sample("light", 100, 50);
+        light.config = "T5-miss".into();
+        light.pair_metrics_owner = Some("light".into());
+        assert!(run_completeness_problems(&[light.clone()]).is_empty());
+        light.pair_complete_us = Some(1);
+        let reasons = run_completeness_problems(&[light]);
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason == "invalid_pair_metrics_owner=1"),
+            "{reasons:?}"
+        );
+
+        // Removing observer_mode from an actual raw file reaches the top-level
+        // offline failure, not only the helper return value.
+        let dir = temp_test_dir("v4meta");
+        let mut stripped = clean_sample("heavy", 100, 50);
+        stripped.observer_mode = None;
+        let path = dir.join("stripped-observer.jsonl");
+        write_rows(&path, &[stripped]);
+        let summary = summarize_files(&[path]).unwrap();
+        assert!(summary.failed);
+        assert!(summary.runs[0].failed);
+        assert!(
+            summary
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "run[run-1]: missing_observer_mode=1"),
+            "{:?}",
+            summary.failure_reasons
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_v3_and_legacy_v2_pair_boundaries_stay_compatible() {
+        let mut v3 = clean_sample("heavy", 100, 50);
+        v3.schema = SAMPLE_SCHEMA_V3.into();
+        v3.backend_mode = None;
+        v3.pair_metrics_owner = None;
+        assert!(schema_problem(&v3).is_none());
+        assert_eq!(exit_code_for_rows(&[v3.clone()]), 0);
+        assert!(run_completeness_problems(&[v3.clone()]).is_empty());
+        let dir = temp_test_dir("legacy-v3");
+        let v3_path = dir.join("legacy-v3.jsonl");
+        write_rows(&v3_path, &[v3]);
+        let v3_summary = summarize_files(&[v3_path]).unwrap();
+        assert!(!v3_summary.failed, "{:?}", v3_summary.failure_reasons);
+        assert_eq!(
+            v3_summary.runs[0].backend_modes,
+            vec!["legacy_unknown".to_string()]
+        );
+
+        // Legacy v2 T5 raw duplicated the same pair value on heavy and light.
+        // The summary must count the unique pair once (heavy) and zero light.
+        let mut heavy = clean_sample("heavy", 100, 50);
+        heavy.schema = SAMPLE_SCHEMA_V2.into();
+        heavy.verify_required = None;
+        heavy.backend_mode = None;
+        heavy.pair_metrics_owner = None;
+        heavy.run_rows_expected = None;
+        heavy.run_row_ordinal = None;
+        heavy.config = "T5-miss".into();
+        heavy.task_id = "T5-miss-000000-heavy".into();
+        heavy.cache_expectation = Some("miss_required".into());
+        heavy.cache_expected_ok = Some(true);
+        heavy.pair_complete_us = Some(900);
+        heavy.pair_arrival_offset_us = Some(100);
+        heavy.pair_arrival_planned_offset_us = Some(100);
+        let mut light = heavy.clone();
+        light.class = "light".into();
+        light.task_id = "T5-miss-000000-light".into();
+        light.expected_images = 0;
+        light.cache_eligible = false;
+        light.cache_expectation = Some("ineligible".into());
+        light.cache_expected_ok = None;
+        light.cache_hits_delta = 0;
+        light.cache_misses_delta = 0;
+        light.cache_inserts_delta = 0;
+        light.cache_evictions_delta = 0;
+        assert_eq!(light.pair_complete_us, Some(900));
+
+        let summary = summarize_run(&[heavy, light], "run-1", "T5-miss");
+        assert!(!summary.failed, "{:?}", summary.failure_reasons);
+        let heavy_class = summary.classes.get("heavy").expect("heavy class");
+        let light_class = summary.classes.get("light").expect("light class");
+        assert_eq!(heavy_class.pair_complete_us.n, 1);
+        assert_eq!(heavy_class.pair_complete_us.p50, Some(900));
+        assert_eq!(heavy_class.pair_arrival_offset_us.n, 1);
+        assert_eq!(light_class.pair_complete_us.n, 0);
+        assert_eq!(light_class.pair_arrival_offset_us.n, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
