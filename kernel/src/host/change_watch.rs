@@ -659,6 +659,12 @@ impl Host {
         self.change_watch.deferred_events = deferred;
     }
 
+    pub(super) fn change_sample_moved(&self, id: super::RoundId) -> bool {
+        self.rounds.get(id)
+            .and_then(|round| round.change_sample.as_ref())
+            .is_some_and(|sample| sample.generation != self.scene.generation)
+    }
+
     /// A worker supplies neither a frame id nor a feed id. Only directed
     /// watcher delivery can bind this reference to a program round.
     pub(super) fn program_change_frame(

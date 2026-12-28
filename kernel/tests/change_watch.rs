@@ -1191,6 +1191,145 @@ fn check_change_evidence(sample: SampleRead, release_ms: u64) {
 }
 
 #[test]
+fn change_program_scene_rotation_fences_queued_and_later_clicks() {
+    for event in ["navigation", "resize", "return", "revision"] {
+        check_change_program_scene(event, true);
+    }
+}
+
+#[test]
+fn change_program_scene_without_reading_a_sample_can_plan_a_new_click() {
+    check_change_program_scene("navigation", false);
+}
+
+fn check_change_program_scene(event: &str, read: bool) {
+    use hyperreactor_kernel::{
+        contract::config::RenewMode,
+        host::testing::ActScript,
+        tools::{Action, Status},
+    };
+    let changed = paint(canvas(), 8, 8, 12, 12, [240, 20, 20, 255]);
+    let mut replies = vec![reply(&canvas()); 4];
+    replies.extend(vec![reply(&changed); 30]);
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let observed = results.clone();
+    let registry = registry_for_test(Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+        if read {
+            ctx.change_frame().ok_or("expected the triggering frame")?;
+        }
+        let click = |x| Action::Click { x, y: 8 };
+        let first = ctx.submit(click(8)).map_err(|e| format!("{e:?}"))?;
+        let queued = ctx.submit(click(9)).map_err(|e| format!("{e:?}"))?;
+        let a = ctx.wait_effect(first).map_err(|e| format!("{e:?}"))?;
+        let b = ctx.wait_effect(queued).map_err(|e| format!("{e:?}"))?;
+        let c = ctx.act(click(10)).map_err(|e| format!("{e:?}"))?;
+        let output = ctx
+            .act(Action::Display {
+                text: "finished".into(),
+            })
+            .map_err(|e| format!("{e:?}"))?;
+        observed.lock().unwrap().extend([a, b, c, output]);
+        Ok(())
+    })));
+    let mut hc = HostConfig::default();
+    hc.security.policy = open_policy();
+    let mut world = World::build_with_config(replies, None, Some(registry), 8, 8 * 1024 * 1024, hc);
+    let mut cfg = program_config(1, NoiseFilter::Standard);
+    cfg.lifecycle.renew_mode = RenewMode::Once;
+    world.device.hold_acts(true);
+    let source = world.register(cfg);
+    let queued = |w: &World| {
+        w.host
+            .bus()
+            .snapshot(0)
+            .iter()
+            .filter(|e| e.trigger == Some(source) && e.kind == EventKind::EffectQueued)
+            .count()
+    };
+    for _ in 0..150 {
+        world.steps(1);
+        if queued(&world) == 2 && world.device.held() == 1 {
+            break;
+        }
+    }
+    assert_eq!(queued(&world), 2);
+    assert_eq!(world.device.acts().len(), 1);
+    let first = world.device.held_tickets()[0];
+    assert!(world.device.start_held(first));
+    let generation = world.host.scene().generation;
+    let now = world.clock.now();
+    let data = match event {
+        "navigation" => json!({"url": "https://example.com/elsewhere"}),
+        "resize" => json!({"viewport":{"w":72,"h":48,"dpr":1.0}}),
+        "return" => {
+            world.device.push(DeviceMessage::Event(adapter::Event {
+                kind: adapter::EventKind::Scene,
+                epoch: Some(1),
+                revision: Some(8),
+                data: json!({"url": "https://example.com/temporary"}),
+            }));
+            json!({"url": "https://example.com/app"})
+        }
+        "revision" => json!({}),
+        _ => unreachable!(),
+    };
+    world.device.push(DeviceMessage::Event(adapter::Event {
+        kind: adapter::EventKind::Scene,
+        epoch: Some(if event == "navigation" { 2 } else { 1 }),
+        revision: Some(9),
+        data,
+    }));
+    for _ in 0..150 {
+        world.host.step(now);
+        if world.host.scene().revision == 9 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(world.host.scene().revision, 9);
+    let moved = event != "revision";
+    assert_eq!(world.host.scene().generation != generation, moved);
+    world.device.hold_acts(false);
+    assert!(world.device.answer_held(first, ActScript::applied()));
+    for _ in 0..150 {
+        world.host.step(now);
+        if world.host.rounds().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let queued = if moved {
+        Status::Stale
+    } else {
+        Status::Success
+    };
+    let later = if moved && read {
+        Status::Stale
+    } else {
+        Status::Success
+    };
+    assert_eq!(
+        *results.lock().unwrap(),
+        [Status::Success, queued, later, Status::Success],
+        "{event}"
+    );
+    let rejected = usize::from(moved) + usize::from(moved && read);
+    assert_eq!(world.device.acts().len(), 3 - rejected, "{event}");
+    let events = world.host.bus().snapshot(0);
+    let finished = events
+        .iter()
+        .find(|e| e.trigger == Some(source) && e.kind == EventKind::RoundFinished)
+        .unwrap();
+    assert_eq!(
+        finished.data["effect_ledger"],
+        json!({
+            "queued":4, "dispatched":4-rejected, "applied":4-rejected, "rejected":rejected, "uncertain":0
+        })
+    );
+    assert!(world.host.rounds().is_empty());
+}
+
+#[test]
 fn change_frame_rechecks_the_same_sample_on_every_read() {
     use hyperreactor_kernel::contract::ConfigVersion;
 
