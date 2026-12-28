@@ -492,6 +492,20 @@ impl ToolState {
             .map_or_else(Vec::new, |set| set.quarantine_entries())
     }
 
+    /// New quarantine transitions since the previous drain, in transition order.
+    pub(crate) fn take_any_quarantine_notices(&self) -> Vec<(TaskKey, QuarantinedMember)> {
+        self.any_set
+            .as_ref()
+            .map_or_else(Vec::new, |set| set.take_quarantine_notices())
+    }
+
+    /// Close the active dynamic scene after the Host observed an epoch change.
+    pub(crate) fn seal_any_scene(&mut self, now: u64) {
+        if let Some(set) = &self.any_set {
+            let _ = set.seal_scene(now);
+        }
+    }
+
     /// Next future expiry/task-TTL deadline for the host wake-up computation.
     pub(crate) fn next_any_wake_us(&self, now: u64) -> Option<u64> {
         self.any_set

@@ -192,8 +192,18 @@ const SAFE_NUMBER_BOOL_FIELDS: &[&str] = &[
 const SAFE_TOKEN_FIELDS: &[&str] = &[
     "action", "actor", "branch", "function", "holder", "id", "kind", "level", "op", "origin",
     "program", "source", "status", "target", "to", "verb", "via", "from",
-    // AnyMatching quarantine decision enum (consumed/released).
+    // AnyMatching quarantine decision enum (consumed/released) and the
+    // dedicated closed quarantine-cause enum (never the free-text `reason`).
     "resolution",
+    "quarantine_reason",
+];
+
+/// The only allowed projections for `quarantine_reason`.
+const QUARANTINE_REASONS: &[&str] = &[
+    "uncertain",
+    "success_without_device_success",
+    "no_device_report",
+    "unconfirmed",
 ];
 
 /// Redact one event through the same whitelist used by the in-memory index.
@@ -323,6 +333,15 @@ pub(crate) fn validate_redacted_record(record: &AuditRecord) -> Result<(), Strin
                     return Err(bad("is not an outcome_category-normalized leading identifier (raw/arbitrary text forbidden)"));
                 }
             }
+            // Dedicated quarantine-cause enum: unlike generic free-text `reason`,
+            // this field preserves the exact closed token and legal boundary
+            // (success_without_device_success is 30 bytes, below the 96 cap).
+            "quarantine_reason" => {
+                let text = value.as_str().ok_or_else(|| bad("must be a quarantine reason token"))?;
+                if !QUARANTINE_REASONS.contains(&text) {
+                    return Err(bad("is not one of the closed quarantine reason tokens"));
+                }
+            }
             // Only sanitized path_component strings are retained; arbitrary strings/
             // objects/numbers under raw `path` are dropped by the projection.
             "path" => {
@@ -356,7 +375,7 @@ pub(crate) fn validate_redacted_record(record: &AuditRecord) -> Result<(), Strin
     let expected_failure = match record.kind.as_str() {
         "round.aborted" | "effect.rejected" | "effect.uncertain" | "admission.denied"
         | "program.cancelled" | "estop" | "input.release_failed" | "macro.refused"
-        | "intent.refused" | "tool.receipt_unsettled" | "context.edit.refused" | "budget.refused" => true,
+        | "intent.refused" | "tool.receipt_unsettled" | "tool.quarantined" | "context.edit.refused" | "budget.refused" => true,
         "macro.finished" => data.get("uncertain").and_then(Value::as_bool) == Some(true) || failed_outcome(),
         "program.finished" => matches!(status, Some("failed" | "cancelled" | "Failed" | "Cancelled" | "ConditionFailed")),
         "round.finished" => failed_outcome(),
@@ -535,6 +554,7 @@ fn is_failure(kind: &str, outcome: Option<&str>, status: Option<&str>, raw: &Val
         | "macro.refused"
         | "intent.refused"
         | "tool.receipt_unsettled"
+        | "tool.quarantined"
         | "context.edit.refused"
         | "budget.refused" => true,
         "macro.finished" => {
@@ -649,6 +669,72 @@ mod tests {
             !text.contains(canary) && !text.contains("secret-step"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn anymatching_quarantine_reason_and_failure_survive_audit_projection() {
+        for reason in [
+            "uncertain",
+            "success_without_device_success",
+            "no_device_report",
+            "unconfirmed",
+        ] {
+            let quarantined = event(
+                EventKind::Other("tool.quarantined".to_owned()),
+                json!({
+                    "task_scope": 7u64,
+                    "task_id": 99u64,
+                    "member_namespace": 1u64,
+                    "member_object": 42u64,
+                    "member_generation": 3u64,
+                    "quarantine_reason": reason,
+                    "since_us": 1234u64,
+                }),
+            );
+            let record = project(&quarantined);
+            assert!(record.failure, "quarantine is an uncertain outcome: {reason}");
+            assert_eq!(record.data["quarantine_reason"], json!(reason));
+            assert!(
+                record.data.get("reason").is_none(),
+                "the dedicated cause is not re-routed through generic reason: {record:?}"
+            );
+            assert_eq!(record.data["task_scope"], json!(7));
+            assert_eq!(record.data["member_object"], json!(42));
+            assert_eq!(record.data["since_us"], json!(1234));
+            assert_eq!(validate_redacted_record(&record), Ok(()));
+
+            let resolved = event(
+                EventKind::Other("tool.quarantine_resolved".to_owned()),
+                json!({
+                    "actor": "operator-a",
+                    "task_scope": 7u64,
+                    "task_id": 99u64,
+                    "member_namespace": 1u64,
+                    "member_object": 42u64,
+                    "member_generation": 3u64,
+                    "resolution": "released",
+                    "quarantine_reason": reason,
+                    "since_us": 1234u64,
+                }),
+            );
+            let record = project(&resolved);
+            assert!(!record.failure, "an explicit resolution is not itself a failure: {reason}");
+            assert_eq!(record.data["quarantine_reason"], json!(reason));
+            assert_eq!(record.data["resolution"], json!("released"));
+            assert_eq!(record.data["actor"], json!("operator-a"));
+            assert_eq!(record.data["since_us"], json!(1234));
+            assert_eq!(validate_redacted_record(&record), Ok(()));
+        }
+
+        // Durable-journal readback must reject an invented token under the
+        // closed quarantine-cause enum, not just any merely-safe token.
+        let valid = project(&event(
+            EventKind::Other("tool.quarantined".to_owned()),
+            json!({"quarantine_reason": "uncertain", "since_us": 1u64}),
+        ));
+        let mut invented = valid.clone();
+        invented.data["quarantine_reason"] = json!("guessed");
+        assert!(validate_redacted_record(&invented).is_err());
     }
 
     #[test]

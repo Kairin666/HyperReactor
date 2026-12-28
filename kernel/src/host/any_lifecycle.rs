@@ -191,10 +191,11 @@ impl Host {
         let Some(set) = self.any_lifecycle_set() else {
             return Err(AnyTaskRefusal::NoActiveSet);
         };
-        let before = self.tools.any_quarantine_entries();
         let prior = set.ledger_stats(task);
         let confirmed = set.confirm_task(task, now);
-        self.report_new_any_quarantines(&before, now);
+        // Expiry runs before confirmation inside the ledger lock. Publish any
+        // quarantine transition it queued before the operator-level outcome.
+        self.drain_any_quarantine_events(now);
         if confirmed {
             let consumed = prior.consumed;
             self.bus.emit(
@@ -237,9 +238,11 @@ impl Host {
         let Some(set) = self.any_lifecycle_set() else {
             return Err(AnyTaskRefusal::NoActiveSet);
         };
-        let before = self.tools.any_quarantine_entries();
         let released = set.release_task_if_idle(task, now);
-        self.report_new_any_quarantines(&before, now);
+        // `release_task_if_idle` applies expiry first under its lock. A lease
+        // that timed out on this very call is announced as quarantined before
+        // the whole-key release event reports that it absorbed that entry.
+        self.drain_any_quarantine_events(now);
         match released {
             IdleRelease::Released {
                 consumed,
@@ -286,17 +289,18 @@ impl Host {
         let Some(set) = self.any_lifecycle_set() else {
             return Err(AnyTaskRefusal::NoActiveSet);
         };
-        let before = self.tools.any_quarantine_entries();
-        let prior = set
-            .quarantined(task)
-            .into_iter()
-            .find(|quarantined| quarantined.id == member);
-        let outcome = set.resolve_quarantine(task, member, resolution, now);
-        self.report_new_any_quarantines(&before, now);
+        let (outcome, previous) = set.resolve_quarantine_host(task, member, resolution, now);
+        // Publish a timeout that this call observed first (if any), then the
+        // explicit decision. `previous` is captured under the same ledger lock,
+        // so reason/since_us are complete even for that just-expired entry.
+        self.drain_any_quarantine_events(now);
         if !matches!(outcome, Disposition::Consumed | Disposition::Released) {
             return Err(AnyTaskRefusal::NotQuarantined);
         }
-        let mut data = json!({
+        let Some(prior) = previous else {
+            return Err(AnyTaskRefusal::NotQuarantined);
+        };
+        let data = json!({
             "actor": operator.actor(),
             "task_scope": task.scope,
             "task_id": task.id,
@@ -304,11 +308,9 @@ impl Host {
             "member_object": member.object,
             "member_generation": member.generation,
             "resolution": resolution_name(resolution),
+            "quarantine_reason": reason_name(prior.reason),
+            "since_us": prior.since_us,
         });
-        if let Some(prior) = prior {
-            data["reason"] = json!(reason_name(prior.reason));
-            data["since_us"] = json!(prior.since_us);
-        }
         self.bus.emit(
             now,
             EventKind::Other("tool.quarantine_resolved".to_owned()),
@@ -319,16 +321,18 @@ impl Host {
         Ok(AnyTaskDecision::QuarantineResolved { resolution })
     }
 
-    /// Host pass: refresh the accepted observation and sweep expired leases/idle
-    /// keys, reporting any quarantined member that appeared. No-op until some
-    /// any-click has created the one dynamic set; never creates a second ledger.
+    /// Host pass: refresh the accepted observation and apply due expiry/reap on
+    /// the one dynamic ledger, then publish only newly queued quarantine
+    /// transitions. No-op until some any-click has created that ledger; never
+    /// creates a second one. Steady-state cost is independent of resident Q.
     pub(crate) fn advance_any_lifecycle(&mut self, now: u64) {
-        let before = self.tools.any_quarantine_entries();
         if let Some(set) = self.any_lifecycle_set() {
+            // `refresh` already applies `expire(now)` under the ledger lock; the
+            // explicit sweep keeps the public transition observation visible.
             let _ = set.refresh(now);
             let _ = set.sweep(now);
         }
-        self.report_new_any_quarantines(&before, now);
+        self.drain_any_quarantine_events(now);
     }
 
     /// Earliest AnyMatching lease/task-TTL deadline, for `Host::next_wake_us`.
@@ -336,28 +340,19 @@ impl Host {
         self.tools.next_any_wake_us(now)
     }
 
-    /// Emit exactly one `tool.quarantined` event for each member that entered
-    /// quarantine since `before`. Existing entries never generate repeat noise.
-    pub(crate) fn report_new_any_quarantines(
-        &mut self,
-        before: &[(TaskKey, QuarantinedMember)],
-        now: u64,
-    ) {
-        let after = self.tools.any_quarantine_entries();
-        for (task, member) in after {
-            if before
-                .iter()
-                .any(|(previous_task, previous)| *previous_task == task && *previous == member)
-            {
-                continue;
-            }
+    /// Publish every quarantine transition queued since the previous drain and
+    /// remove only those notices from the ledger. Cost is O(new notices), never
+    /// O(resident Q²) or even O(Q); existing entries produce no repeat events.
+    pub(crate) fn drain_any_quarantine_events(&mut self, now: u64) {
+        let notices = self.tools.take_any_quarantine_notices();
+        for (task, member) in notices {
             let data: Value = json!({
                 "task_scope": task.scope,
                 "task_id": task.id,
                 "member_namespace": member.id.namespace,
                 "member_object": member.id.object,
                 "member_generation": member.id.generation,
-                "reason": reason_name(member.reason),
+                "quarantine_reason": reason_name(member.reason),
                 "since_us": member.since_us,
             });
             self.bus.emit(
