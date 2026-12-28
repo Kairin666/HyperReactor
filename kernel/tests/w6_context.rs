@@ -3769,22 +3769,16 @@ impl ModelTransport for WakeTransport {
                 vec![TransportEvent::Failed { error: "idle wake script queue is empty".to_owned() }]
             })
         };
-        std::thread::spawn(move || {
-            for event in events {
-                let terminal = matches!(
-                    event,
-                    TransportEvent::Completed { .. } | TransportEvent::Failed { .. } | TransportEvent::Cancelled
-                );
-                if !sink.send(event) {
-                    cancel.acknowledge();
-                    return;
-                }
-                if terminal {
-                    break;
-                }
+        // The last EventSink drop wakes the same StopHandle as the writer.
+        // Finish this fixture's one- or two-event script before returning to
+        // the loop so a delayed transport close cannot end a writer wait.
+        for event in events {
+            if !sink.send(event) {
+                break;
             }
-            cancel.acknowledge();
-        });
+        }
+        drop(sink);
+        cancel.acknowledge();
     }
 }
 
