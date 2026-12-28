@@ -2237,11 +2237,15 @@ impl Deployer {
         }, input.as_ref().map(|(frames, epoch, generation)| {
             (frames.as_ref(), *epoch, *generation)
         }));
-        if let (Some(event), Some(adopted)) = (self.last_event, self.last_evidence) {
+        if let (Some(call), Some(event), Some(adopted)) =
+            (call, self.last_event, self.last_evidence)
+            && let Some(program) = self.call_version(call).map(|id| id.0)
+        {
             // The host-owned round is still in its queued table here. Merge
-            // only the evidence actually adopted by a dispatched attachment.
-            // Runners that adopted it earlier mirror the same getter output.
-            host.record_managed_input_evidence(id.0, event, adopted);
+            // only the evidence actually adopted by a dispatched attachment,
+            // using the version the call was actually dispatched to. Runners
+            // that adopted the round earlier mirror the same getter output.
+            host.record_managed_input_evidence(program, event, adopted);
         }
         call
     }
