@@ -101,7 +101,8 @@ pub struct CallRecord {
 /// A barrier: everything sealed before it must settle before what follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Barrier {
-    /// Number of calls that must reach a terminal state.
+    /// Calls already enqueued at sealing. Earlier intents can enqueue more
+    /// calls after a reply or on a subsequent stream.
     pub before: usize,
 }
 
@@ -266,7 +267,7 @@ impl ModelRound {
     /// loop themselves.
     pub fn can_advance(&self, kernel: &crate::Kernel) -> bool {
         if matches!(self.state, ModelState::Streaming | ModelState::Draining)
-            && intents::can_resume_effects(kernel, self)
+            && (intents::can_resume_effects(kernel, self) || self.barrier_clear(kernel))
         {
             return true;
         }
@@ -284,8 +285,7 @@ impl ModelRound {
                 // work is still in flight it waits for the receipt instead.
                 self.settled(kernel)
                     && self.pending_macros.is_empty()
-                    && (self.aborted.is_some()
-                        || (self.held.is_empty() && self.barrier.is_none()))
+                    && (self.aborted.is_some() || self.may_collect())
             }
             ModelState::Committing => {
                 self.pending_calls.is_empty()
@@ -305,18 +305,25 @@ impl ModelRound {
         })
     }
 
-    /// Whether the intents sealed before a barrier have all settled.
+    /// A barrier may itself depend on work that needs the collected turn.
+    /// The held tail stays parked across collection and a subsequent stream.
+    fn may_collect(&self) -> bool {
+        if self.barrier.is_some() {
+            !self.deferred.is_empty()
+        } else {
+            self.held.is_empty()
+        }
+    }
+
+    /// All new intents are held, so any outstanding work predates the barrier.
     fn barrier_clear(&self, kernel: &crate::Kernel) -> bool {
-        let Some(barrier) = self.barrier else {
-            return false;
-        };
-        self.calls[..barrier.before.min(self.calls.len())]
-            .iter()
-            .all(|call| {
-                kernel
-                    .status(self.stream, call.id)
-                    .is_none_or(|status| !matches!(status, crate::tools::Status::Waiting | crate::tools::Status::Running))
-            })
+        self.barrier.is_some()
+            && self.aborted.is_none()
+            && self.pending_calls.is_empty()
+            && self.pending_macros.is_empty()
+            && self.deferred.is_empty()
+            && self.after_deferred.is_empty()
+            && self.settled(kernel)
     }
 
     /// Append a tool result to the branch, paired with its call.
@@ -1173,8 +1180,7 @@ fn pump_round(host: &mut Host, id: RoundId, now: u64) {
                 cancel_detached(host, round, now);
                 return;
             }
-            if round.held.is_empty()
-                && round.barrier.is_none()
+            if round.may_collect()
                 && round.pending_macros.is_empty()
                 && round.settled(host.kernel())
             {
@@ -1223,11 +1229,15 @@ fn pump_round(host: &mut Host, id: RoundId, now: u64) {
                 }
                 round.turn = Some(turn);
             }
-            // Effects that declared a dependency on an intent which needed
-            // the turn now run, in a second stream on the same turn.
-            if !round.after_deferred.is_empty() && round.pending_calls.is_empty() {
+            // Resume pre-barrier work before letting the held tail run on
+            // the same turn. A later Wait may need another collection.
+            if (!round.after_deferred.is_empty() || round.barrier.is_some())
+                && round.pending_calls.is_empty()
+            {
                 if reopen_stream(host, &mut round, now) {
                     round.state = ModelState::Draining;
+                } else if round.barrier.is_some() {
+                    abort(host, &mut round, "the kernel would not reopen the stream for a barrier", now);
                 } else {
                     let queued = std::mem::take(&mut round.after_deferred);
                     for item in queued {
@@ -1241,6 +1251,8 @@ fn pump_round(host: &mut Host, id: RoundId, now: u64) {
                 && round.pending_macros.is_empty()
                 && round.after_deferred.is_empty()
                 && round.deferred.is_empty()
+                && round.barrier.is_none()
+                && round.held.is_empty()
             {
                 report_undispatched_rejections(host, &mut round, now);
                 commit(host, &mut round, now);
@@ -2258,10 +2270,8 @@ fn reopen_stream(host: &mut Host, round: &mut ModelRound, now: u64) -> bool {
             if let Some(state) = host.round_mut(round.id) {
                 state.stream = Some(stream);
             }
-            let queued = std::mem::take(&mut round.after_deferred);
-            for item in queued {
-                intents::apply_stream(host, round, item, now);
-            }
+            intents::resume_effects(host, round, now);
+            release_barriers(host, round, now);
             true
         }
         Err(turn) => {
@@ -2273,7 +2283,7 @@ fn reopen_stream(host: &mut Host, round: &mut ModelRound, now: u64) -> bool {
 
 /// Replay the intents a barrier held once everything before it settled.
 fn release_barriers(host: &mut Host, round: &mut ModelRound, now: u64) {
-    if round.barrier.is_none() || !round.barrier_clear(host.kernel()) {
+    if !round.barrier_clear(host.kernel()) {
         return;
     }
     round.barrier = None;

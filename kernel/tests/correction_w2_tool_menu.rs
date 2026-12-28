@@ -1000,6 +1000,120 @@ fn deferred_action_order_waits_for_a_selector_started_on_a_reopened_stream() {
 }
 
 #[test]
+fn model_wait_barrier_holds_for_a_selector_reply() {
+    check_wait_order(vec![call("pick", "any", r#"{"ids":[1],"count":1}"#)]);
+}
+
+#[test]
+fn model_wait_barrier_holds_for_an_action_queued_after_commit_work() {
+    let child = json!({
+        "source":{"kind":"external","external":{"channel":"later"}},
+        "limits":{"max_fires":10,"expires_at_us":10000000},
+        "input":{"blocks":[{"kind":"text","text":"later"}]},
+        "lifecycle":{"renew_mode":"auto"}
+    });
+    check_wait_order(vec![
+        call(
+            "create",
+            "tg",
+            &json!({"cmd":format!("new self {child}")}).to_string(),
+        ),
+        call("first", "click", r#"{"x":1,"y":2,"after":[1]}"#),
+    ]);
+}
+
+#[test]
+fn model_wait_barrier_preserves_after_across_repeated_waits_and_a_reopen() {
+    use hyperreactor_kernel::host::testing::ActScript;
+    let child = json!({
+        "source":{"kind":"external","external":{"channel":"later"}},
+        "limits":{"max_fires":10,"expires_at_us":10000000},
+        "input":{"blocks":[{"kind":"text","text":"later"}]},
+        "lifecycle":{"renew_mode":"auto"}
+    });
+    for success in [true, false] {
+        let mut rig = Rig::new(
+            Ring::System,
+            ALL_TAIL,
+            true,
+            vec![vec![
+                call("first", "click", r#"{"x":1,"y":2}"#),
+                call("wait1", "wait", r#"{"ms":1}"#),
+                call(
+                    "create",
+                    "tg",
+                    &json!({"cmd":format!("new self {child}")}).to_string(),
+                ),
+                call("wait2", "wait", r#"{"ms":1}"#),
+                call("wait3", "wait", r#"{"ms":1}"#),
+                call("last", "speak", r#"{"text":"confirmed","after":[1,3]}"#),
+                completed(),
+            ]],
+            Default::default(),
+        );
+        if !success {
+            rig.device.script([ActScript::rejected("not applied")]);
+        }
+        rig.fire_and_settle();
+        assert_eq!(rig.device.acts().len(), 1);
+        assert_eq!(rig.output.spoken().len(), usize::from(success));
+        assert_eq!(rig.round_committed(), 1);
+    }
+}
+
+fn check_wait_order(mut script: Vec<Step>) {
+    use hyperreactor_kernel::host::testing::ActScript;
+    script.extend([
+        call("wait", "wait", r#"{"ms":1}"#),
+        call("last", "speak", r#"{"text":"settled"}"#),
+        completed(),
+    ]);
+    let mut rig = Rig::new(
+        Ring::System,
+        ALL_TAIL,
+        true,
+        vec![script],
+        Default::default(),
+    );
+    audit_candidates(&mut rig);
+    rig.device.hold_acts(true);
+    rig.deliver();
+    for _ in 0..2000 {
+        rig.now += 1_000;
+        rig.host.step(rig.now);
+        if !rig.device.held_tickets().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert_eq!(rig.device.held_tickets().len(), 1);
+    for _ in 0..20 {
+        rig.now += 1_000;
+        rig.host.step(rig.now);
+    }
+    assert!(
+        rig.output.spoken().is_empty(),
+        "the action preceding wait has not settled"
+    );
+    assert!(
+        rig.host
+            .llm_rounds()
+            .iter()
+            .any(|r| r.barrier.is_some() && !r.can_advance(rig.host.kernel()))
+    );
+    let ticket = rig.device.held_tickets()[0];
+    assert!(
+        rig.device
+            .answer_held(ticket, ActScript::rejected("not applied"))
+    );
+    assert!(rig.drive_until(|_| true));
+    assert_eq!(rig.device.acts().len(), 1);
+    // Wait requires settlement. Unlike after, it does not demand success.
+    assert_eq!(rig.output.spoken(), ["settled"]);
+    assert_eq!(rig.round_committed(), 1);
+}
+
+#[test]
 fn selector_budget_is_not_refunded_when_the_child_finds_no_member() {
     let mut rig = Rig::new(
         Ring::Reactor,
