@@ -272,6 +272,14 @@ impl Rig {
         );
     }
 
+    // A running act cannot be withdrawn. Leave its reply outstanding so
+    // the test can deliver the real device outcome after cancellation.
+    fn start_held_act(&self) {
+        let tickets = self.device.held_tickets();
+        assert_eq!(tickets.len(), 1);
+        assert!(self.device.start_held(tickets[0]));
+    }
+
     fn wait_for_macro_finished(&mut self, count: usize) {
         assert!(
             self.until(|rig| rig.events("macro.finished").len() >= count),
@@ -1312,6 +1320,215 @@ fn direct_macro_program_signal_and_model_steps_use_the_existing_macro_runner() {
 }
 
 #[test]
+fn macro_cancel_withdraws_an_unstarted_device_act_once_and_drains_the_rejection() {
+    for cause in ["grant", "run", "retire", "runner", "timeout"] {
+        let mut rig = Rig::start_without_model(&direct_only_without_model(41, None, "auto", 5));
+        let source = rig.handle("T1");
+        let mut def = hold_def("hold_key", "Shift");
+        def["budget"]["max_wall_ms"] = json!(200);
+        publish(&mut rig, &def, &[source]);
+        rig.device.hold_acts(true);
+        assert_eq!(rig.start_delivery("r2"), 1);
+        rig.wait_for_held_act(1);
+        let ticket = rig.device.held_tickets()[0];
+        let id = *rig.host.macro_runner().invocations().last().unwrap();
+        match cause {
+            "timeout" => rig.now += 250 * MS,
+            "grant" => {
+                let grant =
+                    rig.host
+                        .macro_runner()
+                        .grants()
+                        .list(Principal::Trigger(source), "41", 1)[0]
+                        .id;
+                rig.host.macro_runner_mut().revoke(None, grant).unwrap();
+            }
+            "run" => assert!(
+                rig.host
+                    .kernel_mut()
+                    .revoke(None, source, Rights::RUN, |_, _, _| true)
+            ),
+            "retire" => {
+                rig.host
+                    .macro_runner_mut()
+                    .retire(None, "41", 1, rig.now)
+                    .unwrap();
+            }
+            _ => {
+                rig.host
+                    .macro_runner_mut()
+                    .cancel(id, CancelReason::Host, rig.now)
+                    .unwrap();
+            }
+        }
+        assert!(rig.until(|r| r.host.macro_runner().outcome(id).is_some()));
+        assert_eq!(rig.device.cancels(), vec![vec![ticket]], "{cause}");
+        assert_eq!(rig.device.held(), 0, "{cause}");
+        rig.device.start_acts();
+        rig.settle();
+        let finished = rig.events("macro.finished");
+        assert_eq!(finished.len(), 1);
+        if cause == "timeout" {
+            assert_eq!(finished[0].data["kind"], "failed");
+            assert!(
+                finished[0].data["outcome"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Timeout")
+            );
+        } else {
+            assert_eq!(finished[0].data["kind"], "cancelled");
+        }
+        assert_eq!(
+            finished[0].data["derived_effect_ledger"],
+            json!({
+                "queued":1, "dispatched":1, "applied":0, "rejected":1, "uncertain":0
+            })
+        );
+        assert_eq!(rig.device.cancels(), vec![vec![ticket]]);
+        assert_eq!(rig.events_of(EventKind::EffectRejected).len(), 1);
+        assert!(rig.events_of(EventKind::EffectApplied).is_empty());
+        assert!(rig.events("input.released").is_empty());
+        assert_eq!(rig.acts().len(), 1);
+        assert_eq!(rig.host.kernel().state(source).unwrap().inflight(), 0);
+    }
+}
+
+#[test]
+fn macro_cancel_withdraws_only_the_selected_rounds_pending_ticket() {
+    let (mut rig, h) = concurrent_cancel_rig(77, vec![]);
+    assert_eq!(rig.start_delivery("r2"), 1);
+    rig.wait_for_held_act(1);
+    let ticket = rig.device.held_tickets()[0];
+    let first = rig.host.rounds().iter().next().unwrap().id;
+    assert_eq!(rig.start_delivery("r2"), 1);
+    assert!(rig.until(|r| r.events("macro.invoked").len() == 2));
+    hyperreactor_kernel::host::macro_host::cancel_round(&mut rig.host, first, "stop", rig.now);
+    assert_eq!(rig.device.cancels(), vec![vec![ticket]]);
+    rig.device.hold_acts(false);
+    rig.device.start_acts();
+    rig.settle();
+    let finished = rig.events("macro.finished");
+    assert_eq!(finished.len(), 2);
+    for event in finished {
+        if event.round == Some(first.get()) {
+            assert_eq!(event.data["kind"], "cancelled");
+            assert_eq!(event.data["derived_effect_ledger"]["rejected"], 1);
+        } else {
+            assert_eq!(event.data["kind"], "returned");
+            assert_eq!(event.data["derived_effect_ledger"]["applied"], 1);
+        }
+    }
+    assert_eq!(rig.device.cancels(), vec![vec![ticket]]);
+    assert_eq!(rig.events_of(EventKind::EffectApplied).len(), 1);
+    assert_eq!(rig.events_of(EventKind::EffectRejected).len(), 1);
+    assert_eq!(rig.host.kernel().state(h).unwrap().inflight(), 0);
+}
+
+#[test]
+fn macro_cancel_withdraws_a_queued_sibling_when_settlement_fails_the_invocation() {
+    let mut rig = Rig::start_without_model(&direct_only_without_model(78, None, "auto", 5));
+    let h = rig.handle("T1");
+    let mut def = click_def("78", 1, 8, 9);
+    let mut sibling = def["steps"][0].clone();
+    sibling["id"] = json!("peer");
+    def["steps"][1]["after"] = json!(["c", "peer"]);
+    def["steps"].as_array_mut().unwrap().insert(1, sibling);
+    def["effects"]["max_effects"] = json!(2);
+    publish(&mut rig, &def, &[h]);
+    rig.device.script([ActScript::rejected("first failed")]);
+    rig.deliver("r2");
+    let finished = rig.events("macro.finished");
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].data["kind"], "failed");
+    assert_eq!(rig.acts().len(), 1);
+    assert_eq!(
+        finished[0].data["derived_effect_ledger"],
+        json!({
+            "queued": 2, "dispatched": 1, "applied": 0, "rejected": 2, "uncertain": 0
+        })
+    );
+    assert_eq!(rig.host.kernel().state(h).unwrap().inflight(), 0);
+}
+
+#[test]
+fn macro_cancel_withdraws_only_the_failed_invocations_siblings_in_one_model_round() {
+    let scripts = vec![vec![
+        answer("a", "macro", r#"{"id":"A"}"#),
+        answer("b", "macro", r#"{"id":"B"}"#),
+        done(),
+    ]];
+    let mut rig = Rig::start(
+        &host_config(vec![publisher(0, "supervisor", "run")]),
+        scripts,
+    );
+    let source = rig.handle("T1");
+    let mut def = click_def("A", 1, 10, 40);
+    let mut invalid = def["steps"][0].clone();
+    invalid["id"] = json!("invalid");
+    invalid["body"]["args"]["x"] = json!(20000);
+    let mut peer = def["steps"][0].clone();
+    peer["id"] = json!("peer");
+    peer["body"]["args"]["x"] = json!(50);
+    def["steps"][1]["after"] = json!(["c", "invalid", "peer"]);
+    def["steps"].as_array_mut().unwrap().insert(1, peer);
+    def["steps"].as_array_mut().unwrap().insert(1, invalid);
+    def["effects"]["max_effects"] = json!(3);
+    def["budget"]["max_effects"] = json!(3);
+    publish(&mut rig, &def, &[source]);
+    publish(&mut rig, &click_def("B", 1, 75, 80), &[source]);
+    // The transport can publish the two intents on separate host steps.
+    // Keep the pointer busy until both invocations have actually queued.
+    rig.device.hold_acts(true);
+    assert_eq!(rig.start_delivery("run"), 1);
+    assert!(rig.until(|r| {
+        r.device.held() == 1
+            && r.events_of(EventKind::EffectQueued)
+                .iter()
+                .filter(|event| event.data.get("invocation").is_some())
+                .count()
+                == 4
+    }));
+    rig.device.hold_acts(false);
+    rig.device.start_acts();
+    rig.settle();
+    let finished = rig.events("macro.finished");
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[0].round, finished[1].round);
+    let failed = finished
+        .iter()
+        .find(|event| event.data["kind"] == "failed")
+        .unwrap();
+    let ok = finished
+        .iter()
+        .find(|event| event.data["kind"] == "returned")
+        .unwrap();
+    assert_eq!(failed.data["derived_effect_ledger"]["rejected"], 2);
+    assert_eq!(ok.data["derived_effect_ledger"]["applied"], 1);
+    assert_eq!(rig.acts().len(), 2);
+    assert_eq!(rig.acts()[0].at.map(|point| point.x), Some(10.0));
+    assert_eq!(rig.acts()[1].at.map(|point| point.x), Some(75.0));
+    let sent = rig.events_of(EventKind::EffectDispatched);
+    assert!(
+        sent.iter().any(
+            |event| event.data["invocation"] == ok.data["invocation"] && event.seq < failed.seq
+        ),
+        "unrelated invocation dispatch order: {:?}",
+        rig.host
+            .bus()
+            .snapshot(0)
+            .iter()
+            .filter(|event| event.data.get("invocation").is_some())
+            .map(|event| (
+                event.seq,
+                event.kind.as_str(),
+                event.data["invocation"].clone()
+            ))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn direct_macro_grant_and_run_revocation_cancel_in_flight_and_refuse_later_rounds() {
     // Use-grant revocation while a click waits for its device receipt.
     let mut grant = Rig::start(&direct_only(25, None, "auto", 20), vec![]);
@@ -1321,6 +1538,7 @@ fn direct_macro_grant_and_run_revocation_cancel_in_flight_and_refuse_later_round
     grant.device.script([ActScript::uncertain("cancelled grant invocation lost its receipt")]);
     assert_eq!(grant.start_delivery("r2"), 1);
     grant.wait_for_held_act(1);
+    grant.start_held_act();
     assert_eq!(grant.acts().len(), 1);
     assert!(grant.events("macro.finished").is_empty());
     let grant_id = grant.host.macro_runner().grants().list(Principal::Trigger(h), "25", 1)[0].id;
@@ -1354,6 +1572,7 @@ fn direct_macro_grant_and_run_revocation_cancel_in_flight_and_refuse_later_round
     run.device.hold_acts(true);
     assert_eq!(run.start_delivery("r2"), 1);
     run.wait_for_held_act(1);
+    run.start_held_act();
     assert!(run.host.kernel_mut().revoke(None, h, Rights::RUN, |_, _, _| true));
     let inv = *run.host.macro_runner().invocations().last().expect("the in-flight invocation exists");
     wait_for_cancelled_outcome(&mut run, inv, "CallerCancelled");
@@ -1425,6 +1644,7 @@ fn direct_macro_high_risk_requires_live_approval_and_refuses_or_cancels_after_wi
     assert_eq!(published[1].data["grants"], json!(["T2"]));
     assert_eq!(rig.start_delivery("r2"), 1);
     rig.wait_for_held_act(1);
+    rig.start_held_act();
     assert_eq!(rig.acts().len(), 2, "v2 sent its first fill once");
     let before = rig.events("macro.invoked").len();
     assert_eq!(before, 2);
@@ -1676,6 +1896,7 @@ fn start_two_concurrent_invocations(rig: &mut Rig) {
     assert_eq!(rig.events("macro.finished").len(), 0, "no invocation finished before the receipt/cancel");
     assert_eq!(rig.acts().len(), 1, "only the first click is dispatched to the device");
     assert_eq!(rig.device.held(), 1, "first act awaits its receipt; second waits in the kernel hid lane");
+    rig.start_held_act();
 }
 
 /// Wait until the runner has decided this invocation's outcome as Cancelled

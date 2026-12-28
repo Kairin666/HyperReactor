@@ -649,6 +649,113 @@ fn legacy_after_accepts_step_ids_and_independent_steps_stay_parallel() {
 }
 
 #[test]
+fn a_model_macro_settles_the_first_click_before_dispatching_a_queued_sibling() {
+    use hyperreactor_kernel::host::llm::ModelState;
+    for draining in [false, true] {
+        for cause in ["rejected", "applied", "revoked"] {
+            let (mut rig, t2) = standard_rig(registry(Arc::new(Mutex::new(Vec::new())), None));
+            rig.device.hold_acts(true);
+            define_legacy(
+                &mut rig,
+                json!([
+                    {"click": {"x": 30, "y": 40}},
+                    {"click": {"x": 50, "y": 60}}
+                ]),
+                "A",
+            );
+            assert!(rig.until(|r| !r.events("macro.published").is_empty()));
+            assert!(rig.until(|r| r.host.llm_rounds().is_empty()));
+            let caller = invoke_symbol(&mut rig, "A");
+            assert!(rig.until(|r| r.device.held() == 1));
+            assert_eq!(rig.device.acts().len(), 1);
+            if draining {
+                assert!(rig.transport.sink(caller).send(done()));
+                assert!(rig.until(|r| {
+                    r.host
+                        .llm_rounds()
+                        .iter()
+                        .any(|round| round.state == ModelState::Draining)
+                }));
+            } else {
+                assert_eq!(rig.host.llm_rounds()[0].state, ModelState::Streaming);
+            }
+            let first = rig.device.held_tickets()[0];
+            assert!(rig.device.start_held(first));
+            if cause == "revoked" {
+                let grant =
+                    rig.host
+                        .macro_runner()
+                        .grants()
+                        .list(Principal::Trigger(t2), "T2.A", 1)[0]
+                        .id;
+                rig.host.macro_runner_mut().revoke(None, grant).unwrap();
+            }
+            rig.device.hold_acts(false);
+            assert!(rig.device.answer_held(
+                first,
+                if cause == "rejected" {
+                    ActScript::rejected("first failed")
+                } else {
+                    ActScript::applied()
+                }
+            ));
+            assert!(rig.until(|r| !r.events("macro.finished").is_empty()));
+            let finished = rig.events("macro.finished");
+            assert_eq!(finished.len(), 1);
+            let ledger = &finished[0].data["derived_effect_ledger"];
+            assert_eq!(ledger["queued"], 2);
+            if cause == "revoked" {
+                assert_eq!(finished[0].data["kind"], "cancelled");
+                assert_eq!(rig.device.acts().len(), 1, "draining={draining}: {ledger}");
+                assert_eq!(ledger["dispatched"], 1);
+                assert_eq!(ledger["applied"], 1);
+                assert_eq!(ledger["rejected"], 1);
+            } else if cause == "rejected" {
+                assert_eq!(finished[0].data["kind"], "failed");
+                assert_eq!(rig.device.acts().len(), 1, "draining={draining}: {ledger}");
+                assert_eq!(ledger["dispatched"], 1);
+                assert_eq!(ledger["rejected"], 2);
+            } else {
+                assert_eq!(finished[0].data["kind"], "returned");
+                assert_eq!(rig.device.acts().len(), 2);
+                assert_eq!(ledger["applied"], 2);
+            }
+            if !draining {
+                finish_caller(&mut rig, caller);
+            } else {
+                assert!(rig.until(|r| r.host.llm_rounds().is_empty()));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_model_macro_settles_an_inline_refusal_before_submitting_the_next_click() {
+    let (mut rig, _) = standard_rig(registry(Arc::new(Mutex::new(Vec::new())), None));
+    define_legacy(
+        &mut rig,
+        json!([
+            {"click": {"x": 20000, "y": 40}},
+            {"click": {"x": 50, "y": 60}}
+        ]),
+        "A",
+    );
+    assert!(rig.until(|r| !r.events("macro.published").is_empty()));
+    assert!(rig.until(|r| r.host.llm_rounds().is_empty()));
+    let caller = invoke_symbol(&mut rig, "A");
+    assert!(rig.until(|r| !r.events("macro.finished").is_empty()));
+    let finished = rig.events("macro.finished");
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].data["kind"], "failed");
+    let ledger = &finished[0].data["derived_effect_ledger"];
+    assert_eq!(ledger["queued"], 2);
+    assert_eq!(rig.device.acts().len(), 0, "second click escaped: {ledger}");
+    assert_eq!(ledger["dispatched"], 1);
+    assert_eq!(ledger["rejected"], 2);
+    finish_caller(&mut rig, caller);
+}
+
+#[test]
 fn legacy_rejected_click_skips_dependent_signal_and_fails_macro() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let (mut rig, _t2) = standard_rig(registry(log.clone(), None));
@@ -1642,6 +1749,9 @@ fn timed_out_macro_keeps_pending_effect_attribution_until_the_late_receipt_drain
     assert!(rig.until(|rig| rig.host.llm_rounds().is_empty()));
     let caller = invoke_symbol(&mut rig, "A");
     assert!(rig.until(|rig| rig.device.held() == 1 && rig.host.bus().snapshot(0).iter().filter(|event| event.kind == EventKind::EffectDispatched).count() == 1), "click held at device");
+    // An unstarted click can be withdrawn on timeout. This case needs a
+    // running click whose eventual receipt must still be attributed.
+    assert!(rig.device.start_held(rig.device.held_tickets()[0]));
     // Advance the injected host clock past the 200 ms macro budget while the
     // device has still not answered. The macro outcome times out before its
     // accepted effect reaches a terminal state.

@@ -970,6 +970,16 @@ fn start_at(host: &mut Host, id: RoundId, now: u64, compaction_depth: u8) {
     });
 }
 
+/// Dispatch is global. A device receipt can free a lane before the macro
+/// runner has seen the failure that should withdraw its queued sibling.
+/// The current model round is temporarily outside the host's round list,
+/// so leave dispatch to the regular post-runner pass in this same drive.
+fn dispatch_during_model_pump(host: &mut Host, now: u64) {
+    if !super::macro_host::has_pending_effects(host) {
+        host.dispatch_effects(now);
+    }
+}
+
 /// Advance every model round the host owns. Never blocks.
 pub fn pump(host: &mut Host, now: u64) {
     let ids: Vec<RoundId> = host.llm_rounds.iter().map(|round| round.id).collect();
@@ -1170,7 +1180,7 @@ fn pump_round(host: &mut Host, id: RoundId, now: u64) {
             // call's tool result, and the effects that waited for it run.
             poll_calls(host, &mut round, now);
             intents::resume_effects(host, &mut round, now);
-            host.dispatch_effects(now);
+            dispatch_during_model_pump(host, now);
             sync_timeline(host, &mut round, now);
             report_undispatched_rejections(host, &mut round, now);
             if host.is_estopped() {
@@ -1188,7 +1198,7 @@ fn pump_round(host: &mut Host, id: RoundId, now: u64) {
             release_barriers(host, &mut round, now);
             poll_calls(host, &mut round, now);
             intents::resume_effects(host, &mut round, now);
-            host.dispatch_effects(now);
+            dispatch_during_model_pump(host, now);
             sync_timeline(host, &mut round, now);
             report_undispatched_rejections(host, &mut round, now);
             if host.is_estopped() {

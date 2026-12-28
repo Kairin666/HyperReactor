@@ -365,6 +365,9 @@ struct Round {
     /// to the job source's own guards after the member or tracked target has
     /// resolved to the exact Action that would be dispatched.
     guard_authority: Option<Handle>,
+    /// Macro steps use separate local streams. A failed stream stays here
+    /// until its runner collects it and decides the invocation's outcome.
+    macro_invocation: Option<crate::macros::InvocationId>,
     origin: u64,
     deadline: Option<u64>,
     stream: Stream,
@@ -632,6 +635,7 @@ impl Kernel {
             track: None,
             visual: None,
             guard_authority: None,
+            macro_invocation: None,
             origin: turn.sequence,
             deadline,
             stream,
@@ -766,6 +770,16 @@ impl Kernel {
     /// permission, resource-reservation and final-validation path as any other
     /// action, while leaving the calling round's protocol stream untouched.
     pub fn macro_effect(&mut self, owner: &Turn, action: Action, now: u64) -> Result<Stream, Error> {
+        self.macro_step_effect(owner, action, now, None)
+    }
+
+    pub(crate) fn macro_step_effect(
+        &mut self,
+        owner: &Turn,
+        action: Action,
+        now: u64,
+        invocation: Option<crate::macros::InvocationId>,
+    ) -> Result<Stream, Error> {
         // A model round's macro intent and a direct macro target both hand
         // their effects to the same local lane; a program/kernel round cannot.
         if !matches!(
@@ -805,6 +819,7 @@ impl Kernel {
         let round = self.tools.get(stream)?;
         round.effect = true;
         round.local = true;
+        round.macro_invocation = invocation;
         round.origin = owner.sequence;
         self.submit_local(stream, action, Vec::new(), now);
         Ok(stream)
@@ -1422,6 +1437,7 @@ impl Kernel {
         let mut withheld = false;
         let mut ready: Vec<Ready> = Vec::new();
         let mut transitions: Vec<(usize, usize, Status)> = Vec::new();
+        let mut failed_invocations = Vec::new();
         let count = rounds.len();
         let mut horizon = count;
         for ri in 0..count {
@@ -1505,6 +1521,21 @@ impl Kernel {
                     blocked,
                 });
             }
+            if failed != 0
+                && let Some(id) = r.macro_invocation
+            {
+                failed_invocations.push(id);
+            }
+        }
+        // A veto can free the lane inside this very dispatch loop. Let the
+        // runner consume the failure before a sibling can start. Do not
+        // charge a fair-turn bypass or block a different invocation.
+        if !failed_invocations.is_empty() {
+            ready.retain(|c| {
+                rounds[c.round]
+                    .macro_invocation
+                    .is_none_or(|id| !failed_invocations.contains(&id))
+            });
         }
         let chosen = ready
             .iter()

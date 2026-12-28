@@ -1659,6 +1659,7 @@ fn cancel_ids(host: &mut Host, ids: &[InvocationId], reason: CancelReason, now: 
         .collect();
     for stream in streams {
         let _ = host.kernel_mut().abort_stream(stream, now);
+        host.bridge_mut().cancel_pending_for(stream);
     }
     // Pending model streams are cancelled here, synchronously with the
     // invocation: waiting for the next pump would leave the transport running
@@ -2197,6 +2198,24 @@ fn poll_pending_models(
     }
 }
 
+/// A failed or cancelled invocation may still have calls waiting for a
+/// kernel lane, or acts accepted but not started at the device. A cancel
+/// request is idempotent per ticket and never replaces a device receipt.
+fn withdraw_effects(host: &mut Host, index: usize, now: u64) {
+    for i in 0..host.macro_invocations[index].effects.len() {
+        let stream = host.macro_invocations[index].effects[i].stream;
+        if host.bridge().has_pending_kernel_stream(stream) {
+            host.bridge_mut().cancel_pending_for(stream);
+        } else {
+            let _ = host.kernel_mut().abort_stream(stream, now);
+        }
+    }
+}
+
+pub(super) fn has_pending_effects(host: &Host) -> bool {
+    host.macro_invocations.iter().any(|inv| !inv.effects.is_empty())
+}
+
 /// Advance every macro invocation, settle its effects, model streams and
 /// calls, then deliver finished outcomes to their calling model rounds.
 pub fn pump(host: &mut Host, now: u64) {
@@ -2252,26 +2271,13 @@ pub fn pump(host: &mut Host, now: u64) {
         // Drain any pending macro model stream without waiting; a completed
         // step settles here and starts its successors in the same pass.
         poll_pending_models(host, &mut runner, id, now);
-        // A cancelled invocation withdraws every local effect that has not
-        // reached the device yet. Runner.is_settled cannot decide this: cancel
-        // rewrites a Running step to Cancelled, making is_settled true while
-        // the kernel call may still be queued in the lane (for example waiting
-        // for a serialized HID claim). Such a queued call must be aborted here,
-        // not handed to the bridge with track_local; otherwise freeing the
-        // resource later dispatches it after revocation. A stream already
-        // handed to the device (present in bridge.pending) waits for its one
-        // receipt and is collected by the bridge when the invocation finalizes.
-        if matches!(runner.outcome(id), Some(Outcome::Cancelled(_))) {
-            let streams: Vec<Stream> = host.macro_invocations[index]
-                .effects
-                .iter()
-                .map(|pending| pending.stream)
-                .collect();
-            for stream in streams {
-                if !host.bridge().has_pending_kernel_stream(stream) {
-                    let _ = host.kernel_mut().abort_stream(stream, now);
-                }
-            }
+        // A terminal runner step can still own an unstarted host effect.
+        let withdrawing = matches!(
+            runner.outcome(id),
+            Some(Outcome::Cancelled(_) | Outcome::Failed(_))
+        );
+        if withdrawing {
+            withdraw_effects(host, index, now);
         }
         // Poll effects.
         let mut effects = std::mem::take(&mut host.macro_invocations[index].effects);
@@ -2414,12 +2420,17 @@ pub fn pump(host: &mut Host, now: u64) {
         // catches a model step started in the same wave as a successful
         // return, a deadline or a cancellation: cancel its transport token,
         // release its admission lane and drop the receiver before finishing.
-        if runner.outcome(id).is_some()
+        if let Some(outcome) = runner.outcome(id)
             && let Some(index) = host
                 .macro_invocations
                 .iter()
                 .position(|invocation| invocation.invocation == id)
         {
+            // Settling a sibling can fail the invocation during this pass.
+            // Withdraw before the host can dispatch newly unblocked calls.
+            if !withdrawing && matches!(outcome, Outcome::Failed(_) | Outcome::Cancelled(_)) {
+                withdraw_effects(host, index, now);
+            }
             let pending = std::mem::take(&mut host.macro_invocations[index].pending_models);
             for mut model in pending {
                 dispose_pending_model(host, &mut model, true);
@@ -2970,7 +2981,7 @@ impl StepHost for MacroStepHost<'_> {
         let stream = self
             .host
             .kernel_mut()
-            .macro_effect(&self.caller, action, self.now)
+            .macro_step_effect(&self.caller, action, self.now, Some(self.invocation))
             .map_err(|error| StepError::Rejected {
                 detail: format!("the kernel refused the effect: {error:?}"),
             })?;
