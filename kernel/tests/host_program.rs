@@ -3927,7 +3927,14 @@ fn main() {
         );
     }
     assert!(host.kernel_mut().set_call_grant(caller, entry, true));
-    host.frames().publish(Arc::new(StoredFrame {
+    // The device reports its first scene asynchronously. A pin requested
+    // while the host still sees epoch zero must refuse this epoch-one frame.
+    wait_condition("managed ROI scene", || {
+        host.step(NOW);
+        host.scene().observed
+    });
+    assert_eq!(host.scene().epoch, 1);
+    let frame = Arc::new(StoredFrame {
         id: 1,
         width: 3,
         height: 1,
@@ -3937,7 +3944,8 @@ fn main() {
         sequence: 7,
         scene: 1,
         geometry: Roi::new(10, 20, 3, 1).unwrap(),
-    }));
+    });
+    host.frames().publish_in_scene(frame, host.scene().generation);
     assert_eq!(
         host.deliver(
             Event::ExternalChannel {
