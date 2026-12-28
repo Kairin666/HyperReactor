@@ -172,28 +172,54 @@ the triggering pixels should use `change_frame()`. Delegated call frames still u
 `latest_frame()`, `frame_roi(roi)` and `pin_frame(roi)` share one host read gate. Each read
 requires the active invocation, live VIEW and the declared capture region, and returns
 `None` unless the published frame's scene epoch and publication generation match the
-current scene. The host clock must not be earlier than the frame's `captured_us`, and the
-age (`now - captured_us`) must not exceed the effective limit: the earliest
-`window.latest.max_age_ms` among the round's declared capture feeds and its
-`validity.max_age_ms`, if any. When the round declares no latest window, the contract's
-default `LatestWindow` age of 1000 ms applies; an undeclared age is never unbounded.
+current scene. A frame published with a scene generation must match the current generation.
+The low-level `FrameStore::publish` without a generation is the trusted host/test seam;
+production captures use `publish_in_scene(frame, current generation)`. A real scene identity
+change clears `FrameStore` (the initial observation is not a change), so even that trusted
+seam cannot carry pixels into the next scene.
 
-A successful read binds the frame's capture time and the earlier of the feed and Trigger
-age limits to the invocation, exactly like a successful `change_frame()` read. Later
-`submit`/`act` calls inherit that hard deadline and only pass the remaining TTL to the
-device; repeat successful reads take the earlier capture time and deadline and cannot
-refresh actions already queued. A scene generation change expires queued program inputs
-and makes new inputs based on the old read `Stale`.
+The host clock must not be earlier than the frame's `captured_us`. Freshness is half-open:
+a read succeeds only while `now - captured_us < effective limit`; at the exact limit it
+returns `None`, the same boundary at which the kernel rejects a queued action. The effective
+limit is the earliest `window.latest.max_age_ms` among the round's declared capture feeds
+and its `validity.max_age_ms`, if any. When the round declares no latest window, the
+contract's default `LatestWindow` age of 1000 ms applies; an undeclared age is never
+unbounded. `change_frame()` uses the same half-open age boundary.
 
-`pin_frame` is subject to the same gate, and `call_with_frame` refuses a pin once its
-evidence deadline passed or its scene generation moved. Frame-carrying calls propagate
-the caller's evidence anchor and deadline to the child invocation; `received_frame()` and
-`received_tiles()` return `None` after that deadline or after a scene generation change,
-and `forward_frame` refuses to relay then. Delegation cannot extend the lifetime of an
-old capture. Captures requested in an older scene generation are dropped when their
-reply arrives and neither enter the timeline nor replace the program publisher.
+A successful read binds the frame's capture time, the earlier of the feed and Trigger age
+limits, and its issuance generation to the invocation, exactly like a successful
+`change_frame()` read. Later `submit`/`act` calls inherit that hard deadline and only pass
+the remaining TTL to the device. Repeat successful reads take the earlier capture time,
+deadline and generation and never refresh actions already queued. The generation is a
+minimum, never an upward overwrite: a round that held G1 evidence remains tagged G1 after a
+URL-only or epoch move even when a later `latest_frame`/`frame_roi`/`pin_frame` returns fresh
+G2 pixels. Those fresh reads do not re-arm actions (they stay `Stale`) and cannot re-sign an
+old pin or delegated resource. A `pin_frame` format failure is validated by the host before
+evidence is committed, so a failed pin returns `None` and adds no deadline or generation.
 
-### Permissions, lifecycle and anchors
+`pin_frame` pins a raw RGBA snapshot and records the scene generation in which the pin was
+issued. `call_with_frame` refuses a pin once its evidence deadline passed, its epoch moved,
+its issued generation differs from the current scene, or the round's earliest evidence
+tag is stale; `received_frame()` and `received_tiles()` return `None` after the deadline or
+any observed generation move, and `forward_frame` refuses to relay then. A delegated
+resource carries its issued generation and absolute action deadline. Frame-carrying calls
+inherit the caller's evidence anchor, earliest generation and absolute action deadline: the
+earlier of the evidence deadline and validity anchored at
+`min(opportunity_us, evidence_us)`. `Kernel::call_inner` refuses at `now >= deadline` and
+passes the effective deadline to the child, so a child cannot outlive the parent's validity
+window or an old capture's TTL. A child's fresh read in the current generation does not
+revive its inherited old resource.
+
+Managed ROI paths use the same kernel invariant. Auto-attached managed input reads only the
+current-generation latest frame, requires `age < min(feed.window.latest.max_age_ms,
+validity)`, and binds the turn/round capture time, earliest generation and deadline while
+issuing the resource's generation and absolute deadline. `grant_managed_roi` checks
+`frame_argument_live` before mapping or duplicating any ROI, and the FWD1 relay checks that
+gate before consuming the parent delegation or calling `Kernel::call`. An expired or
+old-generation managed frame is refused without granting pixels to worker or sink.
+Delegation cannot extend the lifetime of an old capture. Captures requested in an older
+scene generation are dropped when their reply arrives and neither enter the timeline nor
+replace the program publisher.
 
 - A watcher subscriber exists only while its Trigger is live, not stopped, status is Running/PendingGrace/
   InGrace, has both `VIEW` and `CAPTURE`, its config is a valid frame_change source and its own feed exists.

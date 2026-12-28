@@ -62,6 +62,13 @@ pub struct ResourceRef {
     frame: FrameBody,
     region: Option<Roi>,
     origin: ResourceOrigin,
+    /// Scene generation in which the pixels were issued. Delegated and
+    /// relayed references keep the original generation; they never inherit
+    /// the scene current at dispatch time.
+    generation: Option<u64>,
+    /// Absolute evidence/action deadline copied from the issuing turn. The
+    /// kernel rechecks it before mapping or decrementing a frame capability.
+    deadline_us: Option<u64>,
 }
 impl ResourceRef {
     /// Attenuate once. A restricted reference never yields its parent frame.
@@ -272,6 +279,8 @@ impl Kernel {
             frame: FrameBody::Pool(self.view_latest(caller, pool)?),
             region: None,
             origin: ResourceOrigin::Pinned,
+            generation: caller.evidence_generation(),
+            deadline_us: caller.action_deadline_us(),
         })
     }
 
@@ -292,6 +301,8 @@ impl Kernel {
             frame: FrameBody::Pool(frame),
             region: Some(region),
             origin: ResourceOrigin::Pinned,
+            generation: caller.evidence_generation(),
+            deadline_us: caller.action_deadline_us(),
         })
     }
 
@@ -300,28 +311,44 @@ impl Kernel {
         &mut self,
         turn: &mut Turn,
         store: &crate::host::program::FrameStore,
-        scene: u64,
+        scene_epoch: u64,
+        scene_generation: u64,
         now: u64,
     ) -> Option<()> {
-        let frame = store.latest()?;
+        let frame = store.latest_in_scene(scene_epoch, scene_generation)?;
         if !self.can_execute(turn) || !self.permits(turn.source, Rights::VIEW)
-            || turn.has_frame_argument() || frame.scene != scene
+            || turn.has_frame_argument() || frame.scene != scene_epoch
             || frame.geometry.dimensions() != (frame.width, frame.height)
         {
             return None;
         }
         let [feed] = turn.config()?.capture.feeds.as_slice() else { return None };
-        let max_age = feed.window.latest.as_ref()?.max_age_ms.saturating_mul(1000);
+        let latest = feed.window.latest.as_ref()?;
+        let validity = turn.config()?.validity.max_age_ms;
+        let max_age_ms = latest.max_age_ms.min(validity.unwrap_or(u64::MAX));
+        let max_age = max_age_ms.saturating_mul(1_000);
         let b = feed.roi?;
         let region = Roi::new(b.x, b.y, b.w, b.h)?;
-        if now.checked_sub(frame.captured_us)? > max_age || !frame.geometry.contains(region) {
+        let age = now.checked_sub(frame.captured_us)?;
+        // Half-open interval: a frame is fresh only while age < max_age.
+        if age >= max_age || !frame.geometry.contains(region) {
             return None;
         }
+        let until = frame.captured_us.saturating_add(max_age);
         let frame = store.managed_pixels(frame, region)?;
         let root = self.slots[turn.source.slot].frame_authority.get_or_insert_default().clone();
         turn.cancellation = Some(Cancellation::linked(
             turn.cancellation.take().into_iter().chain([root]),
         ));
+        // Auto-attached managed input is evidence too. Bind the capture time,
+        // effective age and issuance generation to the turn so later actions
+        // cannot outlive it and delegation cannot launder it.
+        let oldest = turn.evidence_us().map_or(frame.captured_us, |old| old.min(frame.captured_us));
+        let deadline = turn.evidence_deadline_us().map_or(until, |old| old.min(until));
+        let generation = turn.evidence_generation().map_or(scene_generation, |old| old.min(scene_generation));
+        turn.set_evidence(Some(oldest), Some(deadline));
+        turn.set_evidence_generation(Some(generation));
+        let deadline_us = turn.action_deadline_us();
         let message = turn.signal.get_or_insert_with(|| Box::new(Message {
             from: None, args: Value::Null, resource: None, tiles: Vec::new(), tx: None,
         }));
@@ -331,6 +358,8 @@ impl Kernel {
             frame: FrameBody::Program(frame),
             region: Some(region),
             origin: ResourceOrigin::Pinned,
+            generation: Some(scene_generation),
+            deadline_us,
         });
         Some(())
     }
@@ -354,14 +383,59 @@ impl Kernel {
             frame: FrameBody::Program(frame),
             region: None,
             origin: ResourceOrigin::Pinned,
+            generation: caller.evidence_generation(),
+            deadline_us: caller.action_deadline_us(),
         })
+    }
+
+    /// Kernel-level gate for a frame-bearing argument. `scene_generation` is
+    /// the host scene current at the moment of use; `None` is only for callers
+    /// that have no host scene (still checked against its own issuance fields).
+    pub(crate) fn frame_argument_live(
+        &self,
+        turn: &Turn,
+        now: u64,
+        scene_generation: Option<u64>,
+    ) -> bool {
+        if !self.can_execute(turn) {
+            return false;
+        }
+        if turn.action_deadline_us().is_some_and(|deadline| now >= deadline) {
+            return false;
+        }
+        let Some(resource) = turn.signal.as_ref().and_then(|message| message.resource.as_ref()) else {
+            return false;
+        };
+        if resource.deadline_us.is_some_and(|deadline| now >= deadline) {
+            return false;
+        }
+        if let Some(generation) = scene_generation {
+            if resource.generation.is_some_and(|issued| issued != generation)
+                || turn.evidence_generation().is_some_and(|held| held != generation)
+            {
+                return false;
+            }
+            if matches!(resource.frame, FrameBody::Program(_))
+                && turn.evidence_generation() != Some(generation)
+            {
+                return false;
+            }
+        }
+        if matches!(resource.frame, FrameBody::Program(_))
+            && (resource.generation.is_none()
+                || turn.evidence_generation() != resource.generation)
+        {
+            return false;
+        }
+        true
     }
 
     pub(crate) fn program_frame(
         &self,
         turn: &Turn,
+        now: u64,
     ) -> Option<(std::sync::Arc<crate::media::frame::StoredFrame>, Option<Roi>)> {
-        if !self.can_execute(turn) {
+        if !self.frame_argument_live(turn, now, None) {
             return None;
         }
         let resource = turn.signal.as_ref()?.resource.as_ref()?;
@@ -395,12 +469,16 @@ impl Kernel {
             (None, None) => None,
         };
         let resource = msg.resource.take()?;
+        let generation = resource.generation;
+        let deadline_us = resource.deadline_us;
         Some(ResourceRef {
             issuer: callee.source,
             sequence: callee.sequence,
             frame: resource.frame,
             region: narrowed,
             origin: ResourceOrigin::Delegated,
+            generation,
+            deadline_us,
         })
     }
 
@@ -481,7 +559,7 @@ impl Kernel {
         allow: impl FnOnce(Handle, Handle) -> bool,
         admit: impl FnOnce() -> bool,
     ) -> Option<(Turn, Reply)> {
-        self.call_inner(caller, to, args.into(), |kernel| {
+        self.call_inner(caller, to, args.into(), now, |kernel| {
             kernel.deliver_signal(caller, to, now, allow, admit)
         })
     }
@@ -496,7 +574,7 @@ impl Kernel {
         now: u64,
         model: bool,
     ) -> Option<(Turn, Reply)> {
-        self.call_inner(caller, to, args.into(), |kernel| {
+        self.call_inner(caller, to, args.into(), now, |kernel| {
             kernel.deliver_checked(
                 caller, to, now, crate::triggers::Delivery::HostRoute(None), |_, _| true, || model,
             )
@@ -508,12 +586,31 @@ impl Kernel {
         caller: &Turn,
         to: Handle,
         args: CallArgs,
+        now: u64,
         deliver: impl FnOnce(&mut Self) -> Option<Turn>,
     ) -> Option<(Turn, Reply)> {
         if self.self_wait(caller, to) || caller.executor_only() {
             return None;
         }
         let CallArgs(args, mut resource) = args;
+        // Frame-carrying calls inherit the caller's absolute action gate, not
+        // just its capture-age deadline: validity and inherited deadlines from
+        // an upstream call are both already folded into action_deadline_us.
+        let effective_deadline = caller.action_deadline_us();
+        if resource.is_some() && effective_deadline.is_some_and(|deadline| now >= deadline) {
+            return None;
+        }
+        let issued_generation = resource
+            .as_ref()
+            .and_then(|resource| resource.generation)
+            .or_else(|| caller.evidence_generation());
+        if let Some(resource) = &resource
+            && let (Some(caller_generation), Some(resource_generation)) =
+                (caller.evidence_generation(), resource.generation)
+            && caller_generation != resource_generation
+        {
+            return None;
+        }
         if let Some(region) = self.lookup(to).and_then(|s| s.schedule.as_ref()?.region) {
             let r = resource.as_mut()?;
             if !r.region.unwrap_or(r.frame.bounds()).contains(region) {
@@ -551,16 +648,26 @@ impl Kernel {
         }
         let mut child = deliver(self)?;
         if resource.is_some() {
-            // A delegated frame carries the caller's capture evidence. The
-            // child inherits the same age anchor and deadline, and its own
-            // actions become Stale when that evidence expires.
-            if let Some(deadline) = caller.evidence_deadline_us() {
+            // A delegated frame carries the caller's evidence: the oldest
+            // capture anchor and the absolute action deadline (evidence age
+            // and validity combined). The child cannot outlive either, and
+            // its own actions become Stale at that deadline.
+            if let Some(deadline) = effective_deadline {
                 let at = caller.evidence_us().unwrap_or(caller.opportunity_us());
                 let oldest = child.evidence_us().map_or(at, |old| old.min(at));
                 let until = child
                     .evidence_deadline_us()
                     .map_or(deadline, |old| old.min(deadline));
                 child.set_evidence(Some(oldest), Some(until));
+            }
+            // Keep the issuance generation explicit. An old-scene reference
+            // can never be laundered into the scene current at dispatch time;
+            // later fresh reads keep the earliest generation (min).
+            if let Some(generation) = issued_generation {
+                let held = child
+                    .evidence_generation()
+                    .map_or(generation, |old| old.min(generation));
+                child.set_evidence_generation(Some(held));
             }
             // One root per source generation. Revocation sets a flag without
             // walking queues. The child keeps its own trigger and route guards.
@@ -619,5 +726,311 @@ impl Kernel {
         };
         msg.from.is_some_and(|from| self.permits(from, Rights::SIGNAL))
             && port.tx.try_send(answer).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Ring;
+    use crate::contract::config::{FeedSpec, FeedWindow, LatestWindow, TriggerConfig};
+    use crate::media::frame::StoredFrame;
+    use std::sync::Arc;
+
+    const T: u64 = 10_000_000;
+    const MS: u64 = 1_000;
+
+    fn frame() -> Arc<StoredFrame> {
+        Arc::new(StoredFrame {
+            id: 1,
+            width: 2,
+            height: 2,
+            pixels: (0..16).collect(),
+            encoded: false,
+            captured_us: T,
+            sequence: 7,
+            scene: 1,
+            geometry: Roi::new(0, 0, 2, 2).unwrap(),
+        })
+    }
+
+    fn resource(
+        source: Handle,
+        frame: Arc<StoredFrame>,
+        generation: Option<u64>,
+        deadline_us: Option<u64>,
+    ) -> ResourceRef {
+        ResourceRef {
+            issuer: source,
+            sequence: 3,
+            frame: FrameBody::Program(frame),
+            region: Some(Roi::new(0, 0, 2, 2).unwrap()),
+            origin: ResourceOrigin::Pinned,
+            generation,
+            deadline_us,
+        }
+    }
+
+    fn turn(
+        source: Handle,
+        config: Option<Arc<TriggerConfig>>,
+        opportunity_us: u64,
+        evidence_us: Option<u64>,
+        evidence_deadline_us: Option<u64>,
+        evidence_generation: Option<u64>,
+        resource: Option<ResourceRef>,
+    ) -> Turn {
+        Turn {
+            fired_us: opportunity_us,
+            opportunity_us,
+            evidence_us,
+            evidence_deadline_us,
+            evidence_generation,
+            recipe: None,
+            renew_requested: false,
+            collected: false,
+            staged: false,
+            macro_sent: false,
+            source,
+            ring: Ring::Reactor,
+            sequence: 3,
+            grace: false,
+            target: Target::Llm,
+            depth: 0,
+            grant: None,
+            signal: resource.map(|resource| {
+                Box::new(Message {
+                    from: None,
+                    args: Value::Null,
+                    resource: Some(resource),
+                    tiles: Vec::new(),
+                    tx: None,
+                })
+            }),
+            cancellation: None,
+            carried: Arc::new(crate::Carried {
+                inference: Default::default(),
+                config,
+                caller: None,
+            }),
+        }
+    }
+
+    fn feed_config(max_age_ms: u64) -> TriggerConfig {
+        let mut config = TriggerConfig::default();
+        config.capture.feeds.push(FeedSpec {
+            roi: Some(crate::contract::config::Roi { x: 0, y: 0, w: 2, h: 2 }),
+            window: FeedWindow {
+                latest: Some(LatestWindow {
+                    count: 1,
+                    max_age_ms,
+                }),
+                ..FeedWindow::default()
+            },
+            ..FeedSpec::default()
+        });
+        config
+    }
+
+    #[test]
+    fn frame_argument_gate_checks_issuance_generation_and_deadline_boundaries() {
+        let mut kernel = Kernel::new(1);
+        let source = kernel.register(0, Rights::ALL).unwrap();
+        let frame = frame();
+        let held = turn(
+            source,
+            None,
+            T,
+            Some(T),
+            Some(T + 1_000 * MS),
+            Some(1),
+            Some(resource(
+                source,
+                frame.clone(),
+                Some(1),
+                Some(T + 1_000 * MS),
+            )),
+        );
+        assert!(kernel.frame_argument_live(&held, T + 999 * MS, Some(1)));
+        // Without a host scene the resource must still match its issuance.
+        assert!(kernel.frame_argument_live(&held, T + 999 * MS, None));
+        assert!(
+            !kernel.frame_argument_live(&held, T + 1_000 * MS, Some(1)),
+            "the exact deadline is already expired"
+        );
+        assert!(!kernel.frame_argument_live(&held, T + 999 * MS, Some(2)));
+
+        let forged = turn(
+            source,
+            None,
+            T,
+            Some(T),
+            Some(T + 1_000 * MS),
+            Some(1),
+            Some(resource(
+                source,
+                frame.clone(),
+                Some(2),
+                Some(T + 1_000 * MS),
+            )),
+        );
+        assert!(
+            !kernel.frame_argument_live(&forged, T + 999 * MS, None),
+            "a Program resource issued in G2 must not run in a G1-tagged turn"
+        );
+        let unsigned = turn(
+            source,
+            None,
+            T,
+            Some(T),
+            Some(T + 1_000 * MS),
+            None,
+            Some(resource(
+                source,
+                frame.clone(),
+                None,
+                Some(T + 1_000 * MS),
+            )),
+        );
+        assert!(
+            !kernel.frame_argument_live(&unsigned, T + 999 * MS, None),
+            "Program resources require an issued generation"
+        );
+
+        let mut config = TriggerConfig::default();
+        config.validity.max_age_ms = Some(100);
+        let valid = turn(
+            source,
+            Some(Arc::new(config)),
+            T,
+            Some(T + 50 * MS),
+            Some(T + 150 * MS),
+            Some(1),
+            Some(resource(
+                source,
+                frame.clone(),
+                Some(1),
+                Some(T + 150 * MS),
+            )),
+        );
+        assert!(kernel.frame_argument_live(&valid, T + 100 * MS - 1, Some(1)));
+        assert!(
+            !kernel.frame_argument_live(&valid, T + 100 * MS, Some(1)),
+            "validity anchored at the earlier opportunity truncates the later capture deadline"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_attach_rejects_stale_or_expired_frames_and_keeps_the_earliest_generation() {
+        let mut kernel = Kernel::new(1);
+        let source = kernel.register(0, Rights::ALL).unwrap();
+        let store = crate::host::program::FrameStore::new();
+        let frame = frame();
+        store.publish_in_scene(frame.clone(), 1);
+
+        let mut stale = turn(source, Some(Arc::new(feed_config(400))), T, None, None, None, None);
+        assert!(
+            kernel
+                .attach_managed_input(&mut stale, &store, 1, 2, T)
+                .is_none(),
+            "a frame published in G1 cannot attach as a G2 input"
+        );
+        assert!(stale.evidence_us().is_none());
+        assert!(stale.evidence_generation().is_none());
+
+        let mut exact = turn(source, Some(Arc::new(feed_config(400))), T, None, None, None, None);
+        assert!(
+            kernel
+                .attach_managed_input(&mut exact, &store, 1, 1, T + 400 * MS)
+                .is_none(),
+            "age == max_age is stale (half-open interval)"
+        );
+        assert!(exact.evidence_us().is_none());
+        assert!(exact.evidence_generation().is_none());
+
+        let mut fresh = turn(source, Some(Arc::new(feed_config(400))), T, None, None, None, None);
+        assert!(
+            kernel
+                .attach_managed_input(&mut fresh, &store, 1, 1, T + 400 * MS - 1)
+                .is_some()
+        );
+        assert_eq!(fresh.evidence_generation(), Some(1));
+        assert_eq!(fresh.evidence_deadline_us(), Some(T + 400 * MS));
+        assert_eq!(fresh.action_deadline_us(), Some(T + 400 * MS));
+        assert!(kernel.frame_argument_live(&fresh, T + 400 * MS - 1, Some(1)));
+        assert!(!kernel.frame_argument_live(&fresh, T + 400 * MS, Some(1)));
+        assert!(!kernel.frame_argument_live(&fresh, T + 399 * MS, Some(2)));
+        let attached = fresh.signal.as_ref().unwrap().resource.as_ref().unwrap();
+        assert_eq!(attached.generation, Some(1));
+        assert_eq!(attached.deadline_us, Some(T + 400 * MS));
+
+        let mut validity = feed_config(400);
+        validity.validity.max_age_ms = Some(100);
+        let validity = Arc::new(validity);
+        let mut at_limit = turn(source, Some(validity.clone()), T, None, None, None, None);
+        assert!(
+            kernel
+                .attach_managed_input(&mut at_limit, &store, 1, 1, T + 100 * MS)
+                .is_none(),
+            "validity tightens the attach limit even while the feed window is still fresh"
+        );
+        let mut valid = turn(source, Some(validity), T, None, None, None, None);
+        assert!(
+            kernel
+                .attach_managed_input(&mut valid, &store, 1, 1, T + 100 * MS - 1)
+                .is_some()
+        );
+        assert_eq!(valid.action_deadline_us(), Some(T + 100 * MS));
+        assert!(!kernel.frame_argument_live(&valid, T + 100 * MS, Some(1)));
+
+        let next = Arc::new(StoredFrame {
+            id: 2,
+            sequence: 8,
+            ..(*frame).clone()
+        });
+        store.publish_in_scene(next, 2);
+        let mut old = turn(source, Some(Arc::new(feed_config(400))), T, None, None, None, None);
+        assert!(
+            kernel
+                .attach_managed_input(&mut old, &store, 1, 1, T)
+                .is_none(),
+            "the fresh G2 publication is not an old-scene G1 input"
+        );
+        assert!(old.evidence_generation().is_none());
+
+        let mut current = turn(source, Some(Arc::new(feed_config(400))), T, None, None, None, None);
+        assert!(
+            kernel
+                .attach_managed_input(&mut current, &store, 1, 2, T)
+                .is_some()
+        );
+        assert_eq!(current.evidence_generation(), Some(2));
+
+        // A round that already held G1 evidence (but had no frame argument)
+        // receives G2 pixels from a fresh attach yet keeps the earliest tag.
+        let mut tainted = turn(
+            source,
+            Some(Arc::new(feed_config(400))),
+            T,
+            Some(T),
+            Some(T + 400 * MS),
+            Some(1),
+            None,
+        );
+        assert!(
+            kernel
+                .attach_managed_input(&mut tainted, &store, 1, 2, T)
+                .is_some()
+        );
+        assert_eq!(
+            tainted.evidence_generation(),
+            Some(1),
+            "the earliest issuance generation must not be overwritten upward"
+        );
+        assert!(
+            !kernel.frame_argument_live(&tainted, T, Some(2)),
+            "fresh attach cannot re-arm a round tainted by old-scene evidence"
+        );
     }
 }

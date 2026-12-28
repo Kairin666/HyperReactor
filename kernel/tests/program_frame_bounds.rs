@@ -18,7 +18,7 @@ use hyperreactor_kernel::{
         Host, HostDeps, ManualClock,
         config::HostConfig,
         program::{Body, EntrySpec, ProgramCtx, ProgramFn, ProgramRegistry, ProgramSpec},
-        testing::{RecordingDevice, SyntheticFrames, open_policy, scene},
+        testing::{RecordingDevice, SyntheticFrames, perf::open_policy, scene},
     },
     media::frame::StoredFrame,
     obs::EventKind,
@@ -156,10 +156,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(body: impl Fn(&mut ProgramCtx) -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self::with_programs(registry(body))
+    }
+
+    fn with_programs(programs: ProgramRegistry) -> Self {
         let device = Arc::new(RecordingDevice::new(scene("https://example.com/app", 1, 1)));
         let clock = Arc::new(ManualClock::new(NOW));
         let mut deps = HostDeps::new(device.clone());
-        deps.programs = registry(body);
+        deps.programs = programs;
         deps.clock = clock.clone();
         let mut host = Host::new(base_config(), deps);
         wait_for_scene(&mut host, &clock);
@@ -1060,4 +1064,531 @@ fn delegated_frame_reads_relay_and_actions_expire_with_the_capture() {
         "the Stale child action reached no device"
     );
     host.shutdown();
+}
+
+#[test]
+fn a_failed_pin_does_not_bind_evidence_or_tighten_actions() {
+    let outcomes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let body_outcomes = outcomes.clone();
+    let mut fx = Fixture::new(move |ctx| {
+        if ctx.pin_frame(None).is_some() {
+            return Err("an encoded frame must not produce a pin".to_owned());
+        }
+        let outcome = match ctx.act(Action::Click { x: 8, y: 8 }) {
+            Ok(status) => format!("{status:?}"),
+            Err(error) => format!("{error:?}"),
+        };
+        body_outcomes.lock().unwrap().push(outcome);
+        Ok(())
+    });
+    let _source = fx.register("go", vec![]);
+    let mut bad = frame(9, 1, NOW);
+    bad.encoded = true;
+    let bad = Arc::new(bad);
+    fx.host
+        .frames()
+        .publish_in_scene(bad.clone(), fx.host.scene().generation);
+    start_probe(&mut fx, "go");
+    let wall = Instant::now() + WAIT_LIMIT;
+    while outcomes.lock().unwrap().is_empty() {
+        assert!(Instant::now() < wall, "the failed pin and click did not settle");
+        fx.host
+            .frames()
+            .publish_in_scene(bad.clone(), fx.host.scene().generation);
+        let now = fx.clock.advance(100);
+        fx.host.step(now);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // A failed pin must add no evidence: the action is admitted without a TTL.
+    assert_eq!(outcomes.lock().unwrap()[0], "Success");
+    let acts = fx.device.acts();
+    assert_eq!(acts.len(), 1, "the click is dispatched");
+    assert_eq!(
+        acts[0].ttl_ms, None,
+        "a failed pin must not impose a capture deadline on later actions"
+    );
+    fx.host.shutdown();
+}
+
+#[test]
+fn latest_reads_are_half_open_at_the_age_boundary_and_refuse_future_captures() {
+    for (case, captured_us, read_at) in [
+        ("exact deadline", NOW, NOW + 400 * MS),
+        ("future capture", NOW + 1, NOW),
+    ] {
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let body_seen = seen.clone();
+        let mut fx = Fixture::new(move |ctx| {
+            body_seen.lock().unwrap().push(ctx.latest_frame().is_some());
+            ctx.reply(json!({"ok": true}));
+            Ok(())
+        });
+        let _source = fx.register("go", vec![latest_feed(400)]);
+        let old = Arc::new(frame(3, 1, captured_us));
+        fx.host
+            .frames()
+            .publish_in_scene(old.clone(), fx.host.scene().generation);
+        start_probe(&mut fx, "go");
+        fx.clock.set(read_at);
+        let wall = Instant::now() + WAIT_LIMIT;
+        while seen.lock().unwrap().is_empty() {
+            assert!(Instant::now() < wall, "the boundary probe did not read: {case}");
+            // PreRoll publishes its synthetic capture after the runner poll;
+            // keep this exact-boundary sample latest for the program read.
+            fx.host
+                .frames()
+                .publish_in_scene(old.clone(), fx.host.scene().generation);
+            fx.host.step(read_at);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(seen.lock().unwrap()[0], false, "{case}");
+        fx.host.shutdown();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_fresh_read_after_a_scene_move_cannot_rearm_an_old_pin_or_an_action() {
+    for (case, next_epoch) in [("url", 1u64), ("epoch", 2u64)] {
+        let gate = Arc::new(AtomicBool::new(false));
+        let read_done = Arc::new(AtomicBool::new(false));
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let b_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let b_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+        let (a_log, a_gate, a_read, a_bcell) =
+            (log.clone(), gate.clone(), read_done.clone(), b_cell.clone());
+        let a_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+            let pin = ctx.pin_frame(None).ok_or("the G1 pin must exist")?;
+            a_log.lock().unwrap().push("pinned".to_owned());
+            while !a_gate.load(Ordering::SeqCst) && !ctx.cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if ctx.cancelled() {
+                return Ok(());
+            }
+            let fresh = ctx.latest_frame();
+            a_log.lock().unwrap().push(format!(
+                "fresh:{:?}",
+                fresh.as_ref().map(|frame| frame.scene)
+            ));
+            a_read.store(true, Ordering::SeqCst);
+            let b = a_bcell.lock().unwrap().expect("callee B was registered");
+            match ctx.call_with_frame(b, json!({}), &pin) {
+                Ok(ticket) => {
+                    let answer = ctx.wait_call(ticket);
+                    a_log.lock().unwrap().push(format!("call-ok:{answer:?}"));
+                }
+                Err(error) => a_log
+                    .lock()
+                    .unwrap()
+                    .push(format!("call-refused:{error:?}")),
+            }
+            let action = match ctx.act(Action::Click { x: 8, y: 8 }) {
+                Ok(status) => format!("{status:?}"),
+                Err(error) => format!("{error:?}"),
+            };
+            a_log.lock().unwrap().push(format!("act:{action}"));
+            Ok(())
+        });
+        let b_log_body = b_log.clone();
+        let b_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+            b_log_body.lock().unwrap().push("ran".to_owned());
+            ctx.reply(json!({"ran": true}));
+            Ok(())
+        });
+        let mut programs = ProgramRegistry::new();
+        programs.install(program_spec(31, Body::Thread(a_body)));
+        programs.install(program_spec(32, Body::Thread(b_body)));
+        let mut fx = Fixture::with_programs(programs);
+        let a = fx
+            .host
+            .register(
+                0,
+                Ring::Reactor,
+                Rights::ALL,
+                Arc::new(to_function(external("go"), 31, "run")),
+                fx.clock.now(),
+            )
+            .expect("caller A registers");
+        let b = fx
+            .host
+            .register(
+                1,
+                Ring::Reactor,
+                Rights::ALL,
+                Arc::new(to_function(callable_signal(), 32, "run")),
+                fx.clock.now(),
+            )
+            .expect("callee B registers");
+        *b_cell.lock().unwrap() = Some(b);
+        let entry = fx.host.kernel().resolve(32, "run").expect("B entry exists");
+        assert!(fx.host.kernel_mut().set_call_grant(a, entry, true));
+        let old_gen = fx.host.scene().generation;
+        let old = Arc::new(frame(1, 1, NOW));
+        fx.host.frames().publish_in_scene(old.clone(), old_gen);
+        assert_eq!(
+            fx.host.deliver(
+                Event::ExternalChannel {
+                    channel: "go".to_owned(),
+                },
+                fx.clock.now(),
+            ),
+            1
+        );
+        let wall = Instant::now() + WAIT_LIMIT;
+        while !log.lock().unwrap().iter().any(|line| line == "pinned") {
+            assert!(Instant::now() < wall, "the pinning program did not start");
+            fx.host
+                .frames()
+                .publish_in_scene(old.clone(), old_gen);
+            let now = fx.clock.advance(100);
+            fx.host.step(now);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        fx.device.push(DeviceMessage::Event(adapter::Event {
+            kind: adapter::EventKind::Scene,
+            epoch: Some(next_epoch),
+            revision: Some(2),
+            data: json!({"type": "event", "kind": "scene", "url": "https://example.com/next"}),
+        }));
+        let wall = Instant::now() + WAIT_LIMIT;
+        while fx.host.scene().generation == old_gen {
+            assert!(Instant::now() < wall, "the scene event did not move generation");
+            let now = fx.clock.advance(100);
+            fx.host.step(now);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(fx.host.scene().generation, old_gen + 1, "case={case}");
+        assert_eq!(fx.host.scene().epoch, next_epoch, "case={case}");
+        let captured = fx.clock.now();
+        let fresh = Arc::new(frame(2, next_epoch, captured));
+        fx.host
+            .frames()
+            .publish_in_scene(fresh.clone(), fx.host.scene().generation);
+        gate.store(true, Ordering::SeqCst);
+        let wall = Instant::now() + WAIT_LIMIT;
+        while !log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("act:"))
+        {
+            assert!(Instant::now() < wall, "the fresh read and refusals did not finish");
+            fx.host
+                .frames()
+                .publish_in_scene(fresh.clone(), fx.host.scene().generation);
+            let now = fx.clock.now();
+            fx.host.step(now);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let lines = log.lock().unwrap().clone();
+        let fresh_label = format!("fresh:Some({next_epoch})");
+        assert!(
+            lines.iter().any(|line| line.as_str() == fresh_label.as_str()),
+            "the fresh G2 latest read must succeed: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("call-refused:")),
+            "the old G1 pin must stay refused after a fresh G2 read: {lines:?}"
+        );
+        assert!(!lines.iter().any(|line| line.starts_with("call-ok:")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("act:") && line.contains("Stale")),
+            "a fresh G2 read must not re-arm actions in a G1 round: {lines:?}"
+        );
+        assert!(b_log.lock().unwrap().is_empty(), "old pin started callee: {case}");
+        assert!(fx.device.acts().is_empty(), "action reached device: {case}");
+        fx.host.shutdown();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_fresh_read_after_a_url_move_cannot_rearm_a_delegated_frame() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let b_got = Arc::new(AtomicBool::new(false));
+    let b_log: Arc<Mutex<Vec<(Option<u64>, bool, bool, bool, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let c_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let b_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let c_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let a_body_cell = b_cell.clone();
+    let a_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        let pin = ctx.pin_frame(None).ok_or("the G1 pin must exist")?;
+        let target = a_body_cell.lock().unwrap().expect("callee B was registered");
+        let ticket = ctx
+            .call_with_frame(target, json!({"hop": 1}), &pin)
+            .map_err(|error| format!("A call_with_frame: {error:?}"))?;
+        let answer = ctx
+            .wait_call(ticket)
+            .map_err(|error| format!("A wait_call: {error:?}"))?;
+        if answer != json!({"ok": true}) {
+            return Err(format!("unexpected B reply {answer}"));
+        }
+        Ok(())
+    });
+    let (b_log_body, b_got_body, b_gate, b_body_c) =
+        (b_log.clone(), b_got.clone(), gate.clone(), c_cell.clone());
+    let b_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        let first = ctx
+            .received_frame()
+            .ok_or("the old delegated frame must arrive in G1")?;
+        if first.scene != 1 {
+            return Err(format!("unexpected first delegated epoch {}", first.scene));
+        }
+        b_got_body.store(true, Ordering::SeqCst);
+        while !b_gate.load(Ordering::SeqCst) && !ctx.cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if ctx.cancelled() {
+            return Ok(());
+        }
+        let fresh = ctx.latest_frame();
+        let fresh_scene = fresh.as_ref().map(|frame| frame.scene);
+        let read_expired = ctx.received_frame().is_none();
+        let plan = Arc::new(RoiPlan::new(&[Roi::new(0, 0, 32, 32).unwrap()]).unwrap());
+        let tiles_expired = ctx.received_tiles(plan).is_none();
+        let c = b_body_c.lock().unwrap().expect("sink C was registered");
+        let forward_refused = ctx.forward_frame(c, json!({}), None).is_err();
+        let action = match ctx.act(Action::Click { x: 8, y: 8 }) {
+            Ok(status) => format!("{status:?}"),
+            Err(error) => format!("{error:?}"),
+        };
+        b_log_body
+            .lock()
+            .unwrap()
+            .push((fresh_scene, read_expired, tiles_expired, forward_refused, action));
+        ctx.reply(json!({"ok": true}));
+        Ok(())
+    });
+    let c_log_body = c_log.clone();
+    let c_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        c_log_body.lock().unwrap().push("ran".to_owned());
+        ctx.reply(json!({"ran": true}));
+        Ok(())
+    });
+    let mut programs = ProgramRegistry::new();
+    programs.install(program_spec(31, Body::Thread(a_body)));
+    programs.install(program_spec(32, Body::Thread(b_body)));
+    programs.install(program_spec(33, Body::Thread(c_body)));
+    let mut fx = Fixture::with_programs(programs);
+    let a = fx
+        .host
+        .register(
+            0,
+            Ring::Reactor,
+            Rights::ALL,
+            Arc::new(to_function(external("go"), 31, "run")),
+            fx.clock.now(),
+        )
+        .expect("caller A registers");
+    let b = fx
+        .host
+        .register(
+            1,
+            Ring::Reactor,
+            Rights::ALL,
+            Arc::new(to_function(callable_signal(), 32, "run")),
+            fx.clock.now(),
+        )
+        .expect("receiver B registers");
+    let c = fx
+        .host
+        .register(
+            2,
+            Ring::Reactor,
+            Rights::ALL,
+            Arc::new(to_function(callable_signal(), 33, "run")),
+            fx.clock.now(),
+        )
+        .expect("sink C registers");
+    *b_cell.lock().unwrap() = Some(b);
+    *c_cell.lock().unwrap() = Some(c);
+    let entry_b = fx.host.kernel().resolve(32, "run").expect("B entry exists");
+    let entry_c = fx.host.kernel().resolve(33, "run").expect("C entry exists");
+    assert!(fx.host.kernel_mut().set_call_grant(a, entry_b, true));
+    assert!(fx.host.kernel_mut().set_call_grant(b, entry_c, true));
+    let old_gen = fx.host.scene().generation;
+    let old = Arc::new(frame(1, 1, NOW));
+    fx.host.frames().publish_in_scene(old, old_gen);
+    assert_eq!(
+        fx.host.deliver(
+            Event::ExternalChannel {
+                channel: "go".to_owned(),
+            },
+            fx.clock.now(),
+        ),
+        1
+    );
+    let wall = Instant::now() + WAIT_LIMIT;
+    while !b_got.load(Ordering::SeqCst) {
+        assert!(Instant::now() < wall, "B did not receive the G1 delegated frame");
+        let now = fx.clock.advance(100);
+        fx.host.step(now);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    fx.device.push(DeviceMessage::Event(adapter::Event {
+        kind: adapter::EventKind::Scene,
+        epoch: Some(1),
+        revision: Some(2),
+        data: json!({"type": "event", "kind": "scene", "url": "https://example.com/next"}),
+    }));
+    let wall = Instant::now() + WAIT_LIMIT;
+    while fx.host.scene().generation == old_gen {
+        assert!(Instant::now() < wall, "the URL-only scene move did not bump generation");
+        let now = fx.clock.advance(100);
+        fx.host.step(now);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fx.host.scene().epoch, 1, "the URL-only move keeps the epoch");
+    let fresh = Arc::new(frame(2, 1, fx.clock.now()));
+    fx.host
+        .frames()
+        .publish_in_scene(fresh, fx.host.scene().generation);
+    gate.store(true, Ordering::SeqCst);
+    let wall = Instant::now() + WAIT_LIMIT;
+    while b_log.lock().unwrap().is_empty() {
+        assert!(Instant::now() < wall, "B did not settle after its fresh G2 read");
+        let now = fx.clock.now();
+        fx.host.step(now);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let result = b_log.lock().unwrap()[0].clone();
+    assert_eq!(result.0, Some(1), "B fresh-read the current URL-only generation");
+    assert!(result.1, "an old delegated frame stays unreadable after fresh G2 read");
+    assert!(result.2, "old delegated tiles stay unreadable after fresh G2 read");
+    assert!(result.3, "an old delegated resource cannot be relayed after fresh G2 read");
+    assert!(
+        result.4.contains("Stale"),
+        "child actions stay Stale after a fresh G2 read: {}",
+        result.4
+    );
+    assert!(c_log.lock().unwrap().is_empty(), "old resource never started C");
+    assert!(fx.device.acts().is_empty(), "the Stale child action reached no device");
+    fx.host.shutdown();
+}
+
+#[test]
+fn parent_validity_truncates_the_deadline_inherited_by_a_frame_child() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let b_got = Arc::new(AtomicBool::new(false));
+    let b_log: Arc<Mutex<Vec<(bool, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let b_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let a_body_cell = b_cell.clone();
+    let a_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        let pin = ctx.pin_frame(None).ok_or("the fresh pin must exist")?;
+        let target = a_body_cell.lock().unwrap().expect("child B was registered");
+        let ticket = ctx
+            .call_with_frame(target, json!({}), &pin)
+            .map_err(|error| format!("A call_with_frame: {error:?}"))?;
+        let answer = ctx
+            .wait_call(ticket)
+            .map_err(|error| format!("A wait_call: {error:?}"))?;
+        if answer != json!({"ok": true}) {
+            return Err(format!("unexpected B reply {answer}"));
+        }
+        Ok(())
+    });
+    let (b_log_body, b_got_body, b_gate) = (b_log.clone(), b_got.clone(), gate.clone());
+    let b_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
+        let first = ctx
+            .received_frame()
+            .ok_or("the child must receive the frame before validity expires")?;
+        if first.scene != 1 {
+            return Err(format!("unexpected delegated epoch {}", first.scene));
+        }
+        b_got_body.store(true, Ordering::SeqCst);
+        while !b_gate.load(Ordering::SeqCst) && !ctx.cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if ctx.cancelled() {
+            return Ok(());
+        }
+        let read_expired = ctx.received_frame().is_none();
+        let action = match ctx.act(Action::Click { x: 8, y: 8 }) {
+            Ok(status) => format!("{status:?}"),
+            Err(error) => format!("{error:?}"),
+        };
+        b_log_body.lock().unwrap().push((read_expired, action));
+        ctx.reply(json!({"ok": true}));
+        Ok(())
+    });
+    let mut programs = ProgramRegistry::new();
+    programs.install(program_spec(31, Body::Thread(a_body)));
+    programs.install(program_spec(32, Body::Thread(b_body)));
+    let mut fx = Fixture::with_programs(programs);
+    let mut a_config = to_function(external("go"), 31, "run");
+    // The parent opportunity is NOW; the sample was captured 50 ms later.
+    // Validity (100 ms from the opportunity) ends at NOW+100 ms, while the
+    // capture evidence itself is still fresh until NOW+150 ms. The child must
+    // inherit the earlier absolute deadline.
+    a_config.validity.max_age_ms = Some(100);
+    let a = fx
+        .host
+        .register(
+            0,
+            Ring::Reactor,
+            Rights::ALL,
+            Arc::new(a_config),
+            fx.clock.now(),
+        )
+        .expect("caller A registers");
+    let b = fx
+        .host
+        .register(
+            1,
+            Ring::Reactor,
+            Rights::ALL,
+            Arc::new(to_function(callable_signal(), 32, "run")),
+            fx.clock.now(),
+        )
+        .expect("child B registers");
+    *b_cell.lock().unwrap() = Some(b);
+    let entry = fx.host.kernel().resolve(32, "run").expect("B entry exists");
+    assert!(fx.host.kernel_mut().set_call_grant(a, entry, true));
+    let old = Arc::new(frame(1, 1, NOW + 50 * MS));
+    fx.host
+        .frames()
+        .publish_in_scene(old, fx.host.scene().generation);
+    assert_eq!(
+        fx.host.deliver(
+            Event::ExternalChannel {
+                channel: "go".to_owned(),
+            },
+            fx.clock.now(),
+        ),
+        1
+    );
+    let start = NOW + 60 * MS;
+    fx.clock.set(start);
+    let wall = Instant::now() + WAIT_LIMIT;
+    while !b_got.load(Ordering::SeqCst) {
+        assert!(Instant::now() < wall, "B did not receive the parent frame in time");
+        fx.host.step(start);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fx.clock.now(), start);
+    assert!(start < NOW + 100 * MS, "the child received before the parent validity ended");
+    fx.clock.set(NOW + 100 * MS);
+    gate.store(true, Ordering::SeqCst);
+    let wall = Instant::now() + WAIT_LIMIT;
+    while b_log.lock().unwrap().is_empty() {
+        assert!(Instant::now() < wall, "B did not settle at the parent validity boundary");
+        fx.host.step(NOW + 100 * MS);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let result = b_log.lock().unwrap()[0].clone();
+    assert!(
+        result.0,
+        "the child frame read must be refused at the parent validity deadline"
+    );
+    assert!(
+        result.1.contains("Stale"),
+        "the child action must be Stale at the parent validity deadline: {}",
+        result.1
+    );
+    assert!(fx.device.acts().is_empty(), "the Stale child action reached no device");
+    fx.host.shutdown();
 }

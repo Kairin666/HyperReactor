@@ -710,7 +710,9 @@ impl Host {
             || (frame.width, frame.height) != expected.dimensions()
             || frame.encoded
             || frame.pixels.len() as u64 > max_bytes
-            || now.checked_sub(frame.captured_us)? > max_age_ms.saturating_mul(1_000)
+            // Half-open freshness interval, matching program latest reads and
+            // the kernel action/evidence gate: age == limit is already stale.
+            || now.checked_sub(frame.captured_us)? >= max_age_ms.saturating_mul(1_000)
         {
             return None;
         }
@@ -721,11 +723,15 @@ impl Host {
         let until = at.saturating_add(max_age_ms.saturating_mul(1_000));
         let oldest = turn.evidence_us().map_or(at, |old| old.min(at));
         let deadline = turn.evidence_deadline_us().map_or(until, |old| old.min(until));
+        let generation = turn
+            .evidence_generation()
+            .map_or(sample_generation, |old| old.min(sample_generation));
         let round = self.rounds.get_mut(id)?;
         turn.set_evidence(Some(oldest), Some(deadline));
+        turn.set_evidence_generation(Some(generation));
         round.evidence_us = Some(oldest);
         round.evidence_deadline_us = Some(deadline);
-        round.evidence_generation = Some(sample_generation);
+        round.evidence_generation = Some(generation);
         Some(frame)
     }
 

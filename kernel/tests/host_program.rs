@@ -3289,6 +3289,8 @@ fn managed_roi_tiles_and_relay() {
         "widen",
         "swapped",
         "revoke",
+        "stale_scene_relay",
+        "expired_relay",
     ] {
         managed_roi_case(mode);
     }
@@ -3377,6 +3379,12 @@ fn main() {
                 println!("ROI2 {} {} true", f[10], f[2]);
             } else {
                 let x = if f[18] == "\"widen\"" { 10 } else { 12 };
+                if f[18].contains("stale_scene_relay") || f[18].contains("expired_relay") {
+                    // Give the host a window to move the scene or cross the
+                    // evidence deadline after mapping the first ROI2 tile,
+                    // before this terminal FWD1 relay reaches the kernel.
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
                 println!("ROI2 {} {} FWD1 {{\"to\":\"T3\",\"roi\":[{},20,1,1],\"args\":42}}", f[2],f[10],x);
             }
             continue;
@@ -3409,11 +3417,12 @@ fn main() {
     let to = recipient.clone();
     let done = Arc::new(Mutex::new(None));
     let result = done.clone();
-    let mut deps = HostDeps::new(Arc::new(RecordingDevice::new(scene(
+    let device = Arc::new(RecordingDevice::new(scene(
         "https://example.com",
         1,
         1,
-    ))));
+    )));
+    let mut deps = HostDeps::new(device.clone());
     deps.runners.push(Box::new(Driver(runner.clone())));
     let mut sink_id = 19;
     // A fresh, exactly sized probe would be consumed if the downstream
@@ -3592,8 +3601,30 @@ fn main() {
         1
     );
     let mut revoked = false;
+    let mut moved = false;
+    let mut expired = false;
     wait_condition("managed ROI reply", || {
         host.step(clock.advance(100));
+        // The worker pauses before its terminal FWD1. Once the first ROI2
+        // grant has consumed a reserved tile, a new scene generation or a
+        // clock past the inherited deadline must stop the relay before it
+        // can hand the old parent capability to the sink.
+        if matches!(mode, "stale_scene_relay" | "expired_relay") && reserve.hits() >= 1 {
+            if mode == "stale_scene_relay" && !moved {
+                moved = true;
+                device.push(hyperreactor_kernel::adapter::DeviceMessage::Event(
+                    hyperreactor_kernel::adapter::Event {
+                        kind: hyperreactor_kernel::adapter::EventKind::Scene,
+                        epoch: Some(1),
+                        revision: Some(2),
+                        data: json!({"type": "event", "kind": "scene", "url": "https://example.com/next"}),
+                    },
+                ));
+            } else if mode == "expired_relay" && !expired {
+                expired = true;
+                clock.set(NOW + 2_000 * MS);
+            }
+        }
         if mode == "revoke" && !revoked && seen.load(Ordering::SeqCst) == 1 {
             assert!(
                 host.kernel_mut()

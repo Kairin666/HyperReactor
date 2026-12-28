@@ -2212,10 +2212,19 @@ impl Deployer {
         now: u64,
         cancelled: impl FnMut(SubmissionId, u64, Option<io::Error>),
     ) -> Option<CallId> {
-        let input = (!self.roi_inputs.is_empty()).then(|| (host.frames().clone(), host.scene().epoch));
+        // Always carry the host scene identity and generation: frame-carrying
+        // managed calls need them even when no automatic ROI input is enabled,
+        // so the kernel grant can reject an old-scene or expired capability.
+        let input = Some((
+            host.frames().clone(),
+            host.scene().epoch,
+            host.scene().generation,
+        ));
         self.next_inner(host.kernel_mut(), now, cancelled, |turn, event| {
             turn.arguments().map_or_else(|| event.to_string(), |value| value.to_string()).into_bytes()
-        }, input.as_ref().map(|(frames, scene)| (frames.as_ref(), *scene)))
+        }, input.as_ref().map(|(frames, epoch, generation)| {
+            (frames.as_ref(), *epoch, *generation)
+        }))
     }
 
     fn next_inner(
@@ -2224,7 +2233,7 @@ impl Deployer {
         now: u64,
         mut cancelled: impl FnMut(SubmissionId, u64, Option<io::Error>),
         encode: impl Fn(&Turn, u64) -> Vec<u8>,
-        input: Option<(&crate::host::program::FrameStore, u64)>,
+        input: Option<(&crate::host::program::FrameStore, u64, u64)>,
     ) -> Option<CallId> {
         self.last_event = None;
         let mut order: Vec<SubmissionId> = self.active.into_iter().collect();
@@ -2288,15 +2297,27 @@ impl Deployer {
                 });
                 continue;
             }
-            if !item.turn.has_frame_argument() && !self.roi_inputs.is_empty()
-                && self.roi_inputs.contains(&item.turn.source())
-                && input.and_then(|(store, scene)| {
-                    k.attach_managed_input(&mut item.turn, store, scene, now)
-                }).is_none()
-            {
-                k.fail(item.turn);
-                cancelled(id, item.event, None);
-                continue;
+            let wants_attached_input = !item.turn.has_frame_argument()
+                && !self.roi_inputs.is_empty()
+                && self.roi_inputs.contains(&item.turn.source());
+            if wants_attached_input {
+                let attached = match input {
+                    Some((store, scene_epoch, scene_generation)) => k
+                        .attach_managed_input(
+                            &mut item.turn,
+                            store,
+                            scene_epoch,
+                            scene_generation,
+                            now,
+                        )
+                        .is_some(),
+                    None => false,
+                };
+                if !attached {
+                    k.fail(item.turn);
+                    cancelled(id, item.event, None);
+                    continue;
+                }
             }
             // The turn snapshot follows lane reordering, retries and adoption.
             // Bind before duplicating any handle or queueing worker input.
@@ -2315,6 +2336,7 @@ impl Deployer {
             }
             let mut roi = Vec::new();
             if item.turn.has_frame_argument() {
+                let scene_generation = input.map(|(_, _, generation)| generation);
                 let granted =
                     v.worker
                         .as_ref()
@@ -2326,6 +2348,8 @@ impl Deployer {
                                 self.roi_reserve.as_deref(),
                                 self.roi_plan.as_ref(),
                                 &mut roi,
+                                now,
+                                scene_generation,
                             )
                             .is_ok()
                         });
