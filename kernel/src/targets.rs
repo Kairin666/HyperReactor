@@ -2435,7 +2435,7 @@ mod recovery_fence_tests {
 
         // No scene is active: an operator may still inspect and dispose of a
         // recovered quarantine, but confirm must be refused while it exists.
-        assert!(!set.confirm(task_a, 600));
+        assert!(!set.confirm_task(task_a, 600));
         assert_eq!((set.ledger_stats(task_a).consumed, set.ledger_stats(task_a).quarantined), (1, 2));
         assert_eq!(set.resolve_quarantine_host(task_a, identity(99), Resolution::Released, 700), (Disposition::Unknown, None));
         let (disposition, previous) = set.resolve_quarantine_host(task_a, identity(3), Resolution::Consumed, 700);
@@ -2455,11 +2455,11 @@ mod recovery_fence_tests {
         assert_eq!(disposition, Disposition::Released);
         assert_eq!(previous.map(|entry| (entry.reason, entry.since_us)), Some((QuarantineReason::Uncertain, 110)));
         assert_eq!((set.ledger_stats(task_a).consumed, set.ledger_stats(task_a).quarantined), (2, 0));
-        assert!(set.confirm(task_a, 900), "confirm is allowed once recovered quarantine is resolved");
+        assert!(set.confirm_task(task_a, 900), "confirm is allowed once recovered quarantine is resolved");
         let cleared = set.ledger_stats(task_a);
         assert_eq!((cleared.consumed, cleared.quarantined, cleared.last_active_us), (0, 0, None));
 
-        assert!(set.confirm(task_b, 900), "consumed-only recovered key is confirmed explicitly");
+        assert!(set.confirm_task(task_b, 900), "consumed-only recovered key is confirmed explicitly");
         assert_eq!(set.ledger_stats(task_b).consumed, 0);
         assert!(set.release_task(task_d, 1_000), "raw explicit release also clears a recovered key");
         assert_eq!(set.ledger_stats(task_d).quarantined, 0);
