@@ -1473,6 +1473,8 @@ fn ring2_macro_selector_explicitly_refuses_forged_tools_despite_grants_and_archi
         ("view", r#"{"mode":"wide","window":{"kind":"latest","count":1}}"#.to_owned()),
         ("trace", r#"{"op":"node","node":1}"#.to_owned()),
         ("define", forged_define.clone()),
+        ("macro", r#"{"id":"fast@1"}"#.to_owned()),
+        ("run", r#"{"macro":{"id":"fast@1"}}"#.to_owned()),
         ("text", r#"{"text":"forged"}"#.to_owned()),
         ("wait", r#"{"ms":1}"#.to_owned()),
         ("renew", r#"{}"#.to_owned()),

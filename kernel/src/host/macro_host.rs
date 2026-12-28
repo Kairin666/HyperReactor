@@ -1463,15 +1463,6 @@ fn legacy_after(
     Ok(after)
 }
 
-fn split_id_version(raw: &str) -> (&str, Option<u32>) {
-    if let Some((id, suffix)) = raw.rsplit_once('@')
-        && let Ok(version) = suffix.parse::<u32>()
-    {
-        return (id, Some(version));
-    }
-    (raw, None)
-}
-
 fn adapt_args(def: &MacroDef, args: &[Value]) -> Result<Value, String> {
     if args.is_empty() {
         return Ok(json!({}));
@@ -1494,7 +1485,10 @@ fn invoke(
     args: &[Value],
     now: u64,
 ) {
-    let (id, requested_version) = split_id_version(raw_id);
+    let Some((id, requested_version)) = super::parser::macro_reference(raw_id) else {
+        round.refuse(queued, "invalid macro id or version");
+        return;
+    };
     let version = requested_version.or_else(|| {
         host.macro_runner()
             .registry()

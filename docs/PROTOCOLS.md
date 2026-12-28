@@ -12,7 +12,7 @@
 |---|---|---|
 | `Effect` | `op`、`target`、`text`、`count`、`window`、`restore`、`after`、`resources` | 设备效果，见第 6 节 |
 | `Manage` | `tg` | Trigger 管理命令，保留 tg 原文；语法解析与执行在后续任务 |
-| `Macro` | `id`、`args` | 运行本轮已发布的宏。`id` 是发布名：Compact 里是十进制编号文本，JSON 命令里是代码；Ring 2 选择器轮次的 `run(op)` 里是宿主发布的路由名。`args` 为空表示没有参数 |
+| `Macro` | `id`、`args` | 运行已发布的宏。Compact 使用十进制编号文本，JSON 命令使用宏名并可指定版本。Ring 2 选择器的 `run(op)` 使用宿主发布的路由名。`args` 为空表示没有参数 |
 | `Define` | `target`、`code`、`steps` | 向 `target` 发布宏 `code`；`steps` 为空表示撤回。`steps` 是规范化后的命令对象数组 |
 | `Signal` | `to`、`payload` | 向具名目标发信号 |
 | `Call` | `to`、`args` | 调用具名入口并等待一次回复 |
@@ -62,7 +62,7 @@ Functions 读取原始参数字节时逐层检查对象。同一对象内的键�
 | `any` | `{"ids":[n…],"count":1}` | `Effect`；`ids` 非空、互不相同、不超过 128（与模型菜单 `maxItems=128` 一致）；`count` 必须恰为 1，缺失/0/大于 1/非整数拒绝，`count>1` 返回 `Unsupported`（多选未交付） |
 | `track` | `{"id":n,"method"?:m}` 或 `{"name":s}` | `Effect`；数字 `id` 形式保留对象引用 `object:<id>:<m>`（`m` 为 `last_position` 默认或 `constant_velocity`）；`name` 单独使用（不得与 id/method 混用，去空白后非空、≤8192 字节/MAX_TEXT、无控制字符；配置 `tools.vision.tracks[].name` 同样校验，按原样匹配不自动 trim），原样传给 track 工具，寻址宿主绑定的 `tools.vision.tracks[].name`。P04：可再加可选 `algorithm`（安全算法名）与 `version`（正整数 pin）；`algorithm` 可与 `id` 或 `name` 同用，`method` 与 `algorithm` 互斥，`name+method` 仍 Malformed，`version` 必须有显式 `algorithm` 或旧 `method`。只接受宿主 enabled、已注册工厂且调用者可见的算法；json 字段/versions 校验在 track_body 内、候选查询/设备动作之前（详见 `docs/TRACKING.md`）。 |
 | `tg` | `{"cmd":s}` | `Manage`；`s` 去空白后非空，不超过 8192 字节 |
-| `macro` | `{"id":s,"args"?:[…]}` | `Macro`；`id` 非空且只含 ASCII 字母数字 |
+| `macro` | `{"id":s,"args"?:[…]}` | `Macro` 的宏名为 1 至 64 个 ASCII 字母、数字、`_`、`-` 或 `.`。可在名称后加 `@版本`，如 `click_t2@1`。版本是无前导零的正十进制 u32。单独传 `version` 或其他多余参数会报错 |
 | `define` | `{"target":s,"code":c,"steps":[…]}` | `Define`；`c` 是单个大写字母 A–Z，`steps` 不超过 16 条 |
 | `signal` | `{"to":s,"payload"?:v}` | `Signal`；载荷序列化后不超过 2048 字节，缺省为 `null` |
 | `call` | `{"to":s,"args"?:v}` | `Call` |
@@ -134,6 +134,8 @@ Functions 读取原始参数字节时逐层检查对象。同一对象内的键�
 `{"tg":"+","afterMs":100}` 返回 `Malformed`，见第 9 节。
 
 ### 3.3 工具名
+
+普通 `macro` 未指定版本时选择最高的未退役版本。指定版本时只检查该版本。宿主在调用时核对本轮和当前的允许清单、版本状态及授权，拒绝后不会改用其他版本。正式 Ring 2 选择器仅接受本轮菜单列出的 `run({"op":"名称@版本"})`，即使引用同一版本，直接调用 `macro` 或给 `run` 传入命令包装也会被拒绝。
 
 传输事件带工具名时：
 

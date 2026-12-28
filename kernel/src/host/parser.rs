@@ -337,7 +337,7 @@ enum Command {
     View(Value),
     Trace(Value),
     Manage { tg: String },
-    Macro { id: String, args: Vec<Value> },
+    Macro { id: String, args: Vec<Value>, selector_run: bool },
     Define {
         target: String,
         code: String,
@@ -389,7 +389,7 @@ impl Command {
             Self::View(raw) => IntentKind::View(raw),
             Self::Trace(raw) => IntentKind::Trace(raw),
             Self::Manage { tg } => IntentKind::Manage { tg },
-            Self::Macro { id, args } => IntentKind::Macro { id, args },
+            Self::Macro { id, args, .. } => IntentKind::Macro { id, args },
             Self::Define {
                 target,
                 code,
@@ -485,7 +485,7 @@ impl Command {
             Self::View(raw) => json!({"view": raw}),
             Self::Trace(raw) => json!({"trace": raw}),
             Self::Manage { tg } => json!({"tg": {"cmd": tg}}),
-            Self::Macro { id, args } => json!({"macro": {"id": id, "args": args}}),
+            Self::Macro { id, args, .. } => json!({"macro": {"id": id, "args": args}}),
             Self::Define {
                 target,
                 code,
@@ -911,6 +911,22 @@ fn algorithm_ref(name: &str, version: Option<&Value>) -> Result<TrackAlgorithmRe
     Ok(TrackAlgorithmRef::new(name, version))
 }
 
+/// Published names use the registry's label rules. A pin is the canonical
+/// decimal spelling emitted in a selector menu, never a fallback to latest.
+pub(super) fn macro_reference(raw: &str) -> Option<(&str, Option<u32>)> {
+    use crate::macros::def::{MAX_ID_LEN, is_label};
+    let (id, version) = match raw.split_once('@') {
+        Some((id, pin)) => {
+            if pin.starts_with('0') || !pin.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (id, Some(pin.parse().ok()?))
+        }
+        None => (raw, None),
+    };
+    is_label(id, MAX_ID_LEN).then_some((id, version))
+}
+
 fn parse_canonical(
     op: &'static str,
     params: Value,
@@ -1225,12 +1241,15 @@ fn parse_canonical(
             no_resources(resources)?;
             let m = object(&params)?;
             let id = non_empty(m, "id")?;
-            if m.len() > 2 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            if !m.keys().all(|k| matches!(k.as_str(), "id" | "args"))
+                || macro_reference(id).is_none()
+            {
                 return Err(ParseError::Malformed);
             }
             Ok(Command::Macro {
                 id: id.to_owned(),
                 args: array(m, "args")?,
+                selector_run: false,
             })
         }
         "define" => {
@@ -1628,6 +1647,7 @@ fn command_for_tool(name: &str, value: Value) -> Result<Command, ParseError> {
             .map(|id| Command::Macro {
                 id: id.to_owned(),
                 args: Vec::new(),
+                selector_run: true,
             })
             .ok_or(ParseError::Malformed);
     }
@@ -1673,6 +1693,15 @@ struct Partial {
     bytes: Vec<u8>,
 }
 
+#[derive(Debug)]
+struct SealedFunction {
+    name: String,
+    arguments: Vec<u8>,
+    // Only run({"op": ...}) may select an advertised operation. Other
+    // command forms also produce a Macro intent, losing this distinction.
+    selector_run: bool,
+}
+
 /// Native tool calls. Intents are produced only when a call is sealed, by
 /// `FunctionArgsDone` or by `ItemDone` of a `function_call` item.
 #[derive(Debug, Default)]
@@ -1683,7 +1712,7 @@ pub struct FunctionsParser {
     aliases: HashMap<String, String>,
     // Explicit call ids are reserved even before their first argument arrives.
     declared: HashSet<String>,
-    sealed: HashMap<String, (String, Vec<u8>)>,
+    sealed: HashMap<String, SealedFunction>,
 }
 
 impl Default for Round {
@@ -1848,11 +1877,11 @@ impl FunctionsParser {
             return Err(ParseError::Closed);
         }
         let key = self.key(call_id).to_owned();
-        if let Some((_, sealed_args)) = self.sealed.get(&key) {
+        if let Some(sealed) = self.sealed.get(&key) {
             // Once the call is sealed only fragments of the sealed arguments
             // may still arrive.
             let consistent =
-                delta.is_empty() || sealed_args.windows(delta.len()).any(|w| w == delta);
+                delta.is_empty() || sealed.arguments.windows(delta.len()).any(|w| w == delta);
             return if consistent {
                 Ok(())
             } else {
@@ -1920,16 +1949,25 @@ impl FunctionsParser {
         } else {
             name.to_owned()
         };
-        if let Some((sealed_name, sealed_args)) = self.sealed.get(key) {
-            return if *sealed_name == name && *sealed_args == args {
+        if let Some(sealed) = self.sealed.get(key) {
+            return if sealed.name == name && sealed.arguments == args {
                 Ok(())
             } else {
                 Err(ParseError::Conflict)
             };
         }
         let value = super::unique_json::parse(&args).map_err(|_| ParseError::Malformed)?;
-        let intent = self.round.seal(command_for_tool(&name, value)?.into_kind())?;
-        self.sealed.insert(key.to_owned(), (name, args));
+        let command = command_for_tool(&name, value)?;
+        let selector_run = matches!(command, Command::Macro { selector_run: true, .. });
+        let intent = self.round.seal(command.into_kind())?;
+        self.sealed.insert(
+            key.to_owned(),
+            SealedFunction {
+                name,
+                arguments: args,
+                selector_run,
+            },
+        );
         out.push(intent);
         Ok(())
     }
@@ -2220,8 +2258,13 @@ impl Parser {
         let Self::Functions(parser) = self else {
             return None;
         };
-        let (key, (name, arguments)) = parser.sealed.get_key_value(parser.key(id))?;
-        Some((key, name, arguments))
+        let (key, sealed) = parser.sealed.get_key_value(parser.key(id))?;
+        Some((key, &sealed.name, &sealed.arguments))
+    }
+
+    pub(super) fn is_selector_run(&self, id: &str) -> bool {
+        matches!(self, Self::Functions(parser)
+            if parser.sealed.get(parser.key(id)).is_some_and(|call| call.selector_run))
     }
 
     pub fn feed(&mut self, seq: u64, event: &Event) -> Step {
