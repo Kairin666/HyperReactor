@@ -622,6 +622,7 @@ fn operator_sixteen_slow_connections_are_capped_with_503_then_release_after_dead
         stream.write_all(b"P").expect("partial request line starts the worker");
         slow.push(stream);
     }
+    thread::sleep(Duration::from_millis(100));
     // The accept queue is ordered: after 16 accepted partial requests the 17th
     // well-formed authorized request receives the worker-direct busy refusal.
     let busy = send_raw(&mut world.host, &mut runtime, &world.clock, authorized(addr, TOKEN, &json!({"op":"list"})));
