@@ -162,6 +162,14 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 
 **边界（硬）**：`output.actions`（动作白名单，接受适配器名与内核入口名）、`output.macros`、`output.lifecycle`（tg 行映射到 `fire/renew/pause/resume/stop/delete/copy/new`，非生命周期动词在白名单非空时被拒）、`output.max_actions`。越界意图不执行，返回简短错误回执，并发射 `intent.refused` 事件。
 
+**直接动作回执**随 Functions 轮次提交。每个获准入队的直接动作按原 `call_id` 配对一条 `function_call_output`，`output` 是形如 `{"status":"applied"}` 的 JSON 字符串。回执只带状态，省略设备诊断和动作参数。
+
+服务商用消息项的 `id` 传递参数时，宿主按已声明的 `call_id` 关联调用、事件和回执。完整调用项和参数完成事件可以先后到达，分支只保留一次调用，优先保留完整项。无法解析出非空调用编号或试图改绑已用编号时，宿主报告协议错误，不会发出新的动作。
+
+- `applied` 表示设备确认执行或宿主已完成输出。已下发的动作若随后被撤权，仍保留真实回执。
+- `uncertain` 表示结果无法确认。宿主不会重放该动作，也不会放行依赖其成功的动作。
+- `rejected` 表示执行被拒绝或失败。内核还能给出 `denied`、`condition_failed`、`stale`、`skipped` 和 `cancelled`。入队前拒绝的调用沿用原错误回执。
+
 **共享工具的输出范围**取触发时的配置，叠加当前权限和实际提供的入口。菜单、工具搜索和执行都按目标区分。特别是 `output.actions` 仅含 `type` 时，坐标填入也会被拒绝。原来依靠 `type` 填入坐标的配置应显式增加 `fill_at`，并在工具列表中提供该入口。
 
 | `output.actions` 中的名称 | 模型可使用的形式 |

@@ -1306,7 +1306,15 @@ impl DeviceBridge {
                 self.unknown_local.push(stream);
             }
         }
+        let outcome = match event {
+            EventKind::EffectApplied => DeviceOutcome::Applied,
+            EventKind::EffectRejected => DeviceOutcome::Rejected,
+            _ => DeviceOutcome::Uncertain,
+        };
         if let Some(state) = pending.round.and_then(|id| ctx.rounds.get_mut(id)) {
+            if let Some(call) = state.function_effects.get_mut(&pending.effect_id) {
+                call.device = Some(outcome);
+            }
             match event {
                 EventKind::EffectApplied => state.ledger.applied += 1,
                 EventKind::EffectRejected => state.ledger.rejected += 1,
@@ -1338,11 +1346,6 @@ impl DeviceBridge {
             "ticket": pending.device.get(),
         });
         if let Some(session) = self.session {
-            let outcome = match event {
-                EventKind::EffectApplied => DeviceOutcome::Applied,
-                EventKind::EffectRejected => DeviceOutcome::Rejected,
-                _ => DeviceOutcome::Uncertain,
-            };
             let record = pending.record(session, outcome, now);
             data["action_id"] = json!(record.id);
             self.remember(record);

@@ -19,7 +19,7 @@ use super::intent::{
 };
 use crate::inference::Protocol;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Local stand-in for the transport event of `docs/ARCHITECTURE.md` section 8.
 #[derive(Debug, Clone, PartialEq)]
@@ -1681,6 +1681,8 @@ pub struct FunctionsParser {
     partial: HashMap<String, Partial>,
     names: HashMap<String, String>,
     aliases: HashMap<String, String>,
+    // Explicit call ids are reserved even before their first argument arrives.
+    declared: HashSet<String>,
     sealed: HashMap<String, (String, Vec<u8>)>,
 }
 
@@ -1737,11 +1739,8 @@ impl FunctionsParser {
         self.round.finish(!self.partial.is_empty())
     }
 
-    fn key(&self, key: &str) -> String {
-        self.aliases
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| key.to_owned())
+    fn key<'a>(&'a self, key: &'a str) -> &'a str {
+        self.aliases.get(key).map(String::as_str).unwrap_or(key)
     }
 
     fn consume(&mut self, seq: u64, event: &Event, out: &mut Vec<Intent>) -> Result<(), ParseError> {
@@ -1758,7 +1757,7 @@ impl FunctionsParser {
                 name,
                 arguments,
             } => {
-                let key = self.key(call_id);
+                let key = self.key(call_id).to_owned();
                 self.seal_call(&key, name, arguments.as_bytes(), out)
             }
             Event::Completed { .. } => self.complete(out),
@@ -1770,14 +1769,40 @@ impl FunctionsParser {
     /// Both resolve to the call id.
     fn link(&mut self, item: &Value) -> Result<String, ParseError> {
         let id = item_field(item, "id");
-        let call_id = item_field(item, "call_id");
-        if let (Some(id), Some(call_id)) = (id, call_id)
-            && id != call_id
-        {
+        let Some(call_id) = item_field(item, "call_id") else {
+            return id.map(|id| self.key(id).to_owned()).ok_or(ParseError::Malformed);
+        };
+        if self.aliases.contains_key(call_id) {
+            return Err(ParseError::Conflict);
+        }
+        if let Some(id) = id.filter(|id| *id != call_id) {
+            if self.declared.contains(id)
+                || self.sealed.contains_key(id)
+                || self.aliases.get(id).is_some_and(|known| known != call_id)
+            {
+                return Err(ParseError::Conflict);
+            }
+            // Some transports learn the call id only at ItemDone. Move any
+            // earlier fragments before seal_call compares the complete bytes.
+            // Two independent buffers cannot be safely concatenated.
+            if let Some(early) = self.partial.remove(id) {
+                if self.partial.contains_key(call_id) || self.sealed.contains_key(call_id) {
+                    return Err(ParseError::Conflict);
+                }
+                self.partial.insert(call_id.to_owned(), early);
+            }
+            if let Some(name) = self.names.remove(id) {
+                if self.names.get(call_id).is_some_and(|known| *known != name)
+                    || (!item_name(item).is_empty() && item_name(item) != name)
+                {
+                    return Err(ParseError::Conflict);
+                }
+                self.names.insert(call_id.to_owned(), name);
+            }
             self.aliases.insert(id.to_owned(), call_id.to_owned());
         }
-        let primary = call_id.or(id).ok_or(ParseError::Malformed)?;
-        Ok(self.key(primary))
+        self.declared.insert(call_id.to_owned());
+        Ok(call_id.to_owned())
     }
 
     fn item_added(&mut self, v: &Value) -> Result<(), ParseError> {
@@ -1822,7 +1847,7 @@ impl FunctionsParser {
         if self.round.ended {
             return Err(ParseError::Closed);
         }
-        let key = self.key(call_id);
+        let key = self.key(call_id).to_owned();
         if let Some((_, sealed_args)) = self.sealed.get(&key) {
             // Once the call is sealed only fragments of the sealed arguments
             // may still arrive.
@@ -1866,6 +1891,9 @@ impl FunctionsParser {
     ) -> Result<(), ParseError> {
         if self.round.ended {
             return Err(ParseError::Closed);
+        }
+        if key.trim().is_empty() {
+            return Err(ParseError::Malformed);
         }
         let pending = self.partial.remove(key);
         let known = pending
@@ -2183,6 +2211,17 @@ impl Parser {
             Self::Compact(_) => Protocol::Compact,
             Self::Symbols(_) => Protocol::Symbols,
         }
+    }
+
+    /// The identity and payload actually sealed by the Functions parser.
+    /// Providers may key argument events by item id and omit fields supplied
+    /// in earlier events. History and effect receipts must use this same call.
+    pub(super) fn sealed_function(&self, id: &str) -> Option<(&str, &str, &[u8])> {
+        let Self::Functions(parser) = self else {
+            return None;
+        };
+        let (key, (name, arguments)) = parser.sealed.get_key_value(parser.key(id))?;
+        Some((key, name, arguments))
     }
 
     pub fn feed(&mut self, seq: u64, event: &Event) -> Step {

@@ -1064,6 +1064,393 @@ fn explicit_extra_classes_on_an_any_click_serialize_with_speak_end_to_end() {
 
 
 
+fn direct_function_result(input: &[serde_json::Value], id: &str) -> serde_json::Value {
+    let pair = input
+        .iter()
+        .filter(|item| item["call_id"] == id)
+        .collect::<Vec<_>>();
+    assert_eq!(pair.len(), 2, "one call and one receipt for {id}: {pair:?}");
+    assert_eq!(pair[0]["type"], "function_call");
+    assert_eq!(pair[1]["type"], "function_call_output");
+    serde_json::from_str(pair[1]["output"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn direct_function_receipts_reject_a_declared_call_reused_as_an_item_alias() {
+    use hyperreactor_kernel::transport::{MapStatus, ResponseMapper, SseFrame};
+    let mut mapper = ResponseMapper::new();
+    let mut mapped = Vec::new();
+    for data in [
+        json!({"type":"response.output_item.added","output_index":0,
+            "item":{"type":"function_call","id":"fc_123","call_id":"call_123","name":"click"}}),
+        json!({"type":"response.output_item.added","output_index":1,
+            "item":{"type":"function_call","id":"call_123","call_id":"call_456","name":"click"}}),
+        json!({"type":"response.function_call_arguments.done","output_index":0,
+            "item_id":"fc_123","arguments":r#"{"x":1,"y":2}"#}),
+    ] {
+        let frame = SseFrame {
+            event: data["type"].as_str().unwrap().into(),
+            data: data.to_string(),
+            id: None,
+        };
+        assert_eq!(mapper.map(&frame, &mut mapped), MapStatus::Event);
+    }
+    assert!(
+        matches!(mapped.last(), Some(TransportEvent::FunctionArgsDone{call_id,..}) if call_id == "call_123")
+    );
+    assert_function_identity_rejected(mapped.into_iter().map(Step::Event).collect());
+}
+
+#[test]
+fn direct_function_receipts_check_early_deltas_when_the_call_id_arrives_late() {
+    let args = r#"{"x":1,"y":2}"#;
+    let item = json!({
+        "type":"function_call","name":"click","id":"fc_123","call_id":"call_123","arguments":args
+    });
+    let script = |delta: &str| {
+        vec![
+            Step::Event(TransportEvent::ItemAdded(json!({
+                "type":"function_call","name":"click","id":"fc_123"
+            }))),
+            Step::Event(TransportEvent::FunctionArgsDelta {
+                call_id: "fc_123".into(),
+                delta: delta.into(),
+            }),
+            Step::Event(TransportEvent::ItemDone(item.clone())),
+        ]
+    };
+    assert_function_identity_rejected(script(r#"{"x":7,"y":9}"#));
+    check_function_identity(script(args), &item);
+
+    let mut partial = script(args);
+    partial.pop();
+    partial.push(Step::Event(TransportEvent::ItemDone(json!({
+        "type":"function_call","id":"fc_123","call_id":"call_123"
+    }))));
+    check_function_identity(partial, &item);
+
+    let mut ambiguous = script(args);
+    ambiguous.insert(
+        2,
+        Step::Event(TransportEvent::FunctionArgsDelta {
+            call_id: "call_123".into(),
+            delta: args.into(),
+        }),
+    );
+    assert_function_identity_rejected(ambiguous);
+}
+
+fn assert_function_identity_rejected(mut events: Vec<Step>) {
+    events.push(completed());
+    let mut fixture = Fixture::new(vec![events]);
+    fixture.register(0, Ring::Reactor, model(Protocol::Functions));
+    assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+    fixture.settle();
+    assert!(fixture.events(&EventKind::EffectQueued).is_empty());
+    assert!(fixture.acts().is_empty());
+    assert_eq!(fixture.events(&EventKind::RoundAborted).len(), 1);
+}
+
+#[test]
+fn direct_function_receipts_use_the_call_id_when_arguments_use_the_item_id() {
+    let args = r#"{"x":1,"y":2}"#;
+    let mut item = json!({
+        "type":"function_call", "id":"fc_123", "call_id":"call_123",
+        "name":"click", "arguments":""
+    });
+    let added = Step::Event(TransportEvent::ItemAdded(item.clone()));
+    item["arguments"] = json!(args);
+    let done = Step::Event(TransportEvent::ItemDone(json!({"item":item})));
+    check_function_identity(vec![added, call("fc_123", "click", args), done], &item);
+}
+
+#[test]
+fn direct_function_receipts_use_the_name_and_arguments_from_earlier_events() {
+    let args = r#"{"x":1,"y":2}"#;
+    let added = Step::Event(TransportEvent::ItemAdded(json!({
+        "type":"function_call", "id":"fc_123", "call_id":"call_123", "name":"click"
+    })));
+    let delta = Step::Event(TransportEvent::FunctionArgsDelta {
+        call_id: "fc_123".into(),
+        delta: args.into(),
+    });
+    let expected = json!({
+        "type":"function_call","call_id":"call_123","name":"click","arguments":args
+    });
+    check_function_identity(vec![added, delta, call("fc_123", "", "")], &expected);
+}
+
+#[test]
+fn direct_function_receipts_keep_the_provider_item_when_the_mapper_also_seals_arguments() {
+    use hyperreactor_kernel::transport::{MapStatus, ResponseMapper, SseFrame};
+    let item = json!({
+        "type":"function_call", "id":"fc_123", "call_id":"call_123",
+        "name":"click", "arguments":r#"{"x":1,"y":2}"#, "status":"completed"
+    });
+    let event = "response.output_item.done";
+    let mut mapped = Vec::new();
+    let mut mapper = ResponseMapper::new();
+    let frame = SseFrame {
+        event: event.into(),
+        data: json!({"type":event, "output_index":0, "item":item}).to_string(),
+        id: None,
+    };
+    assert_eq!(mapper.map(&frame, &mut mapped), MapStatus::Event);
+    assert!(matches!(
+        mapped.as_slice(),
+        [
+            TransportEvent::ItemDone(_),
+            TransportEvent::FunctionArgsDone { .. }
+        ]
+    ));
+    check_function_identity(mapped.into_iter().map(Step::Event).collect(), &item);
+}
+
+fn check_function_identity(mut events: Vec<Step>, expected: &serde_json::Value) {
+    events.push(completed());
+    let mut fixture = Fixture::new(vec![events, vec![completed()]]);
+    let mut config = model(Protocol::Functions);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    config.context.follow = true;
+    fixture.register(0, Ring::Reactor, config);
+    for _ in 0..2 {
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        fixture.settle();
+    }
+    assert_eq!(fixture.acts().len(), 1);
+    let queued = fixture.events(&EventKind::EffectQueued);
+    assert_eq!(queued.len(), 1);
+    let requests = fixture.transport.requests();
+    let input = &requests[1].input;
+    let calls = input
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .collect::<Vec<_>>();
+    assert_eq!(calls, [expected]);
+    assert_eq!(queued[0].data["call_id"], "call_123");
+    assert_eq!(
+        direct_function_result(input, "call_123"),
+        json!({"status":"applied"})
+    );
+    assert!(!input.iter().any(|item| item["call_id"] == "fc_123"));
+}
+
+#[test]
+fn direct_function_receipts_pair_final_items_and_do_not_repeat_refusals() {
+    let args = r#"{"text":"normal tool"}"#;
+    let mut fixture = Fixture::new(vec![
+        vec![
+            call("spoken", "speak", args),
+            Step::Event(TransportEvent::ItemDone(json!({
+                "type":"function_call","name":"speak","call_id":"spoken",
+                "id":"fc_123","arguments":args
+            }))),
+            call("clicked", "click", r#"{"x":1,"y":2}"#),
+            call("limited", "click", r#"{"x":3,"y":4}"#),
+            completed(),
+        ],
+        vec![completed()],
+    ]);
+    let mut config = model(Protocol::Functions);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    config.context.follow = true;
+    config.output.free_text = false;
+    config.output.max_actions = 2;
+    fixture.register(0, Ring::Reactor, config);
+    for _ in 0..2 {
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        fixture.settle();
+    }
+    assert_eq!(fixture.output.spoken(), ["normal tool"]);
+    assert_eq!(fixture.acts().len(), 1);
+    assert_eq!(fixture.events(&EventKind::EffectApplied).len(), 2);
+    let requests = fixture.transport.requests();
+    let input = &requests[1].input;
+    assert!(input.iter().any(|item| item["id"] == "fc_123"));
+    assert!(
+        direct_function_result(input, "limited")["error"]
+            .as_str()
+            .unwrap()
+            .contains("action limit")
+    );
+    for id in ["spoken", "clicked"] {
+        assert_eq!(
+            direct_function_result(input, id),
+            json!({"status":"applied"})
+        );
+    }
+}
+
+#[test]
+fn direct_function_receipts_distinguish_device_and_dependency_outcomes() {
+    let mut fixture = Fixture::new(vec![
+        vec![
+            call("first", "click", r#"{"x":1,"y":2}"#),
+            call("skip", "click", r#"{"x":3,"y":4,"after":[1]}"#),
+            call("unknown", "click", r#"{"x":5,"y":6}"#),
+            completed(),
+        ],
+        vec![completed()],
+    ]);
+    fixture.device.script([
+        ActScript::rejected("adapter rejection detail"),
+        ActScript::uncertain("adapter uncertainty detail"),
+    ]);
+    let mut config = model(Protocol::Functions);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    config.context.follow = true;
+    fixture.register(0, Ring::Reactor, config);
+    for _ in 0..2 {
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        fixture.settle();
+    }
+    assert_eq!(fixture.acts().len(), 2, "no replay of an uncertain action");
+    assert_eq!(fixture.events(&EventKind::EffectUncertain).len(), 1);
+    let requests = fixture.transport.requests();
+    let input = &requests[1].input;
+    for (id, status) in [
+        ("first", "rejected"),
+        ("skip", "skipped"),
+        ("unknown", "uncertain"),
+    ] {
+        assert_eq!(direct_function_result(input, id), json!({"status":status}));
+    }
+}
+
+#[test]
+fn direct_function_receipts_respect_inflight_results_and_late_replies() {
+    for abandon in [false, true] {
+        let mut fixture = Fixture::new(vec![
+            vec![
+                call("sent", "click", r#"{"x":1,"y":2}"#),
+                call("waiting", "click", r#"{"x":3,"y":4,"after":[1]}"#),
+                completed(),
+            ],
+            vec![completed()],
+        ]);
+        fixture.device.hold_acts(true);
+        let mut config = model(Protocol::Functions);
+        config.lifecycle.renew_mode = RenewMode::Auto;
+        config.context.follow = true;
+        let handle = fixture.register(0, Ring::Reactor, config);
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        assert!(
+            fixture.until(|f| f.device.held_tickets().len() == 1
+                && f.events(&EventKind::EffectQueued).len() == 2)
+        );
+        let ticket = fixture.device.held_tickets()[0];
+        assert!(fixture.device.start_held(ticket));
+        assert!(fixture.events(&EventKind::RoundCommitted).is_empty());
+        let (sent, waiting) = if abandon {
+            assert_eq!(
+                fixture
+                    .host
+                    .abandon_pending_effects(fixture.now, "no reply"),
+                1
+            );
+            ("uncertain", "skipped")
+        } else {
+            assert!(
+                fixture
+                    .host
+                    .kernel_mut()
+                    .revoke(None, handle, Rights::HID, |_, _, _| true)
+            );
+            ("applied", "denied")
+        };
+        assert!(fixture.device.answer_held(ticket, ActScript::applied()));
+        fixture.settle();
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        fixture.settle();
+        assert_eq!(fixture.acts().len(), 1);
+        assert_eq!(fixture.events(&EventKind::EffectDispatched).len(), 1);
+        assert_eq!(
+            fixture.events(&EventKind::EffectApplied).len(),
+            usize::from(!abandon)
+        );
+        assert_eq!(
+            fixture.events(&EventKind::EffectUncertain).len(),
+            usize::from(abandon)
+        );
+        let requests = fixture.transport.requests();
+        let input = &requests[1].input;
+        assert_eq!(
+            direct_function_result(input, "sent"),
+            json!({"status":sent})
+        );
+        assert_eq!(
+            direct_function_result(input, "waiting"),
+            json!({"status":waiting})
+        );
+    }
+}
+
+#[test]
+fn direct_function_receipts_preserve_dependencies_when_the_stream_reopens() {
+    for (script, first) in [
+        (ActScript::applied(), "applied"),
+        (ActScript::uncertain("no confirmation"), "uncertain"),
+    ] {
+        let child = json!({
+            "source":{"kind":"external","external":{"channel":"later"}},
+            "limits":{"max_fires":10,"expires_at_us":900000000},
+            "input":{"blocks":[{"kind":"text","text":"later"}]},
+            "lifecycle":{"renew_mode":"auto"}
+        });
+        let mut fixture = Fixture::new(vec![
+            vec![
+                call("initial", "click", r#"{"x":1,"y":2}"#),
+                call(
+                    "create",
+                    "tg",
+                    &json!({"cmd":format!("new self {child}")}).to_string(),
+                ),
+                call("dependent", "click", r#"{"x":3,"y":4,"after":[1,2]}"#),
+                completed(),
+            ],
+            vec![completed()],
+        ]);
+        fixture.device.script([script]);
+        let mut config = model(Protocol::Functions);
+        config.lifecycle.renew_mode = RenewMode::Auto;
+        config.context.follow = true;
+        fixture.register(0, Ring::System, config);
+        for _ in 0..2 {
+            assert_eq!(
+                fixture.host.deliver(
+                    Event::ExternalChannel {
+                        channel: "parent".into()
+                    },
+                    fixture.now
+                ),
+                1
+            );
+            fixture.settle();
+        }
+        let requests = fixture.transport.requests();
+        let input = &requests[1].input;
+        let created = direct_function_result(input, "create");
+        assert!(created.get("error").is_none(), "{created}");
+        assert_eq!(
+            direct_function_result(input, "initial"),
+            json!({"status":first})
+        );
+        let dependent = direct_function_result(input, "dependent");
+        if first == "applied" {
+            assert_eq!(dependent, json!({"status":"applied"}));
+            assert_eq!(fixture.acts().len(), 2);
+        } else {
+            assert!(
+                dependent["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("dependency 1")
+            );
+            assert_eq!(fixture.acts().len(), 1);
+        }
+    }
+}
+
 #[test]
 fn a_failed_predecessor_skips_its_successor() {
     let mut fixture = Fixture::with_config(

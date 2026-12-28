@@ -317,12 +317,8 @@ impl ModelRound {
     /// Append a tool result to the branch, paired with its call.
     pub fn tool_result(&mut self, queued: &Queued, value: Value) {
         self.outcomes.insert(queued.intent.seq, true);
-        if let Some(call_id) = queued.call_id.clone() {
-            self.output.push(json!({
-                "type": "function_call_output",
-                "call_id": call_id,
-                "output": value.to_string(),
-            }));
+        if let Some(call_id) = &queued.call_id {
+            push_function_result(&mut self.output, call_id, value);
         } else {
             // Compact and Symbols have no call to pair a result with: the
             // receipt enters the branch as a note the next round reads.
@@ -1386,9 +1382,7 @@ fn handle_event(
             Signal::Failed
         }
         other => {
-            let call_id = sealing_call_id(&other);
             let free_text = fields.config.as_ref().is_none_or(|c| c.output.free_text);
-            let item = item_of(&other, free_text);
             let mapped = map_event(&other);
             let output = !matches!(
                 other,
@@ -1423,11 +1417,15 @@ fn handle_event(
                     }
                 }
             }
-            if let Some(item) = item {
-                remember_item_into(fields.output, item);
-            }
             let step = fields.parser.feed(seq, &mapped);
             let intents = step.intents();
+            let call_id = remember_output_item(
+                fields.output,
+                fields.parser,
+                mapped,
+                !intents.is_empty(),
+                free_text,
+            );
             let first = intents.first().map(|intent| intent.seq);
             for intent in intents {
                 if fields.timeline.first_intent_us.is_none() {
@@ -1459,12 +1457,61 @@ fn handle_event(
     }
 }
 
+fn push_function_result(output: &mut Vec<Value>, call_id: &str, value: Value) {
+    output.push(json!({
+        "type": "function_call_output",
+        "call_id": call_id,
+        "output": value.to_string(),
+    }));
+}
+
+/// Collect once per stream while kernel statuses are still available. Device
+/// receipts take precedence over the coarser dependency status. The event bus
+/// can roll over and a round-wide ledger cannot identify the uncertain call.
+fn collect_function_results(host: &mut Host, round: &mut ModelRound) {
+    use crate::{checkpoint::DeviceOutcome, tools::Status};
+    let Some(state) = host.round_mut(round.id) else {
+        return;
+    };
+    if state.function_effects.is_empty() {
+        return;
+    }
+    let functions = std::mem::take(&mut state.function_effects);
+    for call in &round.calls {
+        let Some(function) = functions.get(&call.effect_id) else {
+            continue;
+        };
+        let (status, succeeded) = match function.device {
+            Some(DeviceOutcome::Applied) => ("applied", true),
+            Some(DeviceOutcome::Rejected) => ("rejected", false),
+            Some(DeviceOutcome::Uncertain | DeviceOutcome::Pending | DeviceOutcome::Possible) => {
+                ("uncertain", false)
+            }
+            None => match host.kernel().status(round.stream, call.id) {
+                Some(Status::Success) => ("applied", true),
+                Some(Status::ConditionFailed) => ("condition_failed", false),
+                Some(Status::Stale) => ("stale", false),
+                Some(Status::Denied) => ("denied", false),
+                Some(Status::Skipped) => ("skipped", false),
+                Some(Status::Cancelled) => ("cancelled", false),
+                Some(Status::Failed) => ("rejected", false),
+                Some(Status::Waiting | Status::Running) | None => ("uncertain", false),
+            },
+        };
+        // A deferred dependency can reopen this round on a fresh stream,
+        // where the previous kernel call ids no longer exist.
+        round.outcomes.insert(call.seq, succeeded);
+        push_function_result(&mut round.output, &function.call_id, json!({"status": status}));
+    }
+}
+
 /// Hand the kernel stream back and take the turn.
 fn collect(host: &mut Host, round: &mut ModelRound, now: u64) {
     if let Err(error) = host.kernel_mut().close_stream(round.stream, now) {
         abort(host, round, &format!("the stream could not be closed: {error:?}"), now);
         return;
     }
+    collect_function_results(host, round);
     let mut window = std::mem::replace(&mut host.window, crate::timing::Window::new(1));
     let collected = host.kernel_mut().collect_stream(round.stream, &mut window);
     host.window = window;
@@ -2439,67 +2486,61 @@ fn parser_for(
     }
 }
 
-/// The call a sealing event belongs to.
-fn sealing_call_id(event: &TransportEvent) -> Option<String> {
-    match event {
-        TransportEvent::FunctionArgsDone { call_id, .. } => Some(call_id.clone()),
-        TransportEvent::ItemDone(value) => {
-            let item = parser_item(value);
-            item["call_id"]
-                .as_str()
-                .or_else(|| item["id"].as_str())
-                .map(str::to_owned)
-        }
-        _ => None,
-    }
-}
-
-/// Keep call pairs independently of the text policy. A provider may send
-/// the entire message again at item completion, even without text deltas.
-fn item_of(event: &TransportEvent, free_text: bool) -> Option<Value> {
-    match event {
-        TransportEvent::ItemDone(value) => {
-            let item = parser_item(value);
+/// Use one canonical call id for the intent, its history and its result.
+/// An item completion can replace an earlier synthesized call, while an
+/// argument completion after the provider item must leave that item intact.
+fn remember_output_item(
+    output: &mut Vec<Value>,
+    parser: &Parser,
+    event: ParseEvent,
+    newly_sealed: bool,
+    free_text: bool,
+) -> Option<String> {
+    let mut item = match event {
+        ParseEvent::ItemDone(mut value) => {
+            let item = if value["item"].is_object() {
+                value["item"].take()
+            } else {
+                value
+            };
             match item["type"].as_str() {
-                Some("function_call" | "tool_search_call") => Some(item.clone()),
-                Some("message") if free_text => Some(item.clone()),
-                _ => None,
+                Some("function_call") => item,
+                Some("message") if !free_text => return None,
+                Some("message" | "tool_search_call") => {
+                    output.push(item);
+                    return None;
+                }
+                _ => return None,
             }
         }
-        TransportEvent::FunctionArgsDone {
-            call_id,
-            name,
-            arguments,
-        } => Some(json!({
-            "type": "function_call",
-            "call_id": call_id,
-            "name": name,
-            "arguments": arguments,
-        })),
-        _ => None,
-    }
-}
+        ParseEvent::FunctionArgsDone { call_id, .. } if newly_sealed => {
+            json!({"type": "function_call", "call_id": call_id})
+        }
+        _ => return None,
+    };
 
-/// `ItemAdded` and `ItemDone` carry the item itself or the whole event.
-fn parser_item(value: &Value) -> &Value {
-    match value.get("item") {
-        Some(item) if item.is_object() => item,
-        _ => value,
+    let raw_id = item["call_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .or_else(|| item["id"].as_str())?;
+    let (call_id, name, arguments) = parser.sealed_function(raw_id)?;
+    if item["call_id"] != call_id {
+        item["call_id"] = json!(call_id);
     }
-}
-
-/// Keep the provider's own item for a call, replacing a synthesized one.
-fn remember_item_into(output: &mut Vec<Value>, item: Value) {
-    if item["type"] == "function_call"
-        && let Some(call_id) = item["call_id"].as_str()
-        && let Some(existing) = output.iter_mut().find(|value| {
-            value["type"] == "function_call" && value["call_id"].as_str() == Some(call_id)
-        })
-    {
+    if item["name"].as_str().is_none_or(str::is_empty) {
+        item["name"] = json!(name);
+    }
+    if item["arguments"].as_str().is_none_or(str::is_empty) {
+        item["arguments"] = json!(std::str::from_utf8(arguments).ok()?);
+    }
+    if let Some(existing) = output.iter_mut().find(|value| {
+        value["type"] == "function_call" && value["call_id"].as_str() == Some(call_id)
+    }) {
         *existing = item;
-        return;
+    } else {
+        output.push(item);
     }
-    output.push(item);
+    Some(call_id.to_owned())
 }
 
 fn map_event(event: &TransportEvent) -> ParseEvent {
