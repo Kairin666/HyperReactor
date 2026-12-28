@@ -398,6 +398,8 @@ pub(crate) enum ProgramTextState {
     Ready,
     Empty,
     Failed(String),
+    /// A host-issued tombstone, never inferred from a worker error string.
+    Stopped,
 }
 
 #[derive(Debug, Clone)]
@@ -406,8 +408,17 @@ pub(crate) struct ProgramOutput {
     pub truncated: bool,
     pub state: ProgramTextState,
     pub producer: Handle,
+    target: Target,
     pub round: RoundId,
     pub updated_us: u64,
+}
+
+fn program_text_prefix(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// A due item the scheduler did not start. `at` is the instant at which the
@@ -2923,10 +2934,62 @@ impl Host {
         node
     }
 
-    /// Append a Program text chunk to the bounded cache. A new invocation
-    /// replaces the source's previous text; bytes beyond the per-source cap
-    /// are dropped and marked truncated, and sources beyond the cache cap are
-    /// evicted oldest-updated first.
+    /// Chunks and terminal results share one bounded slot per entry. Host
+    /// round ids follow admission order, even when workers finish out of order.
+    fn program_output_slot(
+        &mut self,
+        source: String,
+        producer: Handle,
+        round: RoundId,
+        now: u64,
+    ) -> Option<&mut ProgramOutput> {
+        let live = self.rounds.get(round)?;
+        if live.program_output_evicted || live.source != producer {
+            return None;
+        }
+        let target = live.target;
+        let current = self.program_output.get(&source);
+        if current.is_some_and(|entry| {
+            entry.round > round
+                || (entry.round == round
+                    && matches!(entry.state, ProgramTextState::Failed(_) | ProgramTextState::Stopped))
+        }) {
+            return None;
+        }
+        if current.is_none()
+            && self.program_output.len() >= MAX_PROGRAM_OUTPUT_SOURCES
+            && let Some(oldest) = self
+                .program_output
+                .iter()
+                .min_by_key(|(_, entry)| (entry.updated_us, entry.round))
+                .map(|(key, _)| key.clone())
+            && let Some(evicted) = self.program_output.remove(&oldest)
+        {
+            // Fence only outstanding writers for this exact entry. A late
+            // chunk or Finish cannot restore an evicted result. The fence
+            // disappears with the round, without a growing list of old keys.
+            for writer in self.rounds.iter_mut() {
+                if writer.target == evicted.target && writer.id <= evicted.round {
+                    writer.program_output_evicted = true;
+                }
+            }
+        }
+        let fresh = || ProgramOutput {
+            text: String::new(),
+            truncated: false,
+            state: ProgramTextState::Empty,
+            producer,
+            target,
+            round,
+            updated_us: now,
+        };
+        let slot = self.program_output.entry(source).or_insert_with(fresh);
+        if slot.round != round {
+            *slot = fresh();
+        }
+        Some(slot)
+    }
+
     pub(crate) fn record_program_text(
         &mut self,
         source: String,
@@ -2935,53 +2998,21 @@ impl Host {
         chunk: &str,
         now: u64,
     ) {
-        let same_run = self
-            .program_output
-            .get(&source)
-            .is_some_and(|entry| entry.round == round);
-        if !same_run {
-            if !self.program_output.contains_key(&source)
-                && self.program_output.len() >= MAX_PROGRAM_OUTPUT_SOURCES
-                && let Some(oldest) = self
-                    .program_output
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.updated_us)
-                    .map(|(key, _)| key.clone())
-            {
-                self.program_output.remove(&oldest);
-            }
-            self.program_output.insert(
-                source.clone(),
-                ProgramOutput {
-                    text: String::new(),
-                    truncated: false,
-                    state: ProgramTextState::Ready,
-                    producer,
-                    round,
-                    updated_us: now,
-                },
-            );
-        }
-        let Some(entry) = self.program_output.get_mut(&source) else {
+        let Some(entry) = self.program_output_slot(source, producer, round, now) else {
             return;
         };
-        entry.updated_us = now;
-        entry.state = ProgramTextState::Ready;
-        let room = MAX_PROGRAM_OUTPUT_BYTES.saturating_sub(entry.text.len());
-        if room == 0 {
-            if !chunk.is_empty() {
-                entry.truncated = true;
-            }
+        // Once a scalar did not fit, later bytes are no longer a prefix.
+        if entry.truncated {
             return;
         }
-        let mut take = chunk.len().min(room);
-        while take > 0 && !chunk.is_char_boundary(take) {
-            take -= 1;
+        let room = MAX_PROGRAM_OUTPUT_BYTES.saturating_sub(entry.text.len());
+        let prefix = program_text_prefix(chunk, room);
+        if !prefix.is_empty() {
+            entry.text.push_str(prefix);
+            entry.state = ProgramTextState::Ready;
+            entry.updated_us = now;
         }
-        entry.text.push_str(&chunk[..take]);
-        if take < chunk.len() {
-            entry.truncated = true;
-        }
+        entry.truncated = prefix.len() < chunk.len();
     }
 
     /// Record the terminal state of a Program invocation: success with no
@@ -2995,69 +3026,35 @@ impl Host {
         error: Option<&str>,
         now: u64,
     ) {
+        let Some(entry) = self.program_output_slot(source, producer, round, now) else {
+            return;
+        };
         if let Some(reason) = error {
-            self.program_output.insert(
-                source,
-                ProgramOutput {
-                    text: String::new(),
-                    truncated: false,
-                    state: ProgramTextState::Failed(reason.to_owned()),
-                    producer,
-                    round,
-                    updated_us: now,
-                },
-            );
-            return;
+            let prefix = program_text_prefix(reason, MAX_PROGRAM_OUTPUT_BYTES);
+            entry.text = String::new();
+            entry.truncated = prefix.len() < reason.len();
+            entry.state = ProgramTextState::Failed(prefix.to_owned());
+            entry.updated_us = now;
+        } else if entry.text.is_empty() {
+            entry.state = ProgramTextState::Empty;
         }
-        if let Some(entry) = self.program_output.get_mut(&source) {
-            if entry.round != round {
-                self.program_output.insert(
-                    source,
-                    ProgramOutput {
-                        text: String::new(),
-                        truncated: false,
-                        state: ProgramTextState::Empty,
-                        producer,
-                        round,
-                        updated_us: now,
-                    },
-                );
-            } else if entry.text.is_empty() {
-                entry.state = ProgramTextState::Empty;
-            }
-            return;
-        }
-        self.program_output.insert(
-            source,
-            ProgramOutput {
-                text: String::new(),
-                truncated: false,
-                state: ProgramTextState::Empty,
-                producer,
-                round,
-                updated_us: now,
-            },
-        );
     }
 
-    /// The Program block text for one round. Distinct, non-leaking states:
-    /// not authorized, producer stopped, not wired, empty, failed, or the
-    /// bounded ready text with its visible source and truncation marker.
-    pub(crate) fn program_block_text(&self, reader: Handle, source: &str) -> String {
-        if let Some(entry) = self.program_output.get(source) {
-            // Explicit stop clears the text and leaves a tombstone. Revealing
-            // that the producer stopped is safe; no old bytes are ever served.
-            if matches!(&entry.state, ProgramTextState::Failed(reason) if reason == "producer stopped") {
-                return format!("[program {source}] failed: producer stopped");
+    /// Resolve visibility once for both block text and its age. Only the host
+    /// may expose a stopped marker after the producer's grants have gone.
+    fn readable_program_output(
+        &self,
+        reader: Handle,
+        source: &str,
+    ) -> Result<Option<&ProgramOutput>, &'static str> {
+        let output = self.program_output.get(source);
+        if let Some(entry) = output {
+            if matches!(entry.state, ProgramTextState::Stopped) {
+                return Ok(output);
             }
-            let authorized =
-                reader == entry.producer || self.harness.has(reader, entry.producer, "read");
-            if !authorized {
-                return format!("[program {source}] failed: not authorized");
+            if reader != entry.producer && !self.harness.has(reader, entry.producer, "read") {
+                return Err("failed: not authorized");
             }
-            // A one-shot Program that fired and exhausted normally still owns
-            // its text; an explicitly stopped/revoked producer (or a reused
-            // slot, state None) does not.
         }
         let installed = source
             .strip_prefix("program:")
@@ -3071,53 +3068,39 @@ impl Host {
                 })
             });
         if !installed {
-            return format!("[program {source}] not-wired: this host has no such program function");
+            return Err("not-wired: this host has no such program function");
         }
-        let Some(entry) = self.program_output.get(source) else {
-            return format!("[program {source}] empty");
+        Ok(output)
+    }
+
+    pub(crate) fn program_block_text(&self, reader: Handle, source: &str) -> String {
+        let entry = match self.readable_program_output(reader, source) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return format!("[program {source}] empty"),
+            Err(reason) => return format!("[program {source}] {reason}"),
         };
-        match &entry.state {
+        let mut out = match &entry.state {
+            ProgramTextState::Stopped => format!("[program {source}] failed: producer stopped"),
             ProgramTextState::Failed(reason) => {
                 format!("[program {source}] failed: {reason}")
             }
             ProgramTextState::Empty => format!("[program {source}] empty"),
-            ProgramTextState::Ready if entry.text.is_empty() => {
-                format!("[program {source}] empty")
-            }
-            ProgramTextState::Ready => {
-                let mut out = format!("[program {source}] text:\n{}", entry.text);
-                if entry.truncated {
-                    out.push_str(&format!(
-                        "\n[program {source}] (truncated at {MAX_PROGRAM_OUTPUT_BYTES} bytes)"
-                    ));
-                }
-                out
-            }
+            ProgramTextState::Ready => format!("[program {source}] text:\n{}", entry.text),
+        };
+        if entry.truncated {
+            out.push_str(&format!(
+                "\n[program {source}] (truncated at {MAX_PROGRAM_OUTPUT_BYTES} bytes)"
+            ));
         }
+        out
     }
 
-    /// Round118: when `program_block_text` is rendering an actual cached
-    /// Program invocation result (not a static not-wired/denied/definition-absent
-    /// diagnostic), return the host-clock instant that result content/status was
-    /// last updated (`ProgramOutput.updated_us`, written by the formal runtime
-    /// on every accepted chunk and terminal state). Static definitions with no
-    /// invocation entry have no age and return None, so they are never aged.
+    /// Static diagnostics and definitions without a visible result have no age.
     pub(crate) fn program_block_updated_us(&self, reader: Handle, source: &str) -> Option<u64> {
-        let entry = self.program_output.get(source)?;
-        if matches!(&entry.state, ProgramTextState::Failed(reason) if reason == "producer stopped") {
-            return Some(entry.updated_us);
-        }
-        let authorized = reader == entry.producer || self.harness.has(reader, entry.producer, "read");
-        if !authorized { return None; }
-        let installed = source
-            .strip_prefix("program:")
-            .and_then(|rest| rest.split_once('.'))
-            .and_then(|(id, function)| id.parse::<u64>().ok().map(|id| (id, function)))
-            .is_some_and(|(id, function)| {
-                self.programs.get(id).is_some_and(|spec| spec.entries.iter().any(|entry| entry.name == function))
-            });
-        if !installed { return None; }
-        Some(entry.updated_us)
+        self.readable_program_output(reader, source)
+            .ok()
+            .flatten()
+            .map(|entry| entry.updated_us)
     }
 
     /// Carry still-legitimate archive authority onto a branch a restored target
@@ -7188,7 +7171,7 @@ impl Host {
                                 if output.producer == handle {
                                     output.text.clear();
                                     output.truncated = false;
-                                    output.state = ProgramTextState::Failed("producer stopped".to_owned());
+                                    output.state = ProgramTextState::Stopped;
                                 }
                             }
                         }

@@ -200,6 +200,8 @@ pub struct RoundState {
     pub effect_streams: Vec<(Stream, u64)>,
     /// Text chunks the target produced. Never executed, only reported.
     pub text: Vec<String>,
+    /// This invocation can no longer publish to an evicted Program block.
+    pub(super) program_output_evicted: bool,
     /// The target asked to renew its source Trigger.
     pub renew: bool,
     /// Why the round was aborted, once it is.
@@ -470,6 +472,7 @@ impl RoundTable {
             stream: None,
             effect_streams: Vec::new(),
             text: Vec::new(),
+            program_output_evicted: false,
             renew: false,
             aborted: None,
             exclusive,

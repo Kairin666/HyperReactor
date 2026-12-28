@@ -903,6 +903,257 @@ fn program_output_free_text_follows_the_fired_version_in_model_inputs() {
 }
 
 #[test]
+fn program_output_overlap_keeps_the_newer_publication_in_the_next_request() {
+    for late in [
+        LateOutput::Text,
+        LateOutput::Empty,
+        LateOutput::Error,
+        LateOutput::AfterEdit,
+    ] {
+        check_overlapping_program_output(late);
+    }
+}
+
+#[test]
+fn program_output_uses_the_newer_producers_grant_for_a_shared_entry() {
+    check_overlapping_program_output(LateOutput::OtherProducer);
+}
+
+#[test]
+fn program_output_late_chunk_cannot_refresh_an_expired_result() {
+    check_overlapping_program_output(LateOutput::AfterExpiry);
+}
+
+#[test]
+fn program_output_eviction_fences_old_writers_and_allows_new_invocations() {
+    check_overlapping_program_output(LateOutput::AfterEviction);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LateOutput {
+    Text,
+    Empty,
+    Error,
+    OtherProducer,
+    AfterEdit,
+    AfterExpiry,
+    AfterEviction,
+}
+
+fn check_overlapping_program_output(late: LateOutput) {
+    use LateOutput::*;
+    use hyperreactor_kernel::contract::{ConfigVersion, config::Policy};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let entered = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(AtomicBool::new(false));
+    let (worker_entered, worker_gate) = (entered.clone(), gate.clone());
+    let mut registry = program_reporter_with(Arc::new(move |ctx: &mut ProgramCtx| {
+        if worker_entered.fetch_add(1, Ordering::SeqCst) == 0 {
+            let limit = Instant::now() + Duration::from_secs(10);
+            while !worker_gate.load(Ordering::SeqCst) && !ctx.cancelled() && Instant::now() < limit
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            match late {
+                Error => return Err("older error".into()),
+                Empty => {}
+                _ => ctx.text("older chunk"),
+            }
+        } else {
+            ctx.text("new result");
+        }
+        Ok(())
+    }));
+    let mut host = HostConfig::default();
+    let mut blocks = vec![program_block("program:17.report")];
+    if late == AfterExpiry {
+        blocks[0].max_age_ms = Some(50);
+        blocks.push(BlockSpec {
+            kind: BlockKind::Text,
+            text: "status".into(),
+            ..Default::default()
+        });
+    }
+    if late == AfterEviction {
+        host.concurrency.slots = 48;
+        let mut fillers = ProgramSpec::new(
+            18,
+            ProgramLimits {
+                concurrency: 2.try_into().unwrap(),
+                pending_per_trigger: 4.try_into().unwrap(),
+                default: ProgramPolicy::Ordered,
+                rights: Rights::ALL,
+            },
+        );
+        for i in 0..32 {
+            fillers = fillers.entry(EntrySpec {
+                name: format!("f{i}"),
+                access: Access::Exclusive,
+                default: ProgramPolicy::Ordered,
+                rights: Rights::ALL,
+                body: Body::Thread(Arc::new(move |_: &mut ProgramCtx| {
+                    if i == 31 {
+                        Err(format!("{}\u{00e9}tail", "x".repeat(4095)))
+                    } else {
+                        Ok(())
+                    }
+                })),
+            });
+        }
+        assert!(registry.install(fillers));
+        blocks.push(program_block("program:18.f31"));
+    }
+    let mut world = World::new(host, vec![vec![completed()], vec![completed()]], registry);
+    let mut config = program_trigger_for("prog", 17, "report");
+    config.target.policy = Policy::Parallel;
+    config.schedule.max_inflight = Some(2);
+    let producer = world.register(1, config.clone());
+    let reader = world.register(0, model_trigger("read", blocks));
+    world.host.allow_root(reader, producer, "read").unwrap();
+    let limit = Instant::now() + Duration::from_secs(5);
+    world.deliver("prog");
+    while entered.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < limit, "first invocation did not start");
+        world.step(1_000);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if late == AfterEdit {
+        config.output.free_text = false;
+        world
+            .host
+            .kernel_mut()
+            .replace_config(
+                producer,
+                Arc::new(config),
+                ConfigVersion::new(2).unwrap(),
+                world.now,
+            )
+            .unwrap();
+    }
+    let other = if late == OtherProducer {
+        let handle = world.register(2, program_trigger_for("other", 17, "report"));
+        world.deliver("other");
+        Some(handle)
+    } else {
+        world.deliver("prog");
+        None
+    };
+    while world.events(EventKind::ProgramFinished).is_empty() {
+        assert!(Instant::now() < limit, "second invocation did not finish");
+        world.step(1_000);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(entered.load(Ordering::SeqCst), 2);
+    let starts = world.events(EventKind::ProgramStarted);
+    assert_eq!(
+        world.events(EventKind::ProgramFinished)[0].round,
+        starts[1].round
+    );
+    if late == AfterExpiry {
+        world.step(60_000);
+    }
+    if late == AfterEviction {
+        // Evict the new result using empty and failed invocations. The
+        // blocked writer must not bring the evicted source back.
+        for i in 0..32 {
+            let key = format!("f{i}");
+            let filler = world.register(i + 2, program_trigger_for(&key, 18, &key));
+            if i == 31 {
+                world.host.allow_root(reader, filler, "read").unwrap();
+            }
+            world.deliver(&key);
+            while world.events(EventKind::ProgramFinished).len() < i + 2 {
+                assert!(Instant::now() < limit, "filler {i} did not finish");
+                world.step(1_000);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    gate.store(true, Ordering::SeqCst);
+    world.settle();
+    world.deliver("read");
+    world.settle();
+    let requests = world.transport.requests();
+    assert_eq!(requests.len(), 1);
+    let text = suffix_text(&requests[0]);
+    let expected = match late {
+        OtherProducer => "[program program:17.report] failed: not authorized",
+        AfterExpiry => "no program result within max_age_ms",
+        AfterEviction | AfterEdit => "[program program:17.report] empty",
+        _ => "new result",
+    };
+    assert!(
+        text.contains(expected) && !text.contains("older"),
+        "late={late:?} {:.155}",
+        text
+    );
+    if let Some(other) = other {
+        assert!(!text.contains("new result"));
+        world.host.allow_root(reader, other, "read").unwrap();
+        world.deliver("read");
+        world.settle();
+        let next = suffix_text(&world.transport.requests()[1]);
+        assert!(next.contains("new result") && !next.contains("older"));
+    }
+    if late == AfterEviction {
+        assert!(text.contains(&format!("failed: {}", "x".repeat(4095))));
+        assert!(text.contains("truncated at 4096 bytes"));
+        assert!(!text.contains("tail"));
+        world.deliver("prog");
+        world.settle();
+        world.deliver("read");
+        world.settle();
+        let next = suffix_text(&world.transport.requests()[1]);
+        assert!(next.contains("new result") && !next.contains("older"));
+    }
+}
+
+#[test]
+fn program_output_preserves_a_utf8_prefix_across_chunks() {
+    let text = read_program_output(
+        Arc::new(|ctx| {
+            ctx.text(format!("{}\u{00e9}", "x".repeat(4095)));
+            ctx.text("Z");
+            Ok(())
+        }),
+        true,
+    );
+    assert!(text.contains(&format!("{}\n[program", "x".repeat(4095))));
+    assert!(!text.contains("xZ"));
+    assert!(text.contains("truncated at 4096 bytes"));
+}
+
+#[test]
+fn program_output_error_named_producer_stopped_still_requires_read_access() {
+    let text = read_program_output(Arc::new(|_| Err("producer stopped".into())), false);
+    assert!(text.contains("failed: not authorized"), "{text}");
+}
+
+fn read_program_output(
+    body: hyperreactor_kernel::host::program::ProgramFn,
+    allowed: bool,
+) -> String {
+    let mut world = World::new(
+        HostConfig::default(),
+        vec![vec![completed()]],
+        program_reporter_with(body),
+    );
+    let producer = world.register(1, program_trigger_for("prog", 17, "report"));
+    let reader = world.register(
+        0,
+        model_trigger("read", vec![program_block("program:17.report")]),
+    );
+    if allowed {
+        world.host.allow_root(reader, producer, "read").unwrap();
+    }
+    world.deliver("prog");
+    world.settle();
+    world.deliver("read");
+    world.settle();
+    suffix_text(&world.transport.requests()[0])
+}
+
+#[test]
 fn round118_program_result_max_age_ages_actual_output_but_not_static_definitions_or_queries() {
     let make_round = || vec![TransportEvent::TextDelta("ok".to_owned()), completed()];
     let scripts = vec![make_round(), make_round(), make_round()];
