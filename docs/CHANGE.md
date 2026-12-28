@@ -122,11 +122,33 @@ Within a batch of new directed changes the host offers higher `schedule.priority
 queue order. New arrivals go behind already queued decisions. Replacing the sample for a waiting
 subscriber keeps its position, so a busy producer cannot take every released slot from its peer.
 This does not displace a running request. A queued refusal emits `admission.wait`
-with the elapsed wait. A concurrency wait is retried on a lane release. A full model pool waits
-for its actual refund or a new usable burst allowance. A reservation projection alone cannot
-prove that deadline, so such a refusal remains eligible for retry. A new sample coalesced into
-the same revision retains its wait. Before dispatch the host still checks the original
+with the elapsed wait. A concurrency wait is retried on a lane release (the kernel's release
+epoch changes). A genuinely full model pool waits for its actual refund or a new usable burst
+allowance. When `model_pool_refund` cannot certify a full pool (a reservation projection, or a
+boost case it cannot certify), the refusal records an **absolute** base-rate fallback,
+`now + (60 s / base_rpm).clamp(1 s, 60 s)`: `2 s` at W1's `base_rpm=30`, with a `1 s` floor so an
+extremely high `base_rpm` (60,000 would otherwise give 1 ms) cannot become a millisecond poll.
+The fallback is stored when the refusal happens and is never recomputed from later wake queries,
+so repeated `next_wake_us`/`step` round trips cannot slide it or retry on every step. At the
+instant one real admission attempt is made, still under the unchanged quota and projection; a
+repeated refusal records a fresh absolute fallback while the wait keeps its original start and
+emits the elapsed `waited_us`. A genuinely full normal pool certifies its real
+`model_pool_refund = Some(earliest normal start + 60 s)`; that exact refund is stored in the wait
+and wins over every nominal fallback slot. A new usable burst allowance can still retry
+immediately. A new sample coalesced into the same revision retains its wait and queue position.
+Other watcher timers, due items and higher-priority decisions keep their own earlier wake/deadline
+and are not delayed by a parked decision. Before dispatch the host still checks the original
 subscriber, revision and live permissions, and the kernel still decides admission.
+
+A directed `FrameChange` is **not** classified as an `event_source` in this kernel revision: it
+still goes through the non-event-source scheduled admission path. Every genuine admission refusal
+of a FrameChange therefore emits the host watcher's `admission.wait` **and** one paired
+`trigger.tick` with `outcome=admission_wait`, reason `global_admission`, and increments
+`ticks_admission_refused` (the W1 raw seq396/397 pairing is this existing legal contract, not the
+storm defect). No-spin does not mean zero ticks: while the coalesced decision is parked there is no
+offer/refusal and therefore no new `admission.wait` or tick; each real reason-transfer/fallback
+retry contributes exactly one paired tick, and a successful retry contributes none. Periodic
+Triggers keep their own tick ledger unchanged.
 
 Both normal and fallback `frame.change` observations carry `config_version`. A queued decision belongs
 to that revision, even when an edit reuses the same feed number. If a delivery attempt sees a newer
@@ -239,7 +261,34 @@ scroll, cooldown, multi-hotspot, epoch, anchor, three noise tiers).
 
 The shared-frame admission tests cover one occupied model slot, high-priority dispatch after
 release, sustained shared contention, coalescing under a full RPM budget, the exact refund instant,
-a new burst and VIEW revocation.
+a new burst and VIEW revocation. Four manual-clock regressions cover the W1 admission-wait shape:
+`projection_refused_frame_change_after_lane_release_parks_until_absolute_fallback` drives a
+concurrency wait through a real release epoch into an RPM projection refusal with fewer recorded
+starts than the base allowance, walks 1 µs, 1 ms and 1.5 s steps plus a due high-priority Program
+timer, and uses event/tick-ledger baselines to assert zero new `admission.wait` or paired
+`trigger.tick admission_wait` while parked before the exact 2 s fallback (the one legal tick per
+genuine concurrency/Rpm refusal is preserved, not suppressed). It then expires the starts and
+verifies that the bounded retry admits once; it does not claim a full-pool refund because
+`model_pool_refund` is None at 2/30 recorded starts;
+`full_w1_normal_pool_refund_wakes_frame_change_exactly_without_fallback_retries` fills the real W1
+30-12=18 normal pool, releases its lanes while retaining the recorded starts, proves the certified
+refund wins over nominal 2 s/4 s fallback probes and admits exactly at `now0+60 s`;
+`projection_refused_frame_change_without_pool_starts_parks_to_absolute_fallback` proves the
+no-recorded-start path parks on the stored absolute fallback (not a sliding `now + slot`), retries
+exactly once per 2 s slot and keeps `waited_us` continuous;
+`high_rpm_projection_fallback_has_a_one_second_floor` uses `base_rpm=60,000` (normal allowance
+55,000 after voice_rpm 5,000) and a 1 ms periodic reserve to prove the fallback is 1 s, not the
+former 1 ms clamp: no attempt at `t1+1 ms`, one retry at `t1+1 s`, one per absolute 1 s slot.
+All four assertions drive only `ManualClock`/explicit `Host::step(now)`; the shared
+`World::build_with_config` setup still uses its pre-existing 2 ms helper loop to establish the
+scene, but no admission deadline or assertion depends on wall sleep, Chrome, a provider or
+credentials. The first regression also holds its model streams with `ScriptedTransport`
+`Step::Block`: otherwise a background scripted worker can finish the reserve's text-only
+periodic round inside the final `Host.step`, entering `PendingGrace`; the same-step Grace
+confirmation consumes one admission lane even though it does not count as a fire. That CI
+scheduling race made the aggregate `(charged, refused)` read `(5, 3)` instead of `(4, 3)` while
+T2's fires, waits, ticks and parked no-spin assertions were unchanged. Holding the streams
+removes the unrelated timing charge rather than relaxing those assertions.
 The reserved voice lane is for external voice owners.
 
 Run `npm run test:browser -- wave2_p07_real_chrome` with local Chrome for two real adapter

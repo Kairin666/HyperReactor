@@ -5083,6 +5083,24 @@ impl Host {
         }
     }
 
+    /// The absolute fallback retry instant for a quota refusal whose pool has
+    /// no recorded start (or whose reservation projection, not a full pool,
+    /// refuses): one base-rate slot clamped to [1 s, 60 s]. The 1 s floor
+    /// keeps an extremely high base_rpm from turning the fallback into a
+    /// millisecond poll (at 60,000 the raw slot would be only 1 ms); W1 at
+    /// base_rpm=30 still gets its 2 s slot. It is derived once from the
+    /// refusal's `now` and stored by the wait; callers must not recompute it
+    /// from a later clock, or repeated wake queries would slide the retry for
+    /// ever. A real refund stays exact and is never rounded here.
+    fn admission_retry_fallback_at(&self, now: u64) -> u64 {
+        let base = self
+            .config
+            .concurrency
+            .admission
+            .map_or(1, |limits| limits.base_rpm.max(1)) as u64;
+        now.saturating_add((60_000_000 / base).clamp(1_000_000, 60_000_000))
+    }
+
     /// When a round the admission refused is tried again, by its refusal
     /// reason.
     ///
@@ -5098,7 +5116,7 @@ impl Host {
     ///   that refused them (`next_refund_for`), taken exactly when it is
     ///   after `now`: a sub-millisecond refund is not delayed by a 1 ms
     ///   floor; only `now + 1 µs` keeps it strictly in the future. The
-    ///   fallback `now + (60 s / base_rpm).clamp(1 ms, 60 s)` applies only
+    ///   fallback `now + (60 s / base_rpm).clamp(1 s, 60 s)` applies only
     ///   when that pool has no recorded start.
     /// * A refusal without a matching record uses the earliest pool refund.
     fn admission_retry_at(
@@ -5113,13 +5131,7 @@ impl Host {
         ) {
             return None;
         }
-        let base = self
-            .config
-            .concurrency
-            .admission
-            .map_or(1, |limits| limits.base_rpm.max(1)) as u64;
-        let slot = (60_000_000 / base).clamp(1_000, 60_000_000);
-        let fallback = now.saturating_add(slot);
+        let fallback = self.admission_retry_fallback_at(now);
         let refund = self.harness.kernel().admission.as_ref().and_then(|admission| {
             match refusal {
                 Some(reason) => admission.next_refund_for(handle, reason),

@@ -73,10 +73,14 @@ pub fn estop(&mut self, reason: &str)       // 紧急停止
 **三类等待，各自的唤醒出口。**
 
 - **并发名额 / 语音槽位**（`Refusal::Concurrency` / `Refusal::Voice`）：没有时间唤醒（`Deferred.at = None`），只由槽释放或状态变化唤醒。轮次结束（`finish_round` / `fail_round`）或驱动中轮次关闭使释放代号变化后，只因并发名额或语音槽位被拒的等待立即从推迟表移除，下一遍调度在释放时刻重新提供它，不按配额时隙轮询，也不清空配额/额度/时钟原因的等待；若槽位已被别的轮次拿走，重新提供时再次被拒并按当次原因重新停靠。
-- **配额 / 额度 / 提额**（`Refusal::Rpm` / `Refusal::VoiceQuota` / `Refusal::Boost`）：按**拒绝原因对应的池**取真实退款时刻（`Admission::next_refund_for`：RPM 只看 normal 池；语音额度只看 voice 池；提额只看仍有效且属于该 handle 的 boost 下的 normal/extra 池，已到期或撤回的 boost 不再用 extra 池的历史起点提前重试）。有真实退款时按它唤醒（`now < 退款时刻`，亚毫秒退款不被统一 1 ms 下限推迟，只把严格未来的下界设为 `now + 1 µs`）；该池没有已记录的起点时才退回 `now + (60 s / base_rpm).clamp(1 ms, 60 s)`。
+- **配额 / 额度 / 提额**（`Refusal::Rpm` / `Refusal::VoiceQuota` / `Refusal::Boost`）：按**拒绝原因对应的池**取真实退款时刻（`Admission::next_refund_for`：RPM 只看 normal 池；语音额度只看 voice 池；提额只看仍有效且属于该 handle 的 boost 下的 normal/extra 池，已到期或撤回的 boost 不再用 extra 池的历史起点提前重试）。有真实退款时按它唤醒（`now < 退款时刻`，亚毫秒退款不被统一 1 ms 下限推迟，只把严格未来的下界设为 `now + 1 µs`）；该池没有已记录的起点时才退回 `now + (60 s / base_rpm).clamp(1 s, 60 s)`（至少 1 s，避免极高 `base_rpm` 退化为毫秒轮询）。
 - **时钟倒退**（`Refusal::Clock`）：没有定时轮询，也没有回退时隙；等待记 `at = None`（拒绝原因 `Clock`）。在 `Kernel::admission_clock_floor_us()`（内核时钟与准入时钟已见时刻的最大值）被 `now` 追平之前，该到期项保持到期但不发射、不扣费；已发射的 `admission.wait` 仍为 `wait: true`，`waited_us` 从计划 due 算起。`next_wake_us` 提供这个恢复时刻；第一个 `now >= admission_clock_floor_us()` 的 `step` 在调度前丢弃该 Clock 等待并立即重新提供，由调度器在同一步启动或按真实原因（如 RPM）重新停靠，因此时间恢复后不会滞留或漏掉后续周期。
 
 `defer_unexplained` 的 10 ms 回退只给无法解释的到期项；已有 `at = None` 的并发/语音槽位或时钟等待被原样保留并继续遵守各自的释放/恢复出口，不改写拒绝原因，也不降级成 10 ms 轮询。
+
+**帧变化 watcher 的本地停靠。** `frame_change` 的 settle/max-wait/anchor 决定由 `host/change_watch.rs` 按订阅者保留一个有界的最新合并项，经定向 `Kernel::deliver_frame_change_to` 走同一准入；它不进入 `Deferred` 表，但遵守同一 no-spin 合同。并发/语音槽位拒绝只在释放代号变化时重试（同代不轮询）；时钟拒绝只等 `Kernel::admission_clock_floor_us()`；RPM/语音额度/提额拒绝在 `model_pool_refund` 证明真实满池退款（或有新的可用 burst）时按该真实时刻唤醒。`model_pool_refund` 无法认证满池（预留投影，或它不能认证的 boost 情况）时，宿主在**拒绝当下**记录绝对回退 `now + (60 s / base_rpm).clamp(1 s, 60 s)`（`base_rpm=30` 时 2 s；下界 1 s 防止 `base_rpm` 极高如 60,000 时退化成毫秒轮询，与上面的 Host 回退同一公式）。在它之前 `flush_change_events` 和 `next_wake_us` 都不再提供该样本。该绝对时刻随等待项保存，绝不在后续查询中用新的 `now` 重算，所以按 `next_wake_us` 往返不会滑期；到点只做一次真实准入尝试，仍被拒则记下新的绝对回退并保留原 `since_us`，`admission.wait.waited_us` 连续累计。新样本合并进同一版本不清等待起点，也不越过已有停靠项；`next_wake_us` 仍取其他 watcher 定时器、其他到期/高优先级项与真实退款的最小值，停靠的帧变化项不抢占也不推迟它们。
+
+**FrameChange 的合法 tick 回执（保留契约）。** 此内核版本的定向 `FrameChange` 仍走非 `event_source` 的 scheduled 准入通道；每次**真实**准入拒绝会同时产生该订阅者的 `admission.wait` 和一条配对的 `trigger.tick`（`outcome=admission_wait`、`reason=global_admission`），并增加 `ticks_admission_refused`——W1 raw seq396/397 的配对即此既有合法回执。no-spin 合同不要求零 tick：停靠期间没有 offer/拒绝，故不新增 `admission.wait` 或 tick；释放后的原因转移与每次到点回退重试各恰配一条 tick，成功重试不产生新 tick。不要用把 `FrameChange` 设成 `event_source` 的方式抹掉这个合法回执。
 
 **同一步内的真实原因转移。** 一次释放后的重试是真实的第二次准入尝试：若同一个等待先在趟初因并发/语音槽位被拒、同一步驱动释放槽后再次被提供，而当时只剩 RPM/语音额度不足，它会先记一条 `concurrency limit reached`（或语音槽位）再记一条 `per-minute quota spent`（或语音额度），两条 `admission.wait` 都带同一等待起点，获准的轮次才扣费一次；这不是轮询，槽持续占用期间不会按配额时隙重复出现。
 
