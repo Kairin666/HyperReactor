@@ -3444,8 +3444,9 @@ fn any_new_scene_observation_before_old_lease_expiry_still_sweeps_the_old_lease_
     // round has been waiting almost a full lease TTL behind the old claim; a
     // fresh listing keeps its eventual prediction inside max_age. This is a
     // same-scene refresh only (no new transition, no task reset).
+    let refreshed_items = vec![roi_candidate(1, 100, 100, 40, 20), roi_candidate(2, 300, 200, 40, 20)];
     world.host.tools_mut().set_candidates(
-        &fresh,
+        &refreshed_items,
         Scene { namespace: 0, epoch: 2 },
         old_expires,
         1.0,
