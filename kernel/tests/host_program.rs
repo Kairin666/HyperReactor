@@ -1137,6 +1137,74 @@ fn a_worker_distinguishes_calls_signals_and_host_payloads_without_trusting_json(
 }
 
 #[test]
+fn program_call_result_reports_unanswered_failure_to_a_program_caller() {
+    use hyperreactor_kernel::host::program::ProgramError;
+
+    let target = Arc::new(Mutex::new(None));
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let receiver = target.clone();
+    let seen = replies.clone();
+    let caller = ProgramSpec::new(91, limits()).entry(EntrySpec {
+        name: "ask".into(),
+        access: Access::Exclusive,
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(Arc::new(move |ctx| {
+            let target = receiver.lock().unwrap().unwrap();
+            for explicit in [false, true] {
+                let result = ctx.call_and_wait(target, json!({"explicit":explicit}));
+                seen.lock().unwrap().push(result);
+            }
+            Ok(())
+        })),
+    });
+    let callee = ProgramSpec::new(92, limits()).entry(EntrySpec {
+        name: "answer".into(),
+        access: Access::Exclusive,
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(Arc::new(|ctx| {
+            if ctx.args().unwrap()["explicit"] == true {
+                ctx.reply(json!(null));
+                Ok(())
+            } else {
+                Err("worker failure detail".into())
+            }
+        })),
+    });
+    let mut world = World::build(vec![caller, callee], |config| {
+        config.programs.call_timeout_ms = 0
+    });
+    let parent = world
+        .register(0, to_function(external("ask"), 91, "ask"))
+        .unwrap();
+    let child = world
+        .register(1, to_function(callable_signal(), 92, "answer"))
+        .unwrap();
+    *target.lock().unwrap() = Some(child);
+    let entry = world.host.kernel().resolve(92, "answer").unwrap();
+    assert!(world.host.kernel_mut().set_call_grant(parent, entry, true));
+    world.host.deliver(
+        Event::ExternalChannel {
+            channel: "ask".into(),
+        },
+        world.clock.now(),
+    );
+    pump_until_idle(&mut world);
+    let results = replies.lock().unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(
+        matches!(&results[0],Err(ProgramError::Refused(reason)) if !reason.contains("worker failure detail")),
+        "{results:?}"
+    );
+    assert_eq!(results[1].as_ref().unwrap(), &json!(null));
+    let finished = world.events(EventKind::ProgramFinished);
+    assert_eq!(finished.len(), 3);
+    assert_eq!(finished[0].data["status"], "failed");
+    assert_eq!(finished[1].data["status"], "finished");
+}
+
+#[test]
 fn a_program_calls_another_entry_and_gets_the_reply() {
     let mut world = World::new();
     let mut msg = to_function(signal("msg"), 17, "predict");

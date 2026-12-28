@@ -1603,14 +1603,8 @@ impl InProcRunner {
                 }
             }
             ProgramRequest::Reply { value } => {
-                if accepting
-                    && let Some(turn) = running.turn.as_mut()
-                    && host.kernel().reply(turn, value)
-                {
-                    // The round that waits for this reply polls it in its own
-                    // pass, which may already have run in this step: wake the
-                    // loop so it polls again.
-                    host.wake();
+                if accepting && let Some(turn) = running.turn.as_mut() {
+                    host.kernel().reply(turn, value);
                 }
             }
             ProgramRequest::Text { chunk } => {
@@ -1957,8 +1951,9 @@ impl InProcRunner {
                 host.forget_round(round);
                 None
             }
-            (Some(mut turn), None, Some(error)) => {
-                host.kernel().reply(&mut turn, Value::Null);
+            (Some(turn), None, Some(error)) => {
+                // Drop an unanswered return address. A fabricated null would
+                // mark the call successful and release dependent actions.
                 host.kernel_mut().fail(turn);
                 let data = with_round_attribution(host, round, json!({"reason": error}));
                 host.bus().emit(

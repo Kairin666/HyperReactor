@@ -6667,7 +6667,8 @@ impl Host {
         }
     }
 
-    pub(crate) fn dispatch_turn(&mut self, turn: Turn, deadline: Option<u64>, now: u64) -> RoundId {
+    pub(crate) fn dispatch_turn(&mut self, mut turn: Turn, deadline: Option<u64>, now: u64) -> RoundId {
+        turn.wake_on_reply(&self.stop.inner);
         macro_host::refresh_all(self, now);
         let source = turn.source();
         let target = turn.target();

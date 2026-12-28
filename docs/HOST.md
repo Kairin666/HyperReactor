@@ -192,7 +192,7 @@ Preparing → Executing → Draining → Committing → Finished
 - `signal(name, payload)` 同步返回本次实际启动的子轮数。内核检查发送轮仍可执行、具备 `RUN` 和 `SIGNAL`、负载不超限且发送轮深度小于 16。每一跳保留直接发送者与负载，深度加一。部分订阅者忙时，其他订阅者仍可启动。未获准的投递不会排队重试，也不会覆盖同一订阅者正在等待的宿主广播。
 - 普通程序可订阅具名广播，`source.call_only=true` 的入口只接受按句柄调用。直接以设备内核函数为目标的订阅会把参数当作设备操作，因此发送者还须持有该函数要求的设备权限和 `set_call_grant` 授权。升级前若依赖程序广播触发这类函数，请逐个核对授权。订阅本身不会给发送者增加权限。
 - 进程内程序用 `sender()` 读取内核随调用或信号负载记录的直接发送者，用 `expects_reply()` 判断本轮是否有回复通道。宿主广播的发送者为 `None`。即使负载中的字段声称自己有某个身份或回复通道，也只作为 `args()` 数据处理。发送者身份不授予权限。
-- `call` / `wait_call` / `call_and_wait`：调用另一个入口并等回复（`signals::call` + `Reply`）；
+- `call` / `wait_call` / `call_and_wait` 调用另一个入口并等回复。进程内程序的首次 `reply` 通过权限检查后即可交付，显式的 JSON `null` 也是有效值。程序若在回复前失败或直接返回，程序调用方得到 `ProgramError::Refused`，模型调用方收到错误回执，依赖该调用的 `after` 动作不会执行。旧版把程序失败当作成功的 `null`，依赖这一行为的程序应显式回复。回复通道交付或关闭时会唤醒宿主，关闭调用超时也能及时结算。
 - `latest_frame` / `frame_roi`：读宿主发布的最新帧（`FrameStore`，零拷贝 `Arc`）或按物理像素裁剪一次；
 - `change_frame()` 供进程内程序读取触发本轮的[变化帧](CHANGE.md#reading-the-triggering-sample-in-a-local-program)。仅支持含 raw 的设备像素 latest 窗口，每次读取都检查当前权限、版本、场景、区域、时效和字节上限。样本失效或被回收时返回 `None`。观察器的样本不会替换全局最新帧。
 - `pin_frame(roi)` 固定本轮获准读取的一帧原始 RGBA，返回的 `FramePin` 仅在原调用轮可发起委托。`call_with_frame(to, args, &pin)` 检查当前 VIEW、DELEGATE_FRAME、SIGNAL、目标入口授权与接收方声明的范围，随后走普通调用队列，用 `wait_call` 取回复。JSON 里写帧编号不能获得授权。
