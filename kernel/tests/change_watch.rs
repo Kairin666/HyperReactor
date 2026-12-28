@@ -953,6 +953,203 @@ fn deferred_change_stays_with_its_revision_while_an_ordered_peer_keeps_running()
 }
 
 #[test]
+fn change_evidence_expires_while_waiting_behind_an_ordered_peer() {
+    check_change_evidence(SampleRead::Fresh, 400);
+    check_change_evidence(SampleRead::Fresh, 410);
+}
+
+#[test]
+fn change_evidence_allows_fresh_actions_and_does_not_age_unread_pixels() {
+    check_change_evidence(SampleRead::Fresh, 399);
+    check_change_evidence(SampleRead::Skipped, 410);
+    check_change_evidence(SampleRead::Refused, 410);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SampleRead {
+    Fresh,
+    Skipped,
+    Refused,
+}
+
+fn check_change_evidence(sample: SampleRead, release_ms: u64) {
+    use hyperreactor_kernel::{
+        contract::config::{ExternalSpec, RenewMode},
+        tools::{Action, Status},
+    };
+
+    let changed = paint(canvas(), 8, 8, 12, 12, [240, 20, 20, 255]);
+    let mut replies = vec![reply(&canvas()); 4];
+    replies.extend(vec![reply(&changed); 60]);
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let seen = results.clone();
+    let read = sample == SampleRead::Fresh;
+    let registry = registry_for_test(Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+        let peer = ctx.source().slot() == 1;
+        let earlier = if peer {
+            None
+        } else {
+            // This action has no image evidence, even if a later action does.
+            let ticket = ctx
+                .submit(Action::Click { x: 3, y: 8 })
+                .map_err(|e| format!("{e:?}"))?;
+            match sample {
+                SampleRead::Fresh => {
+                    let frame = ctx.change_frame().ok_or("expected a fresh change")?;
+                    assert_eq!(frame.pixels[(8 * 64 + 8) * 4], 240);
+                }
+                SampleRead::Refused => assert!(ctx.change_frame().is_none()),
+                SampleRead::Skipped => {}
+            }
+            Some(ticket)
+        };
+        // The independent peer waits for each receipt before its next click.
+        let steps: &[i32] = if peer { &[31, 32] } else { &[8] };
+        for &x in steps {
+            let status = ctx
+                .act(Action::Click { x, y: 8 })
+                .map_err(|e| format!("{e:?}"))?;
+            seen.lock().unwrap().push((x, status));
+            if status != Status::Success {
+                break;
+            }
+        }
+        if let Some(ticket) = earlier {
+            let status = ctx.wait_effect(ticket).map_err(|e| format!("{e:?}"))?;
+            seen.lock().unwrap().push((3, status));
+        }
+        Ok(())
+    })));
+    let mut host_config = HostConfig::default();
+    host_config.security.policy = open_policy();
+    let mut world = World::build_with_config(
+        replies,
+        None,
+        Some(registry),
+        8,
+        8 * 1024 * 1024,
+        host_config,
+    );
+    let mut cfg = program_config(1, NoiseFilter::Standard);
+    cfg.capture.feeds[0]
+        .window
+        .latest
+        .as_mut()
+        .unwrap()
+        .max_age_ms = 400;
+    cfg.validity.max_age_ms = None;
+    if sample == SampleRead::Refused {
+        cfg.capture.feeds[0].formats = vec!["flow".to_owned()];
+    }
+    // Both listeners stay armed. A silent explicit round would request a
+    // separate confirmation invocation, outside the two event deliveries.
+    cfg.lifecycle.renew_mode = RenewMode::Auto;
+    let mut peer = cfg.clone();
+    peer.source.kind = SourceKind::External;
+    peer.source.external = Some(ExternalSpec {
+        channel: "peer".into(),
+    });
+    peer.source.frame_change = None;
+    peer.capture.feeds.clear();
+    world
+        .host
+        .register(1, Ring::Reactor, Rights::ALL, Arc::new(peer), NOW)
+        .unwrap();
+    world.device.hold_acts(true);
+    assert_eq!(
+        world.host.deliver(
+            Event::ExternalChannel {
+                channel: "peer".into()
+            },
+            NOW
+        ),
+        1
+    );
+    let source = world.register(cfg);
+    let queued = |world: &World| {
+        world
+            .host
+            .bus()
+            .snapshot(0)
+            .iter()
+            .filter(|e| e.trigger == Some(source) && e.kind == EventKind::EffectQueued)
+            .count()
+            == 2
+    };
+    for _ in 0..150 {
+        world.steps(1);
+        if queued(&world) {
+            break;
+        }
+    }
+    assert!(queued(&world), "the watcher submitted its click");
+    assert_eq!(world.device.acts().len(), 1);
+    assert!(results.lock().unwrap().is_empty());
+    let at = world.changes()[0]["captured_us"].as_u64().unwrap();
+    let round = world
+        .host
+        .rounds()
+        .iter()
+        .find(|r| r.source == source)
+        .unwrap();
+    assert_eq!(round.evidence_us, read.then_some(at));
+    assert_eq!(round.action_deadline_us(), read.then_some(at + 400 * MS));
+    // Hold the peer's HID reservation right up to the specified instant.
+    // Freeze host time while the asynchronous device replies are drained.
+    let release = at + release_ms * MS;
+    assert!(world.clock.now() < release);
+    world.clock.set(release);
+    world.device.hold_acts(false);
+    world.device.start_acts();
+    for _ in 0..150 {
+        world.host.step(release);
+        if world.host.rounds().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let results = results.lock().unwrap();
+    let stale = read && release_ms >= 400;
+    assert_eq!(
+        results
+            .iter()
+            .filter(|(x, _)| *x >= 31)
+            .copied()
+            .collect::<Vec<_>>(),
+        [(31, Status::Success), (32, Status::Success)]
+    );
+    assert_eq!(
+        results
+            .iter()
+            .find(|(x, _)| *x == 8)
+            .map(|(_, status)| *status),
+        Some(if stale {
+            Status::Stale
+        } else {
+            Status::Success
+        }),
+        "{results:?}"
+    );
+    let acts = world.device.acts();
+    assert_eq!(acts.len(), if stale { 3 } else { 4 });
+    assert!(results.contains(&(3, Status::Success)));
+    let earlier = acts
+        .iter()
+        .find(|a| a.at.is_some_and(|p| p.x == 3.0))
+        .unwrap();
+    assert_eq!(earlier.ttl_ms, None);
+    if !stale {
+        let click = acts
+            .iter()
+            .find(|a| a.at.is_some_and(|p| p.x == 8.0))
+            .unwrap();
+        assert_eq!(click.ttl_ms, read.then(|| 400 - release_ms));
+    }
+    assert_eq!(world.changes().len(), 1);
+    assert!(world.host.rounds().is_empty());
+}
+
+#[test]
 fn change_frame_rechecks_the_same_sample_on_every_read() {
     use hyperreactor_kernel::contract::ConfigVersion;
 

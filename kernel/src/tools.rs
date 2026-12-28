@@ -1611,6 +1611,12 @@ impl Kernel {
         self.tools.stale_effects
     }
 
+    /// A local program can submit effects both before and after an observation.
+    /// Each stream retains the deadline in force when that action was queued.
+    pub(crate) fn effect_deadline_us(&self, stream: Stream) -> Option<u64> {
+        self.tools.rounds.iter().find(|r| r.stream == stream)?.deadline
+    }
+
     /// Deadline applies to starting a physical effect, never to its cleanup.
     pub fn valid_job_at(&self, t: Ticket, now: u64) -> bool {
         self.valid_job(t)

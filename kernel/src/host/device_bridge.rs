@@ -1479,7 +1479,14 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
     if let Some(r) = ledger_round.and_then(|id| state.rounds.get_mut(id)) {
         r.ledger.dispatched += 1;
     }
-    let ttl_ms = ttl_of(round.and_then(|id| state.rounds.get(id)), at, state.config);
+    let deadline = match round {
+        Some(id) => state.rounds.get(id).and_then(|r| r.action_deadline_us()),
+        // Program effects use individual streams. The owner may since have
+        // read more evidence, so use the same frozen deadline as the kernel.
+        None if ledger_round.is_some() => k.effect_deadline_us(stream),
+        None => None,
+    };
+    let ttl_ms = ttl_of(deadline, at, state.config);
     let mut translated = translate(&job.action, state.scene, state.config, ttl_ms);
 
     // The effect was planned on the scene that was current when its round
@@ -1854,16 +1861,10 @@ fn refuse(state: &mut SubmitState<'_>, refusal: Refusal) -> Submission {
 /// How long an `act` may wait in the adapter: what is left of the round's
 /// shared validity/evidence deadline, or the host-wide ceiling. The same
 /// anchor and evidence gate feed the kernel's hard Stale check.
-fn ttl_of(
-    round: Option<&crate::host::round::RoundState>,
-    at: u64,
-    config: &DeviceConfig,
-) -> Option<u64> {
-    let left = round.and_then(|r| {
-        r.action_deadline_us()
-            .map(|deadline| deadline.saturating_sub(at).div_ceil(1_000))
-            .filter(|left| *left > 0)
-    });
+fn ttl_of(deadline: Option<u64>, at: u64, config: &DeviceConfig) -> Option<u64> {
+    let left = deadline
+        .map(|deadline| deadline.saturating_sub(at).div_ceil(1_000))
+        .filter(|left| *left > 0);
     match (left, config.act_ttl_ms) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
