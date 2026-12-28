@@ -15,7 +15,10 @@
 //!
 //! * history: the identity of the immutable `Arc<CachePoint>` (a new point is
 //!   a new version; an old allocation cannot be recycled while its `Weak` is
-//!   held, and versions whose point is no longer alive are pruned every round);
+//!   held, and versions whose point is no longer alive are pruned every round).
+//!   Values are cloned and normalised exactly like the owned provider copy in
+//!   `Profile::request_with_renewal` (host-only `pinned` stripped from history
+//!   `input_image` parts); the stored `CachePoint` itself is never modified;
 //! * tools: the serialized tool catalog, looked up by hash and checked against
 //!   a stored byte witness, so a hash collision gets a fresh version instead of
 //!   reusing another catalog;
@@ -27,13 +30,13 @@
 //! Rounds whose request is not representable by the cache module's wire layout
 //! are counted as ineligible and keep the authoritative path: protocol
 //! `instructions`, shared-dispatch image slots, audio, annotated images, image
-//! detail hints, an explicit empty tools array, and reader ids outside the
-//! module's range. See `docs/REQUEST-ASSEMBLY.md` section 10.
+//! detail hints, an explicit empty tools array, reader ids outside the module's
+//! range, and a transport that does not declare its tool-forwarding policy
+//! (`ModelTransport::sends_tools` returning `None`). Whole-item string content
+//! (the shape `history::edit_as` produces) is estimated by `request_cache` like
+//! the host's `item_of`. See `docs/REQUEST-ASSEMBLY.md` section 10.
 
-use super::{
-    Host,
-    config::{HostConfig, ModelConfig},
-};
+use super::Host;
 use crate::{
     budget::{BudgetReport, ModelLimits},
     prompt::{CachePoint, Recipe},
@@ -73,16 +76,21 @@ impl Default for RequestCacheShadow {
 pub struct RequestCacheShadowStats {
     /// Whether the host has enabled shadow validation.
     pub enabled: bool,
-    /// Rounds for which a candidate was produced and compared.
+    /// Rounds whose candidate reached the post-`check_dispatch` comparison.
+    /// A round rejected by `check_dispatch` is not counted here.
     pub eligible: u64,
     /// Eligible rounds whose candidate bytes and budget both matched.
     pub matches: u64,
     /// Eligible rounds that differed from the authoritative request. The
     /// authoritative request was still the one sent and the cache was cleared.
     pub mismatches: u64,
-    /// Rounds skipped because their request is not cache-representable.
+    /// Rounds skipped before a candidate was built because their request is not
+    /// cache-representable (or rejected by a guard such as an undeclared tool
+    /// policy); they never touch a cache entry.
     pub ineligible: u64,
-    /// Candidate builds that could not be assembled or compared at all.
+    /// Shadow errors: candidate assembly refusals, or failures to build the
+    /// expected wire body. Assembly errors occur before `eligible`; comparison
+    /// errors occur inside `eligible`. Every error clears the shadow caches.
     pub errors: u64,
     /// Segment cache hits (a version and scope already present).
     pub hits: u64,
@@ -94,7 +102,9 @@ pub struct RequestCacheShadowStats {
     pub collisions: u64,
     /// Entries dropped by pruning or by clearing after a mismatch.
     pub invalidations: u64,
-    /// Candidate assemblies performed (one per eligible round).
+    /// Candidate assemblies recorded by the shadow cache. A round rejected by
+    /// `check_dispatch` after candidate construction is not `eligible`, so this
+    /// may be larger than `matches + mismatches`.
     pub assemblies: u64,
     /// Bytes written into candidate buffers.
     pub copied_bytes: u64,
@@ -123,7 +133,7 @@ struct ShadowState {
     last_ineligible: Option<String>,
     last_mismatch: Option<String>,
     last_error: Option<String>,
-    /// Model cache used by the most recent eligible round (test hook only).
+    /// Model cache used by the most recent candidate-producing round (test hook only).
     last_model: Option<String>,
 }
 
@@ -167,6 +177,8 @@ pub(crate) struct PreparedShadow {
     bytes: Vec<u8>,
     budget: BudgetSummary,
     plain_budget: BudgetSummary,
+    /// The real transport's tool-forwarding policy at candidate build time.
+    send_tools: bool,
 }
 
 /// Everything the shadow path needs from one final assembly attempt. All
@@ -177,6 +189,9 @@ pub(crate) struct ShadowAttempt<'a> {
     pub max_output: Option<u32>,
     pub tool_choice: Option<&'a str>,
     pub send_tools: bool,
+    /// `transport.sends_tools(provider, model)` answered `Some(_)`; a transport
+    /// that does not declare its policy is ineligible instead of guessed.
+    pub tool_policy_known: bool,
     pub instructions: Option<&'a str>,
     pub tools: &'a [Value],
     pub tools_present: bool,
@@ -193,35 +208,6 @@ pub(crate) struct ShadowAttempt<'a> {
 
 fn lock_shadow(shadow: &RequestCacheShadow) -> std::sync::MutexGuard<'_, ShadowState> {
     shadow.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The provider's tool-forwarding policy for this route, from the host
-/// configuration alone. A transport with no matching host model section is
-/// treated as forwarding tools (the legacy pass-through behaviour).
-pub(crate) fn provider_send_tools(config: &HostConfig, provider: &str, model: &str) -> bool {
-    fn for_model(configured: &ModelConfig, provider: &str, model: &str) -> Option<bool> {
-        match configured {
-            ModelConfig::Http(http) if http.provider == provider && http.model == model => {
-                let preset = http.provider != "opendesign-amr";
-                Some(http.send_tools.unwrap_or(preset))
-            }
-            ModelConfig::Script(script)
-                if script.provider_name() == provider && script.model_name() == model =>
-            {
-                Some(true)
-            }
-            _ => None,
-        }
-    }
-    if let Some(send) = config.model.as_ref().and_then(|configured| for_model(configured, provider, model)) {
-        return send;
-    }
-    for route in &config.model_routes {
-        if let Some(send) = for_model(&route.model, provider, model) {
-            return send;
-        }
-    }
-    true
 }
 
 fn mark_ineligible(state: &mut ShadowState, reason: &'static str) -> Option<PreparedShadow> {
@@ -247,6 +233,12 @@ pub(crate) fn prepare_shadow(host: &Host, attempt: ShadowAttempt<'_>) -> Option<
     if attempt.reader >= MAX_READERS {
         return mark_ineligible(&mut state, "reader id is outside request_cache's range");
     }
+    if !attempt.tool_policy_known {
+        return mark_ineligible(
+            &mut state,
+            "the transport does not declare whether it forwards tools",
+        );
+    }
     let suffix = match attempt.suffix.as_deref() {
         Some(suffix) => suffix,
         None => {
@@ -269,17 +261,18 @@ pub(crate) fn prepare_shadow(host: &Host, attempt: ShadowAttempt<'_>) -> Option<
     };
     match attempted {
         Ok(assembled) => {
-            state.eligible += 1;
             state.last_model = Some(model);
             Some(PreparedShadow {
                 bytes: assembled.bytes,
                 budget: assembled.budget,
                 plain_budget: BudgetSummary::from_report(attempt.plain_report),
+                send_tools: attempt.send_tools,
             })
         }
         Err(reason) => {
             state.errors += 1;
             state.last_error = Some(reason);
+            clear_shadow_caches(&mut state);
             None
         }
     }
@@ -345,7 +338,20 @@ fn assemble_candidate(
             // The cache already holds these bytes; segment() will not read values.
             &[]
         } else {
-            owned = point.delta.iter().map(|value| (**value).clone()).collect();
+            // The authoritative provider copy is Profile::request_with_renewal's
+            // owned input after strip_host_only_image_fields. Mirror that boundary
+            // on this clone only: stored CachePoint.delta keeps host-only `pinned`;
+            // the candidate wire must not carry it. The normalisation does not
+            // change token estimation (pinned is not part of ImageShape cost).
+            owned = point
+                .delta
+                .iter()
+                .map(|value| {
+                    let mut value = (**value).clone();
+                    crate::prompt::strip_host_only_image_fields_from_item(&mut value);
+                    value
+                })
+                .collect();
             &owned
         };
         segments.push(cache.cache.segment(HISTORY, version, readers, values, limits));
@@ -421,14 +427,17 @@ fn clear_shadow_caches(state: &mut ShadowState) {
 }
 
 /// Compare the candidate with the authoritative request that is about to be
-/// dispatched. This never changes the request: a match only increments `matches`;
-/// a mismatch increments `mismatches`, records the first difference, clears all
-/// shadow caches so the next round rebuilds from inputs, and returns.
-pub(crate) fn finish_shadow(host: &Host, candidate: PreparedShadow, request: &ModelRequest, send_tools: bool) {
+/// dispatched. This never changes the request: it first counts one `eligible`
+/// round (the caller has already passed `check_dispatch`). A match only
+/// increments `matches`; a mismatch increments `mismatches`, records the first
+/// difference and clears all shadow caches so the next round rebuilds from inputs.
+pub(crate) fn finish_shadow(host: &Host, candidate: PreparedShadow, request: &ModelRequest) {
     let mut state = lock_shadow(&host.request_cache_shadow);
+    state.eligible += 1;
     let mut provider = ProviderConfig::deepseek_official();
     provider.name = request.provider.clone();
-    provider.send_tools = send_tools;
+    // The real transport answered `Some(policy)` before this candidate was built.
+    provider.send_tools = candidate.send_tools;
     provider.models = None;
     provider.max_output_tokens = None;
     let expected = match build_body(&provider, request)
@@ -555,9 +564,15 @@ impl Host {
     /// Opt in to (or out of) the shadow `request_cache` validation described in
     /// `docs/REQUEST-ASSEMBLY.md` section 10. Off by default; while on, each
     /// eligible round does the extra candidate assembly and comparison, and the
-    /// authoritative assembled request is still the only one sent.
+    /// authoritative assembled request is still the only one sent. Disabling
+    /// (including calling `enable(false)`) drops every shadow cache, witness and
+    /// counter, so the shadow retains no serialized history while off.
     pub fn enable_request_cache_shadow(&mut self, enabled: bool) {
         self.request_cache_shadow.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            let mut state = lock_shadow(&self.request_cache_shadow);
+            *state = ShadowState::default();
+        }
     }
 
     /// Whether shadow `request_cache` validation is enabled on this host.

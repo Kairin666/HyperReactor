@@ -7820,3 +7820,173 @@ fn request_cache_shadow_scopes_segments_per_reader_and_never_cross_shares() {
     assert!(second.builds > first.builds, "each reader adds only its new checkpoint delta: {second:?}");
     assert_eq!(fixture.transport.requests().len(), 4);
 }
+
+#[test]
+fn request_cache_shadow_matches_pinned_history_after_provider_sanitization() {
+    let mut fixture = Fixture::repeating(vec![completed()]);
+    fixture.host.enable_request_cache_shadow(true);
+    let mut config = model(Protocol::Functions);
+    config.limits.max_fires = Some(10);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    let handle = fixture.register(0, Ring::Reactor, config);
+    let url = "data:image/jpeg;base64,U0hBRE9XLVBJTk5FRA==";
+    let pinned = json!({
+        "role": "user",
+        "content": [{"type": "input_image", "image_url": url, "pinned": true}]
+    });
+    let point = hyperreactor_kernel::prompt::CachePoint::committed(
+        vec![pinned],
+        assembly::core_tools(),
+        hyperreactor_kernel::inference::Protocol::Functions,
+    )
+    .expect("a pinned history point commits");
+    assert!(fixture.host.kernel_mut().retarget_prompt(handle, point));
+    for _ in 0..2 {
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        fixture.settle();
+    }
+    let stats = fixture.host.request_cache_shadow_stats();
+    assert_eq!((stats.eligible, stats.matches), (2, 2), "{stats:?}");
+    assert_eq!(stats.mismatches, 0, "pinned must not reach the candidate wire: {stats:?}");
+    assert_eq!((stats.errors, stats.ineligible), (0, 0), "{stats:?}");
+    assert!(stats.hits >= 2, "the pinned history root and stable tools hit in round 2: {stats:?}");
+    let requests = fixture.transport.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].input.iter().any(|item| item.to_string().contains(url)),
+        "the history image still reaches the provider copy"
+    );
+    assert!(
+        requests.iter().all(|request| request
+            .input
+            .iter()
+            .all(|item| !item.to_string().contains("\"pinned\""))),
+        "the authoritative provider copy strips the host-only field"
+    );
+}
+
+#[test]
+fn request_cache_shadow_matches_whole_item_string_history() {
+    let mut fixture = Fixture::repeating(vec![completed()]);
+    fixture.host.enable_request_cache_shadow(true);
+    let mut config = model(Protocol::Functions);
+    config.limits.max_fires = Some(10);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    let handle = fixture.register(0, Ring::Reactor, config);
+    // This is the shape history::edit_as creates for a replaced whole item.
+    let point = hyperreactor_kernel::prompt::CachePoint::committed(
+        vec![
+            json!({"role": "system", "content": "stable policy"}),
+            json!({"role": "user", "content": "edited whole-item body from history"}),
+        ],
+        assembly::core_tools(),
+        hyperreactor_kernel::inference::Protocol::Functions,
+    )
+    .expect("a string-content history point commits");
+    assert!(fixture.host.kernel_mut().retarget_prompt(handle, point));
+    for _ in 0..2 {
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        fixture.settle();
+    }
+    let stats = fixture.host.request_cache_shadow_stats();
+    assert_eq!((stats.eligible, stats.matches), (2, 2), "{stats:?}");
+    assert_eq!(stats.mismatches, 0, "string content must be in both budgets: {stats:?}");
+    assert_eq!((stats.errors, stats.ineligible), (0, 0), "{stats:?}");
+    assert!(stats.hits >= 2, "the edited history root and tools hit in round 2: {stats:?}");
+    let requests = fixture.transport.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].input.iter().any(|item| item["content"] == json!("edited whole-item body from history")),
+        "the string-content item is on the authoritative wire"
+    );
+    // Opting out releases the shadow caches, witnesses and counters.
+    fixture.host.enable_request_cache_shadow(false);
+    assert!(!fixture.host.request_cache_shadow_enabled());
+    let cleared = fixture.host.request_cache_shadow_stats();
+    assert_eq!(
+        cleared,
+        hyperreactor_kernel::host::assembly_cache::RequestCacheShadowStats::default()
+    );
+    assert!(!fixture.host.poison_request_cache_shadow_for_test());
+    fixture.host.enable_request_cache_shadow(true);
+    let restarted = fixture.host.request_cache_shadow_stats();
+    assert_eq!((restarted.eligible, restarted.entries), (0, 0), "no old state survives: {restarted:?}");
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn request_cache_shadow_matches_history_produced_by_archive_edit_as() {
+    use hyperreactor_kernel::{
+        history::{Archive, Op::{Edit, Keep}, Principal},
+        inference::Protocol as WireProtocol,
+        prompt::CachePoint as ArchivePoint,
+    };
+    let mut archive = Archive::open(":memory:").expect("in-memory archive");
+    let original = ArchivePoint::committed(
+        vec![
+            json!({"role": "system", "content": "stable policy"}),
+            json!({"role": "user", "content": vec![{"type": "input_text", "text": "original body"}]}),
+        ],
+        assembly::core_tools(),
+        WireProtocol::Functions,
+    )
+    .expect("the original point commits");
+    let id = archive.save(&original).expect("the point is saved");
+    let edited = archive
+        .edit_as(
+            &Principal::host(),
+            id,
+            None,
+            &[Keep(1), Edit(1, "edited by history::edit_as".to_owned())],
+        )
+        .expect("edit_as replaces the whole item");
+    let point = archive.load(edited).expect("the edited point loads");
+    assert_eq!(
+        point.items().nth(1).expect("the edited item")["content"],
+        json!("edited by history::edit_as"),
+        "edit_as produces a whole-item string content"
+    );
+    let mut fixture = Fixture::repeating(vec![completed()]);
+    fixture.host.enable_request_cache_shadow(true);
+    let mut config = model(Protocol::Functions);
+    config.limits.max_fires = Some(10);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    let handle = fixture.register(0, Ring::Reactor, config);
+    assert!(fixture.host.kernel_mut().retarget_prompt(handle, point));
+    assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+    fixture.settle();
+    let stats = fixture.host.request_cache_shadow_stats();
+    assert_eq!((stats.eligible, stats.matches), (1, 1), "{stats:?}");
+    assert_eq!((stats.mismatches, stats.errors, stats.ineligible), (0, 0, 0), "{stats:?}");
+    let requests = fixture.transport.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].input.iter().any(|item| item["content"] == json!("edited by history::edit_as")),
+        "the item edit_as produced reaches the authoritative request"
+    );
+}
+
+#[test]
+fn request_cache_shadow_requires_the_transport_to_declare_its_tool_policy() {
+    let transport = ManualTransport::default();
+    let mut fixture = Fixture::manual(transport.clone(), Arc::new(ManualClock::new(NOW)));
+    fixture.host.enable_request_cache_shadow(true);
+    let mut config = model(Protocol::Functions);
+    config.limits.max_fires = Some(10);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    fixture.register(0, Ring::Reactor, config);
+    assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+    fixture.step();
+    let sink = transport.sink(0);
+    assert!(sink.send(TransportEvent::Completed { usage: None }));
+    fixture.settle();
+    assert_eq!(transport.streams(), 1, "the authoritative round still ran");
+    let stats = fixture.host.request_cache_shadow_stats();
+    assert_eq!((stats.eligible, stats.matches, stats.mismatches, stats.errors), (0, 0, 0, 0), "{stats:?}");
+    assert_eq!(stats.ineligible, 1, "unknown policy is not guessed: {stats:?}");
+    assert_eq!(stats.assemblies, 0, "no candidate is assembled under an unknown policy: {stats:?}");
+    assert!(
+        stats.last_ineligible.as_deref().unwrap_or("").contains("does not declare"),
+        "{stats:?}"
+    );
+}

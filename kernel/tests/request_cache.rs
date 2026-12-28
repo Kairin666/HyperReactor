@@ -1828,3 +1828,96 @@ fn with_the_executor_alone_a_small_job_waits_for_a_free_worker() {
     drop(queue);
     worker.join().expect("the worker ends");
 }
+
+#[test]
+fn whole_item_string_content_is_counted_in_incremental_and_full_budgets() {
+    let limits = limits();
+    let scope = Readable::of(READER);
+    let body = "a whole-item replacement string that history::edit_as produces";
+    let history = vec![json!({ "role": "user", "content": body })];
+    let tool_values = vec![tool("click")];
+    let mut cache = AssemblyCache::new();
+    let items = vec![cache.segment(SegmentKind::History, 1, scope, &history, &limits)];
+    let tools = cache.segment(SegmentKind::Tools, 1, scope, &tool_values, &limits);
+    let suffix = vec![SuffixBlock::Text { text: "go", pinned: false }];
+    let parts = Parts::new("deepseek-flash", &limits, READER)
+        .with_items(&items)
+        .with_tools(&tools)
+        .with_anchor(items.len() - 1);
+
+    let text_tokens = limits.text.text_tokens(body);
+    assert!(text_tokens > 0);
+    let estimate = items[0].estimate();
+    assert_eq!(estimate.text_tokens, text_tokens, "whole-item string content is text");
+    assert_eq!(estimate.envelope_tokens, limits.text.per_item + limits.text.per_block, "one text part");
+    assert_eq!(estimate.tokens, text_tokens + limits.text.per_item + limits.text.per_block);
+
+    let assembled = assemble(&parts, &suffix).expect("the cached path assembles");
+    let full = recompute_full(&parts, &suffix);
+    let differences = assembled.budget.differences(&BudgetSummary::from_report(&full.report));
+    assert!(differences.is_empty(), "incremental and full budgets agree: {differences:?}");
+    assert_eq!(
+        assembled.budget.text_tokens,
+        text_tokens + limits.text.text_tokens("go"),
+        "the history string and the suffix text both count"
+    );
+
+    let naive_list = [
+        NaiveSegment { kind: SegmentKind::History, version: 1, readers: scope, values: &history },
+        NaiveSegment { kind: SegmentKind::Tools, version: 1, readers: scope, values: &tool_values },
+    ];
+    let naive = assemble_naive(&NaiveParts::from_parts(&parts, &naive_list), &suffix)
+        .expect("the naive path assembles");
+    assert_bytes_eq(&assembled.bytes, &naive.bytes, "whole-item string history");
+    assert_eq!(assembled.budget, naive.budget, "the naive path counts the string too");
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn history_edit_as_string_content_assembles_with_full_budget_parity() {
+    use hyperreactor_kernel::{
+        history::{Archive, Op::{Edit, Keep}, Principal},
+        inference::Protocol,
+        prompt::CachePoint,
+    };
+    let limits = limits();
+    let mut archive = Archive::open(":memory:").expect("in-memory archive");
+    let original = CachePoint::committed(
+        vec![text_item("system", "stable policy"), text_item("user", "original body")],
+        vec![tool("click")],
+        Protocol::Functions,
+    )
+    .expect("the original point commits");
+    let id = archive.save(&original).expect("the point is saved");
+    let edited = archive
+        .edit_as(
+            &Principal::host(),
+            id,
+            None,
+            &[Keep(1), Edit(1, "edited whole-item body".to_owned())],
+        )
+        .expect("edit_as replaces the whole second item");
+    let point = archive.load(edited).expect("the edited point loads");
+    let history: Vec<Value> = point.items().cloned().collect();
+    assert_eq!(
+        history[1],
+        json!({ "role": "user", "content": "edited whole-item body" }),
+        "edit_as really produces a whole-item string content"
+    );
+
+    let mut cache = AssemblyCache::new();
+    let items = vec![cache.segment(SegmentKind::History, 1, Readable::of(READER), &history, &limits)];
+    let suffix = vec![SuffixBlock::Text { text: "go", pinned: false }];
+    let parts = Parts::new("deepseek-flash", &limits, READER)
+        .with_items(&items)
+        .with_anchor(items.len() - 1);
+    let assembled = assemble(&parts, &suffix).expect("the edited history assembles");
+    let full = recompute_full(&parts, &suffix);
+    let differences = assembled.budget.differences(&BudgetSummary::from_report(&full.report));
+    assert!(differences.is_empty(), "incremental and full budgets agree: {differences:?}");
+    assert_eq!(
+        items[0].estimate().text_tokens,
+        limits.text.text_tokens("stable policy") + limits.text.text_tokens("edited whole-item body"),
+        "both the array-content system item and the edited string item count"
+    );
+}

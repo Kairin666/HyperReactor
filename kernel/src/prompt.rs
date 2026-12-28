@@ -205,11 +205,18 @@ pub(crate) fn history_image_part(url: String, pinned: bool) -> Value {
 pub(crate) fn strip_host_only_image_fields(input: &mut Value) {
     let Value::Array(items) = input else { return; };
     for item in items {
-        let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) else { continue; };
-        for part in content {
-            if part.get("type").and_then(Value::as_str) != Some("input_image") { continue; }
-            if let Some(map) = part.as_object_mut() { map.remove(PINNED_IMAGE_FIELD); }
-        }
+        strip_host_only_image_fields_from_item(item);
+    }
+}
+
+/// The same normalisation for one owned history item. `request_cache` keeps
+/// history per item, so its provider-copy shadow values use this entry point;
+/// the array form above remains the single definition for a whole request.
+pub(crate) fn strip_host_only_image_fields_from_item(item: &mut Value) {
+    let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) else { return; };
+    for part in content {
+        if part.get("type").and_then(Value::as_str) != Some("input_image") { continue; }
+        if let Some(map) = part.as_object_mut() { map.remove(PINNED_IMAGE_FIELD); }
     }
 }
 

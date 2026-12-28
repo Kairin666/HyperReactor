@@ -1218,9 +1218,6 @@ fn assemble_with<R>(
     // shared HTTP serialization existed. No slots are built then restored.
     let shared_images = allow_shared && transport.supports_shared_dispatch(&provider, &model);
     let route = format!("{provider}/{model}");
-    // Provider tool-forwarding policy used only by the opt-in request_cache
-    // shadow validation. The authoritative request below is unchanged by it.
-    let send_tools = super::assembly_cache::provider_send_tools(&host.config, &provider, &model);
     // Resolve the route before any input is prepared or any stream is opened.
     // A mismatch is refused here and never silently falls back to a default
     // provider or another endpoint.
@@ -1820,12 +1817,17 @@ fn assemble_with<R>(
                     Ok(blocks) => (Some(blocks), None),
                     Err(reason) => (None, Some(reason)),
                 };
+                // Ask the real transport for its tool policy (never guessed from
+                // HostConfig); an undeclared policy is ineligible inside prepare.
+                let tool_policy = transport.sends_tools(&provider, &model);
+                let send_tools = tool_policy.unwrap_or(false);
                 shadow_candidate = super::assembly_cache::prepare_shadow(host, super::assembly_cache::ShadowAttempt {
                     model: &model,
                     effort: Some(effort_name(effort)),
                     max_output,
                     tool_choice: body["tool_choice"].as_str(),
                     send_tools,
+                    tool_policy_known: tool_policy.is_some(),
                     instructions: body["instructions"].as_str(),
                     tools: tool_defs,
                     tools_present: tools.is_some(),
@@ -1878,7 +1880,7 @@ fn assemble_with<R>(
         return Err(AssemblyError::RouteRejected(reason));
     }
     if let Some(candidate) = shadow_candidate {
-        super::assembly_cache::finish_shadow(host, candidate, &request.request, send_tools);
+        super::assembly_cache::finish_shadow(host, candidate, &request.request);
     }
     Ok(Assembled {
         request: finish(request),

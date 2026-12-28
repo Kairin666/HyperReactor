@@ -182,6 +182,15 @@ pub trait ModelTransport {
         false
     }
 
+    /// Whether the real wire of this route carries `tools` and `tool_choice`,
+    /// when the transport can say. `None` (the default) means unknown. The
+    /// opt-in `host::assembly_cache` shadow validation accepts only `Some`:
+    /// it must not guess the policy from `HostConfig` for a custom transport.
+    #[doc(hidden)]
+    fn sends_tools(&self, _provider: &str, _model: &str) -> Option<bool> {
+        None
+    }
+
     /// Host-only preflight. A custom transport must see all bytes even when
     /// it inspects the input during validation, before durable dispatch.
     #[doc(hidden)]

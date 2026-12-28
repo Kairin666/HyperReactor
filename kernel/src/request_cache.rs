@@ -1586,7 +1586,9 @@ fn estimate_of(kind: SegmentKind, values: &[Value], limits: &ModelLimits, bytes:
 /// Text tokens, image tokens and part count of one Responses item.
 ///
 /// Mirrors `host::assembly.rs::item_of`: content parts, then the `arguments`
-/// and `output` strings of a tool call or its result.
+/// and `output` strings of a tool call or its result. A whole-item string
+/// content (the `{"role":"user","content":"..."}` shape `history::edit_as`
+/// produces) counts as one text part, exactly like `host::assembly.rs::item_of`.
 fn item_cost(value: &Value, limits: &ModelLimits) -> (u64, u64, usize) {
     let mut text = 0u64;
     let mut image = 0u64;
@@ -1610,6 +1612,9 @@ fn item_cost(value: &Value, limits: &ModelLimits) -> (u64, u64, usize) {
                 }
             }
         }
+    } else if let Some(content) = value["content"].as_str() {
+        text = text.saturating_add(limits.text.text_tokens(content));
+        parts += 1;
     }
     if let Some(arguments) = value["arguments"].as_str() {
         text = text.saturating_add(limits.text.text_tokens(arguments));
@@ -1641,6 +1646,8 @@ fn item_parts(value: &Value) -> Vec<BudgetPart> {
                 }
             }
         }
+    } else if let Some(content) = value["content"].as_str() {
+        parts.push(BudgetPart::Text(content.to_owned()));
     }
     if let Some(arguments) = value["arguments"].as_str() {
         parts.push(BudgetPart::Text(arguments.to_owned()));
