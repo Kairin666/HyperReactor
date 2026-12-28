@@ -434,7 +434,6 @@ impl ProgramCtx {
             _ => None,
         })
         .ok()
-        .flatten()
     }
 
     /// Pin the exact snapshot authorized by this round's VIEW and feeds. The
