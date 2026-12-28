@@ -584,6 +584,350 @@ fn reset_is_refused_without_authorization_and_exclusive_with_it() {
 }
 
 #[test]
+fn program_input_cleanup_releases_held_key_and_button_on_finish_and_failure() {
+    for exit in ["finish", "error", "panic", "revoke"] {
+        check_program_input_cleanup(exit);
+    }
+}
+
+#[test]
+fn program_input_cleanup_tracks_actual_hold_and_explicit_release_receipts() {
+    for exit in [
+        "rejected hold",
+        "uncertain hold",
+        "repeat rejected",
+        "released",
+        "rejected up",
+    ] {
+        check_program_input_cleanup(exit);
+    }
+}
+
+fn input_cleanup_world(worker: ProgramSpec) -> World {
+    use hyperreactor_kernel::security::{Mode, Rule};
+    World::build(vec![worker], |hc| {
+        for rule in [
+            Rule::TargetIdentity,
+            Rule::HitTestMissing,
+            Rule::HitTestFailed,
+            Rule::UnidentifiedTarget,
+        ] {
+            hc.security.policy.set(rule, Mode::Off);
+        }
+    })
+}
+
+fn input_releases(world: &World) -> Vec<hyperreactor_kernel::adapter::ReleaseRequest> {
+    use hyperreactor_kernel::adapter::DeviceRequest;
+    world
+        .device
+        .requests()
+        .into_iter()
+        .filter_map(|(_, request, _)| match request {
+            DeviceRequest::Release(release) => Some(release),
+            _ => None,
+        })
+        .collect()
+}
+
+fn check_program_input_cleanup(exit: &'static str) {
+    use hyperreactor_kernel::{adapter::MouseButton, host::testing::ActScript, input::Button};
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let done = ready.clone();
+    let worker = ProgramSpec::new(91, limits()).entry(EntrySpec {
+        name: "hold".into(),
+        access: Access::Exclusive,
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+            ctx.act(Action::HoldKey { code: 0x10 })
+                .map_err(|e| format!("{e:?}"))?;
+            ctx.act(Action::HoldButton {
+                button: Button::Left,
+            })
+            .map_err(|e| format!("{e:?}"))?;
+            if exit == "repeat rejected" {
+                ctx.act(Action::HoldKey { code: 0x10 })
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            if matches!(exit, "released" | "rejected up") {
+                ctx.act(Action::KeyUp { code: 0x10 })
+                    .map_err(|e| format!("{e:?}"))?;
+                ctx.act(Action::ButtonUp {
+                    button: Button::Left,
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            }
+            done.store(true, Ordering::SeqCst);
+            match exit {
+                "revoke" => wait_condition("host revocation", || ctx.cancelled()),
+                "error" => return Err("worker stopped".into()),
+                "panic" => panic!("worker interrupted"),
+                _ => {}
+            }
+            Ok(())
+        })),
+    });
+    let mut world = input_cleanup_world(worker);
+    match exit {
+        "rejected hold" => world.device.script([ActScript::rejected("not held")]),
+        "uncertain hold" => world.device.script([ActScript::uncertain("no receipt")]),
+        "rejected up" | "repeat rejected" => world.device.script([
+            ActScript::applied(),
+            ActScript::applied(),
+            ActScript::rejected("busy"),
+        ]),
+        _ => {}
+    }
+    let source = world
+        .register(0, to_function(external("go"), 91, "hold"))
+        .unwrap();
+    assert_eq!(
+        world.host.deliver(
+            Event::ExternalChannel {
+                channel: "go".into()
+            },
+            world.clock.now()
+        ),
+        1
+    );
+    if exit == "revoke" {
+        wait_condition("two holds", || {
+            world.pump(1);
+            ready.load(Ordering::SeqCst)
+        });
+        assert!(
+            world
+                .host
+                .kernel_mut()
+                .revoke(None, source, Rights::RUN, |_, _, _| true)
+        );
+    }
+    pump_until_idle(&mut world);
+    assert!(ready.load(Ordering::SeqCst), "{exit}");
+    // KeyUp is an act. ButtonUp is a scoped Release request on the wire.
+    let explicit = matches!(exit, "released" | "rejected up");
+    let count = if explicit || exit == "repeat rejected" {
+        3
+    } else {
+        2
+    };
+    assert_eq!(world.device.acts().len(), count, "{exit}");
+    let releases = input_releases(&world);
+    assert_eq!(
+        releases.len(),
+        usize::from(explicit) + usize::from(exit != "released"),
+        "{exit}"
+    );
+    if explicit {
+        assert_eq!(releases[0].keys, Some(vec![]));
+        assert_eq!(releases[0].buttons, Some(vec![MouseButton::Left]));
+    }
+    if let Some(release) = releases.get(usize::from(explicit)) {
+        let keys = if exit == "rejected hold" {
+            vec![]
+        } else {
+            vec!["Shift".to_owned()]
+        };
+        let buttons = if exit == "rejected up" {
+            vec![]
+        } else {
+            vec![MouseButton::Left]
+        };
+        assert_eq!(release.keys, Some(keys), "{exit}");
+        assert_eq!(release.buttons, Some(buttons), "{exit}");
+        let kind = EventKind::Other("input.released".into());
+        world.pump_until_event(kind.clone());
+        let receipts = world.events(kind);
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(
+            receipts[0].round,
+            world.events(EventKind::ProgramStarted)[0].round
+        );
+        assert_eq!(receipts[0].data["requested"]["all"], false);
+        assert_eq!(receipts[0].data["requested"]["keys"], json!(release.keys));
+        assert_eq!(
+            receipts[0].data["requested"]["buttons"],
+            json!(release.buttons)
+        );
+    }
+}
+
+#[test]
+fn program_input_cleanup_only_releases_the_finishing_programs_inputs() {
+    for reject_second in [true, false] {
+        check_overlapping_programs(reject_second);
+    }
+}
+
+fn check_overlapping_programs(reject_second: bool) {
+    use hyperreactor_kernel::{adapter::MouseButton, host::testing::ActScript, input::Button};
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let finish = Arc::new(AtomicBool::new(false));
+    let held = ready.clone();
+    let gate = finish.clone();
+    let worker = ProgramSpec::new(91, limits()).entry(EntrySpec {
+        name: "hold".into(),
+        access: Access::Concurrent(2.try_into().unwrap()),
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+            let first = ctx.source().slot() == 0;
+            ctx.act(Action::HoldKey { code: 0x10 })
+                .map_err(|e| format!("{e:?}"))?;
+            let button = if first { Button::Left } else { Button::Right };
+            ctx.act(Action::HoldButton { button })
+                .map_err(|e| format!("{e:?}"))?;
+            if first {
+                held.store(true, Ordering::SeqCst);
+                wait_condition("second round cleanup", || {
+                    gate.load(Ordering::SeqCst) || ctx.cancelled()
+                });
+            }
+            Ok(())
+        })),
+    });
+    let mut world = input_cleanup_world(worker);
+    for (slot, channel) in ["a", "b"].into_iter().enumerate() {
+        world
+            .register(slot, to_function(external(channel), 91, "hold"))
+            .unwrap();
+        if slot == 1 {
+            wait_condition("first program holds Shift and left", || {
+                world.pump(1);
+                ready.load(Ordering::SeqCst)
+            });
+            // Both success and rejection must preserve the first owner's hold.
+            if reject_second {
+                world
+                    .device
+                    .script([ActScript::rejected("busy"), ActScript::applied()]);
+            }
+        }
+        assert_eq!(
+            world.host.deliver(
+                Event::ExternalChannel {
+                    channel: channel.into()
+                },
+                world.clock.now()
+            ),
+            1
+        );
+    }
+    let kind = EventKind::Other("input.released".into());
+    world.pump_until_event(kind.clone());
+    finish.store(true, Ordering::SeqCst);
+    pump_until_idle(&mut world);
+    wait_condition("both cleanup receipts", || {
+        world.pump(1);
+        world.events(kind.clone()).len() >= 2
+    });
+    let starts = world.events(EventKind::ProgramStarted);
+    let receipts = world.events(kind);
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0].round, starts[1].round);
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0].round, starts[1].round);
+    assert_eq!(receipts[1].round, starts[0].round);
+    let releases = input_releases(&world);
+    assert_eq!(world.device.acts().len(), 4);
+    assert_eq!(
+        world.events(EventKind::EffectRejected).len(),
+        usize::from(reject_second)
+    );
+    assert_eq!(releases.len(), 2);
+    assert_eq!(releases[0].keys, Some(vec![]));
+    assert_eq!(releases[0].buttons, Some(vec![MouseButton::Right]));
+    assert_eq!(releases[1].keys, Some(vec!["Shift".to_owned()]));
+    assert_eq!(releases[1].buttons, Some(vec![MouseButton::Left]));
+}
+
+#[test]
+fn program_input_cleanup_follows_a_late_hold_receipt_after_revocation() {
+    use hyperreactor_kernel::{adapter::ReleaseRequest, host::testing::ActScript};
+    for (answer, event, count) in [
+        (ActScript::applied(), EventKind::EffectApplied, 2),
+        (
+            ActScript::uncertain("interrupted"),
+            EventKind::EffectUncertain,
+            2,
+        ),
+        (
+            ActScript::rejected("never pressed"),
+            EventKind::EffectRejected,
+            1,
+        ),
+    ] {
+        let worker = ProgramSpec::new(91, limits()).entry(EntrySpec {
+            name: "hold".into(),
+            access: Access::Exclusive,
+            default: Policy::Ordered,
+            rights: Rights::ALL,
+            body: Body::Thread(Arc::new(|ctx: &mut ProgramCtx| {
+                let _ = ctx.act(Action::HoldKey { code: 0x10 });
+                Ok(())
+            })),
+        });
+        let mut world = input_cleanup_world(worker);
+        let source = world
+            .register(0, to_function(external("go"), 91, "hold"))
+            .unwrap();
+        world.device.hold_acts(true);
+        assert_eq!(
+            world.host.deliver(
+                Event::ExternalChannel {
+                    channel: "go".into()
+                },
+                world.clock.now()
+            ),
+            1
+        );
+        wait_condition("hold sent", || {
+            world.pump(1);
+            !world.device.held_tickets().is_empty()
+        });
+        let ticket = world.device.held_tickets()[0];
+        assert!(world.device.start_held(ticket));
+        assert!(
+            world
+                .host
+                .kernel_mut()
+                .revoke(None, source, Rights::RUN, |_, _, _| true)
+        );
+        let kind = EventKind::Other("input.released".into());
+        world.pump_until_event(kind.clone());
+        assert_eq!(world.events(kind.clone())[0].data["released"], json!([]));
+        assert_eq!(
+            input_releases(&world),
+            vec![ReleaseRequest::keys(&["Shift"])]
+        );
+        // A running act can still press the key after the early release.
+        assert!(world.device.answer_held(ticket, answer));
+        pump_until_idle(&mut world);
+        world.pump_until_event(event.clone());
+        assert_eq!(world.events(event).len(), 1);
+        assert_eq!(
+            input_releases(&world),
+            vec![ReleaseRequest::keys(&["Shift"]); count]
+        );
+        wait_condition("cleanup receipts", || {
+            world.pump(1);
+            world.events(kind.clone()).len() >= count
+        });
+        let round = world.events(EventKind::ProgramStarted)[0].round;
+        assert!(
+            world
+                .events(kind)
+                .iter()
+                .all(|receipt| receipt.round == round)
+        );
+        assert_eq!(world.device.acts().len(), 1);
+    }
+}
+
+#[test]
 fn program_confirmation_is_visible_before_an_entry_repeats_an_effect() {
     for (mode, declared, expected) in [
         (RenewMode::Explicit, false, &[false, true][..]),

@@ -655,6 +655,9 @@ fn estop_cancels_what_has_not_started_and_releases_keys() {
         .filter(|(_, request, _)| matches!(request, DeviceRequest::Release(_)))
         .count();
     assert_eq!(releases, 1, "every held input is released");
+    assert!(fixture.device.requests().iter().any(|(_, request, _)|
+        matches!(request, DeviceRequest::Release(r) if r.keys.is_none() && r.buttons.is_none())
+    ));
 
     fixture.poll(NOW + 20);
     assert_eq!(fixture.kernel.status(stream, 1), Some(Status::Failed));
@@ -987,12 +990,140 @@ fn a_rejected_hold_cannot_release_another_rounds_key() {
         .collect::<Vec<_>>();
     assert_eq!(releases.len(), 1);
     assert_eq!(releases[0].keys, Some(vec!["Shift".to_owned()]));
+    assert_eq!(releases[0].buttons, Some(vec![]), "missing means release every button");
     fixture.poll(NOW + 40);
     let confirmed = fixture.events(EventKind::Other("input.released".to_owned()));
     assert_eq!(confirmed.len(), 1);
     assert_eq!(confirmed[0].data["purpose"], json!("release"));
     assert_eq!(confirmed[0].data["requested"]["keys"], json!(["Shift"]));
     assert_eq!(fixture.bridge.stats().release_failed, 0);
+}
+
+#[test]
+fn overlapping_holds_release_only_after_the_last_owner_leaves() {
+    use hyperreactor_kernel::{adapter::ReleaseRequest, input::Button};
+    for (hold, expected) in [
+        (
+            Action::HoldKey { code: 0x10 },
+            ReleaseRequest::keys(&["Shift"]),
+        ),
+        (
+            Action::HoldButton {
+                button: Button::Left,
+            },
+            ReleaseRequest::buttons(&[MouseButton::Left]),
+        ),
+    ] {
+        for reverse in [false, true] {
+            let mut f = Fixture::new(open_policy());
+            let (a, sa) = f.begin_round(NOW, std::slice::from_ref(&hold));
+            assert_eq!(f.dispatch(NOW), 1);
+            f.poll(NOW);
+            let (b, sb) = f.begin_round(NOW + 1, std::slice::from_ref(&hold));
+            assert_eq!(f.dispatch(NOW + 1), 1);
+            f.poll(NOW + 1);
+            for stream in [sa, sb] {
+                assert_eq!(f.kernel.status(stream, 1), Some(Status::Success));
+            }
+            let (first, last) = if reverse { (b, a) } else { (a, b) };
+            assert_eq!(f.bridge.release_for(Some(first), NOW + 2), 0);
+            assert_eq!(f.bridge.release_for(Some(last), NOW + 3), 1);
+            f.poll(NOW + 4);
+            let releases: Vec<_> = f
+                .device
+                .requests()
+                .into_iter()
+                .filter_map(|(_, request, _)| match request {
+                    DeviceRequest::Release(release) => Some(release),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(releases, vec![expected.clone()]);
+            let receipts = f.events(EventKind::Other("input.released".into()));
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].round, Some(last.get()));
+        }
+    }
+}
+
+#[test]
+fn overlapping_pending_hold_cannot_orphan_the_first_owners_cleanup() {
+    for (answer, accepted) in [
+        (ActScript::applied(), true),
+        (ActScript::rejected("busy"), false),
+    ] {
+        let mut f = Fixture::new(open_policy());
+        let hold = [Action::HoldKey { code: 0x10 }];
+        let (a, _) = f.begin_round(NOW, &hold);
+        assert_eq!(f.dispatch(NOW), 1);
+        f.poll(NOW);
+        f.device.hold_acts(true);
+        let (b, _) = f.begin_round(NOW + 1, &hold);
+        assert_eq!(f.dispatch(NOW + 1), 1);
+        let ticket = f.device.held_tickets()[0];
+        assert!(f.device.start_held(ticket));
+        assert_eq!(f.bridge.release_for(Some(a), NOW + 2), 0);
+        assert!(f.device.answer_held(ticket, answer));
+        f.poll(NOW + 3);
+        assert_eq!(
+            f.bridge.release_for(Some(b), NOW + 4),
+            usize::from(accepted)
+        );
+        f.poll(NOW + 5);
+        let receipts = f.events(EventKind::Other("input.released".into()));
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].round, Some(if accepted { b } else { a }.get()));
+        assert_eq!(receipts[0].data["requested"]["keys"], json!(["Shift"]));
+    }
+}
+
+#[test]
+fn overlapping_failed_cleanup_is_retryable_without_claiming_a_live_hold() {
+    use hyperreactor_kernel::adapter::{Device, DeviceMessage, Failure, ResponseBody};
+    for new_owner in [false, true] {
+        let mut f = Fixture::new(open_policy());
+        let hold = [Action::HoldKey { code: 0x10 }];
+        let (a, _) = f.begin_round(NOW, &hold);
+        assert_eq!(f.dispatch(NOW), 1);
+        f.poll(NOW);
+        assert_eq!(f.bridge.release_for(Some(a), NOW + 1), 1);
+        let mut replies = f.device.poll();
+        let [DeviceMessage::Response(response)] = replies.as_mut_slice() else {
+            panic!("expected one release receipt");
+        };
+        assert!(matches!(response.body, ResponseBody::Release(_)));
+        response.body = ResponseBody::Failed(Failure {
+            code: "busy".into(),
+            message: "still down".into(),
+        });
+        let mut ctx = BridgeContext {
+            scene: &f.scene,
+            rounds: &mut f.rounds,
+            bus: &f.bus,
+        };
+        f.bridge
+            .poll_messages(&mut f.kernel, NOW + 2, &mut ctx, replies);
+        let failures = f.events(EventKind::Other("input.release_failed".into()));
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].round, Some(a.get()));
+        assert_eq!(f.bridge.stats().release_failed, 1);
+        let last = if new_owner {
+            let (b, _) = f.begin_round(NOW + 3, &hold);
+            assert_eq!(f.dispatch(NOW + 3), 1);
+            f.poll(NOW + 3);
+            assert_eq!(f.bridge.release_for(Some(a), NOW + 4), 0);
+            b
+        } else {
+            a
+        };
+        assert_eq!(f.bridge.release_for(Some(last), NOW + 5), 1);
+        f.poll(NOW + 6);
+        let receipts = f.events(EventKind::Other("input.released".into()));
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].round, Some(last.get()));
+        assert_eq!(receipts[0].data["requested"]["keys"], json!(["Shift"]));
+        assert_eq!(f.bridge.release_for(Some(a), NOW + 7), 0);
+    }
 }
 
 #[test]

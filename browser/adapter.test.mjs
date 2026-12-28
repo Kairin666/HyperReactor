@@ -579,6 +579,21 @@ test("act hold_button keeps the button down until release", async () => {
   assert.equal(bad.code, "invalid_request");
 });
 
+test("a scoped release leaves holds in the other category intact", async () => {
+  const item = await adapter.object("Click");
+  applied(await adapter.actAt({ op: "move", object_id: item.object_id }));
+  const key = { keys: ["Shift"], buttons: [] };
+  const button = { keys: [], buttons: ["left"] };
+  for (const first of [key, button]) {
+    applied(await adapter.actAt({ op: "hold_key", text: "Shift" }));
+    applied(await adapter.actAt({ op: "hold_button", text: "left" }));
+    const scoped = await adapter.request("release", first);
+    assert.deepEqual(scoped.released, [first === key ? "key:Shift" : "button:left"]);
+    const remaining = await adapter.request("release");
+    assert.deepEqual(remaining.released, [first === key ? "button:left" : "key:Shift"]);
+  }
+});
+
 test("act move positions the pointer and restore puts it back", async () => {
   const target = await adapter.center("#move-area");
   applied(await adapter.actAt({ op: "move", at: target }));

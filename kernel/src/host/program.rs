@@ -1544,7 +1544,7 @@ impl InProcRunner {
                     {
                         host.kernel_mut().expire_program_inputs(Some(*stream), now);
                     }
-                    host.bridge_mut().track_local(*stream);
+                    host.bridge_mut().track_program_effect(*stream, running.round);
                     running.effects.push((call, *stream));
                     if let Some(state) = host.rounds_mut().get_mut(running.round) {
                         state.ledger.queued += 1;

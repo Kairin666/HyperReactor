@@ -1823,14 +1823,16 @@ fn w36_estop_withdraws_unstarted_actions_releases_held_inputs_and_replays_nothin
     );
     assert_eq!(rig.device.estops(), vec!["w3 emergency stop".to_owned()], "the device received the emergency stop");
     let requests = rig.device.requests();
-    let release = requests.iter().find_map(|(_, request, _)| match request {
+    let releases: Vec<_> = requests.iter().filter_map(|(_, request, _)| match request {
         hyperreactor_kernel::adapter::DeviceRequest::Release(release) => Some(release.clone()),
         _ => None,
-    });
-    let release = release.expect("estop sends a full release request");
+    }).collect();
+    assert!(releases.iter().any(|release| release.keys.is_none() && release.buttons.is_none()),
+        "estop sends a full release request: {releases:?}");
     assert!(
-        release.keys.is_none() && release.buttons.as_ref().is_some_and(|b| b.contains(&hyperreactor_kernel::adapter::MouseButton::Left)),
-        "the release covers held keys and the held pointer button: {release:?}"
+        releases.iter().any(|release| release.keys == Some(vec![])
+            && release.buttons == Some(vec![hyperreactor_kernel::adapter::MouseButton::Left])),
+        "round cleanup names only its own button: {releases:?}"
     );
     assert_eq!(rig.device.held(), 0, "no held input remains after estop");
     assert_eq!(rig.device.acts().len(), 2, "the kernel-waiting third click was withdrawn before dispatch");
