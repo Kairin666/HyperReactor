@@ -51,6 +51,7 @@ use hyperreactor_kernel::{
         PanelServerConfig, Projection, ProjectionConfig, RunManifest, SinkPump, manifest_path, new_run_id,
         valid_run_id, write_manifest,
     },
+    operator::{OperatorRuntime, OperatorStartError, read_operator_token_file},
     transport::{
         ModelTransport, TransportEvent,
         testing::{ScriptedTransport, Step},
@@ -116,7 +117,7 @@ const DEVICE_HELLO_SECONDS: u64 = 60;
 /// 30 seconds for that; killing it earlier would leave the browser behind.
 const DEVICE_SHUTDOWN_SECONDS: u64 = 45;
 
-const USAGE: &str = "usage: hr-host --config <path> [--headless|--headed] [--panel-port N] [--run-id ID] [--self-test]\n       hr-host --config <path> --recovery-check [--recovery-resume | --recovery-receipts]\n       hr-host --audit-journal-check <existing-path> [--audit-journal-max-bytes N]\n       hr-host --audit-journal-read <existing-path> [--audit-journal-after-seq N] [--audit-journal-limit M<=1000] [--audit-journal-max-bytes N]\n              [--audit-journal-kind KIND] [--audit-journal-round N] [--audit-journal-failures-only] [--audit-journal-trigger LABEL]\n              [--audit-journal-trigger-kernel N] [--audit-journal-trigger-slot N] [--audit-journal-trigger-generation N]\n       hr-host audio-file <path> [--max-chunk-bytes N]\n       hr-host audio-request --config <host.json> --wav <local.wav> --trigger <T#> --channel <channel> [--feed N] [--max-chunk-bytes N]\n       hr-host goals <apply|verify|status> --db <path> --operator <name> ... (see hr-host goals --help)\n       hr-host privacy label-node <existing-archive.sqlite> <node> [--add security,privacy,health] [--remove ...]\n       hr-host privacy label-item <existing-archive.sqlite> <node> <zero-based-pos> [--add ...] [--remove ...]\n       hr-host privacy project-visible <existing-archive.sqlite> <source-node> --allowed none|security,privacy,health --marker <explicit-redaction-marker>\n       hr-host privacy show-projection <existing-archive.sqlite> <projection-node> --allowed none|security,privacy,health";
+const USAGE: &str = "usage: hr-host --config <path> [--headless|--headed] [--panel-port N] [--run-id ID] [--self-test]\n       hr-host --config <path> --operator-port N --operator-token-file PATH --operator-actor NAME (explicit opt-in local operator endpoint)\n       hr-host --config <path> --recovery-check [--recovery-resume | --recovery-receipts]\n       hr-host --audit-journal-check <existing-path> [--audit-journal-max-bytes N]\n       hr-host --audit-journal-read <existing-path> [--audit-journal-after-seq N] [--audit-journal-limit M<=1000] [--audit-journal-max-bytes N]\n              [--audit-journal-kind KIND] [--audit-journal-round N] [--audit-journal-failures-only] [--audit-journal-trigger LABEL]\n              [--audit-journal-trigger-kernel N] [--audit-journal-trigger-slot N] [--audit-journal-trigger-generation N]\n       hr-host audio-file <path> [--max-chunk-bytes N]\n       hr-host audio-request --config <host.json> --wav <local.wav> --trigger <T#> --channel <channel> [--feed N] [--max-chunk-bytes N]\n       hr-host goals <apply|verify|status> --db <path> --operator <name> ... (see hr-host goals --help)\n       hr-host privacy label-node <existing-archive.sqlite> <node> [--add security,privacy,health] [--remove ...]\n       hr-host privacy label-item <existing-archive.sqlite> <node> <zero-based-pos> [--add ...] [--remove ...]\n       hr-host privacy project-visible <existing-archive.sqlite> <source-node> --allowed none|security,privacy,health --marker <explicit-redaction-marker>\n       hr-host privacy show-projection <existing-archive.sqlite> <projection-node> --allowed none|security,privacy,health";
 
 /// The command line.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -124,6 +125,13 @@ struct Args {
     config: Option<PathBuf>,
     headless: Option<bool>,
     panel_port: Option<u16>,
+    /// Explicit local operator-plane opt-in: all three operator options are
+    /// required together. Absence of `operator_port` binds no operator socket.
+    operator_port: Option<u16>,
+    /// Local file containing the high-entropy operator token; never argv.
+    operator_token_file: Option<PathBuf>,
+    /// Bounded ASCII actor label passed to `authorize_any_task_operator`.
+    operator_actor: Option<String>,
     /// Reproduce a recorded run: kept in the manifest and both host events.
     run_id: Option<String>,
     self_test: bool,
@@ -221,6 +229,28 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Result<Option<Args>, String
                         .parse()
                         .map_err(|_| format!("`{value}` is not a port"))?,
                 );
+            }
+            "--operator-port" => {
+                if args.operator_port.is_some() {
+                    return Err("--operator-port may be given only once".to_owned());
+                }
+                let value = argv.next().ok_or("--operator-port needs a port")?;
+                args.operator_port = Some(
+                    value.parse::<u16>()
+                        .map_err(|_| format!("`{value}` is not an operator port"))?,
+                );
+            }
+            "--operator-token-file" => {
+                if args.operator_token_file.is_some() {
+                    return Err("--operator-token-file may be given only once".to_owned());
+                }
+                args.operator_token_file = Some(PathBuf::from(argv.next().ok_or("--operator-token-file needs a path")?));
+            }
+            "--operator-actor" => {
+                if args.operator_actor.is_some() {
+                    return Err("--operator-actor may be given only once".to_owned());
+                }
+                args.operator_actor = Some(argv.next().ok_or("--operator-actor needs an actor label")?);
             }
             "--run-id" => {
                 let id = argv.next().ok_or("--run-id needs an id")?;
@@ -1805,6 +1835,7 @@ fn run_loop(
     signals: &Signals,
     self_test: Option<Duration>,
     managed: &[Arc<ManagedState>],
+    mut operator: Option<&mut OperatorRuntime>,
 ) -> Outcome {
     let stop = host.stop_handle();
     let ready_by = Instant::now() + READY_TIMEOUT;
@@ -1815,6 +1846,13 @@ fn run_loop(
         // asleep afterwards: the count is read before the step.
         let seen = stop.generation();
         let now = clock.now_us();
+        // Optional control-plane work runs on this same Host-owning thread,
+        // before the normal Host pass. The worker threads never receive the
+        // capability. Polling before `signals.step` also means an operator
+        // request does not run concurrently with a Host step.
+        if let Some(operator) = operator.as_deref_mut() {
+            operator.poll(host, now);
+        }
         if let Some(request) = signals.step(host, now) {
             if let Some(reason) = request.estop {
                 host.estop(&reason);
@@ -2344,7 +2382,17 @@ fn run(args: Args) -> i32 {
     if args.recovery_receipts && (!args.recovery_check || args.recovery_resume) {
         return recovery_receipts_typed_error("--recovery-receipts requires --recovery-check without --recovery-resume; no config, checkpoint or archive was read");
     }
-    let host_mixed = args.config.is_some() || args.headless.is_some() || args.panel_port.is_some() || args.run_id.is_some() || args.self_test || args.recovery_check || args.recovery_resume;
+    let operator_requested = args.operator_port.is_some() || args.operator_token_file.is_some() || args.operator_actor.is_some();
+    let operator_complete = args.operator_port.is_some() && args.operator_token_file.is_some() && args.operator_actor.is_some();
+    if operator_requested && !operator_complete {
+        eprintln!("hr-host: operator config error: --operator-port, --operator-token-file and --operator-actor are required together");
+        return EXIT_CONFIG;
+    }
+    if operator_requested && (args.recovery_check || args.recovery_resume) {
+        eprintln!("hr-host: operator config error: the live operator endpoint cannot be combined with recovery-check or recovery-resume");
+        return EXIT_CONFIG;
+    }
+    let host_mixed = args.config.is_some() || args.headless.is_some() || args.panel_port.is_some() || args.run_id.is_some() || args.self_test || args.recovery_check || args.recovery_resume || operator_requested;
     let filters_present = args.audit_journal_kind.is_some()
         || args.audit_journal_round.is_some()
         || args.audit_journal_failures_only
@@ -2447,6 +2495,26 @@ fn run(args: Args) -> i32 {
             return EXIT_CONFIG;
         }
     }
+    // Read the locally provisioned operator secret only after the config and
+    // CLI mode checks succeeded. A partial or invalid opt-in never reaches
+    // device/Host startup. No error below ever includes the token bytes.
+    let operator_credentials: Option<(u16, String, Vec<u8>)> = if operator_requested {
+        let token_path = args.operator_token_file.as_deref().expect("operator options were checked as complete");
+        let token = match read_operator_token_file(token_path) {
+            Ok(token) => token,
+            Err(error) => {
+                eprintln!("hr-host: operator config error: {error}");
+                return EXIT_CONFIG;
+            }
+        };
+        Some((
+            args.operator_port.expect("operator options were checked as complete"),
+            args.operator_actor.clone().expect("operator options were checked as complete"),
+            token,
+        ))
+    } else {
+        None
+    };
     let base = config_path.parent().map(Path::to_path_buf).unwrap_or_default();
     // Still single-threaded: this is where a key leaves the environment.
     let prepared = match prepare(&config, &resolved, &base) {
@@ -2717,10 +2785,31 @@ fn run(args: Args) -> i32 {
         host.shutdown();
         return EXIT_OK;
     }
+    // Explicit operator opt-in: mint the Host-local capability on this
+    // control thread and bind the loopback-only listener. There is no default
+    // listener, route, tool or environment fallback when the three CLI options
+    // are absent. The endpoint line contains only the address, never the token.
+    let mut operator = if let Some((port, actor, token)) = operator_credentials {
+        match OperatorRuntime::start(&mut host, &actor, token, port) {
+            Ok(runtime) => Some(runtime),
+            Err(error) => {
+                let configuration_error = matches!(&error, OperatorStartError::InvalidActor | OperatorStartError::InvalidToken);
+                eprintln!("hr-host: operator startup failed: {error}");
+                host.shutdown();
+                return if configuration_error { EXIT_CONFIG } else { EXIT_RUNTIME };
+            }
+        }
+    } else {
+        None
+    };
+    let operator_endpoint = operator.as_ref().map(OperatorRuntime::endpoint);
     // The host is accepted and every Trigger is registered: now, and only
     // now, announce the run. Configuration and registration failures leave
     // stdout empty, as the existing process contract requires.
     println!("hr-host: run {run_id}");
+    if let Some(endpoint) = &operator_endpoint {
+        println!("hr-host: operator {endpoint}");
+    }
     let planned = registrar(&shared).plan.len();
     let written_before = started.sink.as_ref().map(|sink| sink.stats().written);
     host.bus().emit(
@@ -2777,7 +2866,12 @@ fn run(args: Args) -> i32 {
     }
 
     let self_test = args.self_test.then(|| Duration::from_secs(seconds));
-    let outcome = run_loop(&mut host, &clock, &signals, self_test, &managed_state);
+    let outcome = run_loop(&mut host, &clock, &signals, self_test, &managed_state, operator.as_mut());
+    // Stop accepting operator requests and revoke the capability as soon as
+    // the live loop ends; draining never exposes the mutable Host again.
+    if let Some(runtime) = operator.as_mut() {
+        runtime.shutdown(&mut host);
+    }
 
     let (mut code, label, drained) = match outcome {
         Outcome::Stopped => match drain_and_release(&mut host, &clock, &signals, &managed_state) {
@@ -2876,7 +2970,7 @@ fn run(args: Args) -> i32 {
         "marker_error": self_test_marker_error,
         "guidance": "For a recoverable checkpoint, call Host::checkpoint_now() from an embedding Host while the Trigger is running, then stop that Host and use --recovery-check/--recovery-resume (docs/RECOVERY.md section 2.1)."
     }));
-    let summary = json!({
+    let mut summary = json!({
         "run_id": run_id,
         "manifest": manifest_file.as_ref().map(|path| display_path(path)),
         "outcome": label,
@@ -2910,6 +3004,9 @@ fn run(args: Args) -> i32 {
         "panel": panel_url,
         "self_test": self_test_summary,
     });
+    if let Some(endpoint) = &operator_endpoint {
+        summary["operator"] = json!(endpoint);
+    }
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{summary}");
     let _ = out.flush();

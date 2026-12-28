@@ -175,6 +175,7 @@ const SAFE_NUMBER_BOOL_FIELDS: &[&str] = &[
     "renew",
     "drained",
     "uncertain",
+    "authenticated",
     // AnyMatching lifecycle projections: numeric task/member keys and counts.
     "task_scope",
     "task_id",
@@ -196,6 +197,10 @@ const SAFE_TOKEN_FIELDS: &[&str] = &[
     // closed quarantine-cause enum is handled separately below, never through
     // this generic safe-token copy.
     "resolution",
+    // Local operator control-plane fixed command/result vocabulary. These are
+    // only emitted by the explicit Host-thread controller, never model input;
+    // if a forged raw event uses them they still pass through `safe_token`.
+    "operation", "decision", "result",
 ];
 
 /// The only allowed projections for `quarantine_reason`.
@@ -388,7 +393,8 @@ pub(crate) fn validate_redacted_record(record: &AuditRecord) -> Result<(), Strin
     let expected_failure = match record.kind.as_str() {
         "round.aborted" | "effect.rejected" | "effect.uncertain" | "admission.denied"
         | "program.cancelled" | "estop" | "input.release_failed" | "macro.refused"
-        | "intent.refused" | "tool.receipt_unsettled" | "tool.quarantined" | "context.edit.refused" | "budget.refused" => true,
+        | "intent.refused" | "tool.receipt_unsettled" | "tool.quarantined" | "context.edit.refused" | "budget.refused"
+        | "operator.refused" => true,
         "macro.finished" => data.get("uncertain").and_then(Value::as_bool) == Some(true) || failed_outcome(),
         "program.finished" => matches!(status, Some("failed" | "cancelled" | "Failed" | "Cancelled" | "ConditionFailed")),
         "round.finished" => failed_outcome(),
@@ -569,7 +575,8 @@ fn is_failure(kind: &str, outcome: Option<&str>, status: Option<&str>, raw: &Val
         | "tool.receipt_unsettled"
         | "tool.quarantined"
         | "context.edit.refused"
-        | "budget.refused" => true,
+        | "budget.refused"
+        | "operator.refused" => true,
         "macro.finished" => {
             raw.get("uncertain").and_then(Value::as_bool) == Some(true)
                 || outcome.is_some_and(|text| {
@@ -770,6 +777,54 @@ mod tests {
         let mut invented = valid.clone();
         invented.data["quarantine_reason"] = json!("guessed");
         assert!(validate_redacted_record(&invented).is_err());
+    }
+
+    #[test]
+    fn operator_refusal_and_access_redact_with_correct_failure_classification() {
+        let refused = project(&event(
+            EventKind::Other("operator.refused".to_owned()),
+            json!({
+                "operation": "release",
+                "reason": "InFlight",
+                "authenticated": true,
+                "actor": "operator-a",
+                "task_scope": 7u64,
+                "task_id": 99u64,
+                "token": "must-not-leak",
+                "authorization": "Bearer must-not-leak",
+            }),
+        ));
+        assert!(refused.failure, "an operator refusal is a failure audit record");
+        assert_eq!(refused.kind, "operator.refused");
+        assert_eq!(refused.data["operation"], json!("release"));
+        assert_eq!(refused.data["authenticated"], json!(true));
+        assert_eq!(refused.data["actor"], json!("operator-a"));
+        assert_eq!(refused.data["task_scope"], json!(7));
+        assert_eq!(refused.data["task_id"], json!(99));
+        let text = serde_json::to_string(&refused).unwrap();
+        assert!(!text.contains("must-not-leak"), "{text}");
+        assert_eq!(validate_redacted_record(&refused), Ok(()));
+
+        let access = project(&event(
+            EventKind::Other("operator.access".to_owned()),
+            json!({
+                "operation": "confirm",
+                "actor": "operator-a",
+                "result": "ok",
+                "decision": "Confirmed",
+                "task_scope": 7u64,
+                "task_id": 99u64,
+                "authorization": "Bearer must-not-leak",
+            }),
+        ));
+        assert!(!access.failure, "an allowed operator action is not itself a failure");
+        assert_eq!(access.kind, "operator.access");
+        assert_eq!(access.data["operation"], json!("confirm"));
+        assert_eq!(access.data["decision"], json!("Confirmed"));
+        assert_eq!(access.data["result"], json!("ok"));
+        let text = serde_json::to_string(&access).unwrap();
+        assert!(!text.contains("must-not-leak"), "{text}");
+        assert_eq!(validate_redacted_record(&access), Ok(()));
     }
 
     #[test]

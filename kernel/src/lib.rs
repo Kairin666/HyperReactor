@@ -22,6 +22,8 @@ pub mod macros;
 pub mod media;
 pub mod native;
 pub mod obs;
+/// Explicitly enabled, host-local AnyMatching operator control plane.
+pub mod operator;
 pub mod pool;
 pub mod programs;
 pub mod prompt;
