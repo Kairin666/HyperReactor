@@ -669,9 +669,12 @@ impl Host {
     }
 
     pub(super) fn change_sample_moved(&self, id: super::RoundId) -> bool {
-        self.rounds.get(id)
-            .and_then(|round| round.change_sample.as_ref())
-            .is_some_and(|sample| sample.generation != self.scene.generation)
+        let Some(round) = self.rounds.get(id) else { return false; };
+        round.evidence_generation.is_some_and(|generation| generation != self.scene.generation)
+            || round
+                .change_sample
+                .as_ref()
+                .is_some_and(|sample| sample.generation != self.scene.generation)
     }
 
     /// A worker supplies neither a frame id nor a feed id. Only directed
@@ -684,6 +687,7 @@ impl Host {
     ) -> Option<Arc<StoredFrame>> {
         let round = self.rounds.get(id)?;
         let sample = round.change_sample.as_ref()?;
+        let sample_generation = sample.generation;
         let kernel = self.kernel();
         if sample.generation != self.scene.generation
             || round.source != turn.source()
@@ -715,7 +719,9 @@ impl Host {
             || (frame.width, frame.height) != expected.dimensions()
             || frame.encoded
             || frame.pixels.len() as u64 > max_bytes
-            || now.checked_sub(frame.captured_us)? > max_age_ms.saturating_mul(1_000)
+            // Half-open freshness interval, matching program latest reads and
+            // the kernel action/evidence gate: age == limit is already stale.
+            || now.checked_sub(frame.captured_us)? >= max_age_ms.saturating_mul(1_000)
         {
             return None;
         }
@@ -726,10 +732,15 @@ impl Host {
         let until = at.saturating_add(max_age_ms.saturating_mul(1_000));
         let oldest = turn.evidence_us().map_or(at, |old| old.min(at));
         let deadline = turn.evidence_deadline_us().map_or(until, |old| old.min(until));
+        let generation = turn
+            .evidence_generation()
+            .map_or(sample_generation, |old| old.min(sample_generation));
         let round = self.rounds.get_mut(id)?;
         turn.set_evidence(Some(oldest), Some(deadline));
+        turn.set_evidence_generation(Some(generation));
         round.evidence_us = Some(oldest);
         round.evidence_deadline_us = Some(deadline);
+        round.evidence_generation = Some(generation);
         Some(frame)
     }
 

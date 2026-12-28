@@ -67,6 +67,9 @@ pub struct FramePin {
     source: Handle,
     round: RoundId,
     frame: Arc<StoredFrame>,
+    /// Scene generation in which this pin was issued. Delegation compares it
+    /// with the current scene; a later fresh read cannot re-sign an old pin.
+    generation: Option<u64>,
 }
 
 impl FramePin {
@@ -99,7 +102,7 @@ pub enum ProgramRequest {
     /// Declare the intent to renew the source Trigger.
     Renew,
     /// Read the latest frame, optionally restricted to a region.
-    Frame { call: u64, roi: Option<Roi> },
+    Frame { call: u64, roi: Option<Roi>, pin: bool },
     /// The program returned.
     Finish {
         renew: bool,
@@ -131,7 +134,7 @@ pub enum ProgramResponse {
     /// The call was refused, cancelled or timed out.
     CallFailed { call: u64, reason: String },
     /// The latest frame, if the host has one.
-    Frame { call: u64, frame: Option<Arc<StoredFrame>> },
+    Frame { call: u64, frame: Option<Arc<StoredFrame>>, generation: Option<u64> },
     Tiles { call: u64, tiles: Option<Vec<Arc<StoredFrame>>> },
     /// The round was cancelled; a blocked program must return.
     Cancelled,
@@ -171,6 +174,10 @@ struct PublishedFrame {
     #[cfg(windows)]
     decoded: Option<Arc<StoredFrame>>,
     frame: Option<Arc<StoredFrame>>,
+    /// Host scene generation the publisher recorded for `frame`. Direct
+    /// trusted publications through `publish` leave it unbound: those
+    /// frames are still checked against the current scene epoch only.
+    scene_generation: Option<u64>,
     crops: Vec<Arc<StoredFrame>>,
     bytes: usize,
 }
@@ -181,9 +188,26 @@ impl FrameStore {
     }
 
     /// Publish a frame. Readers keep the version they already hold.
+    ///
+    /// This low-level trusted/test seam carries no publication generation.
+    /// It is not proof of freshness across a scene identity change: the host
+    /// clears the store on every real scene move. Verified captures use
+    /// [`Self::publish_in_scene`] with the current host generation instead.
     pub fn publish(&self, frame: Arc<StoredFrame>) {
+        self.replace(frame, None);
+    }
+
+    /// Publish a capture the host verified against `scene_generation`. A
+    /// program read requires both the frame epoch and this generation to
+    /// match the current scene.
+    pub fn publish_in_scene(&self, frame: Arc<StoredFrame>, scene_generation: u64) {
+        self.replace(frame, Some(scene_generation));
+    }
+
+    fn replace(&self, frame: Arc<StoredFrame>, scene_generation: Option<u64>) {
         *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = PublishedFrame {
             frame: Some(frame),
+            scene_generation,
             ..Default::default()
         };
     }
@@ -251,6 +275,20 @@ impl FrameStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .frame.clone()
+    }
+
+    /// The published frame only when it still belongs to the current scene.
+    /// A frame carrying a publication generation is rejected after any scene
+    /// identity change, even when the adapter kept the same epoch.
+    pub(crate) fn latest_in_scene(&self, scene_epoch: u64, scene_generation: u64) -> Option<Arc<StoredFrame>> {
+        let published = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        let frame = published.frame.as_ref()?;
+        if frame.scene != scene_epoch
+            || published.scene_generation.is_some_and(|generation| generation != scene_generation)
+        {
+            return None;
+        }
+        Some(frame.clone())
     }
 
     pub fn clear(&self) {
@@ -365,7 +403,7 @@ impl ProgramCtx {
     /// round's live VIEW right and the Trigger's declared capture region on
     /// every read; a restricted Trigger receives only its region.
     pub fn latest_frame(&mut self) -> Option<Arc<StoredFrame>> {
-        self.read_frame(None)
+        self.read_frame(None, false).map(|(frame, _)| frame)
     }
 
     /// Read the retained raw device-scale sample that triggered this round.
@@ -375,7 +413,7 @@ impl ProgramCtx {
         let call = self.next_ticket();
         self.send_worker(WorkerRequest::ChangeFrame { call }).ok()?;
         self.wait_for(call, |response| match response {
-            ProgramResponse::Frame { call: id, frame } if id == call => Some(frame),
+            ProgramResponse::Frame { call: id, frame, .. } if id == call => Some(frame),
             _ => None,
         }).ok().flatten()
     }
@@ -383,29 +421,36 @@ impl ProgramCtx {
     /// The latest frame restricted to `roi`, copied once. The region must lie
     /// inside what the Trigger declared and the round still holds VIEW.
     pub fn frame_roi(&mut self, roi: Roi) -> Option<StoredFrame> {
-        self.read_frame(Some(roi)).map(|frame| (*frame).clone())
+        self.read_frame(Some(roi), false).map(|(frame, _)| (*frame).clone())
     }
 
-    fn read_frame(&mut self, roi: Option<Roi>) -> Option<Arc<StoredFrame>> {
+    fn read_frame(&mut self, roi: Option<Roi>, pin: bool) -> Option<(Arc<StoredFrame>, Option<u64>)> {
         let call = self.next_ticket();
-        self.send(ProgramRequest::Frame { call, roi }).ok()?;
+        self.send(ProgramRequest::Frame { call, roi, pin }).ok()?;
+        // A matching refusal is a completed read that returned no frame. It
+        // must unwind immediately; returning None from `take` would make
+        // wait_for park the response and keep waiting for this same call id.
         self.wait_for(call, |response| match response {
-            ProgramResponse::Frame { call: id, frame } if id == call => Some(frame),
+            ProgramResponse::Frame { call: id, frame, generation } if id == call => {
+                Some(frame.map(|frame| (frame, generation)))
+            }
             _ => None,
         })
         .ok()
         .flatten()
     }
 
-    /// Pin the exact snapshot authorized by this round's VIEW and feeds.
+    /// Pin the exact snapshot authorized by this round's VIEW and feeds. The
+    /// host validates the pin before committing evidence, so a failed pin adds
+    /// no deadline or generation constraint.
     pub fn pin_frame(&mut self, roi: Option<Roi>) -> Option<FramePin> {
-        let frame = self.read_frame(roi)?;
+        let (frame, generation) = self.read_frame(roi, true)?;
         if frame.encoded || frame.geometry.dimensions() != (frame.width, frame.height)
             || (frame.width as usize).checked_mul(frame.height as usize)?.checked_mul(4)? != frame.pixels.len()
         {
             return None;
         }
-        Some(FramePin { explicit_roi: roi.is_some(), source: self.source, round: self.round, frame })
+        Some(FramePin { explicit_roi: roi.is_some(), source: self.source, round: self.round, frame, generation })
     }
 
     /// Delegate a pin for this call only. No VIEW right is transferred.
@@ -440,7 +485,7 @@ impl ProgramCtx {
         let call = self.next_ticket();
         self.send(ProgramRequest::ReceivedFrame { call }).ok()?;
         self.wait_for(call, |response| match response {
-            ProgramResponse::Frame { call: id, frame } if id == call => Some(frame),
+            ProgramResponse::Frame { call: id, frame, .. } if id == call => Some(frame),
             _ => None,
         }).ok().flatten()
     }
@@ -886,6 +931,151 @@ impl Host {
         }
         Ok((id, handle))
     }
+}
+
+impl Host {
+    /// Serve one program latest-frame read. This is the single gate behind
+    /// `latest_frame`, `frame_roi` and `pin_frame`: live rights, the declared
+    /// capture region, the frame epoch and the publication generation, and a
+    /// clock-rechecked age bound. Only a fully accepted read binds evidence;
+    /// when `pin` is set the raw snapshot format is validated before the
+    /// evidence commit, so a failed pin adds no deadline or generation.
+    fn program_latest_frame(
+        &mut self,
+        id: super::RoundId,
+        source: Handle,
+        turn: &mut crate::Turn,
+        now: u64,
+        roi: Option<Roi>,
+        pin: bool,
+    ) -> Option<Arc<StoredFrame>> {
+        let round = self.rounds.get(id)?;
+        if round.source != source || turn.source() != source {
+            return None;
+        }
+        let kernel = self.kernel();
+        if !kernel.can_execute(turn) || !kernel.permits(source, Rights::VIEW) {
+            return None;
+        }
+        let (regions, max_age_ms) = {
+            let config = round.config.as_deref();
+            let feeds = config
+                .map(|config| config.capture.feeds.as_slice())
+                .unwrap_or(&[]);
+            // A configuration without capture feeds declares no region and
+            // may read the whole latest frame with VIEW; a live, readable
+            // capture region stays restricted exactly as before.
+            let regions: Vec<Roi> = if feeds.is_empty()
+                || feeds
+                    .iter()
+                    .any(|feed| crate::host::preroll::feed_geometry(feed).is_none())
+            {
+                Vec::new()
+            } else {
+                feeds
+                    .iter()
+                    .filter_map(crate::host::preroll::feed_geometry)
+                    .collect()
+            };
+            (regions, latest_frame_max_age_ms(config))
+        };
+        let scene_epoch = self.scene.epoch;
+        let scene_generation = self.scene.generation;
+        let latest = self.frames.latest_in_scene(scene_epoch, scene_generation)?;
+        // The clock is the injected host clock. Captures live on the half-open
+        // interval [captured_us, captured_us + max_age): a future capture and
+        // the exact evidence deadline are both refused by the read gate, the
+        // same boundary at which evidence_live and kernel dispatch reject a
+        // queued action. A returned read is therefore always still actionable.
+        let max_age_us = max_age_ms.saturating_mul(1_000);
+        if now.checked_sub(latest.captured_us)? >= max_age_us {
+            return None;
+        }
+        let frame = match roi {
+            Some(roi)
+                if regions.is_empty() || regions.iter().any(|region| region.contains(roi)) =>
+            {
+                self.frames.crop(&latest, roi)?
+            }
+            Some(_) => return None,
+            None if regions.is_empty() => latest,
+            None => {
+                if regions.iter().any(|region| region.contains(latest.geometry)) {
+                    latest
+                } else if regions.len() == 1 && latest.geometry.contains(regions[0]) {
+                    self.frames.crop(&latest, regions[0])?
+                } else {
+                    return None;
+                }
+            }
+        };
+        // Validate the pin format before committing evidence. `pin_frame`
+        // returning None (encoded pixels, mismatched geometry or RGBA length)
+        // must not tighten this round's action deadline.
+        if pin
+            && (frame.encoded
+                || frame.geometry.dimensions() != (frame.width, frame.height)
+                || (frame.width as usize)
+                    .checked_mul(frame.height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    != Some(frame.pixels.len()))
+        {
+            return None;
+        }
+        // Only a successful read makes these pixels evidence. Later program
+        // effects inherit the turn's hard gate at enqueue; repeated fresh
+        // reads take the minimum capture, deadline and issuance generation.
+        // Keeping the earliest generation means a later fresh read in G2 can
+        // never re-sign a pin or delegated resource issued in old G1.
+        let at = frame.captured_us;
+        let until = at.saturating_add(max_age_us);
+        let oldest = turn.evidence_us().map_or(at, |old| old.min(at));
+        let deadline = turn.evidence_deadline_us().map_or(until, |old| old.min(until));
+        let generation = turn
+            .evidence_generation()
+            .map_or(scene_generation, |old| old.min(scene_generation));
+        turn.set_evidence(Some(oldest), Some(deadline));
+        turn.set_evidence_generation(Some(generation));
+        let round = self.rounds.get_mut(id)?;
+        round.evidence_us = Some(oldest);
+        round.evidence_deadline_us = Some(deadline);
+        round.evidence_generation = Some(generation);
+        Some(frame)
+    }
+
+    /// Whether an invocation may keep using the frame evidence it already
+    /// holds. The absolute action deadline (evidence age and validity), the
+    /// earliest issuance generation and any scene-generation move all refuse
+    /// frame-carrying capabilities before they can act or delegate again. A
+    /// fresh read after a move keeps the old generation, so it never re-arms.
+    fn program_evidence_live(&self, id: super::RoundId, turn: &crate::Turn, now: u64) -> bool {
+        !turn.action_deadline_us().is_some_and(|deadline| now >= deadline)
+            && turn
+                .evidence_generation()
+                .is_none_or(|generation| generation == self.scene.generation)
+            && !self.change_sample_moved(id)
+    }
+}
+
+/// Effective age limit for an ordinary latest-frame read. Declared latest
+/// windows and the Trigger validity can only tighten the contract default:
+/// an undeclared age is the contract's default latest window (1000 ms), never
+/// "unbounded". The same bound feeds the evidence deadline.
+fn latest_frame_max_age_ms(config: Option<&crate::contract::TriggerConfig>) -> u64 {
+    let mut declared: Option<u64> = None;
+    if let Some(config) = config {
+        for feed in &config.capture.feeds {
+            if let Some(latest) = &feed.window.latest {
+                declared = Some(declared.map_or(latest.max_age_ms, |old| old.min(latest.max_age_ms)));
+            }
+        }
+        if let Some(validity) = config.validity.max_age_ms {
+            declared = Some(declared.map_or(validity, |old| old.min(validity)));
+        }
+    }
+    // Keep the declared unit (milliseconds); the single read gate converts it
+    // to the clock's microseconds exactly once.
+    declared.unwrap_or_else(|| crate::contract::config::LatestWindow::default().max_age_ms)
 }
 
 /// One runner of program rounds.
@@ -1518,7 +1708,8 @@ impl InProcRunner {
                 let frame = running.turn.as_mut()
                     .filter(|_| accepting)
                     .and_then(|turn| host.program_change_frame(running.round, turn, now));
-                let _ = running.tx.send(ProgramResponse::Frame { call, frame });
+                let generation = running.turn.as_ref().and_then(|turn| turn.evidence_generation());
+                let _ = running.tx.send(ProgramResponse::Frame { call, frame, generation });
                 return;
             }
         };
@@ -1591,14 +1782,16 @@ impl InProcRunner {
             ProgramRequest::ReceivedFrame { call } => {
                 let frame = running.turn.as_ref()
                     .filter(|_| accepting)
-                    .and_then(|turn| host.kernel().program_frame(turn))
+                    .filter(|turn| host.program_evidence_live(running.round, turn, now))
+                    .and_then(|turn| host.kernel().program_frame(turn, now))
                     .and_then(|(frame, roi)| self.delegated_crops.get(&frame, roi.unwrap_or(frame.geometry)));
-                let _ = running.tx.send(ProgramResponse::Frame { call, frame });
+                let _ = running.tx.send(ProgramResponse::Frame { call, frame, generation: None });
             }
             ProgramRequest::ReceivedTiles { call, plan } => {
                 let tiles = running.turn.as_ref()
                     .filter(|_| accepting)
-                    .and_then(|turn| host.kernel().program_frame(turn))
+                    .filter(|turn| host.program_evidence_live(running.round, turn, now))
+                    .and_then(|turn| host.kernel().program_frame(turn, now))
                     .and_then(|(frame, roi)| {
                         let authorized = roi.unwrap_or(frame.geometry);
                         plan.parts(authorized)?.map(|tile| {
@@ -1630,13 +1823,28 @@ impl InProcRunner {
                             if pin.source != running.source || pin.round != running.round {
                                 return None;
                             }
+                            // A pin keeps the generation in which it was issued
+                            // as well as its capture deadline and epoch. Once its
+                            // evidence or the round's earliest generation moved
+                            // it cannot be delegated, even after a fresh read.
+                            if !host.program_evidence_live(running.round, turn, now)
+                                || pin.frame.scene != host.scene().epoch
+                                || pin.generation != Some(host.scene().generation)
+                            {
+                                return None;
+                            }
                             let bounds = pin.frame.geometry;
                             let resource = host.kernel().program_frame_ref(turn, pin.frame)?;
                             let resource = if pin.explicit_roi { resource.restrict(bounds)? } else { resource };
                             CallArgs::from((args, resource))
                         }
                         ProgramRequest::ForwardFrame { args, roi, .. } => {
-                            host.kernel().program_frame(turn)?;
+                            // Relaying cannot extend a delegated frame past
+                            // its capture evidence deadline or into a new scene.
+                            if !host.program_evidence_live(running.round, turn, now) {
+                                return None;
+                            }
+                            host.kernel().program_frame(turn, now)?;
                             let resource = host.kernel().delegate_received(turn, roi)?;
                             CallArgs::from((args, resource))
                         }
@@ -1694,70 +1902,21 @@ impl InProcRunner {
                     state.renew = true;
                 }
             }
-            ProgramRequest::Frame { call, roi } => {
-                // A frame read is a resource access like any effect: check
-                // the live round rights now and restrict the answer to the
-                // capture feeds this round's configuration declares. A
-                // configuration without capture feeds declares no region and
-                // may read the whole latest frame with VIEW.
-                let live = accepting
-                    && running.turn.as_ref().is_some_and(|turn| {
-                        host.kernel().can_execute(turn)
-                            && host.kernel().permits(running.source, Rights::VIEW)
-                    });
-                let declared: Option<Vec<Roi>> = if !live {
-                    None
-                } else {
-                    let feeds = host
-                        .rounds()
-                        .get(running.round)
-                        .and_then(|state| state.config.as_ref())
-                        .map(|config| config.capture.feeds.as_slice())
-                        .unwrap_or(&[]);
-                    if feeds.is_empty()
-                        || feeds
-                            .iter()
-                            .any(|feed| crate::host::preroll::feed_geometry(feed).is_none())
-                    {
-                        Some(Vec::new())
-                    } else {
-                        Some(
-                            feeds
-                                .iter()
-                                .filter_map(crate::host::preroll::feed_geometry)
-                                .collect(),
-                        )
-                    }
-                };
-                let latest = self.frames.latest();
-                let frame = match (live, declared, roi) {
-                    (false, _, _) => None,
-                    (true, Some(regions), Some(roi)) if regions.is_empty() => {
-                        latest.and_then(|frame| self.frames.crop(&frame, roi))
-                    }
-                    (true, Some(regions), Some(roi)) => {
-                        if regions.iter().any(|region| region.contains(roi)) {
-                            latest.and_then(|frame| self.frames.crop(&frame, roi))
-                        } else {
-                            None
-                        }
-                    }
-                    (true, Some(regions), None) if regions.is_empty() => latest,
-                    (true, Some(regions), None) => latest.and_then(|frame| {
-                        if regions.iter().any(|region| region.contains(frame.geometry)) {
-                            Some(frame)
-                        } else if regions.len() == 1 && frame.geometry.contains(regions[0]) {
-                            self.frames.crop(&frame, regions[0])
-                        } else {
-                            None
-                        }
-                    }),
-                    _ => None,
-                };
-                let _ = running.tx.send(ProgramResponse::Frame {
-                    call,
-                    frame,
-                });
+            ProgramRequest::Frame { call, roi, pin } => {
+                // A frame read is a resource access like any effect. The host
+                // checks live VIEW, the declared capture region, the current
+                // scene generation, the declared age bound, and for a pin the
+                // raw snapshot format before pixels are returned; only a fully
+                // accepted read becomes round evidence.
+                let round_id = running.round;
+                let source = running.source;
+                let frame = running
+                    .turn
+                    .as_mut()
+                    .filter(|_| accepting)
+                    .and_then(|turn| host.program_latest_frame(round_id, source, turn, now, roi, pin));
+                let generation = running.turn.as_ref().and_then(|turn| turn.evidence_generation());
+                let _ = running.tx.send(ProgramResponse::Frame { call, frame, generation });
             }
             ProgramRequest::Finish {
                 renew,

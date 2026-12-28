@@ -173,6 +173,10 @@ pub struct RoundState {
     pub evidence_us: Option<u64>,
     /// Earliest hard age deadline of an observation used by this round.
     pub evidence_deadline_us: Option<u64>,
+    /// Scene generation of the latest successful frame read, or of the
+    /// evidence a delegated frame invocation inherited at dispatch. A moved
+    /// generation invalidates new inputs based on that old evidence.
+    pub(super) evidence_generation: Option<u64>,
     pub started_us: u64,
     /// The timer deadline this round was emitted for, when the scheduler
     /// started it from a timer. Pre-roll prepared its blocks for that instant;
@@ -463,6 +467,7 @@ impl RoundTable {
             opportunity_us: turn.opportunity_us(),
             evidence_us: None,
             evidence_deadline_us: None,
+            evidence_generation: None,
             started_us: now,
             deadline_us: None,
             prepared: crate::host::assembly::PreparedInputs::new(),

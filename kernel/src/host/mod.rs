@@ -3574,8 +3574,26 @@ impl Host {
     pub fn begin_round(&mut self, turn: Turn, now: u64) -> RoundId {
         let source = turn.source();
         let grace = turn.is_grace();
+        // A program call carrying a pinned frame hands the caller's evidence
+        // bounds and issuance generation to the child. Seed the host round from
+        // the turn, never from the scene current at dispatch: a queued old pin
+        // must not be laundered into the scene that happens to be current now.
+        let inherited_evidence = (
+            turn.evidence_us(),
+            turn.evidence_deadline_us(),
+            turn.evidence_generation(),
+        );
         let origin = self.pending_round_origin.take();
         let id = self.rounds.begin(turn, now);
+        if (inherited_evidence.0.is_some()
+            || inherited_evidence.1.is_some()
+            || inherited_evidence.2.is_some())
+            && let Some(round) = self.rounds.get_mut(id)
+        {
+            round.evidence_us = inherited_evidence.0;
+            round.evidence_deadline_us = inherited_evidence.1;
+            round.evidence_generation = inherited_evidence.2;
+        }
         // Capture the event cursor before this round's first event is emitted.
         // ModelRound starts from it instead of scanning the whole bus history.
         let bus_start_seq = self.bus.latest_seq();
@@ -5739,6 +5757,12 @@ impl Host {
     fn on_scene_changed(&mut self, now: u64, initial_observation: bool, epoch_changed: bool) {
         if !initial_observation {
             self.harness.kernel_mut().expire_program_inputs(None, now);
+            // The public publisher must not retain pixels from the previous
+            // scene identity. Clearing here also drops generation-unbound
+            // trusted `publish` frames on a URL-only/epoch move, so managed
+            // auto-input and local reads cannot see them by accident. Fresh
+            // captures are published only through the generation-bound path.
+            self.frames.clear();
         }
         self.bridge.invalidate_candidates(self.scene.epoch);
         self.preroll.invalidate(self.scene.generation, now, &self.bus);

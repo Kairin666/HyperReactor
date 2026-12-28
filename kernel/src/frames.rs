@@ -483,13 +483,24 @@ mod win {
             reserve: Option<&RoiReserve>,
             plan: Option<&crate::roi::RoiPlan>,
             grants: &mut Vec<RemoteFrame>,
+            now: u64,
+            scene_generation: Option<u64>,
         ) -> io::Result<()> {
             let denied = io::ErrorKind::PermissionDenied;
+            // Managed workers do not pass through the in-process ProgramCtx
+            // handler; the kernel must enforce the same evidence gate before
+            // any ROI is mapped or duplicated. An old-scene or expired frame
+            // capability is refused even if a scene change happened while the
+            // call was queued. `None` (non-host callers) still checks its own
+            // issuance fields and absolute deadline.
+            if !self.frame_argument_live(turn, now, scene_generation) {
+                return Err(denied.into());
+            }
             let id = turn.target().program_id().ok_or(denied)?;
             if !worker.matches(self.id, id) || !self.can_execute(turn) {
                 return Err(denied.into());
             }
-            let program = self.program_frame(turn);
+            let program = self.program_frame(turn, now);
             let pool = turn.pool_argument();
             let region = match (&program, pool) {
                 (Some((_, Some(region))), None) => *region,

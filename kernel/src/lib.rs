@@ -89,6 +89,10 @@ pub struct Turn {
     evidence_us: Option<u64>,
     /// Earliest hard age deadline of any observation actually used by the round.
     evidence_deadline_us: Option<u64>,
+    /// Earliest scene generation of a frame that authorized this round's
+    /// evidence. A round that ever held old-scene pixels stays bound to that
+    /// generation even after a later fresh read in the current scene.
+    evidence_generation: Option<u64>,
     recipe: Option<std::sync::Arc<prompt::Recipe>>,
     renew_requested: bool,
     collected: bool,
@@ -145,6 +149,33 @@ impl Turn {
     pub(crate) fn evidence_deadline_us(&self) -> Option<u64> {
         self.evidence_deadline_us
     }
+    pub(crate) fn evidence_generation(&self) -> Option<u64> {
+        self.evidence_generation
+    }
+    /// Bind frame evidence to the scene generation in which it was issued.
+    /// Callers keep the earliest generation: a later fresh read never
+    /// re-arms a capability issued for an older scene.
+    pub(crate) fn set_evidence_generation(&mut self, generation: Option<u64>) {
+        self.evidence_generation = generation;
+    }
+    /// The absolute hard gate for actions and frame delegation, matching
+    /// `RoundState::action_deadline_us`: the earlier of the evidence deadline
+    /// and validity anchored at min(opportunity, oldest evidence). A child
+    /// inheriting evidence receives this absolute deadline so it cannot
+    /// outlive the caller's validity window.
+    pub(crate) fn action_deadline_us(&self) -> Option<u64> {
+        let anchor = self
+            .evidence_us
+            .map_or(self.opportunity_us, |evidence| evidence.min(self.opportunity_us));
+        let validity = self
+            .config()
+            .and_then(|config| config.validity.max_age_ms)
+            .map(|ms| anchor.saturating_add(ms.saturating_mul(1_000)));
+        match (validity, self.evidence_deadline_us) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
     /// The host records the oldest used observation and its hard deadline
     /// after assembly, before opening the kernel stream.
     pub fn set_evidence(&mut self, oldest_us: Option<u64>, deadline_us: Option<u64>) {
@@ -190,6 +221,7 @@ impl Turn {
             opportunity_us: self.opportunity_us,
             evidence_us: self.evidence_us,
             evidence_deadline_us: self.evidence_deadline_us,
+            evidence_generation: self.evidence_generation,
             recipe: self.recipe.clone(),
             renew_requested: self.renew_requested,
             collected: self.collected,
@@ -642,6 +674,7 @@ impl Kernel {
             opportunity_us,
             evidence_us: None,
             evidence_deadline_us: None,
+            evidence_generation: None,
             recipe: s.recipe.clone(),
             renew_requested: false,
             collected: false,

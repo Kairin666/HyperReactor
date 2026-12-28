@@ -29,6 +29,16 @@ pub(super) enum Relay {
 }
 
 fn start(host: &mut Host, parent: &mut Turn, bytes: &[u8], routes: Option<&[(crate::Handle, String, crate::Handle)]>) -> Option<Relay> {
+    // A terminal FWD1 is still a frame-carrying delegation. Gate it before
+    // parsing routes or consuming the received capability: the parent's
+    // absolute action deadline and original issuance generation must both
+    // still hold in the current host scene. A relay may not launder old G1
+    // pixels into G2 or act after the parent became Stale.
+    let now = host.now();
+    let scene_generation = host.scene().generation;
+    if !host.kernel().frame_argument_live(parent, now, Some(scene_generation)) {
+        return None;
+    }
     let request: Request = serde_json::from_slice(bytes).ok()?;
     let to = match routes {
         Some(routes) => routes.iter()
@@ -41,7 +51,7 @@ fn start(host: &mut Host, parent: &mut Turn, bytes: &[u8], routes: Option<&[(cra
     // consume program pins, never a raw FramePool reference.
     let managed = host.kernel().programs.get(&target.id)?.managed_roi;
     if !managed {
-        host.kernel().program_frame(parent)?;
+        host.kernel().program_frame(parent, now)?;
         if !host
             .programs()
             .get(target.id)?
@@ -57,7 +67,6 @@ fn start(host: &mut Host, parent: &mut Turn, bytes: &[u8], routes: Option<&[(cra
         None => None,
     };
     let resource = host.kernel().delegate_received(parent, region)?;
-    let now = host.now();
     let (mut child, reply) = host.kernel_mut().call(
         parent,
         to,
