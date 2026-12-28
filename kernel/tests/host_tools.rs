@@ -2425,8 +2425,17 @@ fn any_success_stays_deduplicated_until_an_authorized_host_operator_confirms_the
     assert_eq!((stats.consumed, stats.quarantined, stats.held), (1, 0, 0), "{stats:?}");
 
     // A successful stream consumes its member but does not confirm the task.
+    // Existing contract: another call with the same task key takes the next
+    // unconsumed member, never the already consumed one. Auto-confirming would
+    // have cleared the key and incorrectly offered Go again here.
     selector_send(&mut world, json!({"task":"confirm-lifecycle","count":1}));
-    assert_eq!(world.acts().len(), 1, "consumed stays deduplicated without an operator decision");
+    let acts = world.acts();
+    assert_eq!(acts.len(), 2, "same task takes another member after a consumed member");
+    assert_eq!(acts[0].at.as_ref().unwrap().x, 120.0, "first call took Go");
+    assert_eq!(acts[1].at.as_ref().unwrap().x, 320.0, "second call took the unconsumed Stop");
+    assert_ne!(acts[1].at, acts[0].at, "the consumed member was not served again");
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (2, 0, 0), "{stats:?}");
     let operator = world
         .host
         .authorize_any_task_operator("operator-a")
@@ -2437,28 +2446,29 @@ fn any_success_stays_deduplicated_until_an_authorized_host_operator_confirms_the
     );
     assert_eq!(
         world.host.any_task_confirm(&operator, task, world.clock.now()),
-        Ok(AnyTaskDecision::Confirmed { consumed: 1 }),
+        Ok(AnyTaskDecision::Confirmed { consumed: 2 }),
     );
     let stats = world.host.any_task_stats(task);
     assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 0, 0), "{stats:?}");
     assert_eq!(stats.last_active_us, None, "the confirmed key was reaped");
-    assert_eq!(world.acts().len(), 1, "confirmation itself never sends an effect");
+    assert_eq!(world.acts().len(), 2, "confirmation itself never sends an effect");
     let events = lifecycle_events(&world, "tool.task_confirmed");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["actor"], json!("operator-a"));
     assert_eq!(events[0]["task_scope"], json!(task.scope));
     assert_eq!(events[0]["task_id"], json!(task.id));
-    assert_eq!(events[0]["consumed"], json!(1));
+    assert_eq!(events[0]["consumed"], json!(2));
     assert_eq!(
         world.host.any_task_confirm(&operator, task, world.clock.now()),
         Err(AnyTaskRefusal::NothingToConfirm)
     );
 
-    // Only after the operator called confirm may the same key name a new task.
+    // Only after the operator called confirm may the same key name a new task
+    // and make the previously consumed first member eligible again.
     selector_send(&mut world, json!({"task":"confirm-lifecycle","count":1}));
     let acts = world.acts();
-    assert_eq!(acts.len(), 2, "the new logical task selected the member explicitly again");
-    assert_eq!(acts[1].at, acts[0].at, "the explicit new task clicked the same first member");
+    assert_eq!(acts.len(), 3, "the new logical task selected the member explicitly again");
+    assert_eq!(acts[2].at, acts[0].at, "the explicit new task clicked the same first member");
     assert_eq!(world.host.any_task_stats(task).consumed, 1);
 }
 
