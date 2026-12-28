@@ -171,6 +171,8 @@ Preparing → Executing → Draining → Committing → Finished
 
 ## 5. 程序轮
 
+运行器在每次宿主循环中先取任务，再处理运行中程序的调用、信号和结束消息。如果取任务后有新程序入队，或者已有排队任务的程序释放了并发名额，宿主会在仍有任务等待时唤醒下一轮循环。下一轮仍由内核按原顺序检查权限和并发条件。单纯等待独占入口或并发名额不会持续唤醒宿主。
+
 程序轮与模型轮由同一个调度器产生（I2、I3）。宿主把 `Turn` 交给内核的程序队列（`enqueue_program`），运行器自己出队（`next_program`）、执行、回复并把 `Turn` 以 `finish` 或 `fail` 交回。函数级权限与并发全部由内核执行：入口的 `Access`（`Exclusive` / `Concurrent(n)`）、队列策略（`latest` / `ordered` / `parallel` / `exclusive`）与调用授权（`set_call_grant`）。`ordered` 只串行同一个 Trigger 自己的事件；`exclusive` 让该轮次独占整个程序实例：它只在程序空闲且排在自己的队首时运行，运行期间任何其他 Trigger 的任何入口都不能出队，后来的轮次也排在它后面。
 
 模型的 `program` 工具与宏的 `program` 步骤按程序编号和函数名查找接收调用的 Trigger。宿主只考虑能按句柄接收信号、且绑定版本有效的入口。命名广播订阅不能代收调用。模型省略 `function` 时，必须只有一个这样的入口。多个 Trigger 绑定同一函数也会导致歧义，调用者可改用已获授权的具体 Trigger 路由。缺失、歧义、权限不足或准入失败均不尝试其他函数。实际进入队列的函数可在 `program.enqueued` 和 `program.started` 中核对。
