@@ -1720,7 +1720,7 @@ fn evidence_free_program_call_and_signal_keep_their_ordinary_paths() {
     let called = child_calls.clone();
     let child_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
         *called.lock().unwrap() += 1;
-        ctx.reply(json!({"ok": true, "ask": ctx.args().get("ask").cloned()}));
+        ctx.reply(json!({"ok": true, "ask": ctx.args().and_then(|args| args.get("ask")).cloned()}));
         Ok(())
     });
     let signalled = signal_runs.clone();
@@ -1790,7 +1790,6 @@ fn tainted_plain_call_and_signal_children_inherit_the_deadline_through_grandchil
     let s_log = Arc::new(Mutex::new(Vec::<String>::new()));
     let b_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
     let c_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
-    let parent_gate = gate.clone();
     let parent_log_body = parent_log.clone();
     let parent_b = b_cell.clone();
     let parent_body: ProgramFn = Arc::new(move |ctx: &mut ProgramCtx| {
