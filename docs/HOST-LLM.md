@@ -155,7 +155,7 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 | `Program` | 按名字或编号在 `ProgramRegistry` 里找修订，再找绑定该修订的实例并投递；找不到时错误回执 |
 | `Macro` / `Define` / `Publish` | `intents::macro_intent` 转交 `host/macro_host.rs`：`define` 发布旧形状或完整 `MacroDef` 版本（Ring 1 可发布，Ring 2 被注册表拒绝），按宿主风险策略复核 `high_risk`，由发布者向目标 Trigger 授予版本钉死的 `use` 权限并给 Symbols 下环绑定字符；`macro` 调用宏注册表并在步骤完成/取消后把回执写回调用轮次。详见 `docs/MACROS.md` 第 11 节 |
 | `Text` | 仅在 `output.free_text` 为真时进入本轮输出与分支。关闭时也会过滤 `response.output_item.done` 携带的完整 `message`，保留工具调用和回执配对。Compact 和 Symbols 的指令增量仍按协议处理 |
-| `Wait` | 屏障：记录此刻已入队的调用数，其后的意图全部暂存；前置调用全部终结后按原顺序重放 |
+| `Wait` | 暂存后续意图，等此前的动作、子调用、宏和需取回本轮后处理的操作全部终结，再按原序放行。若还要求前置动作成功，需显式指定 `after` |
 | `End` | 本轮结束：不再接受新命令（解析器关闭），进入排空 |
 | `Renew` | 续订来源 Trigger |
 | `View` | 仅 Functions 的 `view` 核心工具：原始参数交给 `host::view::Host::view_intent`，按当前配置快照、`VIEW` 权限、路由图像能力、参数边界与纯观察上限校验。接受后为本 Trigger 的下一次实际模型轮预约临时观察；下一轮 recipe 用保留的 view feed 替换配置 capture feeds，缺帧/预算/能力不支持时显式失败，不静默回退；提交时剥离临时图与注解并保留短省略说明。详见 `docs/ACTIVE-VISION.md` |

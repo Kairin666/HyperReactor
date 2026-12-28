@@ -2600,6 +2600,63 @@ fn w3_r1a_menu_follows_installed_macro_handler_ring_and_protocol() {
 }
 
 #[test]
+fn model_wait_barrier_holds_for_a_running_macro_before_stream_completion() {
+    use hyperreactor_kernel::host::assembly::DEFINE_RICH_EXAMPLE;
+    let mut rig = ManualRig::new(vec![], ProgramRegistry::new());
+    let trigger = rig.register(
+        1,
+        Ring::Reactor,
+        model_trigger("caller", Protocol::Functions, vec!["speak"]),
+    );
+    let rich: Value = serde_json::from_str(DEFINE_RICH_EXAMPLE).unwrap();
+    let mut def: hyperreactor_kernel::macros::MacroDef =
+        serde_json::from_value(rich["macro"].clone()).unwrap();
+    def.id = "clickT2".into();
+    rig.host
+        .macro_runner_mut()
+        .publish_approved(def, rig.now)
+        .unwrap();
+    rig.host
+        .macro_runner_mut()
+        .grant(
+            None,
+            Principal::Trigger(trigger),
+            "clickT2",
+            1,
+            Level::Use,
+            rig.now,
+        )
+        .unwrap();
+    rig.device.hold_acts(true);
+    rig.fire("caller");
+    assert!(rig.until(|r| r.requests().len() == 1));
+    let sink = rig.transport.sink(0);
+    assert!(sink.send(args_done("macro", "macro", json!({"id":"clickT2"}))));
+    assert!(sink.send(args_done("wait", "wait", json!({"ms":1}))));
+    assert!(sink.send(args_done("say", "speak", json!({"text":"finished"}))));
+    assert!(rig.until(|r| r.device.held_tickets().len() == 1));
+    for _ in 0..20 {
+        rig.step();
+    }
+    assert!(rig.spoken().is_empty());
+    assert!(
+        rig.host
+            .llm_rounds()
+            .iter()
+            .any(|round| round.barrier.is_some() && !round.pending_macros.is_empty())
+    );
+    rig.device.hold_acts(false);
+    rig.device.start_acts();
+    assert!(rig.until(|r| !r.spoken().is_empty()));
+    assert_eq!(rig.spoken(), ["finished"]);
+    assert!(sink.send(args_done("renew", "renew", json!({}))));
+    assert!(sink.send(done()));
+    assert!(rig.until(|r| r.host.llm_rounds().is_empty()));
+    assert_eq!(rig.requests().len(), 1);
+    assert_eq!(rig.device.acts().len(), 1);
+}
+
+#[test]
 fn w3_r1a_macro_tool_is_advertised_only_while_a_live_use_grant_exists() {
     use hyperreactor_kernel::host::assembly::DEFINE_RICH_EXAMPLE;
     let mut rig = ManualRig::new(vec![], ProgramRegistry::new());
