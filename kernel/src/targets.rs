@@ -20,6 +20,10 @@ use std::{
 const TAKEN_LIMIT: usize = 65536;
 /// Most members one observation may carry.
 const MEMBER_LIMIT: usize = 256;
+/// Bounded queue of quarantine transitions waiting for the host observer.
+/// Host drains after every lifecycle operation; the cap protects direct library
+/// users that never install an observer from unbounded memory growth.
+const QUARANTINE_NOTICE_LIMIT: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Candidate {
@@ -269,6 +273,20 @@ pub struct Swept {
     pub tasks: usize,
 }
 
+/// What an atomic host-side release of an idle task key did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IdleRelease {
+    /// The key was released; these consumed/quarantined entries were dropped.
+    Released {
+        consumed: usize,
+        quarantined: usize,
+    },
+    /// A reservation for the key is still live. Nothing was changed.
+    InFlight,
+    /// There is no active set or the key holds nothing to release.
+    Empty,
+}
+
 struct Reservation {
     task: TaskKey,
     member: Identity,
@@ -327,6 +345,10 @@ struct DynamicState {
     snapshot: Vec<Member>,
     tasks: HashMap<TaskKey, TaskLedger>,
     reservations: Vec<(Stream, Reservation)>,
+    // Incremental quarantine transitions since the host last drained them.
+    // Every expiry/receipt/operator operation runs under this same lock, so the
+    // host never needs a before/after scan of all quarantined members.
+    quarantine_notices: VecDeque<(TaskKey, QuarantinedMember)>,
     // Latest host time any operation saw. Stands in for operations without one.
     clock: u64,
 }
@@ -391,10 +413,15 @@ impl DynamicState {
         if self.scene != Some(obs.scene) {
             // Nothing crosses a scene: no snapshot, no consumed, no quarantine.
             // Reservations of the old scene stay until a receipt or their timeout
-            // and block nothing in the new one.
+            // and block nothing in the new one. The accepted switch also voids
+            // pending notifications from the old task ledgers just cleared here:
+            // `refresh` may have queued an old-scene timeout earlier in this same
+            // call, and broadcasting it after the clear would name a quarantine
+            // that no read can find.
             self.scene = Some(obs.scene);
             self.snapshot.clear();
             self.tasks.clear();
+            self.quarantine_notices.clear();
         }
         // An object number that comes back after a gap without a new generation
         // is a different member: it inherits no consumed state. Quarantined and
@@ -479,14 +506,22 @@ impl DynamicState {
         if Some(scene) != self.scene {
             return;
         }
-        self.tasks.entry(task).or_default().quarantined.insert(
-            member,
-            QuarantinedMember {
-                id: member,
-                since_us: now,
-                reason,
-            },
-        );
+        let entry = QuarantinedMember {
+            id: member,
+            since_us: now,
+            reason,
+        };
+        let changed = {
+            let ledger = self.tasks.entry(task).or_default();
+            let previous = ledger.quarantined.insert(member, entry);
+            previous != Some(entry)
+        };
+        if changed {
+            if self.quarantine_notices.len() >= QUARANTINE_NOTICE_LIMIT {
+                self.quarantine_notices.pop_front();
+            }
+            self.quarantine_notices.push_back((task, entry));
+        }
     }
 
     fn consume(&mut self, task: TaskKey, member: Identity, scene: Scene, now: u64) {
@@ -544,6 +579,24 @@ impl DynamicState {
                 Disposition::Quarantined
             }
         }
+    }
+
+    /// Host-only atomic scene close. The dynamic identity is `(namespace,
+    /// epoch)`; when the Host learns the epoch changed it must not keep judging
+    /// old-scene reservations against the old `scene` while the candidate
+    /// source is temporarily `None`. Clearing the active scene/snapshot/tasks
+    /// makes every old reservation stale (at timeout or receipt), never a
+    /// current-scene quarantine. Version/capture watermarks stay monotonic.
+    fn seal_scene(&mut self, now: u64) -> Swept {
+        self.clock = self.clock.max(now);
+        self.scene = None;
+        self.snapshot.clear();
+        self.tasks.clear();
+        // Notices still queued for the tasks just discarded are void too. A
+        // Host that observed a real epoch switch must not later publish an old
+        // quarantine that its own sealed ledger can no longer show.
+        self.quarantine_notices.clear();
+        self.expire(now)
     }
 
     /// Time out reservations and idle task keys.
@@ -696,25 +749,34 @@ impl DynamicState {
         member: Identity,
         resolution: Resolution,
         now: u64,
-    ) -> Disposition {
+    ) -> (Disposition, Option<QuarantinedMember>) {
+        // Expiry is always first. A lease that has reached its deadline is
+        // quarantined (and queued for observation) before the operator removes
+        // or reclassifies that entry, so the returned prior is complete and
+        // release/resolve cannot swallow the timeout transition.
         self.expire(now);
         let Some(scene) = self.scene else {
-            return Disposition::Unknown;
+            return (Disposition::Unknown, None);
         };
-        if !self
+        let Some(previous) = self
             .tasks
             .get_mut(&task)
-            .is_some_and(|l| l.quarantined.remove(&member).is_some())
-        {
-            return Disposition::Unknown;
-        }
-        match resolution {
+            .and_then(|l| l.quarantined.remove(&member))
+        else {
+            return (Disposition::Unknown, None);
+        };
+        let disposition = match resolution {
             Resolution::Consumed => {
                 self.consume(task, member, scene, now);
                 Disposition::Consumed
             }
             Resolution::Released => Disposition::Released,
-        }
+        };
+        // Removing the last undecided member can make an old consumed set idle
+        // retroactively. Re-apply the same TTL/reap rules at this instant so
+        // stats and next_deadline_us never leave an already-due ledger behind.
+        self.expire(now);
+        (disposition, Some(previous))
     }
 
     fn release(&mut self, task: TaskKey, now: u64) -> bool {
@@ -726,6 +788,29 @@ impl DynamicState {
         ledger.clear();
         self.reap();
         released
+    }
+
+    /// Release only when no live reservation for this key remains. Checking and
+    /// dropping happen under the one ledger lock, so a late in-flight effect
+    /// cannot race a key release and begin sharing that key with a new task.
+    fn release_if_idle(&mut self, task: TaskKey, now: u64) -> IdleRelease {
+        self.expire(now);
+        if self.held(task) > 0 {
+            return IdleRelease::InFlight;
+        }
+        let Some(ledger) = self.tasks.get(&task) else {
+            return IdleRelease::Empty;
+        };
+        let consumed = ledger.consumed.len();
+        let quarantined = ledger.quarantined.len();
+        if consumed == 0 && quarantined == 0 {
+            return IdleRelease::Empty;
+        }
+        self.release(task, now);
+        IdleRelease::Released {
+            consumed,
+            quarantined,
+        }
     }
 
     /// The host confirms the logical task succeeded. A key with an undecided
@@ -813,6 +898,7 @@ impl TargetSet {
                     snapshot: Vec::new(),
                     tasks: HashMap::new(),
                     reservations: Vec::new(),
+                    quarantine_notices: VecDeque::new(),
                     clock: 0,
                 }),
                 unconfirmed: AtomicU64::new(0),
@@ -933,11 +1019,78 @@ impl TargetSet {
         let Some(mut d) = self.ledger() else {
             return Disposition::Unknown;
         };
+        d.resolve(task, member, resolution, now).0
+    }
+    /// Host-only resolution that also returns the exact removed quarantine
+    /// entry (reason and entry time included), even when this very call first
+    /// observed the lease expiry. The corresponding notice is already queued.
+    pub(crate) fn resolve_quarantine_host(
+        &self,
+        task: TaskKey,
+        member: Identity,
+        resolution: Resolution,
+        now: u64,
+    ) -> (Disposition, Option<QuarantinedMember>) {
+        let Some(mut d) = self.ledger() else {
+            return (Disposition::Unknown, None);
+        };
         d.resolve(task, member, resolution, now)
+    }
+    /// Host-only: atomically close the active dynamic scene when the Host knows
+    /// the epoch changed. Old in-flight reservations remain recorded and become
+    /// stale on timeout/receipt; old snapshots/tasks do not survive the switch.
+    pub(crate) fn seal_scene(&self, now: u64) -> Swept {
+        self.ledger()
+            .map_or_else(Swept::default, |mut d| d.seal_scene(now))
+    }
+    /// Drain only new quarantine transitions queued under the ledger lock.
+    /// Cost is proportional to new entries, never to the resident quarantine.
+    pub(crate) fn take_quarantine_notices(&self) -> Vec<(TaskKey, QuarantinedMember)> {
+        let Some(mut d) = self.ledger() else {
+            return Vec::new();
+        };
+        d.quarantine_notices.drain(..).collect()
+    }
+    #[cfg(test)]
+    /// Unit-test fixture only: enter one new quarantine through the same
+    /// task-limit gate and queue transition as a real receipt/timeout. It never
+    /// bypasses task or per-task quarantine capacity.
+    pub(crate) fn seed_quarantine_for_test(
+        &self,
+        task: TaskKey,
+        member: Identity,
+        scene: Scene,
+        now: u64,
+    ) -> bool {
+        let Some(mut d) = self.ledger() else {
+            return false;
+        };
+        if let Some(active) = d.scene {
+            if active != scene {
+                return false;
+            }
+        } else {
+            d.scene = Some(scene);
+        }
+        let before = d.tasks.get(&task).map_or(0, |ledger| ledger.quarantined.len());
+        if before >= d.limits.quarantine_limit || !d.touch(task, now) {
+            return false;
+        }
+        d.quarantine(task, member, scene, QuarantineReason::Uncertain, now);
+        d.tasks
+            .get(&task)
+            .is_some_and(|ledger| ledger.quarantined.len() == before + 1)
     }
     /// Explicit release of a task key: consumed and quarantined members are dropped.
     pub fn release_task(&self, task: TaskKey, now: u64) -> bool {
         self.ledger().is_some_and(|mut d| d.release(task, now))
+    }
+    /// Host-only atomic variant of `release_task`: refuses while this key still
+    /// has a live reservation, so an effect that may yet land can never share a
+    /// key with a newly released/reselected task. Timeouts are applied first
+    /// under the same lock. Returns the counts the release actually dropped.
+    pub(crate) fn release_task_if_idle(&self, task: TaskKey, now: u64) -> IdleRelease {
+        self.ledger().map_or(IdleRelease::Empty, |mut d| d.release_if_idle(task, now))
     }
     /// The host confirms the logical task succeeded, which releases its key.
     /// Fails while the key has an in-flight or quarantined member, and when the
@@ -949,6 +1102,70 @@ impl TargetSet {
     pub fn sweep(&self, now: u64) -> Swept {
         self.ledger()
             .map_or_else(Swept::default, |mut d| d.expire(now))
+    }
+    /// Earliest future host instant at which `sweep` changes this ledger: a live
+    /// reservation lease expires, or an idle task key's consumed identities are
+    /// reclaimed. A quarantined member never expires, so it contributes no wake.
+    pub fn next_deadline_us(&self, now: u64) -> Option<u64> {
+        let d = self.ledger()?;
+        let mut next = None;
+        let mut offer = |at: u64| {
+            if at > now {
+                next = Some(next.map_or(at, |current: u64| current.min(at)));
+            }
+        };
+        for (_, reservation) in &d.reservations {
+            offer(reservation.expires);
+        }
+        let ttl = d.limits.task_ttl_us;
+        let scene = d.scene;
+        for (task, ledger) in &d.tasks {
+            if ledger.consumed.is_empty() {
+                continue;
+            }
+            let undecided = !ledger.quarantined.is_empty()
+                || d.reservations
+                    .iter()
+                    .any(|(_, r)| r.task == *task && Some(r.scene) == scene);
+            if !undecided
+                && let Some(due) = ledger
+                    .last_active
+                    .checked_add(ttl)
+                    .and_then(|at| at.checked_add(1))
+            {
+                offer(due);
+            }
+        }
+        next
+    }
+    /// All quarantined members with their task keys, sorted deterministically.
+    /// Host-only observer input for lifecycle events; still read-only.
+    pub(crate) fn quarantine_entries(&self) -> Vec<(TaskKey, QuarantinedMember)> {
+        let Some(d) = self.ledger() else {
+            return Vec::new();
+        };
+        let mut entries: Vec<(TaskKey, QuarantinedMember)> = d
+            .tasks
+            .iter()
+            .flat_map(|(task, ledger)| {
+                ledger
+                    .quarantined
+                    .values()
+                    .copied()
+                    .map(move |member| (*task, member))
+            })
+            .collect();
+        entries.sort_by_key(|(task, member)| {
+            (
+                task.scope,
+                task.id,
+                member.since_us,
+                member.id.namespace,
+                member.id.object,
+                member.id.generation,
+            )
+        });
+        entries
     }
     pub fn ledger_stats(&self, task: TaskKey) -> LedgerStats {
         let Some(d) = self.ledger() else {
@@ -1262,5 +1479,211 @@ impl Kernel {
         let stream = self.program_any_click_leased(turn, &scoped, now, extra_resources, check)?;
         scoped.bind(stream);
         Ok(stream)
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_notice_tests {
+    use super::*;
+
+    fn identity(object: u64) -> Identity {
+        Identity {
+            namespace: 1,
+            object,
+            generation: 1,
+        }
+    }
+
+    fn empty_dynamic_set(limits: LedgerLimits) -> TargetSet {
+        TargetSet::with_source(
+            Roi::new(0, 0, 10, 10).unwrap(),
+            1_000_000,
+            |_: u64| -> Option<Observation> { None },
+            limits,
+        )
+        .expect("positive limits create a dynamic set")
+    }
+
+    /// Queue behaviour at the real default capacity: 64 task keys × 64
+    /// quarantined members = 4096 resident entries. Every transition is queued
+    /// individually; the last allowed slot and one replacement after an
+    /// operator removal each yield exactly one notice. No 65th task or 65th
+    /// member per task is constructed (the private `quarantine` helper is not
+    /// allowed to bypass the production task/quarantine capacity model).
+    #[test]
+    fn quarantine_notices_stay_incremental_at_default_4096_capacity() {
+        let limits = LedgerLimits::new(2_000_000, 60_000_000);
+        let set = empty_dynamic_set(limits);
+        let scene = Scene {
+            namespace: 1,
+            epoch: 1,
+        };
+        let per_task = limits.quarantine_limit;
+        let total = limits.task_limit * per_task;
+        {
+            let mut d = set.ledger().expect("dynamic ledger");
+            d.scene = Some(scene);
+            // Fill the first 4095 legal task/member slots. The final task holds
+            // 63 entries so the next single transition can reach full Q legally.
+            for task_index in 0..limits.task_limit {
+                let task = TaskKey {
+                    scope: 11,
+                    id: task_index as u64,
+                };
+                let entries = if task_index + 1 == limits.task_limit {
+                    per_task - 1
+                } else {
+                    per_task
+                };
+                for member_index in 0..entries {
+                    d.quarantine(
+                        task,
+                        identity(member_index as u64 + 1),
+                        scene,
+                        QuarantineReason::Uncertain,
+                        1_000 + (task_index * per_task + member_index) as u64,
+                    );
+                }
+            }
+            assert_eq!(d.tasks.len(), limits.task_limit);
+            assert_eq!(
+                d.tasks.values().map(|ledger| ledger.quarantined.len()).sum::<usize>(),
+                total - 1,
+                "Q is one below full production capacity",
+            );
+        }
+
+        // Each initial transition is queued once, in deterministic fill order.
+        let notices = set.take_quarantine_notices();
+        assert_eq!(notices.len(), total - 1);
+        assert_eq!(
+            notices.first(),
+            Some(&(
+                TaskKey { scope: 11, id: 0 },
+                QuarantinedMember {
+                    id: identity(1),
+                    since_us: 1_000,
+                    reason: QuarantineReason::Uncertain,
+                }
+            ))
+        );
+        assert!(set.take_quarantine_notices().is_empty(), "draining consumed the queue");
+
+        // The one remaining slot on an already-retained task is a production-
+        // reachable new transition. It alone yields exactly one notice; the
+        // resident 4095 entries are neither copied nor re-announced.
+        let last_task = TaskKey {
+            scope: 11,
+            id: (limits.task_limit - 1) as u64,
+        };
+        let last_member = identity(per_task as u64);
+        {
+            let mut d = set.ledger().expect("dynamic ledger");
+            assert_eq!(
+                d.tasks.get(&last_task).map(|ledger| ledger.quarantined.len()),
+                Some(per_task - 1),
+            );
+            assert!(d.touch(last_task, 60_000), "existing task remains within task_limit");
+            d.quarantine(
+                last_task,
+                last_member,
+                scene,
+                QuarantineReason::NoDeviceReport,
+                60_000,
+            );
+            assert_eq!(d.tasks.len(), limits.task_limit);
+            assert_eq!(
+                d.tasks.values().map(|ledger| ledger.quarantined.len()).sum::<usize>(),
+                total,
+                "Q reaches exactly 4096 inside production limits",
+            );
+            assert_eq!(
+                d.tasks.get(&last_task).map(|ledger| ledger.quarantined.len()),
+                Some(per_task),
+            );
+        }
+        let last = set.take_quarantine_notices();
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].0, last_task);
+        assert_eq!(last[0].1.id, last_member);
+        assert_eq!(last[0].1.reason, QuarantineReason::NoDeviceReport);
+        assert_eq!(last[0].1.since_us, 60_000);
+        assert!(set.take_quarantine_notices().is_empty());
+        assert_eq!(set.quarantine_entries().len(), total);
+
+        // Repeated sweeps at full Q do no reporting work and keep every entry.
+        for at in [70_000u64, 100_000, 500_000] {
+            assert_eq!(set.sweep(at), Swept::default());
+            assert!(set.take_quarantine_notices().is_empty());
+        }
+        assert_eq!(set.quarantine_entries().len(), total);
+
+        // An operator removal followed by one new uncertain outcome in the
+        // existing task refills the slot (Q remains 4096, tasks remains 64).
+        // Only that one transition is announced.
+        let first_task = TaskKey { scope: 11, id: 0 };
+        let replacement = identity(9_999);
+        {
+            let mut d = set.ledger().expect("dynamic ledger");
+            assert!(d
+                .tasks
+                .get_mut(&first_task)
+                .and_then(|ledger| ledger.quarantined.remove(&identity(1)))
+                .is_some());
+            assert!(d.touch(first_task, 61_000));
+            d.quarantine(
+                first_task,
+                replacement,
+                scene,
+                QuarantineReason::Uncertain,
+                61_000,
+            );
+            assert_eq!(d.tasks.len(), limits.task_limit);
+            assert_eq!(
+                d.tasks.values().map(|ledger| ledger.quarantined.len()).sum::<usize>(),
+                total,
+            );
+            assert_eq!(
+                d.tasks.get(&first_task).map(|ledger| ledger.quarantined.len()),
+                Some(per_task),
+            );
+        }
+        let replacement_notice = set.take_quarantine_notices();
+        assert_eq!(replacement_notice.len(), 1);
+        assert_eq!(replacement_notice[0].0, first_task);
+        assert_eq!(replacement_notice[0].1.id, replacement);
+        assert_eq!(replacement_notice[0].1.since_us, 61_000);
+        assert!(set.take_quarantine_notices().is_empty());
+        assert_eq!(set.quarantine_entries().len(), total);
+    }
+
+    /// A seal clears the old task ledgers; any notices still queued for them
+    /// become void under the same lock and cannot be broadcast later.
+    #[test]
+    fn seal_scene_discards_queued_notices_of_the_cleared_tasks() {
+        let set = empty_dynamic_set(LedgerLimits::new(2_000_000, 60_000_000));
+        let scene = Scene {
+            namespace: 1,
+            epoch: 1,
+        };
+        let task = TaskKey { scope: 13, id: 1 };
+        {
+            let mut d = set.ledger().expect("dynamic ledger");
+            d.scene = Some(scene);
+            d.quarantine(
+                task,
+                identity(7),
+                scene,
+                QuarantineReason::Uncertain,
+                100,
+            );
+            assert_eq!(d.quarantine_notices.len(), 1);
+            assert_eq!(d.seal_scene(101), Swept::default());
+            assert!(d.scene.is_none());
+            assert!(d.tasks.is_empty());
+            assert!(d.quarantine_notices.is_empty(), "sealed old-task notices are void");
+        }
+        assert!(set.take_quarantine_notices().is_empty());
+        assert!(set.quarantine_entries().is_empty());
     }
 }

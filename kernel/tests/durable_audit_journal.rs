@@ -236,3 +236,72 @@ fn round120_hardening_all_closed_reason_categories_roundtrip_in_reason_and_error
     let bounded=read_audit_journal_bounded(&journal,65536).expect("bounded readback after restart"); assert_eq!(bounded.entries.len(),second.entries.len());
     cleanup(&dir);
 }
+
+#[test]
+fn quarantine_reason_is_a_closed_projection_before_durable_append_and_readback() {
+    let dir = unique("quarantine-reason-closed");
+    let journal = dir.join("audit.journal.jsonl");
+    let host = boot(&dir, &journal, 65536, true, false);
+    host.bus().emit(
+        111,
+        EventKind::Other("tool.quarantined".to_owned()),
+        None,
+        None,
+        json!({
+            "task_scope": 7u64,
+            "task_id": 9u64,
+            "member_namespace": 1u64,
+            "member_object": 42u64,
+            "member_generation": 3u64,
+            "quarantine_reason": "guessed",
+            "since_us": 110u64,
+        }),
+    );
+    host.bus().emit(
+        112,
+        EventKind::Other("tool.quarantined".to_owned()),
+        None,
+        None,
+        json!({
+            "task_scope": 7u64,
+            "task_id": 9u64,
+            "member_namespace": 1u64,
+            "member_object": 42u64,
+            "member_generation": 3u64,
+            "quarantine_reason": "unconfirmed",
+            "since_us": 110u64,
+        }),
+    );
+    let stats = host.audit_journal_stats().unwrap();
+    assert_eq!(stats.write_errors, 0);
+    assert_eq!(stats.dropped_capacity, 0);
+    assert!(stats.lines_on_disk >= 2, "both emitted events were appended: {stats:?}");
+    drop(host);
+
+    // Without projection-time closure the forged token would be written with a
+    // valid checksum and this whole-file readback would fail. The closed
+    // projection instead omits only that field and the journal remains valid.
+    let readback = read_audit_journal(&journal)
+        .expect("closed projection must not poison the durable journal");
+    let invalid = readback
+        .entries
+        .iter()
+        .find(|entry| entry.record.at_us == 111)
+        .expect("forged raw event still produced its redacted record");
+    assert!(invalid.record.failure);
+    assert!(invalid.record.data.get("quarantine_reason").is_none());
+    assert_eq!(invalid.record.data["task_id"], json!(9));
+    assert_eq!(invalid.record.data["member_object"], json!(42));
+    assert_eq!(invalid.record.data["since_us"], json!(110));
+    let valid = readback
+        .entries
+        .iter()
+        .find(|entry| entry.record.at_us == 112)
+        .expect("valid quarantine reason record was appended");
+    assert!(valid.record.failure);
+    assert_eq!(valid.record.data["quarantine_reason"], json!("unconfirmed"));
+    let raw = fs::read_to_string(&journal).unwrap();
+    assert!(!raw.contains("guessed"), "forged token never reaches disk");
+    assert!(raw.contains("\"quarantine_reason\":\"unconfirmed\""));
+    cleanup(&dir);
+}

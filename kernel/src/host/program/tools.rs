@@ -21,8 +21,8 @@ use crate::{
     programs::{Limits, Policy},
     roi::Roi,
     targets::{
-        self, AnyMatching, Candidate, Disposition, LedgerLimits, Member, Observation, Scene,
-        TargetSet, TaskKey,
+        self, AnyMatching, Candidate, Disposition, LedgerLimits, Member, Observation,
+        QuarantinedMember, Scene, TargetSet, TaskKey,
     },
     tools::{Status, Stream},
     tracking::{Identity, TrackRef},
@@ -477,6 +477,40 @@ impl ToolState {
         if let Some(set) = &self.any_set {
             set.reconfigure(region, max_age_us);
         }
+    }
+
+    /// The one host-owned dynamic set, if an any-click has created it. Lifecycle
+    /// housekeeping uses this clone and never creates or replaces the ledger.
+    pub(crate) fn any_lifecycle_set(&self) -> Option<Arc<TargetSet>> {
+        self.any_set.clone()
+    }
+
+    /// Current quarantine entries across the shared lifecycle set only.
+    pub(crate) fn any_quarantine_entries(&self) -> Vec<(TaskKey, QuarantinedMember)> {
+        self.any_set
+            .as_ref()
+            .map_or_else(Vec::new, |set| set.quarantine_entries())
+    }
+
+    /// New quarantine transitions since the previous drain, in transition order.
+    pub(crate) fn take_any_quarantine_notices(&self) -> Vec<(TaskKey, QuarantinedMember)> {
+        self.any_set
+            .as_ref()
+            .map_or_else(Vec::new, |set| set.take_quarantine_notices())
+    }
+
+    /// Close the active dynamic scene after the Host observed an epoch change.
+    pub(crate) fn seal_any_scene(&mut self, now: u64) {
+        if let Some(set) = &self.any_set {
+            let _ = set.seal_scene(now);
+        }
+    }
+
+    /// Next future expiry/task-TTL deadline for the host wake-up computation.
+    pub(crate) fn next_any_wake_us(&self, now: u64) -> Option<u64> {
+        self.any_set
+            .as_ref()
+            .and_then(|set| set.next_deadline_us(now))
     }
 
     /// The one shared any-click set and ledger, for reading stats or issuing

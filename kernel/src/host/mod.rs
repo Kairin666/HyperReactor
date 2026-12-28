@@ -8,6 +8,7 @@
 //! The host is the single writer. It never sleeps on the scheduling thread,
 //! never blocks on a device or a model, and never reads a system clock inside
 //! a step: monotonic microseconds are injected (`Host::step(now)`).
+pub mod any_lifecycle;
 pub mod assembly;
 pub mod assembly_cache;
 pub mod audit_index;
@@ -916,6 +917,8 @@ pub struct Host {
     runners: Vec<Box<dyn ProgramRunner>>,
     frames: Arc<FrameStore>,
     tools: ToolState,
+    /// Host-local, revocable capabilities for explicit AnyMatching task disposition.
+    any_operators: Vec<any_lifecycle::AnyTaskOperator>,
     /// Last observation shared with host-installed declarative guard callbacks.
     guard_runtime: Arc<guards::GuardRuntime>,
     /// Host-driven production candidate feed (adapter `candidates` replies).
@@ -1336,6 +1339,7 @@ impl Host {
             runners,
             frames,
             tools: ToolState::new(),
+            any_operators: Vec::new(),
             guard_runtime: Arc::new(guards::GuardRuntime::new()),
             candidate_feed: CandidateFeed::default(),
             vision: vision_feed::VisionFeed::default(),
@@ -1616,6 +1620,10 @@ impl Host {
             .and_then(|id| self.rounds.get(id))
             .is_some_and(|round| round.ledger.uncertain > 0);
         let settlement = self.tools.settle_any(stream, status, uncertain, now);
+        // A receipt may have just queued a quarantine transition (unknown
+        // outcome, success without a device success report) or observed expiry.
+        // Publish new notices before any caller action; resident Q is not scanned.
+        self.drain_any_quarantine_events(now);
         if !matches!(
             settlement,
             Some(crate::targets::Disposition::Consumed)
@@ -3776,14 +3784,18 @@ impl Host {
             match event {
                 BridgeEvent::Scene(info) => {
                     let initial = !self.scene.observed;
+                    let previous_epoch = self.scene.epoch;
                     if self.scene.observe(info, now) {
-                        self.on_scene_changed(now, initial);
+                        let epoch_changed = !initial && previous_epoch != self.scene.epoch;
+                        self.on_scene_changed(now, initial, epoch_changed);
                     }
                 }
                 BridgeEvent::Event(adapter_event) => {
                     let initial = !self.scene.observed;
+                    let previous_epoch = self.scene.epoch;
                     if self.scene.observe_event(adapter_event, now) {
-                        self.on_scene_changed(now, initial);
+                        let epoch_changed = !initial && previous_epoch != self.scene.epoch;
+                        self.on_scene_changed(now, initial, epoch_changed);
                     }
                     // Real user input from the trusted device link feeds the
                     // glyph overlay of later captures. Recorded after the
@@ -4601,6 +4613,10 @@ impl Host {
         self.last_step_now = Some(now);
         self.retry_same_instant = repeated_now;
         self.now = now;
+        // AnyMatching lifecycle housekeeping belongs to the trusted host pass:
+        // observe each accepted candidate change and expire leases/idle tasks
+        // even when no new tool call or device receipt arrives.
+        self.advance_any_lifecycle(now);
         self.expire_views(now);
         // A tg grant/revoke the Harness recorded since the last pass (for
         // example a direct Harness::tg call between steps) takes effect in the
@@ -5441,6 +5457,9 @@ impl Host {
         if let Some(at) = self.scheduler_deadline() {
             offer(at);
         }
+        if let Some(at) = self.any_lifecycle_wake_us(now) {
+            offer(at);
+        }
         if let Some(at) = self.harness.kernel().next_pending_event_deadline_us() {
             offer(at);
         }
@@ -5717,7 +5736,7 @@ impl Host {
         self.runners = runners;
     }
 
-    fn on_scene_changed(&mut self, now: u64, initial_observation: bool) {
+    fn on_scene_changed(&mut self, now: u64, initial_observation: bool, epoch_changed: bool) {
         if !initial_observation {
             self.harness.kernel_mut().expire_program_inputs(None, now);
         }
@@ -5730,6 +5749,13 @@ impl Host {
         // the next pump pass.
         self.withdraw_candidates(now, "scene changed");
         self.abandon_candidate_pending();
+        // A real epoch change closes the dynamic scene before the candidate
+        // source becomes None. Old-scene leases then time out as stale (never
+        // as current-scene quarantine) and old tasks do not pin this gap.
+        // Viewport/DPR changes keep the same epoch and intentionally keep tasks.
+        if epoch_changed {
+            self.tools.seal_any_scene(now);
+        }
         // The one dynamic target set outlives a viewport/DPR change inside
         // the same scene epoch. Move its bounds and age to the new scene now;
         // its task ledger stays intact, while the withdrawn candidates make
@@ -5738,6 +5764,11 @@ impl Host {
             let max_age_us = self.candidate_max_age_us();
             self.tools.sync_any_set(region, max_age_us);
         }
+        // Apply the same-epoch hook too. With the snapshot withdrawn above the
+        // source is None here; an epoch change has already sealed the old scene,
+        // so this cannot accept stale members. A fresh new-scene observation is
+        // refreshed at publication (and in the next host pass).
+        self.advance_any_lifecycle(now);
         self.candidate_feed.next_due_us = now;
         self.reset_vision(now, "scene changed");
         self.reset_change_watch_scene(now, !initial_observation);
@@ -6236,6 +6267,10 @@ impl Host {
                         "namespace": ADAPTER_CANDIDATE_NAMESPACE,
                     }),
                 );
+                // Every accepted DOM observation is a refresh boundary. In
+                // particular, an absence between two publications is seen here
+                // rather than skipped until some later reservation happens.
+                self.advance_any_lifecycle(now);
             }
             Err(error) => {
                 self.candidate_feed.next_due_us = now.saturating_add(interval_us);

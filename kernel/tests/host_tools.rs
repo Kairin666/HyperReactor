@@ -8,12 +8,14 @@ use hyperreactor_kernel::{
     },
     host::{
         Host, HostDeps, ManualClock,
+        any_lifecycle::{AnyTaskDecision, AnyTaskRefusal},
+        audit_index::AuditIndex,
         program::tools::task_hash,
         testing::{RecordingDevice, scene},
     },
     obs::EventKind,
     roi::Roi,
-    targets::{Scene, TaskKey},
+    targets::{QuarantineReason, Resolution, Scene, TaskKey},
     tracking::{Method, Policy as TrackPolicy, Tracker},
     triggers::Event,
     vision::Icon,
@@ -2391,5 +2393,1188 @@ fn a_successful_track_tool_never_emits_unsettled_any_receipt() {
     );
     // And the real any-click unknown-reservation path still emits the event
     // (covered as a dedicated control in audit_missing_id_must_not_click).
+    world.host.kernel_mut().fail(turn);
+}
+
+// ---------------------------------------------------------------------------
+// AnyMatching host task lifecycle: explicit disposition, timeout sweep, refresh.
+// ---------------------------------------------------------------------------
+
+fn lifecycle_task(name: &str) -> TaskKey {
+    TaskKey { scope: 0, id: task_hash(name) }
+}
+
+fn lifecycle_events(world: &World, name: &str) -> Vec<serde_json::Value> {
+    world
+        .host
+        .bus()
+        .snapshot(0)
+        .into_iter()
+        .filter(|event| event.kind == EventKind::Other(name.to_owned()))
+        .map(|event| event.data)
+        .collect()
+}
+
+#[test]
+fn any_success_stays_deduplicated_until_an_authorized_host_operator_confirms_the_task() {
+    let mut world = World::new();
+    world.candidates();
+    selector_send(&mut world, json!({"task":"confirm-lifecycle","count":1}));
+    assert_eq!(world.acts().len(), 1);
+    let task = lifecycle_task("confirm-lifecycle");
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (1, 0, 0), "{stats:?}");
+
+    // A successful stream consumes its member but does not confirm the task.
+    // Existing contract: another call with the same task key takes the next
+    // unconsumed member, never the already consumed one. Auto-confirming would
+    // have cleared the key and incorrectly offered Go again here.
+    selector_send(&mut world, json!({"task":"confirm-lifecycle","count":1}));
+    let acts = world.acts();
+    assert_eq!(acts.len(), 2, "same task takes another member after a consumed member");
+    assert_eq!(acts[0].at.as_ref().unwrap().x, 120.0, "first call took Go");
+    assert_eq!(acts[1].at.as_ref().unwrap().x, 320.0, "second call took the unconsumed Stop");
+    assert_ne!(acts[1].at, acts[0].at, "the consumed member was not served again");
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (2, 0, 0), "{stats:?}");
+    let operator = world
+        .host
+        .authorize_any_task_operator("operator-a")
+        .expect("a valid bounded actor token");
+    assert_eq!(
+        world.host.authorize_any_task_operator("not a token"),
+        Err(AnyTaskRefusal::InvalidActor)
+    );
+    assert_eq!(
+        world.host.any_task_confirm(&operator, task, world.clock.now()),
+        Ok(AnyTaskDecision::Confirmed { consumed: 2 }),
+    );
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 0, 0), "{stats:?}");
+    assert_eq!(stats.last_active_us, None, "the confirmed key was reaped");
+    assert_eq!(world.acts().len(), 2, "confirmation itself never sends an effect");
+    let events = lifecycle_events(&world, "tool.task_confirmed");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["actor"], json!("operator-a"));
+    assert_eq!(events[0]["task_scope"], json!(task.scope));
+    assert_eq!(events[0]["task_id"], json!(task.id));
+    assert_eq!(events[0]["consumed"], json!(2));
+    assert_eq!(
+        world.host.any_task_confirm(&operator, task, world.clock.now()),
+        Err(AnyTaskRefusal::NothingToConfirm)
+    );
+
+    // Only after the operator called confirm may the same key name a new task
+    // and make the previously consumed first member eligible again.
+    selector_send(&mut world, json!({"task":"confirm-lifecycle","count":1}));
+    let acts = world.acts();
+    assert_eq!(acts.len(), 3, "the new logical task selected the member explicitly again");
+    assert_eq!(acts[2].at, acts[0].at, "the explicit new task clicked the same first member");
+    assert_eq!(world.host.any_task_stats(task).consumed, 1);
+}
+
+#[test]
+fn any_uncertain_receipt_quarantines_and_only_an_explicit_release_reselects_without_replay() {
+    let mut world = World::new();
+    world.candidates();
+    world
+        .device
+        .script([hyperreactor_kernel::host::testing::ActScript::uncertain(
+            "the receipt was lost",
+        )]);
+    selector_send(&mut world, json!({"task":"resolve-lifecycle","count":1}));
+    let task = lifecycle_task("resolve-lifecycle");
+    assert_eq!(world.acts().len(), 1);
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 1, 0), "{stats:?}");
+    let quarantined = world.host.any_task_quarantined(task);
+    assert_eq!(quarantined.len(), 1);
+    let member = quarantined[0];
+    assert_eq!(member.reason, QuarantineReason::Uncertain);
+    assert_eq!((member.id.object, member.id.generation), (1, 1));
+    assert_eq!(world.host.any_quarantined(), vec![(task, member)]);
+    let events = lifecycle_events(&world, "tool.quarantined");
+    assert_eq!(events.len(), 1, "quarantine is announced once: {events:?}");
+    assert_eq!(events[0]["task_scope"], json!(task.scope));
+    assert_eq!(events[0]["task_id"], json!(task.id));
+    assert_eq!(events[0]["member_namespace"], json!(member.id.namespace));
+    assert_eq!(events[0]["member_object"], json!(member.id.object));
+    assert_eq!(events[0]["member_generation"], json!(member.id.generation));
+    assert_eq!(events[0]["quarantine_reason"], json!("uncertain"));
+    assert_eq!(events[0]["since_us"], json!(member.since_us));
+
+    let operator = world
+        .host
+        .authorize_any_task_operator("operator-b")
+        .expect("operator capability");
+    let resolved = world.host.any_task_resolve_quarantine(
+        &operator,
+        task,
+        member.id,
+        Resolution::Released,
+        world.clock.now(),
+    );
+    assert_eq!(resolved, Ok(AnyTaskDecision::QuarantineResolved { resolution: Resolution::Released }));
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 0, 0), "{stats:?}");
+    assert!(world.host.any_task_quarantined(task).is_empty());
+    assert!(world.host.any_quarantined().is_empty());
+    assert_eq!(world.acts().len(), 1, "resolution never automatically replays the uncertain effect");
+    let decisions = lifecycle_events(&world, "tool.quarantine_resolved");
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["actor"], json!("operator-b"));
+    assert_eq!(decisions[0]["member_object"], json!(member.id.object));
+    assert_eq!(decisions[0]["quarantine_reason"], json!("uncertain"));
+    assert_eq!(decisions[0]["resolution"], json!("released"));
+    assert_eq!(decisions[0]["since_us"], json!(member.since_us));
+    // Actual host events must survive AuditIndex projection with the exact
+    // cause and failure classification used by audit query / durable journal.
+    let mut audit = AuditIndex::new(64);
+    for event in world.host.bus().snapshot(0) {
+        audit.record(&event);
+    }
+    let records = audit.snapshot();
+    let quarantined_record = records
+        .iter()
+        .find(|record| record.kind == "tool.quarantined")
+        .expect("quarantine event was projected");
+    assert!(quarantined_record.failure, "quarantine is an uncertain failure: {quarantined_record:?}");
+    assert_eq!(quarantined_record.data["quarantine_reason"], json!("uncertain"));
+    assert_eq!(quarantined_record.data["task_id"], json!(task.id));
+    assert_eq!(quarantined_record.data["since_us"], json!(member.since_us));
+    let resolved_record = records
+        .iter()
+        .find(|record| record.kind == "tool.quarantine_resolved")
+        .expect("resolution event was projected");
+    assert!(!resolved_record.failure);
+    assert_eq!(resolved_record.data["quarantine_reason"], json!("uncertain"));
+    assert_eq!(resolved_record.data["resolution"], json!("released"));
+    assert_eq!(resolved_record.data["actor"], json!("operator-b"));
+    assert_eq!(resolved_record.data["since_us"], json!(member.since_us));
+    assert_eq!(
+        world.host.any_task_resolve_quarantine(
+            &operator,
+            task,
+            member.id,
+            Resolution::Released,
+            world.clock.now(),
+        ),
+        Err(AnyTaskRefusal::NotQuarantined),
+    );
+    assert_eq!(lifecycle_events(&world, "tool.quarantine_resolved").len(), 1);
+
+    // A later explicit invocation may choose the released member again. This is
+    // a new operator-sanctioned attempt, not an automatic retry at resolution time.
+    selector_send(&mut world, json!({"task":"resolve-lifecycle","count":1}));
+    let acts = world.acts();
+    assert_eq!(acts.len(), 2, "the next explicit call selected again");
+    assert_eq!(acts[1].at, acts[0].at, "the released first member is eligible again");
+    assert_eq!(world.host.any_task_stats(task).consumed, 1);
+}
+
+#[test]
+fn any_quarantine_requires_this_hosts_operator_and_consumed_resolution_keeps_deduplication() {
+    let mut world = World::new();
+    world.candidates();
+    world
+        .device
+        .script([hyperreactor_kernel::host::testing::ActScript::uncertain(
+            "the receipt was lost",
+        )]);
+    selector_send(&mut world, json!({"task":"guarded-lifecycle","count":1}));
+    let task = lifecycle_task("guarded-lifecycle");
+    let member = world.host.any_task_quarantined(task)[0];
+    assert_eq!(world.acts().len(), 1);
+
+    let operator = world
+        .host
+        .authorize_any_task_operator("operator-b")
+        .expect("operator capability");
+    let mut outsider_world = World::new();
+    let outsider = outsider_world
+        .host
+        .authorize_any_task_operator("outsider")
+        .expect("another host capability");
+    assert_eq!(
+        world.host.any_task_resolve_quarantine(
+            &outsider,
+            task,
+            member.id,
+            Resolution::Released,
+            world.clock.now(),
+        ),
+        Err(AnyTaskRefusal::Unauthorized),
+        "a capability minted by another host is not this host operator",
+    );
+    assert_eq!(world.host.any_task_stats(task).quarantined, 1);
+    assert_eq!(world.acts().len(), 1);
+    assert!(lifecycle_events(&world, "tool.quarantine_resolved").is_empty());
+
+    let copy = operator.clone();
+    assert!(world.host.revoke_any_task_operator(&operator));
+    assert!(!world.host.revoke_any_task_operator(&operator));
+    assert_eq!(
+        world.host.any_task_resolve_quarantine(
+            &copy,
+            task,
+            member.id,
+            Resolution::Released,
+            world.clock.now(),
+        ),
+        Err(AnyTaskRefusal::Unauthorized),
+        "revocation applies to every clone of the capability",
+    );
+    assert_eq!(world.host.any_task_stats(task).quarantined, 1);
+    assert!(lifecycle_events(&world, "tool.quarantine_resolved").is_empty());
+
+    let operator = world
+        .host
+        .authorize_any_task_operator("operator-b")
+        .expect("a fresh operator capability");
+    assert_eq!(
+        world.host.any_task_resolve_quarantine(
+            &operator,
+            task,
+            member.id,
+            Resolution::Consumed,
+            world.clock.now(),
+        ),
+        Ok(AnyTaskDecision::QuarantineResolved { resolution: Resolution::Consumed }),
+    );
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (1, 0, 0), "{stats:?}");
+    assert_eq!(world.acts().len(), 1, "Consumed records what happened without replaying it");
+
+    // Consumed keeps the first member deduplicated: the next explicit call
+    // skips it and chooses the second listed member.
+    selector_send(&mut world, json!({"task":"guarded-lifecycle","count":1}));
+    let acts = world.acts();
+    assert_eq!(acts.len(), 2);
+    let second = acts[1].at.as_ref().expect("a coordinate click");
+    assert_eq!(second.x, 320.0, "the consumed first member was not operated again");
+    assert_eq!(world.host.any_task_stats(task).consumed, 2);
+}
+
+#[test]
+fn any_release_task_clears_both_sets_only_after_an_explicit_authorized_release() {
+    let mut world = World::new();
+    world.candidates();
+    world
+        .device
+        .script([hyperreactor_kernel::host::testing::ActScript::uncertain(
+            "the receipt was lost",
+        )]);
+    selector_send(&mut world, json!({"task":"release-lifecycle","count":1}));
+    // The quarantined first member is skipped; the second is consumed.
+    selector_send(&mut world, json!({"task":"release-lifecycle","count":1}));
+    assert_eq!(world.acts().len(), 2);
+    let task = lifecycle_task("release-lifecycle");
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (1, 1, 0), "{stats:?}");
+    let operator = world
+        .host
+        .authorize_any_task_operator("operator-c")
+        .expect("operator capability");
+    assert_eq!(
+        world.host.any_task_confirm(&operator, task, world.clock.now()),
+        Err(AnyTaskRefusal::Quarantined),
+        "a task with an undecided member cannot be confirmed",
+    );
+    let after_refusal = world.host.any_task_stats(task);
+    assert_eq!(
+        (after_refusal.consumed, after_refusal.quarantined, after_refusal.held),
+        (1, 1, 0),
+        "a refused confirmation leaves the ledger untouched",
+    );
+    assert_eq!(
+        world.host.any_task_release(&operator, task, world.clock.now()),
+        Ok(AnyTaskDecision::Released { consumed: 1, quarantined: 1 }),
+    );
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 0, 0), "{stats:?}");
+    assert_eq!(world.acts().len(), 2, "releasing a task never sends or replays an effect");
+    let events = lifecycle_events(&world, "tool.task_released");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["actor"], json!("operator-c"));
+    assert_eq!(events[0]["consumed"], json!(1));
+    assert_eq!(events[0]["quarantined"], json!(1));
+    assert_eq!(
+        world.host.any_task_confirm(&operator, task, world.clock.now()),
+        Err(AnyTaskRefusal::NothingToConfirm),
+    );
+    assert_eq!(
+        world.host.any_task_release(&operator, task, world.clock.now()),
+        Err(AnyTaskRefusal::NothingToRelease),
+    );
+
+    selector_send(&mut world, json!({"task":"release-lifecycle","count":1}));
+    let acts = world.acts();
+    assert_eq!(acts.len(), 3, "only the next explicit call can select released work again");
+    assert_eq!(acts[2].at, acts[0].at, "the first member is eligible after the whole-key release");
+    assert_eq!(world.host.any_task_stats(task).consumed, 1);
+}
+
+#[test]
+fn any_live_in_flight_lease_refuses_release_and_host_step_sweeps_it_into_quarantine() {
+    let mut world = World::new();
+    world.candidates();
+    world.device.hold_acts(true);
+    let operator = world
+        .host
+        .authorize_any_task_operator("operator-d")
+        .expect("operator capability");
+    let turn = world.turn();
+    let now = world.clock.now();
+    let (round, _reply) = world
+        .host
+        .signal_tool(
+            "any",
+            &turn,
+            json!({"task":"held-lifecycle","count":1,"selector":{"ids":[1]}}),
+            now + 1,
+        )
+        .expect("the any tool round starts");
+    assert!(
+        pump_until(&mut world, |world| world.device.held_tickets().len() == 1),
+        "the started device action is held without a report",
+    );
+    let task = lifecycle_task("held-lifecycle");
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 0, 1), "{stats:?}");
+    assert_eq!(
+        world.host.any_task_confirm(&operator, task, world.clock.now()),
+        Err(AnyTaskRefusal::InFlight),
+    );
+    assert_eq!(
+        world.host.any_task_release(&operator, task, world.clock.now()),
+        Err(AnyTaskRefusal::InFlight),
+        "the host refuses to free a key while its effect may still land",
+    );
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 0, 1), "{stats:?}");
+    assert_eq!(world.acts().len(), 1);
+
+    let region = world.host.scene().viewport_roi().expect("a viewport");
+    let age = world.host.candidate_max_age_us();
+    let set = world.host.tools_mut().any_set(region, age);
+    let stream = world
+        .host
+        .rounds()
+        .get(round)
+        .and_then(|state| state.stream)
+        .expect("the held tool round has its kernel stream");
+    let reservation = set.reservation(stream).expect("the live reservation is recorded");
+    assert_eq!(
+        reservation.state,
+        hyperreactor_kernel::targets::ReservationState::Started,
+        "the device accepted the start but has not reported",
+    );
+    let expires = reservation.expires_us;
+    let wake = world.host.next_wake_us().expect("a lease expiry must wake the idle host");
+    assert!(wake <= expires, "host wake {wake} must be no later than lease expiry {expires}");
+
+    let delta = expires.saturating_sub(world.clock.now());
+    let late = world.clock.advance(delta);
+    assert_eq!(late, expires);
+    world.host.step(late);
+    let after = world.host.any_task_stats(task);
+    assert_eq!(
+        (after.consumed, after.quarantined, after.held),
+        (0, 1, 0),
+        "the host pass swept the expired started lease into quarantine: {after:?}",
+    );
+    let quarantined = world.host.any_task_quarantined(task);
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(quarantined[0].reason, QuarantineReason::NoDeviceReport);
+    assert_eq!(quarantined[0].id.object, 1);
+    assert_eq!(quarantined[0].since_us, late);
+    let events = lifecycle_events(&world, "tool.quarantined");
+    assert_eq!(events.len(), 1, "the sweep announced the new quarantine: {events:?}");
+    assert_eq!(events[0]["quarantine_reason"], json!("no_device_report"));
+    assert_eq!(events[0]["since_us"], json!(late));
+    assert_eq!(events[0]["member_object"], json!(1));
+    assert_eq!(events[0]["task_id"], json!(task.id));
+    assert_eq!(world.acts().len(), 1, "sweeping neither retries nor replays the action");
+    world.host.kernel_mut().fail(turn);
+}
+
+#[test]
+fn any_host_refresh_observes_absence_gaps_and_a_new_scene_never_reuses_the_old_ledger() {
+    let mut world = World::new();
+    world.candidates();
+    selector_send(&mut world, json!({"task":"refresh-lifecycle","count":1}));
+    assert_eq!(world.acts().len(), 1);
+    let task = lifecycle_task("refresh-lifecycle");
+    assert_eq!(world.host.any_task_stats(task).consumed, 1);
+
+    // Same scene. Member 1 is absent from one accepted DOM observation and
+    // comes back without a generation bump. The host pass between observations
+    // must remember the gap so consumed bookkeeping cannot block a new member.
+    let only_second = vec![roi_candidate(2, 300, 200, 40, 20)];
+    world.host.tools_mut().set_candidates(
+        &only_second,
+        Scene { namespace: 0, epoch: 1 },
+        world.clock.now(),
+        1.0,
+    );
+    world.step();
+    assert_eq!(
+        world.host.any_task_stats(task).consumed,
+        1,
+        "absence alone does not invent a new member, but the host observed the gap",
+    );
+    world.candidates();
+    world.step();
+    assert_eq!(
+        world.host.any_task_stats(task).consumed,
+        0,
+        "the reappeared identity is a new member after an observed absence",
+    );
+    assert_eq!(world.acts().len(), 1, "refresh alone never clicks");
+    selector_send(&mut world, json!({"task":"refresh-lifecycle","count":1}));
+    let acts = world.acts();
+    assert_eq!(acts.len(), 2, "the refreshed ledger permits the newly appeared member");
+    assert_eq!(acts[1].at.as_ref().unwrap().x, 120.0, "the returned first member was selected");
+
+    // New Scene resets the ledger on the refresh triggered by the new listing.
+    let epoch_two = vec![roi_candidate(1, 100, 100, 40, 20), roi_candidate(2, 300, 200, 40, 20)];
+    world.host.tools_mut().set_candidates(
+        &epoch_two,
+        Scene { namespace: 0, epoch: 2 },
+        world.clock.now(),
+        1.0,
+    );
+    world.step();
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 0, 0), "{stats:?}");
+    assert_eq!(world.acts().len(), 2, "the scene refresh alone never clicks");
+    selector_send(&mut world, json!({"task":"refresh-lifecycle","count":1}));
+    assert_eq!(world.acts().len(), 3, "a new scene shares no deduplication with the old one");
+}
+
+#[test]
+fn any_idle_task_ttl_is_offered_to_the_host_and_reclaimed_by_sweep() {
+    let mut world = World::new();
+    world.candidates();
+    selector_send(&mut world, json!({"task":"idle-lifecycle","count":1}));
+    let task = lifecycle_task("idle-lifecycle");
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (1, 0, 0), "{stats:?}");
+    assert_eq!(world.acts().len(), 1);
+    let last_active = stats.last_active_us.expect("the consumed key records activity");
+    let due = last_active + 60_000_001;
+    let region = world.host.scene().viewport_roi().expect("a viewport");
+    let age = world.host.candidate_max_age_us();
+    let set = world.host.tools_mut().any_set(region, age);
+    assert_eq!(
+        set.next_deadline_us(last_active),
+        Some(due),
+        "the idle consumed key deadline is derived from its last activity and 60 s TTL",
+    );
+    let wake = world.host.next_wake_us().expect("the idle task TTL offers a host wake");
+    assert!(wake <= due, "host wake {wake} must be no later than idle task deadline {due}");
+
+    // A fresh listing at the due instant keeps a later explicit call inside
+    // max_age after the host sweep has reclaimed the idle consumed identity.
+    world.clock.set(due);
+    world.candidates();
+    world.host.step(due);
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 0, 0), "{stats:?}");
+    assert_eq!(stats.last_active_us, None);
+    assert_eq!(world.acts().len(), 1, "the sweeper never acts on its own");
+    selector_send(&mut world, json!({"task":"idle-lifecycle","count":1}));
+    assert_eq!(world.acts().len(), 2, "a later explicit call can select again after idle expiry");
+    assert_eq!(world.host.any_task_stats(task).consumed, 1);
+}
+
+#[test]
+fn any_release_at_exact_expiry_announces_quarantine_before_absorbing_the_entry() {
+    let mut world = World::new();
+    world.candidates();
+    world.device.hold_acts(true);
+    let operator = world
+        .host
+        .authorize_any_task_operator("operator-release-race")
+        .expect("operator capability");
+    let turn = world.turn();
+    let now = world.clock.now();
+    let (round, _reply) = world
+        .host
+        .signal_tool(
+            "any",
+            &turn,
+            json!({"task":"release-race","count":1,"selector":{"ids":[1]}}),
+            now + 1,
+        )
+        .expect("the any tool round starts");
+    assert!(
+        pump_until(&mut world, |world| world.device.held_tickets().len() == 1),
+        "the started action is held without a device report",
+    );
+    let task = lifecycle_task("release-race");
+    let region = world.host.scene().viewport_roi().expect("a viewport");
+    let age = world.host.candidate_max_age_us();
+    let set = world.host.tools_mut().any_set(region, age);
+    let stream = world
+        .host
+        .rounds()
+        .get(round)
+        .and_then(|state| state.stream)
+        .expect("the held tool round has its kernel stream");
+    let expires = set.reservation(stream).expect("the live reservation is recorded").expires_us;
+    assert!(world.clock.now() < expires);
+    // The operator arrives at the exact expiry instant, before any Host::step.
+    world.clock.set(expires);
+    assert_eq!(world.host.any_task_stats(task).held, 1, "reads do not apply expiry");
+    let released = world.host.any_task_release(&operator, task, expires);
+    assert_eq!(
+        released,
+        Ok(AnyTaskDecision::Released { consumed: 0, quarantined: 1 }),
+        "expiry is applied first, then the whole-key release absorbs the new quarantine",
+    );
+    let snapshot = world.host.bus().snapshot(0);
+    let quarantine_pos = snapshot
+        .iter()
+        .position(|event| event.kind == EventKind::Other("tool.quarantined".to_owned()))
+        .expect("expiry queued its quarantine transition");
+    let release_pos = snapshot
+        .iter()
+        .position(|event| event.kind == EventKind::Other("tool.task_released".to_owned()))
+        .expect("release emitted its own decision");
+    assert!(
+        quarantine_pos < release_pos,
+        "expiry transition must be observable before the absorbing release decision",
+    );
+    let quarantined = lifecycle_events(&world, "tool.quarantined");
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(quarantined[0]["quarantine_reason"], json!("no_device_report"));
+    assert_eq!(quarantined[0]["since_us"], json!(expires));
+    assert_eq!(quarantined[0]["member_object"], json!(1));
+    assert_eq!(quarantined[0]["task_id"], json!(task.id));
+    let decision = lifecycle_events(&world, "tool.task_released");
+    assert_eq!(decision.len(), 1);
+    assert_eq!(decision[0]["actor"], json!("operator-release-race"));
+    assert_eq!(decision[0]["consumed"], json!(0));
+    assert_eq!(decision[0]["quarantined"], json!(1));
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 0, 0), "{stats:?}");
+    assert!(world.host.any_quarantined().is_empty());
+    assert!(set.reservation(stream).is_none(), "the expired reservation was settled");
+    assert_eq!(world.acts().len(), 1, "the operator decision never replays the held action");
+    world.host.kernel_mut().fail(turn);
+}
+
+#[test]
+fn any_resolve_at_exact_expiry_keeps_reason_and_entry_time_after_announcing_quarantine() {
+    for resolution in [Resolution::Released, Resolution::Consumed] {
+        let mut world = World::new();
+        world.candidates();
+        world.device.hold_acts(true);
+        let actor = "operator-resolve-race";
+        let operator = world
+            .host
+            .authorize_any_task_operator(actor)
+            .expect("operator capability");
+        let turn = world.turn();
+        let now = world.clock.now();
+        let (round, _reply) = world
+            .host
+            .signal_tool(
+                "any",
+                &turn,
+                json!({"task":"resolve-race","count":1,"selector":{"ids":[1]}}),
+                now + 1,
+            )
+            .expect("the any tool round starts");
+        assert!(
+            pump_until(&mut world, |world| world.device.held_tickets().len() == 1),
+            "the started action is held without a device report",
+        );
+        let task = lifecycle_task("resolve-race");
+        let region = world.host.scene().viewport_roi().expect("a viewport");
+        let age = world.host.candidate_max_age_us();
+        let set = world.host.tools_mut().any_set(region, age);
+        let stream = world
+            .host
+            .rounds()
+            .get(round)
+            .and_then(|state| state.stream)
+            .expect("the held tool round has its kernel stream");
+        let reservation = set.reservation(stream).expect("the live reservation is recorded");
+        let expires = reservation.expires_us;
+        assert!(world.clock.now() < expires);
+        world.clock.set(expires);
+        assert!(
+            world.host.any_task_quarantined(task).is_empty(),
+            "expiry has not yet run before the operator call",
+        );
+        let resolved = world.host.any_task_resolve_quarantine(
+            &operator,
+            task,
+            reservation.member,
+            resolution,
+            expires,
+        );
+        assert_eq!(resolved, Ok(AnyTaskDecision::QuarantineResolved { resolution }), "{resolution:?}");
+        let stats = world.host.any_task_stats(task);
+        let expected_consumed = match resolution {
+            Resolution::Released => 0,
+            Resolution::Consumed => 1,
+        };
+        assert_eq!(
+            (stats.consumed, stats.quarantined, stats.held),
+            (expected_consumed, 0, 0),
+            "{resolution:?}: {stats:?}",
+        );
+        assert!(world.host.any_quarantined().is_empty());
+        assert!(set.reservation(stream).is_none(), "expired reservation was settled first");
+        assert_eq!(world.acts().len(), 1, "{resolution:?} must not replay the held action");
+        let snapshot = world.host.bus().snapshot(0);
+        let quarantine = snapshot
+            .iter()
+            .filter(|event| event.kind == EventKind::Other("tool.quarantined".to_owned()))
+            .collect::<Vec<_>>();
+        let decisions = snapshot
+            .iter()
+            .filter(|event| event.kind == EventKind::Other("tool.quarantine_resolved".to_owned()))
+            .collect::<Vec<_>>();
+        assert_eq!(quarantine.len(), 1, "{resolution:?}: expiry transition is not swallowed");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(quarantine[0].data["quarantine_reason"], json!("no_device_report"));
+        assert_eq!(quarantine[0].data["since_us"], json!(expires));
+        assert_eq!(decisions[0].data["actor"], json!(actor));
+        assert_eq!(decisions[0].data["quarantine_reason"], json!("no_device_report"));
+        assert_eq!(decisions[0].data["since_us"], json!(expires));
+        assert_eq!(decisions[0].data["member_object"], json!(reservation.member.object));
+        assert_eq!(decisions[0].data["task_id"], json!(task.id));
+        let expected_resolution = match resolution {
+            Resolution::Released => "released",
+            Resolution::Consumed => "consumed",
+        };
+        assert_eq!(decisions[0].data["resolution"], json!(expected_resolution));
+        world.host.kernel_mut().fail(turn);
+    }
+}
+
+
+#[test]
+fn any_confirm_at_exact_expiry_reports_timeout_quarantine_then_refuses_quarantined() {
+    let mut world = World::new();
+    world.candidates();
+    world.device.hold_acts(true);
+    let operator = world
+        .host
+        .authorize_any_task_operator("operator-confirm-race")
+        .expect("operator capability");
+    let turn = world.turn();
+    let now = world.clock.now();
+    let (round, _reply) = world
+        .host
+        .signal_tool(
+            "any",
+            &turn,
+            json!({"task":"confirm-race","count":1,"selector":{"ids":[1]}}),
+            now + 1,
+        )
+        .expect("the any tool round starts");
+    assert!(
+        pump_until(&mut world, |world| world.device.held_tickets().len() == 1),
+        "the started action is held without a device report",
+    );
+    let task = lifecycle_task("confirm-race");
+    let region = world.host.scene().viewport_roi().expect("a viewport");
+    let age = world.host.candidate_max_age_us();
+    let set = world.host.tools_mut().any_set(region, age);
+    let stream = world
+        .host
+        .rounds()
+        .get(round)
+        .and_then(|state| state.stream)
+        .expect("the held tool round has its kernel stream");
+    let expires = set.reservation(stream).expect("the live reservation is recorded").expires_us;
+    assert!(world.clock.now() < expires);
+    world.clock.set(expires);
+    assert_eq!(
+        world.host.any_task_confirm(&operator, task, expires),
+        Err(AnyTaskRefusal::Quarantined),
+        "the due lease becomes quarantined before confirmation is considered",
+    );
+    let quarantined = lifecycle_events(&world, "tool.quarantined");
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(quarantined[0]["quarantine_reason"], json!("no_device_report"));
+    assert_eq!(quarantined[0]["since_us"], json!(expires));
+    assert!(
+        lifecycle_events(&world, "tool.task_confirmed").is_empty(),
+        "the refused confirmation must not emit a success decision",
+    );
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 1, 0), "{stats:?}");
+    assert_eq!(world.host.any_task_quarantined(task).len(), 1);
+    assert!(set.reservation(stream).is_none());
+    assert_eq!(world.acts().len(), 1, "refused confirmation never replays the action");
+    assert!(
+        world.host.next_wake_us().is_none_or(|at| at > expires),
+        "the timed-out lease now waits for an operator, with no overdue wake",
+    );
+    world.host.kernel_mut().fail(turn);
+}
+#[test]
+fn any_resolve_released_after_ttl_reclaims_idle_consumed_stats_and_wake_immediately() {
+    let mut world = World::new();
+    world.candidates();
+    world.device.script([
+        hyperreactor_kernel::host::testing::ActScript::applied(),
+        hyperreactor_kernel::host::testing::ActScript::uncertain("second member outcome unknown"),
+    ]);
+    selector_send(&mut world, json!({"task":"resolve-ttl","count":1}));
+    selector_send(&mut world, json!({"task":"resolve-ttl","count":1}));
+    assert_eq!(world.acts().len(), 2, "Go was consumed, Stop was attempted and is uncertain");
+    let task = lifecycle_task("resolve-ttl");
+    let stats = world.host.any_task_stats(task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (1, 1, 0), "{stats:?}");
+    let anchored = stats.last_active_us.expect("the key remembers its last activity");
+    let due = anchored + 60_000_001;
+    let operator = world
+        .host
+        .authorize_any_task_operator("operator-ttl")
+        .expect("operator capability");
+    let member = world.host.any_task_quarantined(task)[0].id;
+    world.clock.set(due);
+    world.host.step(due);
+    let pinned = world.host.any_task_stats(task);
+    assert_eq!(
+        (pinned.consumed, pinned.quarantined, pinned.held),
+        (1, 1, 0),
+        "a quarantined member pins the idle consumed set even after its TTL",
+    );
+    assert_eq!(pinned.last_active_us, Some(anchored));
+    let announced = lifecycle_events(&world, "tool.quarantined").len();
+    assert_eq!(announced, 1);
+    // Consecutive host passes that still see the same resident quarantine do
+    // not re-announce or rescan it; unrelated timers accumulate no repeat work.
+    for _ in 0..8 {
+        world.host.step(due);
+    }
+    assert_eq!(lifecycle_events(&world, "tool.quarantined").len(), announced);
+    let repeated = world.host.any_task_stats(task);
+    assert_eq!((repeated.consumed, repeated.quarantined, repeated.held), (1, 1, 0), "{repeated:?}");
+    assert!(
+        world.host.next_wake_us().is_none_or(|at| at > due),
+        "a quarantine-pinned idle key offers no recycled-TTL wake",
+    );
+    let resolved = world
+        .host
+        .any_task_resolve_quarantine(&operator, task, member, Resolution::Released, due);
+    assert_eq!(
+        resolved,
+        Ok(AnyTaskDecision::QuarantineResolved { resolution: Resolution::Released }),
+    );
+    let after = world.host.any_task_stats(task);
+    assert_eq!(
+        (after.consumed, after.quarantined, after.held),
+        (0, 0, 0),
+        "releasing the last undecided member re-applies a now-due idle TTL: {after:?}",
+    );
+    assert_eq!(after.last_active_us, None, "the empty key is reaped in the same call");
+    assert!(
+        world.host.next_wake_us().is_none_or(|at| at > due),
+        "the due consumed-TTL wake is withdrawn immediately after resolution",
+    );
+    assert_eq!(world.acts().len(), 2, "resolution never replays the quarantined attempt");
+}
+
+#[test]
+fn any_real_epoch_change_seals_old_scene_and_sweeps_its_lease_stale_while_source_is_none() {
+    let mut world = World::new();
+    world.candidates();
+    world
+        .device
+        .script([hyperreactor_kernel::host::testing::ActScript::uncertain(
+            "the old-scene quarantine exists before the switch",
+        )]);
+    selector_send(&mut world, json!({"task":"old-quarantine","count":1}));
+    let old_quarantine_task = lifecycle_task("old-quarantine");
+    assert_eq!(world.host.any_task_stats(old_quarantine_task).quarantined, 1);
+    let quarantine_events_before = lifecycle_events(&world, "tool.quarantined").len();
+    assert_eq!(quarantine_events_before, 1);
+
+    world.device.hold_acts(true);
+    let turn = world.turn();
+    let now = world.clock.now();
+    let (round, _reply) = world
+        .host
+        .signal_tool(
+            "any",
+            &turn,
+            json!({"task":"old-lease","count":1,"selector":{"ids":[2]}}),
+            now + 1,
+        )
+        .expect("the old-scene lease starts");
+    assert!(
+        pump_until(&mut world, |world| world.device.held_tickets().len() == 1),
+        "the old-scene action is held without a device report",
+    );
+    let lease_task = lifecycle_task("old-lease");
+    let region = world.host.scene().viewport_roi().expect("a viewport");
+    let age = world.host.candidate_max_age_us();
+    let set = world.host.tools_mut().any_set(region, age);
+    let stream = world
+        .host
+        .rounds()
+        .get(round)
+        .and_then(|state| state.stream)
+        .expect("the old-scene round has its stream");
+    let reservation = set.reservation(stream).expect("old-scene lease is recorded");
+    assert_eq!(
+        reservation.state,
+        hyperreactor_kernel::targets::ReservationState::Started,
+    );
+    let expires = reservation.expires_us;
+    assert_eq!(world.host.any_task_stats(lease_task).held, 1);
+
+    // A real adapter event advances the epoch while the new listing has not
+    // arrived yet: the production candidate source is None for the whole gap.
+    world
+        .device
+        .push(hyperreactor_kernel::adapter::DeviceMessage::Event(
+            hyperreactor_kernel::adapter::Event {
+                kind: hyperreactor_kernel::adapter::EventKind::Scene,
+                epoch: Some(2),
+                revision: Some(2),
+                data: json!({
+                    "type": "event",
+                    "kind": "scene",
+                    "epoch": 2,
+                    "revision": 2,
+                    "url": "https://example.com/app",
+                    "title": "Recording",
+                    "foreground": true,
+                    "visible": true,
+                    "viewport": {"w": 800, "h": 600, "dpr": 1.0},
+                }),
+            },
+        ));
+    assert!(
+        pump_until(&mut world, |world| {
+            world.host.scene().epoch == 2 && world.host.tools().candidates().is_none()
+        }),
+        "the host observed the epoch change and withdrew the old listing without a replacement",
+    );
+    assert!(world.clock.now() < expires, "scene switch must precede lease expiry");
+    assert_eq!(
+        world.host.any_task_stats(old_quarantine_task).quarantined,
+        0,
+        "old-scene quarantine is cleared as soon as the host knows the epoch changed",
+    );
+    let old_stats = world.host.any_task_stats(old_quarantine_task);
+    assert_eq!((old_stats.consumed, old_stats.quarantined, old_stats.held), (0, 0, 0));
+    let lease_stats = world.host.any_task_stats(lease_task);
+    assert_eq!((lease_stats.consumed, lease_stats.quarantined, lease_stats.held), (0, 0, 0));
+    assert!(world.host.any_quarantined().is_empty());
+    assert!(
+        set.reservation(stream).is_some(),
+        "the old-scene lease stays recorded until its timeout or receipt",
+    );
+    assert_eq!(world.acts().len(), 2, "old quarantine and held action only");
+
+    let delta = expires.saturating_sub(world.clock.now());
+    let late = world.clock.advance(delta);
+    assert_eq!(late, expires);
+    world.host.step(late);
+    assert!(
+        set.reservation(stream).is_none(),
+        "the host pass swept the expired old-scene lease",
+    );
+    let after = world.host.any_task_stats(lease_task);
+    assert_eq!((after.consumed, after.quarantined, after.held), (0, 0, 0), "{after:?}");
+    assert!(world.host.any_quarantined().is_empty());
+    assert_eq!(
+        lifecycle_events(&world, "tool.quarantined").len(),
+        quarantine_events_before,
+        "old-scene timeout with source=None must be stale, never a new quarantine",
+    );
+    assert_eq!(world.acts().len(), 2, "sweeping the stale lease never retries or replays it");
+    assert!(
+        world.host.next_wake_us().is_none_or(|at| at > late),
+        "the swept stale lease leaves no overdue wake",
+    );
+    world.host.kernel_mut().fail(turn);
+}
+
+#[test]
+fn any_new_scene_observation_before_old_lease_expiry_still_sweeps_the_old_lease_stale() {
+    let mut world = World::new();
+    world.candidates();
+    world.device.hold_acts(true);
+    let turn = world.turn();
+    let now = world.clock.now();
+    let (old_round, _old_reply) = world
+        .host
+        .signal_tool(
+            "any",
+            &turn,
+            json!({"task":"old-before-new","count":1,"selector":{"ids":[1]}}),
+            now + 1,
+        )
+        .expect("the old-scene lease starts");
+    assert!(
+        pump_until(&mut world, |world| world.device.held_tickets().len() == 1),
+        "the old-scene action is held",
+    );
+    let old_task = lifecycle_task("old-before-new");
+    let region = world.host.scene().viewport_roi().expect("a viewport");
+    let age = world.host.candidate_max_age_us();
+    let set = world.host.tools_mut().any_set(region, age);
+    let old_stream = world
+        .host
+        .rounds()
+        .get(old_round)
+        .and_then(|state| state.stream)
+        .expect("the old-scene round has its stream");
+    let old_reservation = set.reservation(old_stream).expect("old-scene lease is recorded");
+    let old_expires = old_reservation.expires_us;
+    assert!(world.clock.now() < old_expires);
+    assert_eq!(world.host.any_task_stats(old_task).held, 1);
+
+    world
+        .device
+        .push(hyperreactor_kernel::adapter::DeviceMessage::Event(
+            hyperreactor_kernel::adapter::Event {
+                kind: hyperreactor_kernel::adapter::EventKind::Scene,
+                epoch: Some(2),
+                revision: Some(2),
+                data: json!({
+                    "type": "event",
+                    "kind": "scene",
+                    "epoch": 2,
+                    "revision": 2,
+                    "url": "https://example.com/app",
+                    "title": "Recording",
+                    "foreground": true,
+                    "visible": true,
+                    "viewport": {"w": 800, "h": 600, "dpr": 1.0},
+                }),
+            },
+        ));
+    assert!(
+        pump_until(&mut world, |world| {
+            world.host.scene().epoch == 2 && world.host.tools().candidates().is_none()
+        }),
+        "the epoch switch happened before a fresh listing arrives",
+    );
+    assert!(world.clock.now() < old_expires);
+    let new_items = vec![roi_candidate(1, 100, 100, 40, 20), roi_candidate(2, 300, 200, 40, 20)];
+    world.host.tools_mut().set_candidates(
+        &new_items,
+        Scene { namespace: 0, epoch: 2 },
+        world.clock.now(),
+        1.0,
+    );
+    world.step();
+    assert!(world.clock.now() < old_expires, "new listing accepted before old lease expiry");
+    let snapshot = set.snapshot().expect("the new scene listing was accepted on refresh");
+    assert_eq!(snapshot.scene, Scene { namespace: 0, epoch: 2 });
+    assert_eq!(
+        world.host.any_task_stats(old_task).held,
+        0,
+        "the old scene ledger was not inherited by the new scene",
+    );
+    assert_eq!(set.reservation(old_stream).map(|r| r.expires_us), Some(old_expires));
+    assert!(world.host.any_quarantined().is_empty());
+
+    // A new explicit task in the new scene is independent of the old lease,
+    // even on the same member identity. The old scene lease remains recorded.
+    // The original caller turn is still active and the default External caller
+    // admits only one in-flight round, so this concurrent task uses a second
+    // legitimately registered External caller rather than exceeding that gate.
+    let second_caller = register_external_model(
+        &mut world.host,
+        1,
+        "caller-new-scene",
+        world.clock.now(),
+    );
+    let new_turn = turn_for(&mut world, second_caller, "caller-new-scene");
+    let new_now = world.clock.now();
+    let (new_round, _new_reply) = world
+        .host
+        .signal_tool(
+            "any",
+            &new_turn,
+            json!({"task":"new-scene-task","count":1,"selector":{"ids":[1]}}),
+            new_now + 1,
+        )
+        .expect("the new-scene task starts despite the old lease");
+    let new_task = lifecycle_task("new-scene-task");
+    // The second caller legally opens a second any round, but the kernel's
+    // Claim::Click is global: the old Started click still owns it while the
+    // recording device holds its ticket. The new click must queue, not create
+    // a second held ticket. Wait for both rounds to exist, then assert that
+    // serialization instead of inventing concurrent physical clicks.
+    assert!(
+        pump_until(&mut world, |world| world.host.rounds().len() >= 2),
+        "the second caller's any round is admitted while its click waits for Click claim",
+    );
+    assert_eq!(world.acts().len(), 1, "the queued new-scene click has not reached the device");
+    assert_eq!(world.device.held_tickets().len(), 1, "only the old click is held by the device");
+    assert!(world.clock.now() < old_expires, "the new round opened before the old lease deadline");
+
+    // Let the old lease expire while its device click is still held. The
+    // stale ledger timeout is independent from the kernel Click claim: the old
+    // reservation is discarded, but the device claim remains until its receipt.
+    let delta = old_expires.saturating_sub(world.clock.now());
+    let late = world.clock.advance(delta);
+    assert_eq!(late, old_expires);
+    world.host.step(late);
+    assert!(
+        set.reservation(old_stream).is_none(),
+        "the old-scene reservation expired and was swept stale after the new observation",
+    );
+    let after_old = world.host.any_task_stats(old_task);
+    assert_eq!((after_old.consumed, after_old.quarantined, after_old.held), (0, 0, 0), "{after_old:?}");
+    assert!(world.host.any_quarantined().is_empty());
+    assert!(
+        lifecycle_events(&world, "tool.quarantined").is_empty(),
+        "the old-scene stale timeout must not be announced as quarantine",
+    );
+    assert_eq!(world.acts().len(), 1, "the stale timeout does not retry or replay the old click");
+    assert_eq!(world.device.held_tickets().len(), 1, "the old device claim is still outstanding");
+
+    // Refresh the same epoch2 observation at its current capture time. The new
+    // round has been waiting almost a full lease TTL behind the old claim; a
+    // fresh listing keeps its eventual prediction inside max_age. This is a
+    // same-scene refresh only (no new transition, no task reset).
+    let refreshed_items = vec![roi_candidate(1, 100, 100, 40, 20), roi_candidate(2, 300, 200, 40, 20)];
+    world.host.tools_mut().set_candidates(
+        &refreshed_items,
+        Scene { namespace: 0, epoch: 2 },
+        old_expires,
+        1.0,
+    );
+
+    // Completing the old click now releases the kernel Click claim. Its late
+    // receipt settles against a reservation already removed as Stale (reported
+    // as unsettled, never quarantined), and only then may the queued new-scene
+    // click reach the device and establish its own live reservation.
+    world.device.start_acts();
+    assert!(
+        pump_until(&mut world, |world| {
+            world.acts().len() == 2 && world.device.held_tickets().len() == 1
+        }),
+        "after the old device receipt releases Click, the queued new-scene click reaches the device",
+    );
+    let new_stats = world.host.any_task_stats(new_task);
+    assert_eq!((new_stats.consumed, new_stats.quarantined, new_stats.held), (0, 0, 1), "{new_stats:?}");
+    let new_stream = world
+        .host
+        .rounds()
+        .get(new_round)
+        .and_then(|state| state.stream)
+        .expect("the queued new-scene round has its stream once dispatched");
+    let new_reservation = set.reservation(new_stream).expect("new-scene lease is recorded once dispatched");
+    assert_eq!(new_reservation.scene, Scene { namespace: 0, epoch: 2 });
+    assert_eq!(
+        new_reservation.state,
+        hyperreactor_kernel::targets::ReservationState::Started,
+    );
+    let new_expires = new_reservation.expires_us;
+    assert!(new_expires > old_expires, "the new lease is still live at the old deadline");
+    assert!(
+        set.reservation(old_stream).is_none(),
+        "the old reservation stays gone after its late device receipt",
+    );
+    assert_eq!(world.host.any_task_stats(new_task).held, 1);
+    let old_after_late = world.host.any_task_stats(old_task);
+    assert_eq!(
+        (old_after_late.consumed, old_after_late.quarantined, old_after_late.held),
+        (0, 0, 0),
+        "the old stale lease is not revived or quarantined by its late receipt: {old_after_late:?}",
+    );
+    assert!(world.host.any_quarantined().is_empty());
+    assert!(
+        lifecycle_events(&world, "tool.quarantined").is_empty(),
+        "neither the stale timeout nor its late receipt announces quarantine",
+    );
+    let unsettled: Vec<_> = world
+        .host
+        .bus()
+        .snapshot(0)
+        .into_iter()
+        .filter(|event| event.kind == EventKind::Other("tool.receipt_unsettled".to_owned()))
+        .collect();
+    assert_eq!(unsettled.len(), 1, "the old late receipt is reported as unsettled, not settled");
+    assert_eq!(unsettled[0].data["disposition"], json!("Unknown"));
+    assert_eq!(world.acts().len(), 2, "one old click plus one new-scene click, with no replay");
+    world.host.kernel_mut().fail(new_turn);
+    world.host.kernel_mut().fail(turn);
+}
+
+#[test]
+fn any_direct_scene_injection_expiry_does_not_announce_quarantine_discarded_by_same_refresh() {
+    let mut world = World::new();
+    world.candidates();
+    world.device.hold_acts(true);
+    let turn = world.turn();
+    let now = world.clock.now();
+    let (round, _reply) = world
+        .host
+        .signal_tool(
+            "any",
+            &turn,
+            json!({"task":"injected-scene-old","count":1,"selector":{"ids":[1]}}),
+            now + 1,
+        )
+        .expect("the old direct-injection scene lease starts");
+    assert!(
+        pump_until(&mut world, |world| world.device.held_tickets().len() == 1),
+        "the old direct-injection lease reaches the device and is held as Started",
+    );
+    let old_task = lifecycle_task("injected-scene-old");
+    let region = world.host.scene().viewport_roi().expect("a viewport");
+    let age = world.host.candidate_max_age_us();
+    let set = world.host.tools_mut().any_set(region, age);
+    let stream = world
+        .host
+        .rounds()
+        .get(round)
+        .and_then(|state| state.stream)
+        .expect("the old-scene round has its stream");
+    let expires = set.reservation(stream).expect("old lease is recorded").expires_us;
+    assert!(world.clock.now() < expires);
+    assert_eq!(world.host.any_task_stats(old_task).held, 1);
+
+    // Public compatibility injection changes the snapshot to a new Scene
+    // without the real BridgeEvent path that seals the ledger. No Host pass
+    // or operator call has observed the old lease expiry yet.
+    world.clock.set(expires);
+    let fresh = vec![roi_candidate(1, 100, 100, 40, 20), roi_candidate(2, 300, 200, 40, 20)];
+    world.host.tools_mut().set_candidates(
+        &fresh,
+        Scene { namespace: 0, epoch: 2 },
+        expires,
+        1.0,
+    );
+    assert_eq!(world.host.scene().epoch, 1, "direct injection does not update Host scene state");
+
+    // One Host pass refreshes: old lease expiry (epoch1) queues a timeout
+    // quarantine, then the same refresh accepts epoch2 and clears old tasks.
+    // The cleared entry must not be announced after the new snapshot is live.
+    world.host.step(expires);
+    let snapshot = set.snapshot().expect("new injected observation is live after the refresh");
+    assert_eq!(snapshot.scene, Scene { namespace: 0, epoch: 2 });
+    assert!(set.reservation(stream).is_none(), "the old-scene lease expired in this refresh");
+    let stats = world.host.any_task_stats(old_task);
+    assert_eq!((stats.consumed, stats.quarantined, stats.held), (0, 0, 0), "{stats:?}");
+    assert!(world.host.any_quarantined().is_empty(), "the discarded old quarantine is not queryable");
+    let announced = lifecycle_events(&world, "tool.quarantined");
+    assert!(
+        announced.is_empty(),
+        "a quarantine discarded by the same refresh must not be broadcast: {announced:?}",
+    );
+    assert_eq!(world.acts().len(), 1, "the old-scene work is neither retried nor replayed");
+    assert!(
+        world.host.next_wake_us().is_none_or(|at| at > expires),
+        "the discarded old-scene quarantine leaves no wake or stale deadline",
+    );
     world.host.kernel_mut().fail(turn);
 }
