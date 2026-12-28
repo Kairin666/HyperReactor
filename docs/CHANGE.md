@@ -122,11 +122,20 @@ Within a batch of new directed changes the host offers higher `schedule.priority
 queue order. New arrivals go behind already queued decisions. Replacing the sample for a waiting
 subscriber keeps its position, so a busy producer cannot take every released slot from its peer.
 This does not displace a running request. A queued refusal emits `admission.wait`
-with the elapsed wait. A concurrency wait is retried on a lane release. A full model pool waits
-for its actual refund or a new usable burst allowance. A reservation projection alone cannot
-prove that deadline, so such a refusal remains eligible for retry. A new sample coalesced into
-the same revision retains its wait. Before dispatch the host still checks the original
-subscriber, revision and live permissions, and the kernel still decides admission.
+with the elapsed wait. A concurrency wait is retried on a lane release (the kernel's release
+epoch changes). A genuinely full model pool waits for its actual refund or a new usable burst
+allowance. A refusal caused only by a reservation projection cannot name a full-pool refund:
+the refusal records an **absolute** base-rate fallback, `now + (60 s / base_rpm).clamp(1 ms, 60 s)`
+(`2 s` at `base_rpm=30`), and the coalesced decision is not offered again before that instant.
+The fallback is stored when the refusal happens and is never recomputed from later wake queries,
+so repeated `next_wake_us`/`step` round trips cannot slide it or retry on every step. At the
+instant one real admission attempt is made, still under the unchanged quota and projection; a
+repeated refusal records a fresh absolute fallback while the wait keeps its original start and
+emits the elapsed `waited_us`. A new usable burst allowance can still retry immediately. A new
+sample coalesced into the same revision retains its wait and queue position. Other watcher
+timers, due items and higher-priority decisions keep their own earlier wake/deadline and are not
+delayed by a parked decision. Before dispatch the host still checks the original subscriber,
+revision and live permissions, and the kernel still decides admission.
 
 Both normal and fallback `frame.change` observations carry `config_version`. A queued decision belongs
 to that revision, even when an edit reuses the same feed number. If a delivery attempt sees a newer
@@ -239,7 +248,16 @@ scroll, cooldown, multi-hotspot, epoch, anchor, three noise tiers).
 
 The shared-frame admission tests cover one occupied model slot, high-priority dispatch after
 release, sustained shared contention, coalescing under a full RPM budget, the exact refund instant,
-a new burst and VIEW revocation.
+a new burst and VIEW revocation. Two manual-clock regressions cover the W1 admission-wait shape:
+`projection_refused_frame_change_after_lane_release_parks_until_absolute_fallback_and_refunds`
+drives a concurrency wait through a real release epoch into an RPM projection refusal with fewer
+recorded starts than the base allowance, then walks 1 µs, 1 ms and 1.5 s steps plus a due
+high-priority Program timer to prove no repeated offer/wait/tick before the exact 2 s fallback,
+and finally jumps to the real normal-pool refund where the same wait admits once;
+`projection_refused_frame_change_without_pool_starts_parks_to_absolute_fallback` proves the
+no-recorded-start path parks on the stored absolute fallback (not a sliding `now + slot`), retries
+exactly once per 2 s slot and keeps `waited_us` continuous. Neither test uses wall sleeps, Chrome,
+a provider or credentials.
 The reserved voice lane is for external voice owners.
 
 Run `npm run test:browser -- wave2_p07_real_chrome` with local Chrome for two real adapter

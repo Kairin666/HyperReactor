@@ -99,6 +99,12 @@ struct ChangeWait {
     reason: Refusal,
     releases: u64,
     refund: Option<u64>,
+    /// Absolute fallback recorded at refusal time for a quota wait whose pool
+    /// is not full. Projection refusals have no certified refund and can clear
+    /// sooner than one; parking on an absolute base-rate slot keeps the
+    /// bounded recheck while later wake queries cannot slide the instant (or
+    /// turn it into a per-step retry).
+    fallback_at: u64,
     burst: usize,
 }
 
@@ -109,14 +115,15 @@ impl PendingChange {
     }
 
     // None means a lane release is required. Only a genuinely full pool
-    // certifies a refund deadline; reservation projections can change sooner.
+    // certifies a refund deadline; reservation projections can change sooner,
+    // so they park on the absolute fallback recorded when refused instead.
     fn retry_at(&self, kernel: &crate::Kernel, now: u64) -> Option<u64> {
         let Some(wait) = &self.wait else { return Some(now); };
         match wait.reason {
             Refusal::Concurrency | Refusal::Voice if wait.releases == kernel.admission_release_epoch() => None,
             Refusal::Clock => Some(kernel.admission_clock_floor_us()),
             Refusal::Rpm | Refusal::Boost | Refusal::VoiceQuota if self.burst(kernel, now) <= wait.burst => {
-                Some(wait.refund.unwrap_or(now))
+                Some(wait.refund.unwrap_or(wait.fallback_at))
             }
             _ => Some(now),
         }
@@ -623,6 +630,7 @@ impl Host {
                 && refusals.last().is_some_and(|r| r.record.handle == change.trigger && r.record.at_us == now)
             {
                 let refusal = refusals.pop().expect("matched above").record;
+                let fallback_at = self.admission_retry_fallback_at(now);
                 let kernel = self.kernel();
                 let since_us = change.wait.as_ref().map_or(now, |wait| wait.since_us);
                 change.wait = Some(ChangeWait {
@@ -630,6 +638,7 @@ impl Host {
                     reason: refusal.reason,
                     releases: kernel.admission_release_epoch(),
                     refund: kernel.admission.as_ref().and_then(|a| a.model_pool_refund(change.trigger, now)),
+                    fallback_at,
                     burst: change.burst(kernel, now),
                 });
                 self.bus.emit(now, EventKind::AdmissionWait, Some(change.trigger), None, json!({

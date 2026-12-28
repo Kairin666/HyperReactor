@@ -5078,6 +5078,21 @@ impl Host {
         }
     }
 
+    /// The absolute fallback retry instant for a quota refusal whose pool has
+    /// no recorded start (or whose reservation projection, not a full pool,
+    /// refuses): one base-rate slot clamped to [1 ms, 60 s]. It is derived
+    /// once from the refusal's `now` and stored by the wait; callers must not
+    /// recompute it from a later clock, or repeated wake queries would slide
+    /// the retry for ever. A real refund stays exact and is never rounded here.
+    fn admission_retry_fallback_at(&self, now: u64) -> u64 {
+        let base = self
+            .config
+            .concurrency
+            .admission
+            .map_or(1, |limits| limits.base_rpm.max(1)) as u64;
+        now.saturating_add((60_000_000 / base).clamp(1_000, 60_000_000))
+    }
+
     /// When a round the admission refused is tried again, by its refusal
     /// reason.
     ///
@@ -5108,13 +5123,7 @@ impl Host {
         ) {
             return None;
         }
-        let base = self
-            .config
-            .concurrency
-            .admission
-            .map_or(1, |limits| limits.base_rpm.max(1)) as u64;
-        let slot = (60_000_000 / base).clamp(1_000, 60_000_000);
-        let fallback = now.saturating_add(slot);
+        let fallback = self.admission_retry_fallback_at(now);
         let refund = self.harness.kernel().admission.as_ref().and_then(|admission| {
             match refusal {
                 Some(reason) => admission.next_refund_for(handle, reason),

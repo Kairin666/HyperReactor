@@ -661,6 +661,288 @@ fn a_waiting_change_coalesces_without_recharging_and_rechecks_burst_or_revoke() 
     }
 }
 
+
+/// A frame-change decision that was first parked on a concurrency lane must
+/// not turn into a per-step quota poll when its release retry is refused by
+/// the reservation projection. The projection has no full pool to name a
+/// refund, so the wait parks on the absolute base-rate fallback recorded at
+/// that refusal; the earlier wait start and reason-transfer ledger survive.
+/// This is the kernel/Host shape behind W1 run1's per-minute admission.wait
+/// storm, driven entirely by a manual clock (no wall sleeps or provider).
+#[test]
+fn projection_refused_frame_change_after_lane_release_parks_until_absolute_fallback_and_refunds() {
+    use hyperreactor_kernel::{Decision, contract::config::ExternalSpec, host::config::AdmissionConfig};
+
+    let mut cfg = HostConfig::default();
+    cfg.concurrency.admission = Some(AdmissionConfig {
+        base_rpm: 30, hard_rpm: 60, voice_rpm: 0, voice_slots: 0, concurrency: 2,
+    });
+    let base = canvas();
+    let changed = paint(canvas(), 8, 8, 12, 12, [240, 20, 20, 255]);
+    let mut replies: Vec<_> = (0..3).map(|_| reply(&base)).collect();
+    replies.extend((0..320).map(|_| reply(&changed)));
+    let marks = Arc::new(Mutex::new(Vec::new()));
+    let programs = registry_for_test(Body::Thread(Arc::new(move |_ctx: &mut ProgramCtx| {
+        marks.lock().unwrap().push(1);
+        Ok(())
+    })));
+    let mut world = World::build_with_config(replies, None, Some(programs), 8, 8 * 1024 * 1024, cfg);
+    let now0 = world.clock.now();
+    let mut low = config(1, 0, 600, 0, NoiseFilter::Off);
+    low.schedule.priority = 10;
+    let mut high_program = low.clone();
+    high_program.target.kind = TargetKind::Program;
+    high_program.target.program = Some(ProgramRef { id: TEST_PROGRAM, version: None, function: "noop".to_owned() });
+    high_program.schedule.priority = 255;
+    let t2 = world.host.register(0, Ring::Reactor, Rights::ALL, Arc::new(low.clone()), now0).unwrap();
+    let high = world.host.register(1, Ring::Reactor, Rights::ALL, Arc::new(high_program), now0).unwrap();
+
+    // Two admitted normal rounds occupy both normal lanes. Their starts are
+    // recorded in the normal pool, but fewer than the base allowance, exactly
+    // like the failing run before its projection refusal.
+    let mut busy = low.clone();
+    busy.source.kind = SourceKind::External;
+    busy.source.frame_change = None;
+    busy.source.external = Some(ExternalSpec { channel: "hold".into() });
+    busy.capture.feeds.clear();
+    let busy_a = world.host.register(2, Ring::Reactor, Rights::ALL, Arc::new(busy.clone()), now0).unwrap();
+    let busy_b = world.host.register(3, Ring::Reactor, Rights::ALL, Arc::new(busy), now0).unwrap();
+    let held_a = world.host.kernel_mut()
+        .trigger(busy_a, Event::ExternalChannel { channel: "hold".into() }, now0, || true)
+        .expect("first normal lane holder admitted");
+    let held_b = world.host.kernel_mut()
+        .trigger(busy_b, Event::ExternalChannel { channel: "hold".into() }, now0, || true)
+        .expect("second normal lane holder admitted");
+    assert_eq!(world.host.kernel().admission_charges(), (2, 0));
+
+    // Drive only the manual clock. The first changed frame refuses both the
+    // higher-priority Program subscriber (which starts now) and T2 (parked on
+    // concurrency, no timer) without touching wall time.
+    let mut t1 = None;
+    for _ in 0..500 {
+        let at = world.clock.advance(1_000);
+        world.host.step(at);
+        let events = world.host.bus().snapshot(0);
+        if events.iter().any(|e| e.kind == EventKind::AdmissionWait && e.trigger == Some(t2)) {
+            t1 = Some(at);
+            break;
+        }
+    }
+    let t1 = t1.expect("the first changed frame reaches T2 admission");
+    let events = world.host.bus().snapshot(0);
+    let waits: Vec<_> = events.iter()
+        .filter(|e| e.kind == EventKind::AdmissionWait && e.trigger == Some(t2))
+        .collect();
+    assert_eq!(waits.len(), 1, "one concurrency wait for the first decision: {waits:?}");
+    assert_eq!(waits[0].at_us, t1);
+    assert_eq!(waits[0].data["reason"], json!("concurrency limit reached"));
+    assert_eq!(waits[0].data["waited_us"], json!(0));
+    assert!(events.iter().any(|e| e.kind == EventKind::RoundStarted && e.trigger == Some(high) && e.at_us == t1),
+        "a high-priority Program subscriber shares the emitted frame but is not blocked by T2's refusal");
+    assert_eq!(world.host.kernel().admission_charges(), (2, 1));
+
+    // The first holder commits at t1, moving the release epoch. The sole
+    // reservation Trigger keeps future periodic load on the normal pool so
+    // T2's released retry is Rpm-refused by projection while only 2/30 starts
+    // are recorded. That refusal must wait, not become the next step's offer.
+    world.host.kernel_mut().finish(held_a, Decision::Renew);
+    let t2_time = world.clock.advance(20_000);
+    let fallback = t2_time + 2_000_000;
+    let probe_due = t2_time + 500_000;
+    let mut reserve = low.clone();
+    reserve.source.kind = SourceKind::Periodic;
+    reserve.source.frame_change = None;
+    reserve.source.first_ms = Some((t2_time + 3_000_000) / 1_000);
+    reserve.source.period_ms = Some(2_000);
+    reserve.capture.feeds.clear();
+    reserve.limits.max_fires = Some(28);
+    reserve.limits.budget.rpm_class = RpmClass::Reserved;
+    reserve.schedule.max_inflight = Some(1);
+    let _reserve = world.host.register(4, Ring::Reactor, Rights::ALL, Arc::new(reserve), t1).unwrap();
+    let mut probe = low.clone();
+    probe.source.kind = SourceKind::Periodic;
+    probe.source.frame_change = None;
+    probe.source.first_ms = Some(probe_due / 1_000);
+    probe.source.period_ms = Some(60_000);
+    probe.capture.feeds.clear();
+    probe.target.kind = TargetKind::Program;
+    probe.target.program = Some(ProgramRef { id: TEST_PROGRAM, version: None, function: "noop".to_owned() });
+    probe.schedule.priority = 255;
+    probe.schedule.max_inflight = Some(1);
+    probe.limits.max_fires = Some(1);
+    let probe = world.host.register(5, Ring::Reactor, Rights::ALL, Arc::new(probe), t1).unwrap();
+
+    world.host.step(t2_time);
+    let events = world.host.bus().snapshot(0);
+    let waits: Vec<_> = events.iter()
+        .filter(|e| e.kind == EventKind::AdmissionWait && e.trigger == Some(t2))
+        .collect();
+    assert_eq!(waits.len(), 2, "release retry records one genuine reason transfer: {waits:?}");
+    assert_eq!(waits[1].at_us, t2_time);
+    assert_eq!(waits[1].data["reason"], json!("per-minute quota spent"));
+    assert_eq!(waits[1].data["waited_us"], json!(t2_time - t1));
+    assert_eq!(world.host.kernel().admission_charges(), (2, 2));
+    assert_eq!(world.host.kernel().state(t2).unwrap().fires(), 0);
+    let wake = world.host.next_wake_us().expect("other watcher/probe deadlines still exist");
+    assert!(wake > t2_time + 1_000, "the Rpm projection wait must not expose a now+1 ms wake: {wake}");
+
+    // Re-query the Host on both sides of the refusal, and wake at a probe
+    // timer inside the parked interval. Before the fix the first step after
+    // t2 was already another Rpm attempt/wait; now neither a 1 us move nor a
+    // real 500 ms due high-priority timer moves T2 or its penalty.
+    for at in [
+        t2_time + 1,
+        t2_time + 1_000,
+        t2_time + 250_000,
+        probe_due - 1,
+        probe_due,
+        probe_due + 1_000,
+        t2_time + 1_500_000,
+        fallback - 1,
+    ] {
+        let at = world.clock.advance(at - world.clock.now());
+        world.host.step(at);
+        let events = world.host.bus().snapshot(0);
+        let waits: Vec<_> = events.iter()
+            .filter(|e| e.kind == EventKind::AdmissionWait && e.trigger == Some(t2))
+            .collect();
+        assert_eq!(waits.len(), 2, "no extra T2 offer/wait at {at}, fallback {fallback}: {waits:?}");
+        assert_eq!(world.host.kernel().admission_charges(), (2, 2), "no extra refusal/charge at {at}");
+        assert_eq!(world.host.kernel().state(t2).unwrap().fires(), 0);
+        assert!(!events.iter().any(|e| e.kind == EventKind::Other("trigger.tick".to_owned())
+            && e.data["outcome"] == json!("admission_wait")), "no tick admission_wait burst at {at}");
+    }
+    let events = world.host.bus().snapshot(0);
+    assert!(events.iter().any(|e| e.kind == EventKind::RoundStarted && e.trigger == Some(probe) && e.at_us == probe_due),
+        "another high-priority due timer starts on its own instant while T2 is parked");
+
+    // Exactly at the stored absolute fallback one bounded retry happens. It is
+    // still projection-refused; waited_us spans the whole original wait.
+    world.host.step(fallback);
+    let events = world.host.bus().snapshot(0);
+    let waits: Vec<_> = events.iter()
+        .filter(|e| e.kind == EventKind::AdmissionWait && e.trigger == Some(t2))
+        .collect();
+    assert_eq!(waits.len(), 3, "one retry exactly at fallback: {waits:?}");
+    assert_eq!(waits[2].at_us, fallback);
+    assert_eq!(waits[2].data["reason"], json!("per-minute quota spent"));
+    assert_eq!(waits[2].data["waited_us"], json!(fallback - t1));
+    assert_eq!(world.host.kernel().admission_charges(), (2, 3));
+
+    // Release the second holder too. Jump to the earliest real normal start
+    // refund; both held starts expire, the remaining projection fits, and T2
+    // admits on that exact instant without another refusal/wait.
+    world.host.kernel_mut().finish(held_b, Decision::Renew);
+    let refund = now0 + 60_000_000;
+    assert!(refund > fallback);
+    world.clock.advance(refund - world.clock.now());
+    world.host.step(refund);
+    let events = world.host.bus().snapshot(0);
+    let waits: Vec<_> = events.iter()
+        .filter(|e| e.kind == EventKind::AdmissionWait && e.trigger == Some(t2))
+        .collect();
+    assert_eq!(waits.len(), 3, "successful refund retry emits no further admission.wait: {waits:?}");
+    assert!(events.iter().any(|e| e.kind == EventKind::RoundStarted && e.trigger == Some(t2) && e.at_us == refund),
+        "T2 starts at the real normal pool refund: {events:?}");
+    assert_eq!(world.host.kernel().state(t2).unwrap().fires(), 1);
+    assert_eq!(world.host.kernel().admission_charges(), (4, 3), "T2 and the now-due reserve each charge once, no refusal");
+}
+
+/// With no normal start recorded there is no refund to name. A projection
+/// refusal still must not retry on every Host step: it parks on the absolute
+/// base-rate fallback (2 s for base_rpm=30) and retries once per slot.
+#[test]
+fn projection_refused_frame_change_without_pool_starts_parks_to_absolute_fallback() {
+    use hyperreactor_kernel::host::config::AdmissionConfig;
+
+    let mut cfg = HostConfig::default();
+    cfg.concurrency.admission = Some(AdmissionConfig {
+        base_rpm: 30, hard_rpm: 60, voice_rpm: 0, voice_slots: 0, concurrency: 2,
+    });
+    let base = canvas();
+    let changed = paint(canvas(), 8, 8, 12, 12, [240, 20, 20, 255]);
+    let mut replies: Vec<_> = (0..3).map(|_| reply(&base)).collect();
+    replies.extend((0..320).map(|_| reply(&changed)));
+    let mut world = World::build_with_config(replies, None, None, 8, 8 * 1024 * 1024, cfg);
+    let now0 = world.clock.now();
+    let low = config(1, 0, 600, 0, NoiseFilter::Off);
+    let t2 = world.register(low.clone());
+    let mut reserve = low.clone();
+    reserve.source.kind = SourceKind::Periodic;
+    reserve.source.frame_change = None;
+    reserve.source.first_ms = Some((now0 + 10_000_000) / 1_000);
+    reserve.source.period_ms = Some(1_000);
+    reserve.capture.feeds.clear();
+    reserve.limits.max_fires = Some(30);
+    reserve.limits.budget.rpm_class = RpmClass::Reserved;
+    reserve.schedule.max_inflight = Some(1);
+    let _reserve = world.host.register(1, Ring::Reactor, Rights::ALL, Arc::new(reserve), now0).unwrap();
+
+    let mut t1 = None;
+    for _ in 0..500 {
+        let at = world.clock.advance(1_000);
+        world.host.step(at);
+        if world.host.bus().snapshot(0).iter().any(|e| e.kind == EventKind::AdmissionWait && e.trigger == Some(t2)) {
+            t1 = Some(at);
+            break;
+        }
+    }
+    let t1 = t1.expect("the first changed frame reaches T2 admission");
+    let events = world.host.bus().snapshot(0);
+    let waits: Vec<_> = events.iter()
+        .filter(|e| e.kind == EventKind::AdmissionWait && e.trigger == Some(t2))
+        .collect();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].at_us, t1);
+    assert_eq!(waits[0].data["reason"], json!("per-minute quota spent"));
+    assert_eq!(waits[0].data["waited_us"], json!(0));
+    assert_eq!(world.host.kernel().admission_charges(), (0, 1), "projection refusal charges no request");
+    let wake = world.host.next_wake_us().expect("other watcher deadlines still exist");
+    assert!(wake > t1 + 1_000, "a projection Rpm wait without starts must not expose a now+1 ms wake: {wake}");
+    let fallback = t1 + 2_000_000;
+    for at in [
+        t1 + 1,
+        t1 + 1_000,
+        t1 + 250_000,
+        t1 + 1_000_000,
+        fallback - 1,
+    ] {
+        let at = world.clock.advance(at - world.clock.now());
+        world.host.step(at);
+        let events = world.host.bus().snapshot(0);
+        let waits: Vec<_> = events.iter()
+            .filter(|e| e.kind == EventKind::AdmissionWait && e.trigger == Some(t2))
+            .collect();
+        assert_eq!(waits.len(), 1, "no repeated admission.wait before fallback at {at}: {waits:?}");
+        assert_eq!(world.host.kernel().admission_charges(), (0, 1), "no repeated offer/refusal at {at}");
+        assert_eq!(world.host.kernel().state(t2).unwrap().fires(), 0);
+        assert!(!events.iter().any(|e| e.kind == EventKind::RoundStarted && e.trigger == Some(t2)));
+    }
+    world.host.step(fallback);
+    let next_fallback = fallback + 2_000_000;
+    assert!(next_fallback < now0 + 10_000_000, "the reserve timer must stay outside this bounded fallback probe");
+    let events = world.host.bus().snapshot(0);
+    let waits: Vec<_> = events.iter()
+        .filter(|e| e.kind == EventKind::AdmissionWait && e.trigger == Some(t2))
+        .collect();
+    assert_eq!(waits.len(), 2, "exactly one fallback retry at {fallback}: {waits:?}");
+    assert_eq!(waits[1].at_us, fallback);
+    assert_eq!(waits[1].data["waited_us"], json!(2_000_000));
+    assert_eq!(world.host.kernel().admission_charges(), (0, 2));
+    let at = world.clock.advance(next_fallback - 1 - world.clock.now());
+    world.host.step(at);
+    assert_eq!(world.host.kernel().admission_charges(), (0, 2), "the next absolute fallback does not slide into a poll");
+    world.host.step(next_fallback);
+    let events = world.host.bus().snapshot(0);
+    let waits: Vec<_> = events.iter()
+        .filter(|e| e.kind == EventKind::AdmissionWait && e.trigger == Some(t2))
+        .collect();
+    assert_eq!(waits.len(), 3, "one bounded retry per fallback slot: {waits:?}");
+    assert_eq!(waits[2].at_us, next_fallback);
+    assert_eq!(waits[2].data["waited_us"], json!(4_000_000));
+    assert_eq!(world.host.kernel().admission_charges(), (0, 3));
+}
+
 #[test]
 fn revoked_view_subscriber_is_not_woken_or_charged_by_the_other_emitter() {
     let base = canvas(); let small = paint(canvas(), 12, 12, 4, 4, [240, 20, 20, 255]);
