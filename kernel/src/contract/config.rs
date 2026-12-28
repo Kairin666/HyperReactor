@@ -705,6 +705,13 @@ pub struct Output {
     pub max_actions: u32,
 }
 
+impl Output {
+    /// Empty means no output restriction. Live rights are checked separately.
+    pub(crate) fn permits_lifecycle(&self, verb: &str) -> bool {
+        self.lifecycle.is_empty() || self.lifecycle.iter().any(|allowed| allowed == verb)
+    }
+}
+
 impl Default for Output {
     fn default() -> Self {
         Self {

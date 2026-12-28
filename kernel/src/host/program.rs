@@ -330,6 +330,9 @@ impl ProgramCtx {
     /// Declare the intent to renew the source Trigger. The host applies it
     /// when the round ends.
     pub fn renew(&mut self) {
+        if self.renew {
+            return;
+        }
         self.renew = true;
         let _ = self.send(ProgramRequest::Renew);
     }
@@ -947,6 +950,12 @@ struct Running {
 }
 
 impl Running {
+    fn permits_renewal_request(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| {
+            turn.config().is_none_or(|config| config.output.permits_lifecycle("renew"))
+        })
+    }
+
     /// Program-supplied chunks and error strings share the same publication
     /// boundary. Structured call replies and local diagnostics are separate.
     fn permits_text(&self, host: &Host) -> bool {
@@ -1617,9 +1626,18 @@ impl InProcRunner {
                 }
             }
             ProgramRequest::Renew => {
-                if accepting
-                    && let Some(state) = host.rounds_mut().get_mut(running.round)
-                {
+                if !accepting {
+                    return;
+                }
+                if !running.permits_renewal_request() {
+                    host.bus().emit(
+                        now,
+                        EventKind::Other("intent.refused".to_owned()),
+                        Some(running.source),
+                        Some(running.round.get()),
+                        json!({"op": "renew", "reason": "output.lifecycle does not allow renew"}),
+                    );
+                } else if let Some(state) = host.rounds_mut().get_mut(running.round) {
                     state.renew = true;
                 }
             }
@@ -1693,6 +1711,9 @@ impl InProcRunner {
                 reply,
                 error,
             } => {
+                // The worker mirrors its request in Finish. Apply the same
+                // fired output policy before either recording or using it.
+                let renew = accepting && renew && running.permits_renewal_request();
                 let source = format!("program:{}.{}", running.program, running.function);
                 let public_error = error.as_deref().map(|reason| {
                     if accepting && running.permits_text(host) {
