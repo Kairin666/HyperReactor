@@ -6,10 +6,13 @@
 //! path, no SQL-block rendering and no registry signal delivery yet: those
 //! contracts are deliberately still unimplemented and fail closed.
 //!
-//! The public Host surface only admits `TriggerRef::following` with the
-//! `Owner::Host` ACL. Library-only states such as exact-source expiry,
-//! `Suspended`/read-right withdrawal, or a following slot reused by another
-//! generation are not reachable from these tests and are not claimed here.
+//! `Host::sql_register` takes any `TriggerRef` and does not inspect `follows()`:
+//! `TriggerRef::exact` is public and accepted, and a pinned generation can be
+//! retired through `Host::kernel_mut().revoke` to reach the Disabled state
+//! (covered below). A following source's cross-generation/empty-slot behaviour
+//! is library-covered but not separately exercised here. `Suspended`/read-right
+//! withdrawal needs a non-Host owner ACL that phase 1's `Owner::Host` surface
+//! does not expose, so it is not reachable through these tests.
 
 use hyperreactor_kernel::{
     Handle, Rights, Ring,
@@ -952,13 +955,13 @@ fn host_sql_window_rolls_over_oldest_committed_checkpoint() {
         .host
         .sql_register(
             TriggerRef::following(source),
-            "SELECT count(*), min(id), max(id) FROM checkpoints",
+            "SELECT count(*), min(id), max(id), (SELECT count(DISTINCT cp) FROM items) FROM checkpoints",
             2,
             0,
             &[Consumer::text(TriggerRef::following(reader), feed.id)],
         )
         .expect("register rolling-window reader");
-    for (revision, expected) in [(1, "[[1,1,1]]"), (2, "[[2,1,2]]"), (3, "[[2,2,3]]")] {
+    for (revision, expected) in [(1, "[[1,1,1,1]]"), (2, "[[2,1,2,2]]"), (3, "[[2,2,3,2]]")] {
         world.deliver("roll");
         world.settle();
         let status = world.host.sql_status(id).expect("status");
@@ -968,7 +971,77 @@ fn host_sql_window_rolls_over_oldest_committed_checkpoint() {
         assert_eq!(
             read_ready_text(&world.host, id, reader, feed),
             expected,
-            "window=2 keeps the latest two checkpoints and drops the oldest"
+            "window=2 keeps the latest two checkpoints with only their items deltas"
         );
     }
+}
+
+#[test]
+fn host_sql_exact_source_generation_disappears_into_disabled() {
+    let mut world = World::new(ScriptedTransport::repeating(successful_script("alpha")));
+    let source = world.register(0, text_trigger("pinned"));
+    let reader = world.register(1, sql_reader_trigger("reader"));
+    let feed = first_feed(&world.host, reader);
+    let id = world
+        .host
+        .sql_register(
+            TriggerRef::exact(source),
+            "SELECT count(*) FROM checkpoints",
+            4,
+            0,
+            &[Consumer::text(TriggerRef::following(reader), feed.id)],
+        )
+        .expect("Host accepts an exact TriggerRef without checking follows()");
+    let initial = world.host.sql_status(id).expect("exact reader status");
+    assert_eq!(initial.source, TriggerRef::exact(source));
+    assert!(!initial.source.follows());
+    assert_eq!(initial.state, SqlState::Active);
+    assert_eq!(read_ready_text(&world.host, id, reader, feed), "[[0]]");
+
+    world.deliver("pinned");
+    world.settle();
+    let committed = world.host.sql_status(id).expect("status after commit");
+    assert_eq!(committed.revision, 1);
+    assert_eq!(committed.state, SqlState::Active);
+    assert_eq!(read_ready_text(&world.host, id, reader, feed), "[[1]]");
+
+    // The pinned generation is retired through the public kernel handle path.
+    // An exact reference does not follow a later generation in the same slot;
+    // the next scheduling point must disable it rather than serve its old rows.
+    assert!(
+        world
+            .host
+            .kernel_mut()
+            .revoke(None, source, Rights::ALL, |_, _, _| true)
+    );
+    world.settle();
+    let gone = world
+        .host
+        .sql_status(id)
+        .expect("status after pinned generation ended");
+    assert_eq!(
+        gone.state,
+        SqlState::Disabled,
+        "run_due disables an exact Program whose source generation is gone"
+    );
+    let reason = gone.disabled_reason.expect("disabled reason");
+    assert!(
+        reason.contains("source generation") && reason.contains("gone"),
+        "{reason}"
+    );
+    match world.host.sql_read(id, reader, feed) {
+        SqlRead::Disabled { reason } => {
+            assert!(reason.contains("gone"), "{reason}");
+        }
+        other => panic!("expected Disabled after the pinned source disappeared, got {other:?}"),
+    }
+    assert_eq!(
+        world.host.sql_rebind(id, TriggerRef::following(source)),
+        Err(Reject::Disabled),
+        "a disabled Program cannot be revived by rebind"
+    );
+    assert_eq!(
+        world.host.sql_status(id).expect("still recorded").state,
+        SqlState::Disabled
+    );
 }
