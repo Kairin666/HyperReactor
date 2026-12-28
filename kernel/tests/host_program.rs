@@ -1918,27 +1918,40 @@ fn check_frame_chain(revoke: bool) {
     let shared = token.clone();
     let stopped = finished.clone();
     install(17, Arc::new(move |ctx| {
-        let next = ids.lock().unwrap()[1];
-        let pin = ctx.pin_frame(Some(first)).ok_or("missing source")?;
-        let same = ctx.pin_frame(Some(first)).ok_or("second pin")?;
-        if !std::ptr::eq(same.frame(), pin.frame()) { return Err("duplicate crop".into()); }
-        *shared.lock().unwrap() = Some(pin.clone());
-        ready.store(true, Ordering::SeqCst);
-        while !updated.load(Ordering::SeqCst) && !ctx.cancelled() {
-            std::thread::sleep(Duration::from_millis(1));
+        let result = (|| -> Result<serde_json::Value, String> {
+            let next = ids.lock().unwrap()[1];
+            let pin = ctx.pin_frame(Some(first)).ok_or("missing source")?;
+            let same = ctx.pin_frame(Some(first)).ok_or("second pin")?;
+            if !std::ptr::eq(same.frame(), pin.frame()) { return Err("duplicate crop".into()); }
+            *shared.lock().unwrap() = Some(pin.clone());
+            ready.store(true, Ordering::SeqCst);
+            while !updated.load(Ordering::SeqCst) && !ctx.cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let newer = ctx.pin_frame(Some(first)).ok_or("new frame")?;
+            if newer.frame().sequence != 2 || newer.frame().pixels != [99; 8] {
+                return Err("stale crop reused".into());
+            }
+            let too_wide = ctx.pin_frame(None).ok_or("missing full pin")?;
+            if ctx.call_with_frame(next, json!({}), &too_wide).is_ok() {
+                return Err("receiver feed bound was ignored".into());
+            }
+            let ticket = ctx.call_with_frame(next, json!({}), &pin).map_err(|e| format!("{e:?}"))?;
+            let answer = ctx.wait_call(ticket).map_err(|e| format!("{e:?}"))?;
+            Ok(answer)
+        })();
+        match result {
+            Ok(answer) => {
+                if !revoke { *done.lock().unwrap() = Some(answer); }
+                Ok(())
+            }
+            Err(reason) => {
+                // Publish an error as a distinct terminal value instead of
+                // leaving finished=None indistinguishable from a wall timeout.
+                if !revoke { *done.lock().unwrap() = Some(json!({"failed": reason})); }
+                Err(reason)
+            }
         }
-        let newer = ctx.pin_frame(Some(first)).ok_or("new frame")?;
-        if newer.frame().sequence != 2 || newer.frame().pixels != [99; 8] {
-            return Err("stale crop reused".into());
-        }
-        let too_wide = ctx.pin_frame(None).ok_or("missing full pin")?;
-        if ctx.call_with_frame(next, json!({}), &too_wide).is_ok() {
-            return Err("receiver feed bound was ignored".into());
-        }
-        let ticket = ctx.call_with_frame(next, json!({}), &pin).map_err(|e| format!("{e:?}"))?;
-        let answer = ctx.wait_call(ticket).map_err(|e| format!("{e:?}"))?;
-        if !revoke { *done.lock().unwrap() = Some(answer); }
-        Ok(())
     }));
     use hyperreactor_kernel::roi::RoiPlan;
     let overlap = Roi::new(12, 20, 2, 1).unwrap();
@@ -1948,40 +1961,53 @@ fn check_frame_chain(revoke: bool) {
     let parent_plan = plan.clone();
     let ids = targets.clone();
     install(18, Arc::new(move |ctx| {
-        let next = ids.lock().unwrap()[2];
-        let tiles = ctx.received_tiles(parent_plan.clone()).ok_or("missing tiles")?;
-        if tiles.len() != 2 || tiles[0].pixels != [5,6,7,8] || tiles[1].geometry != last {
-            return Err("tile outside authorized frame".into());
-        }
-        *parent_tile.lock().unwrap() = Some(tiles[1].clone());
-        if ctx.received_tiles(Arc::new(RoiPlan::new(&[wide]).unwrap())).is_some() {
-            return Err("a wider plan was accepted".into());
-        }
-        if revoke {
-            waiting.store(true, Ordering::SeqCst);
-            while !released.load(Ordering::SeqCst) && !ctx.cancelled() {
-                std::thread::sleep(Duration::from_millis(1));
+        let result = (|| -> Result<(), String> {
+            let next = ids.lock().unwrap()[2];
+            let tiles = ctx.received_tiles(parent_plan.clone()).ok_or("missing tiles")?;
+            if tiles.len() != 2 || tiles[0].pixels != [5,6,7,8] || tiles[1].geometry != last {
+                return Err("tile outside authorized frame".into());
             }
-            let denied = ctx.received_frame().is_none()
-                && ctx.received_tiles(parent_plan.clone()).is_none();
-            *stopped.lock().unwrap() = Some(json!(denied));
-            return Ok(());
+            *parent_tile.lock().unwrap() = Some(tiles[1].clone());
+            if ctx.received_tiles(Arc::new(RoiPlan::new(&[wide]).unwrap())).is_some() {
+                return Err("a wider plan was accepted".into());
+            }
+            if revoke {
+                waiting.store(true, Ordering::SeqCst);
+                while !released.load(Ordering::SeqCst) && !ctx.cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let denied = ctx.received_frame().is_none()
+                    && ctx.received_tiles(parent_plan.clone()).is_none();
+                *stopped.lock().unwrap() = Some(json!(denied));
+                return Ok(());
+            }
+            let frame = ctx.received_frame().ok_or("no delegated frame")?;
+            let foreign = token.lock().unwrap().clone().unwrap();
+            if ctx.call_with_frame(next, json!({}), &foreign).is_ok() {
+                return Err("foreign pin was accepted".into());
+            }
+            let isolated = frame.geometry == first && frame.pixels == [5,6,7,8,9,10,11,12]
+                && frame.sequence == 1 && ctx.latest_frame().is_none()
+                && ctx.forward_frame(next, json!({}), Some(wide)).is_err();
+            let ticket = ctx.forward_frame(next, json!({}), Some(last)).map_err(|e| format!("{e:?}"))?;
+            let result = ctx.wait_call(ticket).map_err(|e| format!("{e:?}"))?;
+            let consumed = ctx.received_frame().is_none()
+                && ctx.received_tiles(parent_plan.clone()).is_none()
+                && ctx.forward_frame(next, json!({}), None).is_err();
+            ctx.reply(json!([isolated, consumed, result]));
+            Ok(())
+        })();
+        if revoke {
+            match result {
+                Ok(()) => Ok(()),
+                Err(reason) => {
+                    *stopped.lock().unwrap() = Some(json!({"failed": reason.clone()}));
+                    Err(reason)
+                }
+            }
+        } else {
+            result
         }
-        let frame = ctx.received_frame().ok_or("no delegated frame")?;
-        let foreign = token.lock().unwrap().clone().unwrap();
-        if ctx.call_with_frame(next, json!({}), &foreign).is_ok() {
-            return Err("foreign pin was accepted".into());
-        }
-        let isolated = frame.geometry == first && frame.pixels == [5,6,7,8,9,10,11,12]
-            && frame.sequence == 1 && ctx.latest_frame().is_none()
-            && ctx.forward_frame(next, json!({}), Some(wide)).is_err();
-        let ticket = ctx.forward_frame(next, json!({}), Some(last)).map_err(|e| format!("{e:?}"))?;
-        let result = ctx.wait_call(ticket).map_err(|e| format!("{e:?}"))?;
-        let consumed = ctx.received_frame().is_none()
-            && ctx.received_tiles(parent_plan.clone()).is_none()
-            && ctx.forward_frame(next, json!({}), None).is_err();
-        ctx.reply(json!([isolated, consumed, result]));
-        Ok(())
     }));
     install(19, Arc::new(move |ctx| {
         let frame = ctx.received_frame().ok_or("missing relay")?;
@@ -2029,18 +2055,40 @@ fn check_frame_chain(revoke: bool) {
         let entry = host.kernel().resolve(18 + i as u64, "run").unwrap();
         assert!(host.kernel_mut().set_call_grant(targets.lock().unwrap()[i], entry, true));
     }
+    // Host::new starts before the device's first scene reply. A worker that
+    // reaches pin_frame while the host still sees unobserved epoch zero must
+    // refuse the epoch-one fixture frame; register the observation first and
+    // bind both publications to the observed generation.
+    wait_condition("frame chain scene", || {
+        host.step(NOW);
+        host.scene().observed
+    });
+    assert_eq!(host.scene().epoch, 1);
     let publish = |host: &Host, sequence| {
-        host.frames().publish(Arc::new(StoredFrame {
+        host.frames().publish_in_scene(Arc::new(StoredFrame {
             id: sequence, width: 3, height: 1, encoded: false, captured_us: NOW, sequence,
             scene: 1, geometry: wide,
             pixels: if sequence == 1 { (1..=12).collect() } else { vec![99; 12] },
-        }));
+        }), host.scene().generation);
     };
     publish(&host, 1);
     assert_eq!(host.deliver(Event::ExternalChannel { channel: "go".into() }, NOW + 1), 1);
-    let start = Instant::now();
-    while finished.lock().unwrap().is_none() && start.elapsed() < Duration::from_secs(4) {
-        host.step(clock.advance(100));
+    // The delivered event needs one advancing step. After that, keep injected
+    // time at that instant: extra real waiting for the chain's threads must not
+    // consume the fixtures' evidence age. The 4s ceiling is now a per-idle-stage
+    // watchdog, reset only when an externally visible handoff advances, rather
+    // than one wall budget shared by every serial pin/relay/revoke stage.
+    host.step(clock.advance(100));
+    let progress = || (
+        pinned.load(Ordering::SeqCst),
+        changed.load(Ordering::SeqCst),
+        blocked.load(Ordering::SeqCst),
+        revoked.load(Ordering::SeqCst),
+    );
+    let mut last_progress = progress();
+    let mut idle_deadline = Instant::now() + Duration::from_secs(4);
+    while finished.lock().unwrap().is_none() && Instant::now() < idle_deadline {
+        host.step(clock.now());
         if blocked.load(Ordering::SeqCst) && !revoked.load(Ordering::SeqCst) {
             let source = targets.lock().unwrap()[0];
             assert!(host.kernel_mut().revoke(None, source, Rights::VIEW, |_, _, _| true));
@@ -2049,6 +2097,11 @@ fn check_frame_chain(revoke: bool) {
         if pinned.load(Ordering::SeqCst) && !changed.load(Ordering::SeqCst) {
             publish(&host, 2);
             changed.store(true, Ordering::SeqCst);
+        }
+        let current = progress();
+        if current != last_progress {
+            last_progress = current;
+            idle_deadline = Instant::now() + Duration::from_secs(4);
         }
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -3927,7 +3980,14 @@ fn main() {
         );
     }
     assert!(host.kernel_mut().set_call_grant(caller, entry, true));
-    host.frames().publish(Arc::new(StoredFrame {
+    // The device reports its first scene asynchronously. A pin requested
+    // while the host still sees epoch zero must refuse this epoch-one frame.
+    wait_condition("managed ROI scene", || {
+        host.step(NOW);
+        host.scene().observed
+    });
+    assert_eq!(host.scene().epoch, 1);
+    let frame = Arc::new(StoredFrame {
         id: 1,
         width: 3,
         height: 1,
@@ -3937,7 +3997,8 @@ fn main() {
         sequence: 7,
         scene: 1,
         geometry: Roi::new(10, 20, 3, 1).unwrap(),
-    }));
+    });
+    host.frames().publish_in_scene(frame, host.scene().generation);
     assert_eq!(
         host.deliver(
             Event::ExternalChannel {
