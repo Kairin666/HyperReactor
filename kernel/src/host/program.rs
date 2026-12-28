@@ -1505,7 +1505,7 @@ impl InProcRunner {
         let request = match request {
             WorkerRequest::Program(request) => request,
             WorkerRequest::ChangeFrame { call } => {
-                let frame = running.turn.as_ref()
+                let frame = running.turn.as_mut()
                     .filter(|_| accepting)
                     .and_then(|turn| host.program_change_frame(running.round, turn, now));
                 let _ = running.tx.send(ProgramResponse::Frame { call, frame });

@@ -150,6 +150,12 @@ physical region exactly, fit both byte limits, and be fresh under the window and
 validity limits. The method returns `None` if any check fails. A caller that already holds an
 Arc keeps those bytes after revocation. Sending a signal with the sequence grants no access.
 
+A successful read also binds the original capture time and the earlier of the feed and
+Trigger age limits to this invocation. A subsequent effect waiting for a resource becomes
+`Stale` at the deadline. A dispatch before it passes only the remaining time to the device.
+Later captures and repeat reads cannot refresh that deadline. Unread samples and failed
+reads add no limit to the program's actions.
+
 Ordinary captures continue to supply `latest_frame()`. Watcher samples remain in the
 bounded media timeline and never replace the program publisher. A program that needs
 the triggering pixels should use `change_frame()`. Delegated call frames still use

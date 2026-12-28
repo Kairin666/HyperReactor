@@ -662,9 +662,9 @@ impl Host {
     /// A worker supplies neither a frame id nor a feed id. Only directed
     /// watcher delivery can bind this reference to a program round.
     pub(super) fn program_change_frame(
-        &self,
+        &mut self,
         id: super::RoundId,
-        turn: &crate::Turn,
+        turn: &mut crate::Turn,
         now: u64,
     ) -> Option<Arc<StoredFrame>> {
         let round = self.rounds.get(id)?;
@@ -704,6 +704,17 @@ impl Host {
         {
             return None;
         }
+        // Only a successful read makes these pixels evidence. Later program
+        // effects inherit the turn's hard gate at enqueue. The host uses the
+        // same bounds to wake on expiry and limit the adapter's remaining TTL.
+        let at = frame.captured_us;
+        let until = at.saturating_add(max_age_ms.saturating_mul(1_000));
+        let oldest = turn.evidence_us().map_or(at, |old| old.min(at));
+        let deadline = turn.evidence_deadline_us().map_or(until, |old| old.min(until));
+        let round = self.rounds.get_mut(id)?;
+        turn.set_evidence(Some(oldest), Some(deadline));
+        round.evidence_us = Some(oldest);
+        round.evidence_deadline_us = Some(deadline);
         Some(frame)
     }
 
