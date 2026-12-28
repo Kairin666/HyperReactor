@@ -5,6 +5,11 @@
 //! explicit `Host::sql_*` API. There is no model/configuration registration
 //! path, no SQL-block rendering and no registry signal delivery yet: those
 //! contracts are deliberately still unimplemented and fail closed.
+//!
+//! The public Host surface only admits `TriggerRef::following` with the
+//! `Owner::Host` ACL. Library-only states such as exact-source expiry,
+//! `Suspended`/read-right withdrawal, or a following slot reused by another
+//! generation are not reachable from these tests and are not claimed here.
 
 use hyperreactor_kernel::{
     Handle, Rights, Ring,
@@ -18,7 +23,7 @@ use hyperreactor_kernel::{
         config::{HostConfig, SqlProgramConfig},
         testing::RecordingDevice,
     },
-    prompt::Feed,
+    prompt::{Feed, Kind, SIGNAL_FEED_ID_OFFSET},
     security::{Mode, Policy, Rule},
     transport::{
         TransportEvent,
@@ -26,8 +31,10 @@ use hyperreactor_kernel::{
     },
     triggers::Event,
 };
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const NOW: u64 = 1_000_000;
 
@@ -84,6 +91,17 @@ fn sql_reader_trigger(channel: &str) -> TriggerConfig {
     )
 }
 
+fn signal_reader_trigger(channel: &str) -> TriggerConfig {
+    model_trigger(
+        channel,
+        vec![BlockSpec {
+            kind: BlockKind::Sql,
+            source: Some("signal".to_owned()),
+            ..Default::default()
+        }],
+    )
+}
+
 fn successful_script(text: &str) -> Vec<Step> {
     vec![
         Step::Event(TransportEvent::TextDelta(text.to_owned())),
@@ -94,36 +112,86 @@ fn successful_script(text: &str) -> Vec<Step> {
 struct World {
     host: Host,
     now: u64,
+    transport: ScriptedTransport,
 }
 
 impl World {
     fn new(transport: ScriptedTransport) -> Self {
-        let mut config = HostConfig::default();
+        Self::with_config(HostConfig::default(), transport)
+    }
+
+    fn with_config(mut config: HostConfig, transport: ScriptedTransport) -> Self {
         config.tools.enabled = false;
         config.concurrency.slots = 16;
         config.security.policy = open_policy();
         // A static program keeps the existing `sql:probe` block shape valid
         // without using it as the source of the registry's window.
-        config.sql_programs.programs.insert(
-            "probe".to_owned(),
-            SqlProgramConfig {
-                query: "SELECT 1 AS v".to_owned(),
-                bindings: Vec::new(),
-                nodes: None,
-            },
-        );
+        if !config.sql_programs.programs.contains_key("probe") {
+            config.sql_programs.programs.insert(
+                "probe".to_owned(),
+                SqlProgramConfig {
+                    query: "SELECT 1 AS v".to_owned(),
+                    bindings: Vec::new(),
+                    nodes: None,
+                },
+            );
+        }
+        let observed = transport.clone();
         let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
         deps.clock = Arc::new(ManualClock::new(NOW));
         deps.model = Some(Arc::new(transport));
         Self {
             host: Host::new(config, deps),
             now: NOW,
+            transport: observed,
         }
     }
 
     fn step(&mut self, advance_us: u64) {
         self.now = self.now.saturating_add(advance_us);
         self.host.step(self.now);
+    }
+
+    /// Step until the scripted model has sent `requests` requests and no
+    /// model round is live. Unlike `settle` this deliberately does not wait
+    /// for the archive writer, so it also works while a test holds its lock.
+    fn wait_request_done(&mut self, requests: usize) -> bool {
+        for _ in 0..20_000 {
+            self.step(1_000);
+            if self.transport.requests().len() >= requests
+                && self.host.rounds().is_empty()
+                && self.host.llm_rounds().is_empty()
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        false
+    }
+
+    /// Step only until all rounds are idle; do not wait for archive writes.
+    fn wait_rounds_done(&mut self) -> bool {
+        for _ in 0..20_000 {
+            self.step(1_000);
+            if self.host.rounds().is_empty() && self.host.llm_rounds().is_empty() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        false
+    }
+
+    fn wait_writer_failed(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if self.host.archive().writer_failed() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Same bounded settle loop as the existing Host integration harnesses:
@@ -177,12 +245,120 @@ fn read_ready_text(host: &Host, id: SqlId, consumer: Handle, feed: Feed) -> Stri
     }
 }
 
+static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
+fn temp_db(tag: &str) -> PathBuf {
+    let id = NEXT_DB.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "hyperreactor-sql-registry-host-{}-{tag}-{id}.sqlite",
+        std::process::id()
+    ))
+}
+
+fn cleanup_db(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{}", path.to_string_lossy(), suffix));
+    }
+}
+
+fn wait_writer_ready_without_step(host: &Host) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if host.archive().writes_ready() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A durable Host whose archive writer is blocked on a second SQLite
+/// connection's write lock. The program is registered over `source` and
+/// starts from the empty-window baseline `[[0]]`.
+struct LockedWorld {
+    world: World,
+    lock: Option<rusqlite::Connection>,
+    db: PathBuf,
+    id: SqlId,
+    reader: Handle,
+    feed: Feed,
+}
+
+impl LockedWorld {
+    fn new(tag: &str, transport: ScriptedTransport) -> Self {
+        let db = temp_db(tag);
+        let mut config = HostConfig::default();
+        config.archive.path = Some(db.to_string_lossy().into_owned());
+        let mut world = World::with_config(config, transport);
+        let source = world.register(0, text_trigger("source"));
+        let reader = world.register(1, sql_reader_trigger("reader"));
+        let feed = first_feed(&world.host, reader);
+        let id = world
+            .host
+            .sql_register(
+                TriggerRef::following(source),
+                "SELECT count(*) FROM checkpoints",
+                8,
+                0,
+                &[Consumer::text(TriggerRef::following(reader), feed.id)],
+            )
+            .expect("register Host-owned reader");
+        assert_eq!(read_ready_text(&world.host, id, reader, feed), "[[0]]");
+        assert!(
+            wait_writer_ready_without_step(&world.host),
+            "initial archive work settles before the lock is taken"
+        );
+        let lock = rusqlite::Connection::open(&db).expect("open lock connection");
+        lock.execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the archive write lock");
+        Self {
+            world,
+            lock: Some(lock),
+            db,
+            id,
+            reader,
+            feed,
+        }
+    }
+
+    fn release_lock_and_wait_visible(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            lock.execute_batch("ROLLBACK").expect("release write lock");
+            drop(lock);
+        }
+        assert!(
+            wait_writer_ready_without_step(&self.world.host),
+            "the blocked writer commits after the lock is released"
+        );
+    }
+
+    fn finish(self) {
+        let Self {
+            world, lock, db, ..
+        } = self;
+        drop(lock);
+        drop(world);
+        cleanup_db(&db);
+    }
+}
+
 #[test]
 fn host_sql_registration_is_host_owned_restricted_and_rejects_signals() {
     let mut world = World::new(ScriptedTransport::new(Vec::new()));
     let source = world.register(0, text_trigger("source"));
     let reader = world.register(1, sql_reader_trigger("reader"));
+    let signal_reader = world.register(2, signal_reader_trigger("signal-reader"));
     let feed = first_feed(&world.host, reader);
+    let signal_feed = first_feed(&world.host, signal_reader);
+    assert_eq!(signal_feed.kind, Kind::Text);
+    assert_ne!(
+        signal_feed.id & SIGNAL_FEED_ID_OFFSET,
+        0,
+        "a signal-source sql block has an offset Text Feed"
+    );
     let source_ref = TriggerRef::following(source);
     let reader_ref = TriggerRef::following(reader);
 
@@ -214,6 +390,24 @@ fn host_sql_registration_is_host_owned_restricted_and_rejects_signals() {
         );
         assert_eq!(world.host.sql_status(SqlId(1)), None);
     }
+
+    // A signal-source sql block's Feed is Kind::Text with the offset bit. The
+    // Host preflight refuses it before creating a registry or consuming id 1.
+    let offset_consumers = [Consumer::text(
+        TriggerRef::following(signal_reader),
+        signal_feed.id,
+    )];
+    assert_eq!(
+        world.host.sql_register(
+            source_ref,
+            "SELECT count(*) FROM items",
+            4,
+            0,
+            &offset_consumers,
+        ),
+        Err(Reject::Invalid)
+    );
+    assert_eq!(world.host.sql_status(SqlId(1)), None);
 
     // The shared limited_select surface rejects writes/ATTACH/system tables
     // and non-whitelisted functions before anything is recorded.
@@ -285,6 +479,23 @@ fn host_sql_registration_is_host_owned_restricted_and_rejects_signals() {
         SqlRead::Denied
     );
     assert_eq!(world.host.sql_read(id, source, feed), SqlRead::Denied);
+    // An offset Text Feed is never a valid phase-1 disclosure, even for the
+    // registered consumer handle or a real signal-source sql-block Feed.
+    assert_eq!(
+        world.host.sql_read(
+            id,
+            reader,
+            Feed {
+                id: feed.id | SIGNAL_FEED_ID_OFFSET,
+                ..feed
+            }
+        ),
+        SqlRead::Denied
+    );
+    assert_eq!(
+        world.host.sql_read(id, signal_reader, signal_feed),
+        SqlRead::Denied
+    );
 
     // A refused registration never consumes an id; revoke drops the record.
     assert!(world.host.sql_revoke(id));
@@ -474,4 +685,290 @@ fn host_sql_rebind_resets_old_generation_and_revoke_stops_reads() {
     assert_eq!(world.host.sql_status(id), None);
     assert_eq!(world.host.sql_read(id, reader, feed), SqlRead::Unknown);
     assert!(!world.host.sql_revoke(SqlId(99)));
+}
+
+#[test]
+fn host_sql_estop_never_runs_a_visible_pending_commit() {
+    let mut locked = LockedWorld::new(
+        "estop",
+        ScriptedTransport::repeating(successful_script("alpha")),
+    );
+    locked.world.deliver("source");
+    assert!(
+        locked.world.wait_request_done(1),
+        "first model round completed its request"
+    );
+    let before = locked.world.host.sql_status(locked.id).expect("status");
+    assert_eq!(before.pending, 1, "only the accepted commit is queued");
+    assert_eq!(before.runs, 0, "observe must not query");
+    assert_eq!(before.revision, 0);
+    assert_eq!(before.version.expect("baseline version").revision, 0);
+    assert_eq!(before.last_run_us, None);
+    assert_eq!(
+        read_ready_text(&locked.world.host, locked.id, locked.reader, locked.feed,),
+        "[[0]]"
+    );
+    assert!(
+        !locked.world.host.archive().writes_ready(),
+        "the writer is still blocked by the external write lock"
+    );
+
+    locked.release_lock_and_wait_visible();
+    // Writer visibility alone does not run the registry: no Host step has
+    // happened since observe queued this point, so the result stays old.
+    let visible = locked.world.host.sql_status(locked.id).expect("status");
+    assert_eq!(visible.pending, 1);
+    assert_eq!(visible.runs, 0);
+    assert_eq!(visible.revision, 0);
+    assert_eq!(visible.last_run_us, None);
+    assert_eq!(
+        read_ready_text(&locked.world.host, locked.id, locked.reader, locked.feed,),
+        "[[0]]"
+    );
+
+    locked
+        .world
+        .host
+        .estop("test: stop registry scheduling with a visible pending commit");
+    assert!(locked.world.host.is_estopped());
+    for _ in 0..5 {
+        locked.world.step(1_000);
+        let stopped = locked
+            .world
+            .host
+            .sql_status(locked.id)
+            .expect("status after estop");
+        assert_eq!(
+            (stopped.pending, stopped.runs, stopped.revision),
+            (1, 0, 0),
+            "an estop settle pass must neither ingest nor query"
+        );
+        assert_eq!(stopped.last_run_us, None);
+        assert_eq!(stopped.version.expect("baseline version").revision, 0);
+        assert_eq!(
+            read_ready_text(&locked.world.host, locked.id, locked.reader, locked.feed,),
+            "[[0]]"
+        );
+    }
+    locked.finish();
+}
+
+#[test]
+fn host_sql_stop_handle_never_runs_a_visible_pending_commit() {
+    let mut locked = LockedWorld::new(
+        "stop-handle",
+        ScriptedTransport::repeating(successful_script("alpha")),
+    );
+    locked.world.deliver("source");
+    assert!(locked.world.wait_request_done(1));
+    let before = locked.world.host.sql_status(locked.id).expect("status");
+    assert_eq!((before.pending, before.runs, before.revision), (1, 0, 0));
+    locked.release_lock_and_wait_visible();
+    let visible = locked.world.host.sql_status(locked.id).expect("status");
+    assert_eq!((visible.pending, visible.runs, visible.revision), (1, 0, 0));
+    assert_eq!(
+        read_ready_text(&locked.world.host, locked.id, locked.reader, locked.feed,),
+        "[[0]]"
+    );
+
+    let stop = locked.world.host.stop_handle();
+    stop.stop();
+    assert!(stop.is_stopped());
+    for _ in 0..5 {
+        locked.world.step(1_000);
+        // The first step consumes the StopHandle into estop before drive();
+        // that estop-driving pass (and later settle passes) must not run_due.
+        assert!(locked.world.host.is_estopped());
+        assert_eq!(locked.world.host.estop_reason(), Some("stop handle"));
+        let stopped = locked
+            .world
+            .host
+            .sql_status(locked.id)
+            .expect("status after StopHandle");
+        assert_eq!(
+            (stopped.pending, stopped.runs, stopped.revision),
+            (1, 0, 0),
+            "StopHandle settle passes must neither ingest nor query"
+        );
+        assert_eq!(stopped.last_run_us, None);
+        assert_eq!(stopped.version.expect("baseline version").revision, 0);
+        assert_eq!(
+            read_ready_text(&locked.world.host, locked.id, locked.reader, locked.feed,),
+            "[[0]]"
+        );
+    }
+    locked.finish();
+}
+
+#[test]
+fn host_sql_writer_failure_keeps_pending_until_recovery_is_visible() {
+    let db = temp_db("writer-fail");
+    let mut config = HostConfig::default();
+    config.archive.path = Some(db.to_string_lossy().into_owned());
+    let mut world = World::with_config(
+        config,
+        ScriptedTransport::repeating(successful_script("alpha")),
+    );
+    let source = world.register(0, text_trigger("source"));
+    let reader = world.register(1, sql_reader_trigger("reader"));
+    let feed = first_feed(&world.host, reader);
+    let id = world
+        .host
+        .sql_register(
+            TriggerRef::following(source),
+            "SELECT count(*) FROM checkpoints",
+            4,
+            0,
+            &[Consumer::text(TriggerRef::following(reader), feed.id)],
+        )
+        .expect("register writer-failure reader");
+    assert_eq!(read_ready_text(&world.host, id, reader, feed), "[[0]]");
+    assert!(
+        wait_writer_ready_without_step(&world.host),
+        "initial archive work settles before the fault is installed"
+    );
+    let fault = rusqlite::Connection::open(&db).expect("open fault connection");
+    fault
+        .execute_batch(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON checkpoints BEGIN \
+             SELECT RAISE(ABORT, 'injected write failure'); END;",
+        )
+        .expect("install the failing checkpoint trigger");
+
+    world.deliver("source");
+    assert!(world.wait_rounds_done(), "the committing round finishes");
+    assert!(
+        world.wait_writer_failed(),
+        "the injected fault stops the archive writer"
+    );
+    let failed = world.host.sql_status(id).expect("status after failure");
+    assert_eq!(failed.pending, 1, "the accepted point remains observed");
+    assert_eq!(failed.runs, 0, "a failed writer must not trigger a query");
+    assert_eq!(failed.revision, 0);
+    assert_eq!(failed.last_run_us, None);
+    assert_eq!(failed.version.expect("baseline version").revision, 0);
+    assert_eq!(read_ready_text(&world.host, id, reader, feed), "[[0]]");
+    assert!(world.host.archive().has_unwritten());
+    assert!(
+        world.host.archive().commit_ready().is_err(),
+        "a failed writer explicitly refuses new commit preflights"
+    );
+
+    fault
+        .execute_batch("DROP TRIGGER fail_insert;")
+        .expect("clear the injected fault");
+    assert!(
+        world.host.archive_mut().recover_writer(),
+        "the failed writer restarts on a fresh connection"
+    );
+    assert!(!world.host.archive().writer_failed());
+    world.settle();
+    let healed = world.host.sql_status(id).expect("status after recovery");
+    assert_eq!(healed.pending, 0);
+    assert_eq!(
+        healed.revision, 1,
+        "the recovered point is applied exactly once"
+    );
+    assert!(healed.runs >= 1);
+    assert_eq!(
+        read_ready_text(&world.host, id, reader, feed),
+        "[[1]]",
+        "the recovered visible commit is read, never a lost old result"
+    );
+    assert!(world.host.archive().writer_restarts() >= 1);
+    assert_eq!(world.host.archive().pending_points(), 0);
+    drop(fault);
+    drop(world);
+    cleanup_db(&db);
+}
+
+#[test]
+fn host_sql_coalesces_multiple_observed_commits_once_they_are_visible() {
+    let mut locked = LockedWorld::new(
+        "coalesce",
+        ScriptedTransport::repeating(successful_script("alpha")),
+    );
+    for expected in [1usize, 2] {
+        locked.world.deliver("source");
+        assert!(
+            locked.world.wait_request_done(expected),
+            "model round {expected} finished its request"
+        );
+        let pending = locked.world.host.sql_status(locked.id).expect("status");
+        assert_eq!(
+            pending.pending, expected,
+            "every accepted commit so far is queued"
+        );
+        assert_eq!(
+            (pending.runs, pending.revision),
+            (0, 0),
+            "observed commits wait for writer visibility"
+        );
+        assert_eq!(pending.last_run_us, None);
+        assert_eq!(
+            read_ready_text(&locked.world.host, locked.id, locked.reader, locked.feed,),
+            "[[0]]"
+        );
+    }
+    assert!(!locked.world.host.archive().writes_ready());
+
+    // Wait for both commits to be visible without stepping the Host, then
+    // take exactly one step. One run_due call ingests both pending commits
+    // and evaluates the dirty Program once.
+    locked.release_lock_and_wait_visible();
+    let visible = locked.world.host.sql_status(locked.id).expect("status");
+    assert_eq!(visible.pending, 2);
+    assert_eq!((visible.runs, visible.revision), (0, 0));
+    assert_eq!(
+        read_ready_text(&locked.world.host, locked.id, locked.reader, locked.feed,),
+        "[[0]]"
+    );
+    locked.world.step(1_000);
+    let coalesced = locked.world.host.sql_status(locked.id).expect("status");
+    assert_eq!(coalesced.pending, 0);
+    assert_eq!(
+        coalesced.runs, 1,
+        "two visible pending commits must share one evaluation"
+    );
+    assert_eq!(coalesced.revision, 2);
+    assert_eq!(coalesced.version.expect("version").revision, 2);
+    assert_eq!(
+        read_ready_text(&locked.world.host, locked.id, locked.reader, locked.feed,),
+        "[[2]]"
+    );
+    locked.world.step(1_000);
+    let later = locked.world.host.sql_status(locked.id).expect("status");
+    assert_eq!((later.runs, later.revision), (1, 2));
+    locked.finish();
+}
+
+#[test]
+fn host_sql_window_rolls_over_oldest_committed_checkpoint() {
+    let mut world = World::new(ScriptedTransport::repeating(successful_script("alpha")));
+    let source = world.register(0, text_trigger("roll"));
+    let reader = world.register(1, sql_reader_trigger("reader"));
+    let feed = first_feed(&world.host, reader);
+    let id = world
+        .host
+        .sql_register(
+            TriggerRef::following(source),
+            "SELECT count(*), min(id), max(id) FROM checkpoints",
+            2,
+            0,
+            &[Consumer::text(TriggerRef::following(reader), feed.id)],
+        )
+        .expect("register rolling-window reader");
+    for (revision, expected) in [(1, "[[1,1,1]]"), (2, "[[2,1,2]]"), (3, "[[2,2,3]]")] {
+        world.deliver("roll");
+        world.settle();
+        let status = world.host.sql_status(id).expect("status");
+        assert_eq!(status.pending, 0);
+        assert_eq!(status.revision, revision);
+        assert_eq!(status.version.expect("version").revision, revision);
+        assert_eq!(
+            read_ready_text(&world.host, id, reader, feed),
+            expected,
+            "window=2 keeps the latest two checkpoints and drops the oldest"
+        );
+    }
 }

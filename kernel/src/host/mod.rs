@@ -901,10 +901,13 @@ pub struct Host {
     #[cfg(feature = "sqlite")]
     sql_signal_seq: u64,
     /// Opt-in Host-owned dynamic SQL Programs over source commit windows.
-    /// `None` until the trusted embedding host calls `sql_register`; the
-    /// registry's default ACL denies every non-Host owner and this Host API
-    /// has no path that can name one. The static `sql_programs` path and its
-    /// `ChangeDetector` remain separate.
+    /// `None` until the trusted embedding host calls `sql_register` and the
+    /// Host preflight (wired archive, no signal/offset-feed consumer) passes.
+    /// That preflight creates the registry before library validation, so a
+    /// rejected query can leave an empty `Some` registry (no records or ids).
+    /// The registry's default ACL denies every non-Host owner and this Host
+    /// API has no path that can name one. The static `sql_programs` path and
+    /// its `ChangeDetector` remain separate.
     #[cfg(feature = "sqlite")]
     sql_registry: Option<crate::history::SqlRegistry>,
     rounds: RoundTable,
@@ -2414,18 +2417,23 @@ impl Host {
     /// embedding host.
     ///
     /// Ownership is always `Owner::Host`; there is no caller-supplied owner.
-    /// The registry is created on first use with its default deny-all ACL for
-    /// Trigger owners, and no configuration, CLI, model or tool path reaches
-    /// these methods. `query` is a fixed, trusted caller-supplied read-only
+    /// The registry is created lazily by the first call that passes the Host
+    /// preflight below, before the library validates the registration; thus a
+    /// rejected query can leave an empty `Some` registry with no record and
+    /// no consumed id. The registry has its default deny-all ACL for Trigger
+    /// owners, and no configuration, CLI, model or tool path reaches these
+    /// methods. `query` is a fixed, trusted caller-supplied read-only
     /// SELECT over the registry's private window; it takes no binding
     /// parameters and is checked by the same restricted `limited_select`
     /// surface and budgets as the library API. Non-SELECT/write/ATTACH/
     /// disallowed-function queries are refused before a record or id exists.
     ///
-    /// Phase 1 accepts text-only consumers. Any consumer with `signal: true`
-    /// is refused with `Reject::Invalid` before the registry is created or an
-    /// id is consumed: the Host has no live Program/Function caller turn and
-    /// no named-signal contract for the registry signal path yet. A Host
+    /// Phase 1 accepts text-only consumers whose Feed id does not carry
+    /// `SIGNAL_FEED_ID_OFFSET`. Any consumer with `signal: true`, or whose
+    /// optional Feed id carries that offset (a signal-source sql block's Text
+    /// Feed), is refused with `Reject::Invalid` before the registry is created
+    /// or an id is consumed: the Host has no live Program/Function caller turn
+    /// and no named-signal contract for the registry signal path yet. A Host
     /// without a wired archive is refused the same way because commits could
     /// never become visible to the registry.
     ///
@@ -2442,7 +2450,14 @@ impl Host {
         min_version: u64,
         consumers: &[crate::history::Consumer],
     ) -> Result<crate::history::SqlId, crate::history::Reject> {
-        if !self.archive.is_wired() || consumers.iter().any(|consumer| consumer.signal) {
+        if !self.archive.is_wired()
+            || consumers.iter().any(|consumer| {
+                consumer.signal
+                    || consumer.feed.is_some_and(|id| {
+                        id & crate::prompt::SIGNAL_FEED_ID_OFFSET != 0
+                    })
+            })
+        {
             return Err(crate::history::Reject::Invalid);
         }
         if self.sql_registry.is_none() {
@@ -2501,7 +2516,10 @@ impl Host {
     /// Read a registered text consumer's result through the same handle/feed
     /// rechecks as the library API (`Ready`, `VersionInsufficient`, `Pending`,
     /// `Denied`, `Disabled`, `Unknown`). `Unknown` also covers no registry
-    /// having been opted in. This does not render into a prompt: phase 1 has no
+    /// having been opted in. A Feed carrying `SIGNAL_FEED_ID_OFFSET` is
+    /// always `Denied` here, even if a caller bypasses the registration
+    /// preflight: phase 1 never samples or discloses a signal-source Text Feed
+    /// through this API. This does not render into a prompt: phase 1 has no
     /// dynamic SQL-block binding and the static `sql:` path is unchanged.
     #[cfg(feature = "sqlite")]
     pub fn sql_read(
@@ -2510,6 +2528,9 @@ impl Host {
         consumer: Handle,
         feed: crate::prompt::Feed,
     ) -> crate::history::SqlRead {
+        if feed.id & crate::prompt::SIGNAL_FEED_ID_OFFSET != 0 {
+            return crate::history::SqlRead::Denied;
+        }
         match self.sql_registry.as_ref() {
             Some(registry) => registry.read(self.harness.kernel(), id, consumer, feed),
             None => crate::history::SqlRead::Unknown,
@@ -2529,10 +2550,15 @@ impl Host {
     /// Scheduling point for opted-in dynamic SQL Programs. `run_due` applies
     /// only commits already visible to the archive writer and evaluates each
     /// dirty Program once; it is non-blocking and returns ids (not turns).
-    /// Phase 1 never calls the registry's `signal`; the same stop guard as the
-    /// static SQL poll controls when this runs.
+    /// Phase 1 never calls the registry's `signal`. Only a live `drive` pass
+    /// that is not settling a stop and has no recorded estop calls this; the
+    /// method re-checks estop as defense in depth. A stopped pass never
+    /// queries or advances a Program.
     #[cfg(feature = "sqlite")]
     fn poll_sql_registry(&mut self, now: u64) {
+        if self.estopped.is_some() {
+            return;
+        }
         let Some(registry) = self.sql_registry.as_mut() else {
             return;
         };
@@ -5510,8 +5536,17 @@ impl Host {
         if !stopped_now {
             #[cfg(feature = "sqlite")]
             self.poll_sql_changes(now);
+            // A pass that began after an estop (or that consumed a Stop
+            // before reaching this tail) reaches here with `stopped_now`
+            // still false. The dynamic registry's contract forbids any
+            // `run_due` after Stop/estop, so gate it on the live state too.
+            // The static poll above keeps its pre-existing guard unchanged.
             #[cfg(feature = "sqlite")]
-            self.poll_sql_registry(now);
+            {
+                if !settle_only && self.estopped.is_none() {
+                    self.poll_sql_registry(now);
+                }
+            }
         }
         // Model/macro/runtime pumps above may have created or rewritten a
         // frame_change Trigger after the early pump_change_watch pass (dynamic
