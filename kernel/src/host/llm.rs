@@ -20,7 +20,7 @@
 use super::{
     Host,
     assembly::{self, Assembled, AssemblyError},
-    intent::{Intent, IntentKind},
+    intent::{Intent, IntentKind, Op},
     notices,
     intents::{self, Queued},
     payload_budget::{PayloadBudgetRefusal, PayloadPool},
@@ -33,7 +33,7 @@ use crate::{
     inference::Protocol,
     obs::EventKind,
     prompt::{Block, Offer, Recipe},
-    signals::Reply,
+    signals::{DeviceFailure, Poll, Reply},
     stream_drain::{ChannelSource, DrainLimits, Sealed as DrainSealed, Signal, Source, StreamDrain},
     timing::{BucketKey, ImageLoad},
     tools::{Error as ToolsError, Stream},
@@ -1592,17 +1592,34 @@ fn poll_calls(host: &mut Host, round: &mut ModelRound, now: u64) {
         let Some(turn) = round.turn.as_ref().or(taken.as_ref()) else {
             return true;
         };
-        match call.reply.poll(host.kernel(), turn) {
-            crate::signals::Poll::Returned(value) => {
+        match call.reply.poll_with_failure(host.kernel(), turn) {
+            Ok(Poll::Returned(value)) => {
                 round.tool_result(&call.queued, value);
             }
-            crate::signals::Poll::Cancelled => {
+            Err(failure)
+                if matches!(&call.queued.intent.kind, IntentKind::Effect(effect)
+                    if matches!(effect.op, Op::Any | Op::Track)) =>
+            {
+                let (status, reason) = match failure {
+                    DeviceFailure::Rejected => ("rejected", "the device rejected the action"),
+                    DeviceFailure::Uncertain => (
+                        "uncertain",
+                        "the device outcome is uncertain, do not replay the action",
+                    ),
+                };
+                round.refuse_receipt(
+                    &call.queued,
+                    reason,
+                    json!({"status": status, "error": reason}),
+                );
+            }
+            Ok(Poll::Cancelled) | Err(_) => {
                 round.refuse(&call.queued, "the call was cancelled before it answered");
             }
-            crate::signals::Poll::Pending if call.deadline.is_some_and(|at| now >= at) => {
+            Ok(Poll::Pending) if call.deadline.is_some_and(|at| now >= at) => {
                 round.refuse(&call.queued, "the call did not answer in time");
             }
-            crate::signals::Poll::Pending => return true,
+            Ok(Poll::Pending) => return true,
         }
         false
     });

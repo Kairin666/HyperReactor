@@ -2623,6 +2623,15 @@ fn program_call_result_distinguishes_silence_from_an_explicit_null_reply() {
 }
 
 #[test]
+fn program_call_result_with_device_shaped_json_is_still_an_ordinary_value() {
+    check_program_call_result(
+        "call",
+        Ok(()),
+        Some(json!({"status":"uncertain","error":"user supplied"})),
+    );
+}
+
+#[test]
 fn program_call_result_wakes_the_caller_when_the_reply_channel_closes() {
     for result in [Ok(()), Err("failed".to_owned())] {
         let (release, rx) = std::sync::mpsc::channel();

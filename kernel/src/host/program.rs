@@ -29,7 +29,7 @@ use crate::{
     pool::{CancelToken as PoolToken, Outcome, Pool, PoolConfig, Ticket as PoolTicket},
     programs::{Cancellation, Invocation, Limits, Policy},
     roi::Roi,
-    signals::{CallArgs, Poll, Reply},
+    signals::{CallArgs, DeviceFailure, Poll, Reply},
     tools::{Action, GuardFn, Status, Stream},
 };
 use serde_json::{Value, json};
@@ -1196,9 +1196,30 @@ impl InProcRunner {
                 .reply
                 .clone()
                 .unwrap_or_else(|| json!({"status": format!("{status:?}")}));
-            let outcome = host
-                .kernel_mut()
-                .collect_result(running.stream, Decision::Renew, reply);
+            // Only the single dispatched action of a built-in selector
+            // carries a device disposition. A guard refusal, revoked call
+            // or dropped worker has no such answer.
+            let failure = host.round(running.round).and_then(|round| {
+                if running.cancelled
+                    || status != Status::Failed
+                    || !matches!(running.program, ANY_PROGRAM | TRACK_PROGRAM)
+                    || round.ledger.dispatched != 1
+                {
+                    return None;
+                }
+                if round.ledger.uncertain > 0 {
+                    Some(DeviceFailure::Uncertain)
+                } else if round.ledger.rejected > 0 {
+                    Some(DeviceFailure::Rejected)
+                } else {
+                    None
+                }
+            });
+            let outcome = host.kernel_mut().collect_answer(
+                running.stream,
+                Decision::Renew,
+                failure.map_or(Ok(reply), Err),
+            );
             match outcome {
                 Ok((_, outcome)) if running.cancelled => {
                     let data = with_round_attribution(host, running.round, json!({"reason": "cancelled"}));
