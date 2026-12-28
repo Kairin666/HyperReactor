@@ -2605,6 +2605,178 @@ fn w3_r1a_menu_follows_installed_macro_handler_ring_and_protocol() {
 }
 
 #[test]
+fn program_call_result_failure_cannot_authorize_a_dependent_action() {
+    for route in ["call", "program"] {
+        check_program_call_result(route, Err("worker failure detail".into()), None);
+    }
+}
+
+#[test]
+fn program_call_result_distinguishes_silence_from_an_explicit_null_reply() {
+    check_program_call_result("call", Ok(()), None);
+    check_program_call_result("program", Ok(()), Some(Value::Null));
+    check_program_call_result(
+        "call",
+        Err("later failure".into()),
+        Some(json!({"early":true})),
+    );
+}
+
+#[test]
+fn program_call_result_wakes_the_caller_when_the_reply_channel_closes() {
+    for result in [Ok(()), Err("failed".to_owned())] {
+        let (release, rx) = std::sync::mpsc::channel();
+        let gate = Mutex::new(rx);
+        let (mut rig, sink) = start_program_call(
+            "call",
+            Arc::new(move |_| {
+                gate.lock().unwrap().recv_timeout(BOUND).unwrap();
+                result.clone()
+            }),
+        );
+        assert!(rig.until(|r| {
+            r.host
+                .bus()
+                .snapshot(0)
+                .iter()
+                .any(|event| event.kind == EventKind::ProgramStarted)
+        }));
+        let stop = rig.host.stop_handle();
+        let mut seen = stop.generation();
+        release.send(()).unwrap();
+        // Host::run observes this generation before stepping. A worker wake
+        // alone is already consumed by the step that drops the reply sender.
+        let limit = Instant::now() + BOUND;
+        while program_finishes(&rig).is_empty() {
+            assert!(Instant::now() < limit, "worker did not finish");
+            stop.wait(Some(limit.saturating_duration_since(Instant::now())), seen);
+            assert_ne!(seen, stop.generation(), "no wake for the worker");
+            seen = stop.generation();
+            rig.step();
+        }
+        assert_eq!(program_finishes(&rig).len(), 1);
+        if !rig.host.llm_rounds()[0].pending_calls.is_empty() {
+            assert!(
+                stop.generation() != seen
+                    || rig.host.next_wake_us().is_some_and(|at| at <= rig.now),
+                "the host would sleep with the disconnected reply pending: {:?}",
+                rig.host.next_wake_us()
+            );
+            rig.step();
+        }
+        let caller = &rig.host.llm_rounds()[0];
+        assert!(caller.pending_calls.is_empty());
+        assert_eq!(caller.outcomes.get(&1), Some(&false));
+        assert!(sink.send(done()));
+        assert!(rig.until(|r| r.host.rounds().is_empty()));
+    }
+}
+
+fn program_finishes(rig: &ManualRig) -> Vec<ObsEvent> {
+    rig.host
+        .bus()
+        .snapshot(0)
+        .into_iter()
+        .filter(|event| event.kind == EventKind::ProgramFinished)
+        .collect()
+}
+
+fn start_program_call(
+    route: &str,
+    body: hyperreactor_kernel::host::program::ProgramFn,
+) -> (ManualRig, EventSink) {
+    let mut registry = ProgramRegistry::new();
+    assert!(
+        registry.install(ProgramSpec::new(41, limits()).entry(EntrySpec {
+            name: "scan".into(),
+            access: Access::Exclusive,
+            default: ProgramPolicy::Ordered,
+            rights: Rights::ALL,
+            body: Body::Thread(body),
+        }))
+    );
+    let mut rig = ManualRig::new(vec![], registry);
+    let parent = rig.register(
+        0,
+        Ring::System,
+        functions_trigger("parent", vec![route, "speak"]),
+    );
+    let child = rig.register(1, Ring::Reactor, program_trigger(41, "scan", true));
+    rig.host
+        .harness_mut()
+        .allow(parent, child, "signal")
+        .unwrap();
+    rig.fire("parent");
+    assert!(rig.until(|r| r.requests().len() == 1));
+    let sink = rig.transport.sink(0);
+    let args = if route == "call" {
+        json!({"to":"T2","args":{}})
+    } else {
+        json!({"program":"41","function":"scan","args":[]})
+    };
+    assert!(sink.send(args_done("scan", route, args)));
+    (rig, sink)
+}
+
+fn check_program_call_result(route: &str, result: Result<(), String>, reply: Option<Value>) {
+    let answer = reply.clone();
+    let failed = result.is_err();
+    let (mut rig, sink) = start_program_call(
+        route,
+        Arc::new(move |ctx| {
+            if let Some(answer) = answer.clone() {
+                ctx.reply(answer);
+            }
+            result.clone()
+        }),
+    );
+    assert!(sink.send(args_done(
+        "dependent",
+        "speak",
+        json!({"text":"after scan","after":[1]})
+    )));
+    assert!(
+        rig.until(|r| !program_finishes(r).is_empty()
+            && (r.host.llm_rounds()[0].refused.contains(&2) || !r.spoken().is_empty())),
+        "{route} {:?}",
+        rig.refused()
+    );
+    let finished = program_finishes(&rig);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(
+        finished[0].data["status"],
+        if failed { "failed" } else { "finished" }
+    );
+    let round = &rig.host.llm_rounds()[0];
+    assert!(round.pending_calls.is_empty());
+    assert_eq!(
+        round.outcomes.get(&1),
+        Some(&reply.is_some()),
+        "{route} failed={failed} spoken={:?}",
+        rig.spoken()
+    );
+    let receipts: Vec<_> = round
+        .output
+        .iter()
+        .filter(|v| v["type"] == "function_call_output" && v["call_id"] == "scan")
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    let value: Value = serde_json::from_str(receipts[0]["output"].as_str().unwrap()).unwrap();
+    if let Some(reply) = reply {
+        assert!(!round.refused.contains(&2));
+        assert_eq!(value, reply);
+        assert_eq!(rig.spoken(), ["after scan"]);
+    } else {
+        assert_eq!(round.outcomes.get(&2), Some(&false));
+        assert!(value["error"].is_string(), "{value}");
+        assert!(!value.to_string().contains("worker failure detail"));
+        assert!(rig.spoken().is_empty());
+    }
+    assert!(sink.send(done()));
+    assert!(rig.until(|r| r.host.llm_rounds().is_empty() && r.host.rounds().is_empty()));
+}
+
+#[test]
 fn model_call_wake_uses_the_deadline_before_and_after_stream_completion() {
     for (complete, barrier) in [(false, false), (true, false), (true, true)] {
         let (mut rig, parent, caller) = start_model_call(100);

@@ -86,6 +86,27 @@ impl From<(Value, ResourceRef)> for CallArgs {
     }
 }
 
+// The sender is dropped before the wake guard, so a woken caller can always
+// observe either a value or disconnection. Bare kernel calls have no waiter.
+struct ReplySender {
+    tx: SyncSender<Value>,
+    wake: Option<WakeCaller>,
+}
+
+impl std::fmt::Debug for ReplySender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.tx.fmt(f)
+    }
+}
+
+struct WakeCaller(crate::wait::DeadlineWait);
+
+impl Drop for WakeCaller {
+    fn drop(&mut self) {
+        self.0.wake();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Message {
     /// The sender the kernel authenticated. `None` when the host broadcast the
@@ -94,7 +115,7 @@ pub(crate) struct Message {
     args: Value,
     resource: Option<ResourceRef>,
     tiles: Vec<Frame>,
-    tx: Option<SyncSender<Value>>,
+    tx: Option<ReplySender>,
 }
 impl Turn {
     #[cfg(windows)]
@@ -132,6 +153,14 @@ impl Turn {
     /// that only answers calls tells the two apart with this.
     pub fn expects_reply(&self) -> bool {
         self.signal.as_ref().is_some_and(|m| m.tx.is_some())
+    }
+    /// A host may poll the caller before it drives the callee. Arrange one
+    /// more pass when the one-shot reply is sent or abandoned, even if the
+    /// caller has no timeout and both rounds have no other work.
+    pub(crate) fn wake_on_reply(&mut self, wait: &crate::wait::DeadlineWait) {
+        if let Some(port) = self.signal.as_mut().and_then(|m| m.tx.as_mut()) {
+            port.wake.get_or_insert_with(|| WakeCaller(wait.clone()));
+        }
     }
     /// The payload a signal or a call carried into this round, as the kernel
     /// received it. `None` for a round that carried none. The payload is
@@ -532,7 +561,7 @@ impl Kernel {
             args,
             resource,
             tiles: Vec::new(),
-            tx: Some(tx),
+            tx: Some(ReplySender { tx, wake: None }),
         }));
         let cancelled = child.cancellation();
         let grant = child.grant.clone();
@@ -556,9 +585,10 @@ impl Kernel {
         let Some(msg) = callee.signal.as_mut() else {
             return false;
         };
-        let Some(tx) = msg.tx.take() else {
+        let Some(port) = msg.tx.take() else {
             return false;
         };
-        msg.from.is_some_and(|from| self.permits(from, Rights::SIGNAL)) && tx.try_send(value).is_ok()
+        msg.from.is_some_and(|from| self.permits(from, Rights::SIGNAL))
+            && port.tx.try_send(value).is_ok()
     }
 }
