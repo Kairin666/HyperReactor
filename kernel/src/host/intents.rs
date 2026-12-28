@@ -393,6 +393,66 @@ fn creates_self(line: &str, round: &ModelRound) -> bool {
 }
 
 
+/// Direct actions in one stream use kernel dependency ids. A selector runs
+/// on a child Trigger, so it must wait here for those same predecessors.
+fn dependencies_ready(
+    kernel: &crate::Kernel,
+    round: &ModelRound,
+    effect: &Effect,
+) -> Result<bool, String> {
+    use crate::tools::Status;
+    let selector = matches!(effect.op, Op::Any | Op::Track);
+    let mut ready = true;
+    for seq in &effect.after {
+        if round.refused.contains(seq) {
+            return Err(format!("dependency {seq} was refused"));
+        }
+        match round.outcomes.get(seq) {
+            Some(true) => continue,
+            Some(false) => return Err(format!("dependency {seq} did not succeed")),
+            None => {}
+        }
+        match round.sealed.get(seq) {
+            None => return Err(format!("dependency {seq} is not a sealed intent")),
+            Some(Sealed::Deferred) => ready = false,
+            Some(Sealed::Turn) if round.pending_calls.iter().any(|call| call.seq == *seq) => {
+                ready = false;
+            }
+            Some(Sealed::Effect) if selector => {
+                let status = round.calls.iter().find(|call| call.seq == *seq)
+                    .and_then(|call| kernel.status(round.stream, call.id));
+                match status {
+                    Some(Status::Success) => {}
+                    Some(Status::Waiting | Status::Running) => ready = false,
+                    _ => return Err(format!("dependency {seq} did not succeed")),
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(ready)
+}
+
+/// A refusal is actionable too. Do not repeatedly drain a queue that can
+/// only advance when a receipt arrives or the stream is collected.
+pub(super) fn can_resume_effects(kernel: &crate::Kernel, round: &ModelRound) -> bool {
+    round.aborted.is_none()
+        && round.after_deferred.iter().any(|queued| {
+            matches!(&queued.intent.kind, IntentKind::Effect(effect)
+                if !matches!(dependencies_ready(kernel, round, effect), Ok(false)))
+        })
+}
+
+pub(super) fn resume_effects(host: &mut Host, round: &mut ModelRound, now: u64) {
+    if can_resume_effects(host.kernel(), round) {
+        // These intents entered the dependency queue before any active
+        // barrier. Preserve their sealing order ahead of the held tail.
+        for queued in std::mem::take(&mut round.after_deferred) {
+            dispatch(host, round, queued, now);
+        }
+    }
+}
+
 /// One device effect: boundary checks, translation, kernel enqueue.
 fn effect_intent(
     host: &mut Host,
@@ -412,10 +472,6 @@ fn effect_intent(
             return;
         }
     }
-    if let Some(missing) = effect.after.iter().find(|seq| round.refused.contains(seq)) {
-        round.refuse(queued, &format!("dependency {missing} was refused"));
-        return;
-    }
     // A symbol the recipe offers but the host cannot express is refused here,
     // with a receipt; it never aborts the round.
     if round.protocol == crate::inference::Protocol::Symbols
@@ -428,36 +484,20 @@ fn effect_intent(
         );
         return;
     }
-    // A dependency on an intent that has not finished waits for it: a new
-    // instance of this Trigger is created at the committing phase, and a call
-    // waits for its reply.
-    if !round.reopened
-        && effect
-        .after
-        .iter()
-        .any(|seq| {
-            round.sealed.get(seq) == Some(&Sealed::Deferred)
-                || round.pending_calls.iter().any(|call| call.seq == *seq)
-        })
-    {
-        round.after_deferred.push(queued.clone());
-        return;
-    }
-    // A dependency on an intent that has not been sealed is a broken
-    // reference, not a silently dropped one.
-    if let Some(missing) = effect.after.iter().find(|seq| !round.sealed.contains_key(seq)) {
-        round.refuse(queued, &format!("dependency {missing} is not a sealed intent"));
-        return;
-    }
-    // A dependency on an intent that needed the turn and failed skips this
-    // effect.
-    if let Some(failed) = effect
-        .after
-        .iter()
-        .find(|seq| round.outcomes.get(seq) == Some(&false))
-    {
-        round.refuse(queued, &format!("dependency {failed} did not succeed"));
-        return;
+    // A parked action has no kernel call id yet. Mark it too, so its own
+    // successors cannot mistake the missing id for a satisfied dependency.
+    // An action replayed on a new stream can itself start a pending call.
+    match dependencies_ready(host.kernel(), round, effect) {
+        Ok(true) => {}
+        Ok(false) => {
+            round.sealed.insert(queued.intent.seq, Sealed::Deferred);
+            round.after_deferred.push(queued.clone());
+            return;
+        }
+        Err(reason) => {
+            round.refuse(queued, &reason);
+            return;
+        }
     }
     // The two selector effects need a program turn: they are delivered to the
     // tool Trigger at once, through the round's own turn.

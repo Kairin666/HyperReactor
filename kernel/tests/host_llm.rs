@@ -1452,6 +1452,87 @@ fn direct_function_receipts_preserve_dependencies_when_the_stream_reopens() {
 }
 
 #[test]
+fn deferred_action_order_survives_multiple_after_edges_and_refusals() {
+    for (ring, applied) in [
+        (Ring::System, true),
+        (Ring::System, false),
+        (Ring::Reactor, false),
+    ] {
+        let child = json!({
+            "source":{"kind":"external","external":{"channel":"later"}},
+            "limits":{"max_fires":10,"expires_at_us":900000000},
+            "input":{"blocks":[{"kind":"text","text":"later"}]},
+            "lifecycle":{"renew_mode":"auto"}
+        });
+        let mut fixture = Fixture::new(vec![
+            vec![
+                call(
+                    "create",
+                    "tg",
+                    &json!({"cmd":format!("new self {child}")}).to_string(),
+                ),
+                call("first", "click", r#"{"x":1,"y":2,"after":[1]}"#),
+                call("second", "click", r#"{"x":3,"y":4,"after":[2]}"#),
+                call("last", "speak", r#"{"text":"chain complete","after":[3]}"#),
+                completed(),
+            ],
+            vec![completed()],
+        ]);
+        if !applied {
+            fixture.device.script([ActScript::rejected("first denied")]);
+        }
+        let mut config = model(Protocol::Functions);
+        config.lifecycle.renew_mode = RenewMode::Auto;
+        config.context.follow = true;
+        fixture.register(0, ring, config);
+        for _ in 0..2 {
+            assert_eq!(
+                fixture.host.deliver(
+                    Event::ExternalChannel {
+                        channel: "parent".into()
+                    },
+                    fixture.now
+                ),
+                1
+            );
+            fixture.settle();
+        }
+        let queued = fixture.events(&EventKind::EffectQueued);
+        let requests = fixture.transport.requests();
+        let input = &requests[1].input;
+        if ring == Ring::Reactor {
+            assert!(queued.is_empty());
+            assert!(fixture.acts().is_empty());
+            assert!(fixture.output.spoken().is_empty());
+            for id in ["create", "first", "second", "last"] {
+                assert!(
+                    direct_function_result(input, id)["error"].is_string(),
+                    "{id}"
+                );
+            }
+            continue;
+        }
+        let ids: Vec<_> = queued
+            .iter()
+            .map(|e| e.data["call_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["first", "second", "last"]);
+        assert_eq!(fixture.acts().len(), if applied { 2 } else { 1 });
+        assert_eq!(fixture.output.spoken().len(), usize::from(applied));
+        for id in ids {
+            let expected = if applied {
+                "applied"
+            } else if id == "first" {
+                "rejected"
+            } else {
+                "skipped"
+            };
+            assert_eq!(direct_function_result(input, id)["status"], expected);
+        }
+    }
+}
+
+#[test]
 fn a_failed_predecessor_skips_its_successor() {
     let mut fixture = Fixture::with_config(
         vec![vec![
