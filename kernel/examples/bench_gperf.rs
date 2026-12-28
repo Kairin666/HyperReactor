@@ -29,18 +29,29 @@
 //! and are never substituted for T_ser/T_local_finish.
 //!
 //! Observer modes: --observer-mode auto (default) resolves to lean for timing
-//! runs and full when --events or --stage-probe is requested. Lean timing
-//! returns irrelevant events before any clock read/mutex and keeps no EventLog;
-//! full records every event for diagnostics, so never mix modes. Sample v2
-//! adds prep_us / prep_inclusive_finish_us / iteration_cycle_us (force_miss
-//! staging stays visible), T5 pair_arrival_offset_us / pair_complete_us,
-//! first_token_us / first_action_us / ttfa_us (observer/kernel anchors, null
-//! for the DONE_SSE no-action backend and never inferred), cache_expectation,
-//! and per-class coverage/failure flags. Any non-completed outcome (aborted,
-//! deliver_refused, timeout, unfinished), missing required metric, verify or
-//! strict cache expectation mismatch makes the process and summary fail; raw
-//! rows remain in the denominator. T_local_finish is the primary local
-//! completion proxy, not first action or Provider TTFA.
+//! runs and full when --events or --stage-probe is requested. Lean is a
+//! reduced synchronous EventObserver, NOT observer-off: the callback still
+//! runs for every event and does a kind match; irrelevant events do no clock
+//! read, allocation, lock or atomic, but round start/commit, first-token,
+//! first-action, round.timeline and terminal events still read the Probe
+//! clock and lock a small state map. That work is inside T_local_finish. Lean
+//! has no per-event event counter, so meta observed_events is null (full
+//! reports the EventLog count). Full records every event for diagnostics;
+//! never mix or pool modes. Sample v3 adds verify_required, cache/transport
+//! delta scopes, leg_requests/leg_finished, pair_metrics_owner and run
+//! completeness fields (run_rows_expected / run_row_ordinal); v1/v2 raw still
+//! loads. Sample v2 additions (prep/cycle timing, T5 pair timing,
+//! first-token/action/ttfa and cache_expectation) remain. Pair metrics are
+//! stored only on the primary/heavy row; cache_*_delta is per leg (light rows
+//! zero), requests/completed/failed/cancelled_delta stay whole-iteration
+//! totals. --backend-mode done is the default completion-only local SSE; text,
+//! action and fail are scripted local diagnostic paths for first_token,
+//! first_action/ttfa and a real aborted round (never Provider measurements).
+//! A row fails on a non-completed outcome (aborted, deliver_refused, timeout,
+//! unfinished, or a round.finished whose kernel outcome was not Continued),
+//! missing required metric, fail-closed verify/cache signals, or a missing raw
+//! file member; raw rows remain in the denominator. T_local_finish is the
+//! primary local completion proxy, not first action or Provider TTFA.
 //!
 //! This is a pilot/diagnostic tool, not proof of G-Perf-1/2 acceptance. It does
 //! not use a GPU, cloud, network or real model, and it does not claim P99<1ms.
@@ -76,7 +87,33 @@ use std::{
 };
 
 const DONE_SSE: &[u8] = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n";
+const TEXT_SSE: &[u8] = include_bytes!("../tests/fixtures/sse/text.sse");
+const FAIL_SSE: &[u8] = include_bytes!("../tests/fixtures/sse/failed.sse");
+const ACTION_SSE: &[u8] = br#"event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"move_1","name":"move","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"x\":10,\"y\":20}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"name":"move","arguments":"{\"x\":10,\"y\":20}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"move_1","name":"move","arguments":"{\"x\":10,\"y\":20}"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":"move_1","name":"move","arguments":"{\"x\":10,\"y\":20}"}],"usage":{"input_tokens":90,"output_tokens":8}}}
+
+"#;
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+const SAMPLE_SCHEMA_V1: &str = "gperf-sample-v1";
+#[cfg(test)]
+const SAMPLE_SCHEMA_V2: &str = "gperf-sample-v2";
+const SAMPLE_SCHEMA: &str = "gperf-sample-v3";
+const SUMMARY_SCHEMA: &str = "gperf-summary-v3";
+const OFFLINE_SUMMARY_SCHEMA: &str = "gperf-offline-summary-v3";
+const META_SCHEMA: &str = "gperf-run-meta-v3";
+const MAX_PAIR_ARRIVAL_OFFSET_US: u64 = 1_000_000;
 
 struct Timer(Arc<Probe>);
 impl Clock for Timer {
@@ -222,6 +259,49 @@ impl ObserverMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendMode {
+    Done,
+    Text,
+    Action,
+    Fail,
+}
+
+impl BackendMode {
+    fn parse(text: &str) -> Option<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "done" => Some(Self::Done),
+            "text" => Some(Self::Text),
+            "action" => Some(Self::Action),
+            "fail" => Some(Self::Fail),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Text => "text",
+            Self::Action => "action",
+            Self::Fail => "fail",
+        }
+    }
+
+    /// Local scripted SSE bytes. None of these call a Provider. Done is the
+    /// original completion-only backend; text emits tokens; action emits a
+    /// non-element-bound move pointer tool call then completion (click is
+    /// element-bound and this fixture has no scene element); fail emits
+    /// response.failed for a real kernel-aborted path.
+    fn sse(self) -> &'static [u8] {
+        match self {
+            Self::Done => DONE_SSE,
+            Self::Text => TEXT_SSE,
+            Self::Action => ACTION_SSE,
+            Self::Fail => FAIL_SSE,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Options {
     config: ConfigId,
@@ -240,6 +320,7 @@ struct Options {
     observer_mode: ObserverMode,
     stage_probe: Option<PathBuf>,
     pair_arrival_offset_us: Option<u64>,
+    backend_mode: BackendMode,
 }
 
 impl Options {
@@ -254,6 +335,7 @@ fn usage() -> &'static str {
      \x20 [--router] [--verify] [--summary PATH] [--meta PATH] [--events PATH]\n\
      \x20 [--observer-mode auto|full|lean] [--lean-observer] [--stage-probe PATH]\n\
      \x20 [--pair-arrival-offset-us N] [--run-id ID] [--timeout-ms N] [--bus-capacity N]\n\
+     \x20 [--backend-mode done|text|action|fail]\n\
      bench_gperf --summarize RAW.jsonl [RAW2.jsonl ...] [--out PATH]\n\
      Configs: T0 light control; T1 hot 8-image cache hit; T2 forced 8-image miss;\n\
      T3 cold process (no warmup, first sample miss); T5-hit/T5-miss paired\n\
@@ -263,7 +345,9 @@ fn usage() -> &'static str {
      requested; --events and --stage-probe require full. --lean-observer is an\n\
      alias for --observer-mode lean. --pair-arrival-offset-us N waits until\n\
      heavy.started + N before delivering light in T5 arms (planned minimum\n\
-     offset, not a promise of simultaneous execution)."
+     offset, not a promise of simultaneous execution). --backend-mode is a\n\
+     local scripted SSE choice (default done); text/action/fail are diagnostic\n\
+     arms for token/action/aborted paths, never Provider measurements."
 }
 
 fn parse_run(args: &[String]) -> Result<Options, String> {
@@ -283,6 +367,7 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
     let mut observer_mode = ObserverMode::Auto;
     let mut stage_probe = None;
     let mut pair_arrival_offset_us = None;
+    let mut backend_mode = BackendMode::Done;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -338,6 +423,12 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
                     "--pair-arrival-offset-us must be a non-negative integer".to_owned()
                 })?);
             }
+            "--backend-mode" => {
+                let value = take(&mut i, arg)?;
+                backend_mode = BackendMode::parse(&value).ok_or_else(|| {
+                    format!("unknown --backend-mode {value} (expected done, text, action or fail)")
+                })?;
+            }
             "--run-id" => run_id = Some(take(&mut i, arg)?),
             "--timeout-ms" => {
                 timeout_ms = take(&mut i, arg)?
@@ -373,6 +464,13 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
     if pair_arrival_offset_us.is_some() && !config.paired() {
         return Err("--pair-arrival-offset-us requires a paired config (T5-hit or T5-miss)".into());
     }
+    if let Some(offset) = pair_arrival_offset_us {
+        if offset > MAX_PAIR_ARRIVAL_OFFSET_US || offset > timeout_ms.saturating_mul(1000) {
+            return Err(format!(
+                "--pair-arrival-offset-us must be <= {MAX_PAIR_ARRIVAL_OFFSET_US} and <= --timeout-ms"
+            ));
+        }
+    }
     Ok(Options {
         config,
         count,
@@ -390,6 +488,7 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
         observer_mode,
         stage_probe,
         pair_arrival_offset_us,
+        backend_mode,
     })
 }
 
@@ -414,6 +513,7 @@ struct RecorderSpec {
     opens: Mutex<Vec<OpenRecord>>,
     fallback_scans: AtomicU64,
     dump_dir: Option<PathBuf>,
+    response: &'static [u8],
 }
 
 impl RecorderSpec {
@@ -537,7 +637,7 @@ impl HttpBackend for Recorder {
                 verify_ok,
                 verify_error,
             });
-        Ok(Box::new(std::io::Cursor::new(DONE_SSE)))
+        Ok(Box::new(std::io::Cursor::new(self.spec.response)))
     }
     fn interrupt(&self) {}
 }
@@ -550,6 +650,46 @@ struct Terminal {
     kernel_outcome: Option<String>,
     reason: Option<String>,
     committed_us: Option<u64>,
+}
+
+/// A round.finished event is only "completed" when the kernel says the turn
+/// actually continued. Stale / Stopped / ScheduleGrace / missing / unknown
+/// outcomes get their own non-completed outcome names; round.aborted stays
+/// aborted. Missing stamps are never inferred.
+fn classify_terminal(terminal: &Terminal) -> (String, Option<String>, Option<String>) {
+    if terminal.kind != "round.finished" {
+        return ("aborted".to_owned(), terminal.reason.clone(), None);
+    }
+    match terminal.kernel_outcome.as_deref() {
+        Some("Continued") => ("completed".to_owned(), None, Some("Continued".to_owned())),
+        Some("Stale") => (
+            "kernel_stale".to_owned(),
+            Some("round.finished carried kernel outcome Stale, not Continued".to_owned()),
+            Some("Stale".to_owned()),
+        ),
+        Some("Stopped") => (
+            "kernel_stopped".to_owned(),
+            Some("round.finished carried kernel outcome Stopped, not Continued".to_owned()),
+            Some("Stopped".to_owned()),
+        ),
+        Some("ScheduleGrace") => (
+            "kernel_schedule_grace".to_owned(),
+            Some("round.finished carried kernel outcome ScheduleGrace, not Continued".to_owned()),
+            Some("ScheduleGrace".to_owned()),
+        ),
+        Some(other) => (
+            "kernel_not_continued".to_owned(),
+            Some(format!(
+                "round.finished carried kernel outcome {other}, not Continued"
+            )),
+            Some(other.to_owned()),
+        ),
+        None => (
+            "kernel_outcome_missing".to_owned(),
+            Some("round.finished carried no kernel outcome".to_owned()),
+            None,
+        ),
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -571,6 +711,51 @@ struct RoundStages {
     sent_kernel_us: Option<u64>,
     first_action_kernel_us: Option<u64>,
     opportunity_kernel_us: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StageMetrics {
+    first_token_us: Option<u64>,
+    first_action_us: Option<u64>,
+    ttfa_us: Option<u64>,
+    opportunity_ttfa_us: Option<u64>,
+}
+
+/// Turn recorded observer/kernel anchors into row fields. Observer real times
+/// are relative to this leg's start. Kernel host-clock anchors are only used
+/// when the host clock is real (not frozen) and both anchors plus an action
+/// exist; an action that was never observed stays None.
+fn observer_stage_metrics(
+    started_us: u64,
+    stages: RoundStages,
+    frozen_host_clock: bool,
+) -> StageMetrics {
+    let first_token_us = stages
+        .first_token_real_us
+        .map(|at| at.saturating_sub(started_us));
+    let first_action_us = stages
+        .first_action_real_us
+        .map(|at| at.saturating_sub(started_us));
+    let (ttfa_us, opportunity_ttfa_us) = if frozen_host_clock {
+        (None, None)
+    } else {
+        (
+            stages
+                .first_action_kernel_us
+                .zip(stages.sent_kernel_us)
+                .and_then(|(action, sent)| action.checked_sub(sent)),
+            stages
+                .first_action_kernel_us
+                .zip(stages.opportunity_kernel_us)
+                .and_then(|(action, opportunity)| action.checked_sub(opportunity)),
+        )
+    };
+    StageMetrics {
+        first_token_us,
+        first_action_us,
+        ttfa_us,
+        opportunity_ttfa_us,
+    }
 }
 
 #[derive(Default)]
@@ -635,7 +820,6 @@ struct Observer {
     stop: StopHandle,
     mode: ObserverMode,
     inner: Mutex<ObserverInner>,
-    lean_events_seen: AtomicU64,
 }
 
 impl Observer {
@@ -646,7 +830,6 @@ impl Observer {
             stop,
             mode,
             inner: Mutex::new(ObserverInner::default()),
-            lean_events_seen: AtomicU64::new(0),
         }
     }
 
@@ -741,20 +924,38 @@ impl Observer {
             // Wake the host driver: its StopHandle wait returns and the next
             // pump step runs immediately rather than sleeping a fixed 1 ms.
             self.stop.wake();
+        } else if matches!(
+            &event.kind,
+            EventKind::EffectApplied | EventKind::EffectUncertain | EventKind::EffectRejected
+        ) {
+            // A scripted action round needs further host steps to commit and
+            // finish after the bridge settles its effect; wake it immediately.
+            self.stop.wake();
         }
     }
 
-    /// Lean timing observer. Events that do not feed raw fields return before
-    /// any clock read, allocation, string copy or mutex. The fields that do
-    /// feed raw are kept with the same bookkeeping as full mode (no EventLog
-    /// Vec, no per-event kind/trigger/outcome/reason copies).
+    /// Reduced timing observer, NOT observer-off. It has no per-event atomic
+    /// counter, no EventLog Vec and no allocation/clock read/mutex for events
+    /// that do not feed raw fields: those only execute a kind match inside the
+    /// synchronous EventBus callback. Relevant events (round start/commit,
+    /// first token, first action, round.timeline and terminal) still read the
+    /// Probe clock and lock a small state map. That work stays inside the
+    /// timed interval and is part of T_local_finish; never call this arm
+    /// observer-free or treat it as product-only latency.
     fn on_event_lean(&self, event: &ObsEvent) {
-        self.lean_events_seen.fetch_add(1, Ordering::Relaxed);
         let is_terminal = matches!(
             &event.kind,
             EventKind::RoundFinished | EventKind::RoundAborted
         );
         let is_timeline = matches!(&event.kind, EventKind::Other(name) if name == "round.timeline");
+        if matches!(
+            &event.kind,
+            EventKind::EffectApplied | EventKind::EffectUncertain | EventKind::EffectRejected
+        ) {
+            // Progress wake only: no clock read, no lock, no retained row.
+            self.stop.wake();
+            return;
+        }
         if !(is_terminal
             || is_timeline
             || matches!(
@@ -860,19 +1061,6 @@ impl Observer {
             .round_stages
             .get(&round)
             .copied()
-    }
-
-    /// Events seen by the observer (lean counts without retaining rows).
-    fn total_events(&self) -> u64 {
-        match self.mode {
-            ObserverMode::Full => self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .events
-                .len() as u64,
-            _ => self.lean_events_seen.load(Ordering::Relaxed),
-        }
     }
 
     fn event_log_len(&self) -> usize {
@@ -1055,6 +1243,38 @@ struct Sample {
     /// make cache_expected_ok a hard pass/fail check.
     #[serde(default)]
     cache_expectation: Option<String>,
+    // ---- gperf-sample-v3 additive fields; v1/v2 raw still deserialize ----
+    /// Whether this run passed --verify. v3 requires Some(false) on timed runs
+    /// and Some(true) with verify_ok==Some(true) on verify runs. Absent on v1/v2.
+    #[serde(default)]
+    verify_required: Option<bool>,
+    /// "leg": cache_*_delta fields are cut per leg (light/ineligible rows are
+    /// zero). v2 raw lacked this and carried iteration totals on both rows.
+    #[serde(default)]
+    cache_delta_scope: Option<String>,
+    /// "iteration": requests_delta/completed_delta/failed_delta/cancelled_delta
+    /// are whole-iteration transport totals; do not sum them across paired rows.
+    #[serde(default)]
+    transport_delta_scope: Option<String>,
+    /// Per-leg Recorder.open count (same as open_count; explicit leg scope).
+    #[serde(default)]
+    leg_requests: Option<u64>,
+    /// Per-leg terminal finished flag; true only for round.finished (any kernel
+    /// outcome); false for aborted/timeout/unfinished.
+    #[serde(default)]
+    leg_finished: Option<bool>,
+    /// "primary": pair_* fields are stored once on the primary row of a T5
+    /// pair; light rows leave them null so n counts unique pairs, not rows.
+    #[serde(default)]
+    pair_metrics_owner: Option<String>,
+    /// Total measured raw rows this run announced it would write
+    /// (count * legs). v3 offline checks this against the rows it actually saw.
+    #[serde(default)]
+    run_rows_expected: Option<u64>,
+    /// Zero-based ordinal of this row in the run's measured stream. v3 offline
+    /// requires the ordinals to cover 0..rows.len() exactly once.
+    #[serde(default)]
+    run_row_ordinal: Option<u64>,
 }
 
 struct IterResult {
@@ -1157,6 +1377,21 @@ fn pump_until(
         host.step(frozen_now_us.unwrap_or_else(|| probe.now_us()));
         if done(host) {
             return (true, waited_us);
+        }
+        // An action/tool round can advance through a few internal host states
+        // after the EffectApplied wake (receipt -> turn -> collect -> commit)
+        // without emitting another bus event to wake the StopHandle. Give it
+        // up to four immediate synchronous host steps while an LLM round is
+        // still live; these are not sleeps, not a sampling interval and not
+        // wall-clock polling. The plain completion backend returns above on
+        // its first step and never enters this loop.
+        let mut immediate = 0usize;
+        while immediate < 4 && !host.llm_rounds().is_empty() {
+            host.step(frozen_now_us.unwrap_or_else(|| probe.now_us()));
+            immediate += 1;
+            if done(host) {
+                return (true, waited_us);
+            }
         }
         let now = Instant::now();
         if now >= deadline {
@@ -1413,15 +1648,7 @@ impl Bench {
                     None,
                 )
             } else if let Some(terminal) = &terminal {
-                if terminal.kind == "round.finished" {
-                    (
-                        "completed".to_owned(),
-                        None,
-                        terminal.kernel_outcome.clone(),
-                    )
-                } else {
-                    ("aborted".to_owned(), terminal.reason.clone(), None)
-                }
+                classify_terminal(terminal)
             } else if !terminal_ok {
                 (
                     "timeout".to_owned(),
@@ -1445,28 +1672,10 @@ impl Bench {
                 .as_ref()
                 .and_then(|terminal| observer.round_stages(terminal.round))
                 .unwrap_or_default();
-            let first_token_us = stages
-                .first_token_real_us
-                .map(|at| at.saturating_sub(started));
-            let first_action_us = stages
-                .first_action_real_us
-                .map(|at| at.saturating_sub(started));
             // Kernel host-clock anchors only make sense on a real host clock;
             // the frozen diagnostic clocks every anchor to the same value.
-            let (ttfa_us, opportunity_ttfa_us) = if self.frozen_now_us.is_none() {
-                (
-                    stages
-                        .first_action_kernel_us
-                        .zip(stages.sent_kernel_us)
-                        .and_then(|(action, sent)| action.checked_sub(sent)),
-                    stages
-                        .first_action_kernel_us
-                        .zip(stages.opportunity_kernel_us)
-                        .and_then(|(action, opportunity)| action.checked_sub(opportunity)),
-                )
-            } else {
-                (None, None)
-            };
+            let stage_metrics =
+                observer_stage_metrics(started, stages, self.frozen_now_us.is_some());
             let round_started_us = terminal
                 .as_ref()
                 .and_then(|terminal| observer.round_started_us(terminal.round));
@@ -1497,12 +1706,37 @@ impl Bench {
                 "hit_required" | "miss_required" => Some(false),
                 _ => None,
             };
+            // Cache deltas are per leg for v3: only the cache-eligible primary
+            // row owns them; paired light rows are zero because they never
+            // look up the body cache. Transport deltas stay iteration totals
+            // and are marked transport_delta_scope="iteration".
+            let cache_hits_delta = if cache_eligible { hits } else { 0 };
+            let cache_misses_delta = if cache_eligible { misses } else { 0 };
+            let cache_inserts_delta = if cache_eligible {
+                stats_after
+                    .cache_inserts
+                    .saturating_sub(stats_before.cache_inserts)
+            } else {
+                0
+            };
+            let cache_evictions_delta = if cache_eligible {
+                stats_after
+                    .cache_evictions
+                    .saturating_sub(stats_before.cache_evictions)
+            } else {
+                0
+            };
+            let leg_finished = terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.kind == "round.finished");
+            let pair_metrics_owner =
+                (is_primary && self.config.paired()).then(|| "primary".to_owned());
             let (images, verify_ok, verify_error) = match open {
                 Some(open) => (open.images, open.verify_ok, open.verify_error.clone()),
                 None => (None, None, None),
             };
             Sample {
-                schema: "gperf-sample-v2".into(),
+                schema: SAMPLE_SCHEMA.into(),
                 run_id: self.run_id.clone(),
                 config: self.config.label().into(),
                 phase: phase.into(),
@@ -1537,14 +1771,10 @@ impl Bench {
                 verify_ok,
                 verify_error,
                 open_count,
-                cache_hits_delta: hits,
-                cache_misses_delta: misses,
-                cache_inserts_delta: stats_after
-                    .cache_inserts
-                    .saturating_sub(stats_before.cache_inserts),
-                cache_evictions_delta: stats_after
-                    .cache_evictions
-                    .saturating_sub(stats_before.cache_evictions),
+                cache_hits_delta,
+                cache_misses_delta,
+                cache_inserts_delta,
+                cache_evictions_delta,
                 cache_hit,
                 cache_expected_ok,
                 requests_delta: stats_after.requests.saturating_sub(stats_before.requests),
@@ -1568,14 +1798,26 @@ impl Bench {
                 prep_us: Some(prep_us),
                 prep_inclusive_finish_us,
                 iteration_cycle_us,
-                pair_arrival_offset_us,
-                pair_complete_us,
-                pair_arrival_planned_offset_us: self.pair_arrival_offset_us,
-                first_token_us,
-                first_action_us,
-                ttfa_us,
-                opportunity_ttfa_us,
+                pair_arrival_offset_us: is_primary.then_some(pair_arrival_offset_us).flatten(),
+                pair_complete_us: is_primary.then_some(pair_complete_us).flatten(),
+                pair_arrival_planned_offset_us: is_primary
+                    .then_some(self.pair_arrival_offset_us)
+                    .flatten(),
+                first_token_us: stage_metrics.first_token_us,
+                first_action_us: stage_metrics.first_action_us,
+                ttfa_us: stage_metrics.ttfa_us,
+                opportunity_ttfa_us: stage_metrics.opportunity_ttfa_us,
                 cache_expectation: Some(cache_expectation.to_owned()),
+                verify_required: Some(self.recorder.verify),
+                cache_delta_scope: Some("leg".into()),
+                transport_delta_scope: Some("iteration".into()),
+                leg_requests: Some(open_count),
+                leg_finished: Some(leg_finished),
+                pair_metrics_owner,
+                // Filled by the run loop when this row is written to measured
+                // raw; warmup rows never carry offline completeness metadata.
+                run_rows_expected: None,
+                run_row_ordinal: None,
             }
         };
 
@@ -1828,17 +2070,68 @@ fn strict_cache_expectation(row: &Sample) -> bool {
     )
 }
 
+/// None means the verify signal is acceptable for this row. v3 carries
+/// verify_required on every row: it must exist, verify_required=true requires
+/// verify_ok=Some(true), and verify_required=false must not claim a result.
+/// v1/v2 had no verify_required; they keep the old explicit verify_ok=false
+/// check only, so old raw is not reclassified without evidence.
+fn verify_problem(row: &Sample) -> Option<&'static str> {
+    if row.verify_ok == Some(false) {
+        return Some("verify_failed");
+    }
+    if row.schema == SAMPLE_SCHEMA {
+        match row.verify_required {
+            None => return Some("verify_required_missing"),
+            Some(true) if row.verify_ok != Some(true) => return Some("verify_missing_required"),
+            Some(false) if row.verify_ok.is_some() => return Some("verify_unexpected_result"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// None means the cache signal is acceptable. v2/v3 require an explicit
+/// cache_expectation on every row; only v1 may omit it as legacy_unknown.
+/// hit_required/miss_required require cache_expected_ok=Some(true): a missing
+/// signal is a failure, not a pass. Strict expectations on ineligible rows and
+/// unknown enum values are invalid. dynamic/observed/ineligible are exempt
+/// from the strict pass/fail bit and are counted separately in the summary.
+fn cache_signal_problem(row: &Sample) -> Option<&'static str> {
+    let expectation = match row.cache_expectation.as_deref() {
+        Some(value) => value,
+        None if row.schema == SAMPLE_SCHEMA_V1 => return None,
+        None => return Some("cache_expectation_missing"),
+    };
+    let strict = matches!(expectation, "hit_required" | "miss_required");
+    if strict {
+        if !row.cache_eligible {
+            return Some("cache_expected_for_ineligible");
+        }
+        return match row.cache_expected_ok {
+            Some(true) => None,
+            Some(false) => Some("cache_expected_mismatch"),
+            None => Some("cache_expected_missing"),
+        };
+    }
+    match expectation {
+        "ineligible" if row.cache_eligible => Some("cache_expectation_inconsistent"),
+        "ineligible" | "dynamic" | "observed" => None,
+        _ => Some("cache_expectation_unknown"),
+    }
+}
+
 /// One row is a harness failure unless it is a completed, quiescent row with
-/// its local_finish and ser timings present and no hard cache-expectation miss.
-/// aborted/deliver_refused/timeout/unfinished are failures here, not green.
+/// its local_finish and ser timings present, a valid verify signal, and a
+/// satisfied cache signal where one is required. Non-completed outcomes
+/// (aborted, deliver_refused, timeout, unfinished, kernel_stale, ...) fail.
 fn row_is_failure(row: &Sample) -> bool {
     row.outcome != "completed"
-        || row.verify_ok == Some(false)
+        || verify_problem(row).is_some()
+        || cache_signal_problem(row).is_some()
         || row.quiescence_timeout
         || !row.quiescent
         || row.local_finish_us.is_none()
         || (row.outcome == "completed" && row.ser_us.is_none())
-        || (strict_cache_expectation(row) && row.cache_expected_ok == Some(false))
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1867,7 +2160,14 @@ struct ClassSummary {
     cache_hit_rate: Option<f64>,
     cache_expected_mismatches: usize,
     cache_expected_checked: usize,
+    cache_expected_missing: usize,
+    cache_expectation_missing: usize,
+    cache_signal_invalid: usize,
+    cache_expectation_counts: BTreeMap<String, usize>,
+    verify_required_rows: usize,
     verify_failures: usize,
+    verify_missing_required: usize,
+    verify_signal_invalid: usize,
     quiescent_timeouts: usize,
     completed_missing_ser: usize,
     failed: bool,
@@ -1975,31 +2275,50 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
         let cache_misses: u64 = eligible.iter().map(|row| row.cache_misses_delta).sum();
         let cache_inserts: u64 = eligible.iter().map(|row| row.cache_inserts_delta).sum();
         let cache_evictions: u64 = eligible.iter().map(|row| row.cache_evictions_delta).sum();
-        // Only explicit hit_required / miss_required rows are strict checks.
-        // Dynamic T1/T5-hit rows on the real clock and legacy v1 rows without
-        // cache_expectation stay descriptive and never fail the run here.
-        let cache_expected_checked: usize = eligible
+        // hit_required / miss_required are strict: the summary requires
+        // cache_expected_ok=Some(true), so missing/null is a failure too.
+        // ineligible / dynamic / observed keep separate descriptive counts;
+        // legacy v1 rows without cache_expectation are counted as
+        // legacy_unknown and are exempt from the missing-expectation check.
+        let mut cache_expectation_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for row in &class_rows {
+            let key = row.cache_expectation.as_deref().unwrap_or("legacy_unknown");
+            *cache_expectation_counts.entry(key.to_owned()).or_insert(0) += 1;
+        }
+        let cache_expected_checked = class_rows
             .iter()
-            .filter(|row| {
-                matches!(
-                    row.cache_expectation.as_deref(),
-                    Some("hit_required") | Some("miss_required")
-                )
-            })
+            .filter(|row| strict_cache_expectation(row))
             .count();
-        let cache_expected_mismatches: usize = eligible
+        let mut cache_expected_mismatches = 0usize;
+        let mut cache_expected_missing = 0usize;
+        let mut cache_expectation_missing = 0usize;
+        let mut cache_signal_invalid = 0usize;
+        for row in &class_rows {
+            match cache_signal_problem(row) {
+                Some("cache_expected_mismatch") => cache_expected_mismatches += 1,
+                Some("cache_expected_missing") => cache_expected_missing += 1,
+                Some("cache_expectation_missing") => cache_expectation_missing += 1,
+                Some(_) => cache_signal_invalid += 1,
+                None => {}
+            }
+        }
+        let verify_required_rows = class_rows
             .iter()
-            .filter(|row| {
-                matches!(
-                    row.cache_expectation.as_deref(),
-                    Some("hit_required") | Some("miss_required")
-                ) && row.cache_expected_ok == Some(false)
-            })
+            .filter(|row| row.verify_required == Some(true))
             .count();
-        let verify_failures: usize = class_rows
-            .iter()
-            .filter(|row| row.verify_ok == Some(false))
-            .count();
+        let mut verify_failures = 0usize;
+        let mut verify_missing_required = 0usize;
+        let mut verify_signal_invalid = 0usize;
+        for row in &class_rows {
+            match verify_problem(row) {
+                Some("verify_failed") => verify_failures += 1,
+                Some("verify_missing_required") => verify_missing_required += 1,
+                Some("verify_required_missing" | "verify_unexpected_result") => {
+                    verify_signal_invalid += 1
+                }
+                _ => {}
+            }
+        }
         let quiescent_timeouts: usize = class_rows
             .iter()
             .filter(|row| row.quiescence_timeout || !row.quiescent)
@@ -2020,6 +2339,12 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
         if verify_failures > 0 {
             failure_reasons.push(format!("verify_failures={verify_failures}"));
         }
+        if verify_missing_required > 0 {
+            failure_reasons.push(format!("verify_missing_required={verify_missing_required}"));
+        }
+        if verify_signal_invalid > 0 {
+            failure_reasons.push(format!("verify_signal_invalid={verify_signal_invalid}"));
+        }
         if quiescent_timeouts > 0 {
             failure_reasons.push(format!("quiescent_timeouts={quiescent_timeouts}"));
         }
@@ -2027,6 +2352,17 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
             failure_reasons.push(format!(
                 "cache_expected_mismatches={cache_expected_mismatches}"
             ));
+        }
+        if cache_expected_missing > 0 {
+            failure_reasons.push(format!("cache_expected_missing={cache_expected_missing}"));
+        }
+        if cache_expectation_missing > 0 {
+            failure_reasons.push(format!(
+                "cache_expectation_missing={cache_expectation_missing}"
+            ));
+        }
+        if cache_signal_invalid > 0 {
+            failure_reasons.push(format!("cache_signal_invalid={cache_signal_invalid}"));
         }
         if local_finish_us.n < tasks {
             failure_reasons.push(format!(
@@ -2067,7 +2403,14 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
                     .then(|| cache_hits as f64 / total_lookups as f64),
                 cache_expected_mismatches,
                 cache_expected_checked,
+                cache_expected_missing,
+                cache_expectation_missing,
+                cache_signal_invalid,
+                cache_expectation_counts,
+                verify_required_rows,
                 verify_failures,
+                verify_missing_required,
+                verify_signal_invalid,
                 quiescent_timeouts,
                 completed_missing_ser,
                 failed,
@@ -2087,11 +2430,6 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
     if configs.len() > 1 {
         run_failure_reasons.push(format!("mixed_configs={}", configs.len()));
     }
-    for (name, class) in &classes {
-        for reason in &class.failure_reasons {
-            run_failure_reasons.push(format!("{name}: {reason}"));
-        }
-    }
     let observer_modes: Vec<String> = rows
         .iter()
         .map(|row| {
@@ -2102,8 +2440,21 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
+    if observer_modes.len() > 1 {
+        run_failure_reasons.push(format!("mixed_observer_modes={}", observer_modes.len()));
+    }
+    let schemas: std::collections::BTreeSet<&str> =
+        rows.iter().map(|row| row.schema.as_str()).collect();
+    if schemas.len() > 1 {
+        run_failure_reasons.push(format!("mixed_sample_schemas={}", schemas.len()));
+    }
+    for (name, class) in &classes {
+        for reason in &class.failure_reasons {
+            run_failure_reasons.push(format!("{name}: {reason}"));
+        }
+    }
     RunSummary {
-        schema: "gperf-summary-v2".into(),
+        schema: SUMMARY_SCHEMA.into(),
         run_id: run_id.into(),
         config: config.into(),
         samples: rows.len(),
@@ -2204,10 +2555,12 @@ fn run_spread(runs: &[RunSummary]) -> BTreeMap<String, ClassSpread> {
     out
 }
 
-fn read_samples(files: &[PathBuf]) -> Result<Vec<Sample>, String> {
+fn read_samples(files: &[PathBuf]) -> Result<(Vec<Sample>, Vec<usize>), String> {
     let mut rows = Vec::new();
+    let mut counts = Vec::with_capacity(files.len());
     for path in files {
         let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+        let mut count = 0usize;
         for (index, line) in BufReader::new(file).lines().enumerate() {
             let line =
                 line.map_err(|error| format!("{}:{}: {error}", path.display(), index + 1))?;
@@ -2222,9 +2575,11 @@ fn read_samples(files: &[PathBuf]) -> Result<Vec<Sample>, String> {
                 )
             })?;
             rows.push(row);
+            count += 1;
         }
+        counts.push(count);
     }
-    Ok(rows)
+    Ok((rows, counts))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2234,11 +2589,79 @@ struct OfflineSummary {
     runs: Vec<RunSummary>,
     pooled: RunSummary,
     run_spread: BTreeMap<String, ClassSpread>,
+    empty_files: Vec<String>,
     failed: bool,
+    failure_reasons: Vec<String>,
+}
+
+/// v3 raw states its full expected row count and each row's ordinal. Offline
+/// must reject a truncated, duplicated or metadata-stripped v3 member rather
+/// than treating the observed rows as the denominator. v1/v2 raw predates
+/// these fields and is not retroactively judged by them (their docs say legacy).
+fn run_completeness_problems(rows: &[Sample]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let v3_rows: Vec<&Sample> = rows
+        .iter()
+        .filter(|row| row.schema == SAMPLE_SCHEMA)
+        .collect();
+    if v3_rows.is_empty() {
+        return problems;
+    }
+    let mut expected_values = std::collections::BTreeSet::new();
+    let mut ordinals = std::collections::BTreeSet::new();
+    let mut missing_metadata = 0usize;
+    for row in &v3_rows {
+        match (row.run_rows_expected, row.run_row_ordinal) {
+            (Some(expected), Some(ordinal)) => {
+                expected_values.insert(expected);
+                ordinals.insert(ordinal);
+            }
+            _ => missing_metadata += 1,
+        }
+    }
+    if missing_metadata > 0 {
+        problems.push(format!(
+            "run_completeness_metadata_missing={missing_metadata}"
+        ));
+    }
+    if expected_values.len() > 1 {
+        problems.push(format!(
+            "inconsistent_rows_expected={}",
+            expected_values.len()
+        ));
+    }
+    let observed = v3_rows.len() as u64;
+    if let Some(expected) = expected_values.into_iter().next()
+        && expected != observed
+    {
+        problems.push(format!(
+            "incomplete_run_rows={observed}_of_{expected}_expected"
+        ));
+    }
+    if !ordinals.is_empty()
+        && (ordinals.len() as u64 != observed
+            || ordinals.first().copied() != Some(0)
+            || ordinals.last().copied() != observed.checked_sub(1))
+    {
+        problems.push(format!(
+            "row_ordinals_invalid=unique_{}_of_{observed}",
+            ordinals.len()
+        ));
+    }
+    problems
 }
 
 fn summarize_files(files: &[PathBuf]) -> Result<OfflineSummary, String> {
-    let rows = read_samples(files)?;
+    let (rows, file_counts) = read_samples(files)?;
+    let mut failure_reasons: Vec<String> = Vec::new();
+    let mut empty_files: Vec<String> = Vec::new();
+    for (path, count) in files.iter().zip(file_counts) {
+        if count == 0 {
+            let label = path.display().to_string();
+            failure_reasons.push(format!("empty_raw_file:{label}"));
+            empty_files.push(label);
+        }
+    }
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Vec<Sample>> = HashMap::new();
     for row in rows {
@@ -2254,17 +2677,35 @@ fn summarize_files(files: &[PathBuf]) -> Result<OfflineSummary, String> {
             .first()
             .map(|row| row.config.clone())
             .unwrap_or_default();
-        runs.push(summarize_run(group, run_id, &config));
+        let mut summary = summarize_run(group, run_id, &config);
+        let completeness = run_completeness_problems(group);
+        summary.failed |= !completeness.is_empty();
+        summary.failure_reasons.extend(completeness);
+        runs.push(summary);
+    }
+    if runs.is_empty() {
+        failure_reasons.push("no_runs".into());
+    }
+    for run in &runs {
+        for reason in &run.failure_reasons {
+            failure_reasons.push(format!("run[{}]: {reason}", run.run_id));
+        }
     }
     let mut pooled_rows = Vec::new();
     for run_id in &order {
         pooled_rows.extend(groups[run_id].iter().cloned());
     }
     let pooled = summarize_run(&pooled_rows, "pooled", "all");
+    // The pooled view spans files/runs on purpose. Its own failure state
+    // (mixed configs, mixed observer modes with different instruments, ...)
+    // must be visible at top level: a run can pass while the pool is invalid.
+    for reason in &pooled.failure_reasons {
+        failure_reasons.push(format!("pooled: {reason}"));
+    }
     let spread = run_spread(&runs);
-    let failed = runs.is_empty() || runs.iter().any(|run| run.failed);
+    let failed = !failure_reasons.is_empty();
     Ok(OfflineSummary {
-        schema: "gperf-offline-summary-v2".into(),
+        schema: OFFLINE_SUMMARY_SCHEMA.into(),
         files: files
             .iter()
             .map(|path| path.display().to_string())
@@ -2272,7 +2713,9 @@ fn summarize_files(files: &[PathBuf]) -> Result<OfflineSummary, String> {
         runs,
         pooled,
         run_spread: spread,
+        empty_files,
         failed,
+        failure_reasons,
     })
 }
 
@@ -2395,6 +2838,7 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
         opens: Mutex::new(Vec::new()),
         fallback_scans: AtomicU64::new(0),
         dump_dir: std::env::var("GPERF_DUMP_DIR").ok().map(PathBuf::from),
+        response: opts.backend_mode.sse(),
     });
 
     let provider = ProviderConfig {
@@ -2465,6 +2909,11 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
         &primary_text,
     );
     heavy.inference.provider = Some("probe".into());
+    if opts.backend_mode == BackendMode::Action {
+        // "click" is element-bound and this fixture has no scene element;
+        // "move" is a pointer op that still dispatches a real effect.
+        heavy.input.tools.tail = vec!["move".into()];
+    }
     let heavy_handle = host
         .register(
             0,
@@ -2485,6 +2934,9 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
             text,
         );
         light.inference.provider = Some("probe".into());
+        if opts.backend_mode == BackendMode::Action {
+            light.input.tools.tail = vec!["move".into()];
+        }
         Some(
             host.register(
                 1,
@@ -2580,12 +3032,16 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
     let mut measured_rows: Vec<Sample> = Vec::new();
     let mut harness_abort: Option<String> = None;
     let mut stage_rows: Vec<StageProbeRow> = Vec::new();
+    let rows_expected = opts.count.saturating_mul(if paired { 2 } else { 1 });
     for iteration in 0..opts.count {
         let event_cursor = bench.observer.event_log_len();
         let result = bench.execute_iteration(iteration, "measured");
         for sample in &result.samples {
+            let mut sample = sample.clone();
+            sample.run_rows_expected = Some(rows_expected as u64);
+            sample.run_row_ordinal = Some(measured_rows.len() as u64);
             measured_rows.push(sample.clone());
-            serde_json::to_writer(&mut raw_writer, sample)
+            serde_json::to_writer(&mut raw_writer, &sample)
                 .map_err(|error| format!("write raw JSONL: {error}"))?;
             raw_writer
                 .write_all(b"\n")
@@ -2677,8 +3133,11 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
     drop(bench.http);
     let transport_drop_us = http_drop_start.elapsed().as_micros() as u64;
     let bus_stats = bench.bus.stats();
-    let observer_events = bench.observer.total_events();
     let observer_event_log_records = bench.observer.event_log_len();
+    // Lean has no per-event counter/atomic on purpose; only full can report how
+    // many events were seen. Lean reports null here, not a made-up zero/count.
+    let observer_events: Option<u64> =
+        (observer_mode == ObserverMode::Full).then_some(observer_event_log_records as u64);
     let fallback_scans = bench.recorder.fallback_scans.load(Ordering::Relaxed);
 
     if let Some(events_path) = &opts.events {
@@ -2697,7 +3156,6 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
             .map_err(|error| format!("flush events: {error}"))?;
     }
 
-    let rows_expected = opts.count.saturating_mul(if paired { 2 } else { 1 });
     let row_count_ok = measured_rows.len() == rows_expected;
     let mut exit_code = exit_code_for_rows(&measured_rows);
     if !row_count_ok || harness_abort.is_some() {
@@ -2716,7 +3174,7 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
         .filter(|row| row.ttfa_us.is_some())
         .count();
     let meta = json!({
-        "schema": "gperf-run-meta-v2",
+        "schema": META_SCHEMA,
         "run_id": run_id,
         "config": config.label(),
         "created_at_unix_ms": created_at_unix_ms,
@@ -2731,6 +3189,7 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
         "warmup_cache_evictions_sum": warmup_evictions,
         "router": opts.router,
         "verify": opts.verify,
+        "backend_mode": opts.backend_mode.as_str(),
         "freeze_host_clock": opts.freeze_host_clock,
         "observer_mode": observer_mode.as_str(),
         "observer_mode_requested": opts.observer_mode.as_str(),
@@ -2740,6 +3199,7 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
         "stage_probe": opts.stage_probe.as_ref().map(|path| path.display().to_string()),
         "stage_probe_rows": stage_probe_rows_written,
         "pair_arrival_offset_us": opts.pair_arrival_offset_us,
+        "pair_metrics_owner": "primary",
         "rows_expected": rows_expected,
         "rows_measured": measured_rows.len(),
         "row_count_ok": row_count_ok,
@@ -2785,10 +3245,11 @@ fn run_pilot(opts: &Options) -> Result<i32, String> {
             "T_quiescent is the first observed real time with empty Host rounds, zero bridge outstanding requests, transport in_flight=0 and lanes_busy=0, and archive writes ready; it is observed after the terminal event by direct HttpTransport::wait_quiescent + ArchiveHost::await_writes calls and host steps, with one shared safety deadline.",
             "Quiescence waiting never sleeps for a fixed interval. durations are recorded in quiescence_waits (transport_idle_us, archive_visible_us, host_stop_us, calls, sequence); a deadline expiry records quiescent=false/quiescence_timeout=true, keeps the sample, and makes the process exit 1.",
             "Waiting for the terminal event uses the host StopHandle notification with the same shared deadline; fixed sleep is not part of any task timestamp.",
-            "prep_us = started_us - prep_started_us covers per-iteration force_miss staging, open-counter reset and stat snapshots; prep_inclusive_finish_us explicitly includes prep through terminal and iteration_cycle_us covers prep through quiescence. One-time run costs are in meta fixture_prepare_us and host_setup_us; run_wall_us covers Probe creation through Host drop. T5 pair_arrival_offset_us is light.started-heavy.started, pair_arrival_planned_offset_us is the requested minimum, pair_complete_us is first arrival to both terminals; T5 remains a closed-loop sequential pair, not proof of simultaneous arrival.",
-            "first_token_us/first_action_us are observer real timestamps of round.first_token/round.first_action minus the leg start. ttfa_us/opportunity_ttfa_us come from round.timeline kernel host-clock anchors and only when the host clock is not frozen and a first action exists. The DONE_SSE backend has no tokens/action, so these are null; they are not inferred. This is a local harness measure, never Provider TTFA.",
-            "observer_mode lean skips EventLog allocation and irrelevant events before any clock read/mutex; full records every event for --events/--stage-probe diagnostics. Lean and full numbers are different instruments and must not be mixed. --stage-probe is harness-observable EventObserver stage stamps, not internal kernel-function probes.",
-            "Summary failed/failure_reasons cover any non-completed outcome (aborted/deliver_refused/timeout/unfinished), verify failure, quiescent timeout, missing local_finish, completed row missing ser, and strict cache expectation mismatch (hit_required/miss_required). Metric coverage records present/missing per class and quantile n is the metric denominator, not tasks. Failed rows stay in raw and denominator.",
+            "prep_us = started_us - prep_started_us covers per-iteration force_miss staging, open-counter reset and stat snapshots; prep_inclusive_finish_us explicitly includes prep through terminal and iteration_cycle_us covers prep through quiescence. One-time run costs are in meta fixture_prepare_us and host_setup_us; run_wall_us covers Probe creation through Host drop. T5 pair_arrival_offset_us = light.started-heavy.started, pair_arrival_planned_offset_us is the requested bounded minimum (<=1s and <=timeout), pair_complete_us is first arrival to both terminals. Pair metrics are stored once on the primary/heavy row (pair_metrics_owner=primary); light rows are null, so n counts unique pairs. T5 remains a synchronous closed-loop sequential pair; the planned offset is only a busy-wait lower bound (actual >= planned) and is not natural simultaneous arrival or open-loop load.",
+            "first_token_us/first_action_us are observer real timestamps of round.first_token/round.first_action minus the leg start. ttfa_us/opportunity_ttfa_us come from round.timeline kernel host-clock anchors and only when the host clock is not frozen and a first action exists. Missing stamps stay null and are never inferred. backend_mode done has no tokens/action (first_token/action/ttfa all null); backend_mode text emits tokens; backend_mode action emits a non-element-bound move pointer tool call then completion (click is element-bound and this fixture has no scene element) for local first_action/ttfa positive-path diagnostics; backend_mode fail emits response.failed and is expected to abort/exit 1. These are local scripted harness measures, never Provider TTFA.",
+            "observer_mode lean is a reduced observer, NOT observer-off and not product-only latency: there is no per-event atomic/counter, no EventLog and no allocation/clock/lock for events that do not feed raw fields, but the synchronous EventObserver callback still runs for every event, and round start/commit/first-token/first-action/round.timeline/terminal events still read the Probe clock and lock a small map. That overhead is inside T_local_finish. full records EventLog for every event for --events/--stage-probe. Meta observed_events is null for lean because it is not counted without per-event work; observer_event_log_records is 0 for lean. Lean and full are different instruments; never mix them in one comparison or pool. --stage-probe is harness-observable EventObserver stage stamps, not internal kernel-function probes.",
+            "Summary/exit failed and failure_reasons cover any non-completed outcome (aborted/deliver_refused/timeout/unfinished, and kernel_stale/kernel_stopped/kernel_schedule_grace/kernel_not_continued/kernel_outcome_missing when round.finished did not report Continued), verify failure/missing/invalid signals, quiescent timeout, missing local_finish, completed row missing ser, strict cache expectation mismatch or missing signal, unknown/missing cache expectations, and empty raw files / mixed configs, observer modes or sample schemas in a run or pool. v3 requires verify_required and cache_expectation; v1 legacy raw is exempt from missing-signal fail-closed and only explicit verify_ok=false / present strict expectation mismatches fail. Metric coverage records present/missing per class and quantile n is the metric denominator, not tasks. Failed rows stay in raw and denominator.",
+            "v3 raw delta scopes: cache_*_delta are per leg (light/ineligible rows are zero; cache_delta_scope=leg); requests_delta/completed_delta/failed_delta/cancelled_delta are whole-iteration transport totals shared by paired rows (transport_delta_scope=iteration), so do not sum them across rows. leg_requests/leg_finished carry per-leg facts. transport_final and class cache sums use only cache-eligible rows. Every measured v3 row carries run_rows_expected=count*legs and run_row_ordinal=0..n-1; offline per-run completeness requires both on every v3 row, one consistent expected value, observed count==expected and exact ordinals, so truncated/duplicated/metadata-stripped v3 raw cannot exit green. v1/v2 have no such fields and remain legacy.",
             "This is pilot/diagnostic data only: no GPU, no cloud, no network, no real model; it is not evidence that P99<1ms is met. Formal 5-process x 10k runs remain required.",
             "Classes come from trigger handle and a unique prompt marker, not body length. A marker outside the first 512 body bytes triggers a counted full-body scan (recorder_fallback_full_scans).",
         ],
@@ -2908,7 +3369,7 @@ mod harness_contract_tests {
 
     fn clean_sample(class: &str, local_us: u64, ser_us: u64) -> Sample {
         let mut sample = Sample::default();
-        sample.schema = "gperf-sample-v2".into();
+        sample.schema = SAMPLE_SCHEMA.into();
         sample.run_id = "run-1".into();
         sample.config = "T1".into();
         sample.phase = "measured".into();
@@ -2930,8 +3391,28 @@ mod harness_contract_tests {
         sample.prep_inclusive_finish_us = Some(local_us + 10);
         sample.iteration_cycle_us = Some(local_us + 30);
         sample.observer_mode = Some("lean".into());
-        sample.cache_expectation = Some("dynamic".into());
+        sample.cache_expectation = Some(if class == "light" {
+            "ineligible".into()
+        } else {
+            "dynamic".into()
+        });
+        sample.verify_required = Some(false);
+        sample.cache_delta_scope = Some("leg".into());
+        sample.transport_delta_scope = Some("iteration".into());
+        sample.leg_requests = Some(1);
+        sample.leg_finished = Some(true);
+        sample.pair_metrics_owner = None;
+        sample.run_rows_expected = Some(1);
+        sample.run_row_ordinal = Some(0);
         sample
+    }
+
+    fn normalize_run_rows(rows: &mut [Sample]) {
+        let expected = rows.len() as u64;
+        for (ordinal, row) in rows.iter_mut().enumerate() {
+            row.run_rows_expected = Some(expected);
+            row.run_row_ordinal = Some(ordinal as u64);
+        }
     }
 
     fn parse_cli(extra: &[&str]) -> Result<Options, String> {
@@ -2993,7 +3474,9 @@ mod harness_contract_tests {
         // v1 raw had no cache_expectation; its old cache_expected_ok=false was
         // only a hint for real-clock T1 and stays non-fatal here.
         let mut legacy_hint = clean_sample("heavy", 100, 50);
+        legacy_hint.schema = SAMPLE_SCHEMA_V1.into();
         legacy_hint.cache_expectation = None;
+        legacy_hint.verify_required = None;
         legacy_hint.cache_expected_ok = Some(false);
         assert_eq!(exit_code_for_rows(&[legacy_hint]), 0);
     }
@@ -3007,9 +3490,10 @@ mod harness_contract_tests {
         third.task_id = "T1-000000-heavy-c".into();
         third.outcome = "aborted".into();
         third.reason = Some("cancelled".into());
-        let rows = vec![clean_sample("heavy", 100, 40), second, third];
+        let mut rows = vec![clean_sample("heavy", 100, 40), second, third];
+        normalize_run_rows(&mut rows);
         let summary = summarize_run(&rows, "run-1", "T1");
-        assert_eq!(summary.schema, "gperf-summary-v2");
+        assert_eq!(summary.schema, "gperf-summary-v3");
         assert!(summary.failed);
         assert_eq!(summary.samples, 3);
         assert_eq!(summary.iterations, 1);
@@ -3122,6 +3606,7 @@ mod harness_contract_tests {
     fn old_v1_raw_defaults_new_fields_without_failing() {
         let sample = clean_sample("heavy", 100, 50);
         let mut value = serde_json::to_value(&sample).unwrap();
+        value["schema"] = serde_json::json!(SAMPLE_SCHEMA_V1);
         let object = value.as_object_mut().unwrap();
         for key in [
             "observer_mode",
@@ -3137,16 +3622,29 @@ mod harness_contract_tests {
             "ttfa_us",
             "opportunity_ttfa_us",
             "cache_expectation",
+            "verify_required",
+            "cache_delta_scope",
+            "transport_delta_scope",
+            "leg_requests",
+            "leg_finished",
+            "pair_metrics_owner",
+            "run_rows_expected",
+            "run_row_ordinal",
         ] {
             object.remove(key);
         }
-        let old: Sample = serde_json::from_value(value).unwrap();
+        let old: Sample = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(old.schema, SAMPLE_SCHEMA_V1);
         assert!(old.observer_mode.is_none());
         assert!(old.prep_started_us.is_none());
         assert!(old.prep_us.is_none());
         assert!(old.first_action_us.is_none());
         assert!(old.ttfa_us.is_none());
         assert!(old.cache_expectation.is_none());
+        assert!(old.verify_required.is_none());
+        assert!(old.cache_delta_scope.is_none());
+        assert!(old.run_rows_expected.is_none());
+        assert!(old.run_row_ordinal.is_none());
         assert_eq!(old.local_finish_us, Some(100));
         let summary = summarize_run(&[old], "run-1", "T1");
         assert!(!summary.failed, "{:?}", summary.failure_reasons);
@@ -3155,6 +3653,43 @@ mod harness_contract_tests {
         assert_eq!(class.local_finish_us.n, 1);
         assert_eq!(class.prep_us.n, 0);
         assert_eq!(class.coverage.get("prep_us").map(|c| c.missing), Some(1));
+        assert_eq!(
+            class.cache_expectation_counts.get("legacy_unknown"),
+            Some(&1)
+        );
+
+        // v2 raw carries cache_expectation and observer metadata but has no
+        // verify_required / v3 delta scopes. It stays compatible and is not
+        // fail-closed on the absent v3-only verify signal.
+        let mut v2value = serde_json::to_value(clean_sample("heavy", 100, 50)).unwrap();
+        v2value["schema"] = serde_json::json!(SAMPLE_SCHEMA_V2);
+        let v2object = v2value.as_object_mut().unwrap();
+        for key in [
+            "verify_required",
+            "cache_delta_scope",
+            "transport_delta_scope",
+            "leg_requests",
+            "leg_finished",
+            "pair_metrics_owner",
+            "run_rows_expected",
+            "run_row_ordinal",
+        ] {
+            v2object.remove(key);
+        }
+        let v2: Sample = serde_json::from_value(v2value).unwrap();
+        assert_eq!(v2.schema, SAMPLE_SCHEMA_V2);
+        assert!(v2.verify_required.is_none());
+        assert_eq!(v2.cache_expectation.as_deref(), Some("dynamic"));
+        assert_eq!(exit_code_for_rows(&[v2.clone()]), 0);
+        let v2summary = summarize_run(&[v2.clone()], "run-1", "T1");
+        assert!(!v2summary.failed, "{:?}", v2summary.failure_reasons);
+
+        let mut v2failed = v2;
+        v2failed.verify_ok = Some(false);
+        assert_eq!(exit_code_for_rows(&[v2failed.clone()]), 1);
+        let v2failed_summary = summarize_run(&[v2failed], "run-1", "T1");
+        let v2class = v2failed_summary.classes.get("heavy").expect("heavy class");
+        assert_eq!(v2class.verify_failures, 1);
     }
 
     #[test]
@@ -3198,5 +3733,805 @@ mod harness_contract_tests {
         let paired = parse_run(&values).unwrap();
         assert_eq!(paired.resolved_observer_mode(), ObserverMode::Lean);
         assert_eq!(paired.pair_arrival_offset_us, Some(250));
+    }
+
+    #[test]
+    fn terminal_outcome_requires_continued_and_failed_rows_never_pass() {
+        let make = |kind: &str, outcome: Option<&str>, reason: Option<&str>| Terminal {
+            round: 7,
+            kind: kind.into(),
+            real_us: 10,
+            kernel_outcome: outcome.map(str::to_owned),
+            reason: reason.map(str::to_owned),
+            committed_us: None,
+        };
+        let (outcome, reason, kernel) =
+            classify_terminal(&make("round.finished", Some("Continued"), None));
+        assert_eq!(outcome, "completed");
+        assert!(reason.is_none());
+        assert_eq!(kernel.as_deref(), Some("Continued"));
+
+        for (kernel_outcome, expected_outcome) in [
+            ("Stale", "kernel_stale"),
+            ("Stopped", "kernel_stopped"),
+            ("ScheduleGrace", "kernel_schedule_grace"),
+            ("SomethingNew", "kernel_not_continued"),
+        ] {
+            let (outcome, reason, kernel) =
+                classify_terminal(&make("round.finished", Some(kernel_outcome), None));
+            assert_eq!(outcome, expected_outcome, "{kernel_outcome}");
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|text| text.contains(kernel_outcome)),
+                "{kernel_outcome}: {reason:?}"
+            );
+            assert_eq!(kernel.as_deref(), Some(kernel_outcome));
+        }
+        let (outcome, reason, kernel) = classify_terminal(&make("round.finished", None, None));
+        assert_eq!(outcome, "kernel_outcome_missing");
+        assert!(reason.is_some());
+        assert!(kernel.is_none());
+
+        let (outcome, reason, kernel) = classify_terminal(&make(
+            "round.aborted",
+            Some("Continued"),
+            Some("transport failed"),
+        ));
+        assert_eq!(outcome, "aborted");
+        assert_eq!(reason.as_deref(), Some("transport failed"));
+        assert!(kernel.is_none());
+
+        for non_completed in ["aborted", "kernel_stale", "kernel_outcome_missing"] {
+            let mut row = clean_sample("heavy", 100, 50);
+            row.outcome = non_completed.into();
+            assert!(row_is_failure(&row), "{non_completed}");
+            assert_eq!(exit_code_for_rows(&[row.clone()]), 1, "{non_completed}");
+            let summary = summarize_run(&[row], "run-1", "T1");
+            assert!(summary.failed, "{non_completed}");
+            assert!(
+                summary
+                    .failure_reasons
+                    .iter()
+                    .any(|reason| { reason == &format!("heavy: outcome:{non_completed}=1") })
+            );
+        }
+    }
+
+    #[test]
+    fn stage_metrics_use_real_anchors_only_and_missing_action_stays_none() {
+        let stages = RoundStages {
+            first_token_real_us: Some(1500),
+            first_action_real_us: Some(1800),
+            sent_kernel_us: Some(1050),
+            first_action_kernel_us: Some(1700),
+            opportunity_kernel_us: Some(1020),
+        };
+        assert_eq!(
+            observer_stage_metrics(1000, stages, false),
+            StageMetrics {
+                first_token_us: Some(500),
+                first_action_us: Some(800),
+                ttfa_us: Some(650),
+                opportunity_ttfa_us: Some(680),
+            }
+        );
+        let frozen = observer_stage_metrics(1000, stages, true);
+        assert_eq!(frozen.first_token_us, Some(500));
+        assert_eq!(frozen.first_action_us, Some(800));
+        assert_eq!(frozen.ttfa_us, None);
+        assert_eq!(frozen.opportunity_ttfa_us, None);
+
+        let no_action = RoundStages {
+            first_action_real_us: None,
+            first_action_kernel_us: None,
+            ..stages
+        };
+        let missing_action = observer_stage_metrics(1000, no_action, false);
+        assert_eq!(missing_action.first_token_us, Some(500));
+        assert_eq!(missing_action.first_action_us, None);
+        assert_eq!(missing_action.ttfa_us, None);
+        assert_eq!(missing_action.opportunity_ttfa_us, None);
+
+        let no_token = RoundStages {
+            first_token_real_us: None,
+            ..stages
+        };
+        let missing_token = observer_stage_metrics(1000, no_token, false);
+        assert_eq!(missing_token.first_token_us, None);
+        assert_eq!(missing_token.first_action_us, Some(800));
+        assert_eq!(missing_token.ttfa_us, Some(650));
+        assert_eq!(missing_token.opportunity_ttfa_us, Some(680));
+
+        let no_send = RoundStages {
+            sent_kernel_us: None,
+            ..stages
+        };
+        let without_sent = observer_stage_metrics(1000, no_send, false);
+        assert_eq!(without_sent.ttfa_us, None);
+        assert_eq!(without_sent.opportunity_ttfa_us, Some(680));
+    }
+
+    #[test]
+    fn observer_note_stage_records_first_token_action_and_timeline_per_round() {
+        let mut inner = ObserverInner::default();
+        let token = ObsEvent::new(100, EventKind::RoundFirstToken).with_round(7);
+        inner.note_stage(&token, 1500);
+        let action = ObsEvent::new(110, EventKind::RoundFirstAction).with_round(7);
+        inner.note_stage(&action, 1800);
+        let timeline = ObsEvent::new(1050, EventKind::Other("round.timeline".into()))
+            .with_round(7)
+            .with_data(json!({
+                "sent_us": 1050,
+                "first_action_us": 1700,
+                "opportunity_us": 1020
+            }));
+        inner.note_stage(&timeline, 1800);
+        // First observation wins: a later duplicate never overwrites it.
+        let duplicate = ObsEvent::new(1060, EventKind::Other("round.timeline".into()))
+            .with_round(7)
+            .with_data(json!({
+                "sent_us": 2050,
+                "first_action_us": 2700,
+                "opportunity_us": 2020
+            }));
+        inner.note_stage(&duplicate, 1900);
+        let unassigned = ObsEvent::new(120, EventKind::RoundFirstToken);
+        inner.note_stage(&unassigned, 1999);
+        assert_eq!(inner.round_stages.len(), 1);
+
+        let stages = inner.round_stages.get(&7).copied().expect("round stages");
+        assert_eq!(stages.first_token_real_us, Some(1500));
+        assert_eq!(stages.first_action_real_us, Some(1800));
+        assert_eq!(stages.sent_kernel_us, Some(1050));
+        assert_eq!(stages.first_action_kernel_us, Some(1700));
+        assert_eq!(stages.opportunity_kernel_us, Some(1020));
+        assert!(!inner.round_stages.contains_key(&8));
+
+        let mut missing = ObserverInner::default();
+        let only_token = ObsEvent::new(100, EventKind::RoundFirstToken).with_round(9);
+        missing.note_stage(&only_token, 1500);
+        let partial = missing
+            .round_stages
+            .get(&9)
+            .copied()
+            .expect("partial stages");
+        assert_eq!(partial.first_token_real_us, Some(1500));
+        assert_eq!(partial.first_action_real_us, None);
+        assert_eq!(partial.first_action_kernel_us, None);
+    }
+
+    #[test]
+    fn v3_verify_is_fail_closed_while_v1_v2_keep_legacy_behavior() {
+        let clean = clean_sample("heavy", 100, 50);
+        assert_eq!(exit_code_for_rows(&[clean.clone()]), 0);
+
+        let mut verified = clean.clone();
+        verified.verify_required = Some(true);
+        verified.verify_ok = Some(true);
+        assert_eq!(exit_code_for_rows(&[verified.clone()]), 0);
+        let verified_summary = summarize_run(&[verified], "run-1", "T1");
+        let verified_class = verified_summary.classes.get("heavy").expect("heavy class");
+        assert!(!verified_summary.failed);
+        assert_eq!(verified_class.verify_required_rows, 1);
+        assert_eq!(verified_class.verify_failures, 0);
+        assert_eq!(verified_class.verify_missing_required, 0);
+        assert_eq!(verified_class.verify_signal_invalid, 0);
+
+        let mut missing = clean.clone();
+        missing.verify_required = Some(true);
+        missing.verify_ok = None;
+        assert_eq!(exit_code_for_rows(&[missing.clone()]), 1);
+        let missing_summary = summarize_run(&[missing], "run-1", "T1");
+        let missing_class = missing_summary.classes.get("heavy").expect("heavy class");
+        assert_eq!(missing_class.verify_required_rows, 1);
+        assert_eq!(missing_class.verify_missing_required, 1);
+        assert_eq!(missing_class.verify_failures, 0);
+        assert_eq!(missing_class.verify_signal_invalid, 0);
+        assert!(
+            missing_class
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "verify_missing_required=1")
+        );
+
+        let mut failed = clean.clone();
+        failed.verify_required = Some(true);
+        failed.verify_ok = Some(false);
+        assert_eq!(exit_code_for_rows(&[failed.clone()]), 1);
+        let failed_summary = summarize_run(&[failed], "run-1", "T1");
+        let failed_class = failed_summary.classes.get("heavy").expect("heavy class");
+        assert_eq!(failed_class.verify_failures, 1);
+        assert_eq!(failed_class.verify_missing_required, 0);
+        assert_eq!(failed_class.verify_signal_invalid, 0);
+
+        let mut false_result = clean.clone();
+        false_result.verify_required = Some(false);
+        false_result.verify_ok = Some(false);
+        assert_eq!(exit_code_for_rows(&[false_result.clone()]), 1);
+        let false_summary = summarize_run(&[false_result], "run-1", "T1");
+        assert_eq!(
+            false_summary.classes.get("heavy").unwrap().verify_failures,
+            1
+        );
+
+        let mut unexpected = clean.clone();
+        unexpected.verify_required = Some(false);
+        unexpected.verify_ok = Some(true);
+        assert_eq!(exit_code_for_rows(&[unexpected.clone()]), 1);
+
+        let mut required_missing = clean.clone();
+        required_missing.verify_required = None;
+        required_missing.verify_ok = None;
+        assert_eq!(exit_code_for_rows(&[required_missing.clone()]), 1);
+        for invalid in [unexpected, required_missing] {
+            let summary = summarize_run(&[invalid], "run-1", "T1");
+            let class = summary.classes.get("heavy").expect("heavy class");
+            assert!(summary.failed);
+            assert_eq!(class.verify_signal_invalid, 1);
+            assert_eq!(class.verify_failures, 0);
+            assert_eq!(class.verify_missing_required, 0);
+            assert!(
+                class
+                    .failure_reasons
+                    .iter()
+                    .any(|reason| reason == "verify_signal_invalid=1")
+            );
+        }
+
+        let mut v1 = clean.clone();
+        v1.schema = SAMPLE_SCHEMA_V1.into();
+        v1.verify_required = None;
+        v1.verify_ok = None;
+        assert_eq!(exit_code_for_rows(&[v1.clone()]), 0);
+        let v1_summary = summarize_run(&[v1.clone()], "run-1", "T1");
+        assert!(!v1_summary.failed, "{:?}", v1_summary.failure_reasons);
+        v1.verify_ok = Some(false);
+        assert_eq!(exit_code_for_rows(&[v1]), 1);
+
+        let mut v2 = clean;
+        v2.schema = SAMPLE_SCHEMA_V2.into();
+        v2.verify_required = None;
+        v2.verify_ok = None;
+        assert_eq!(exit_code_for_rows(&[v2.clone()]), 0);
+        let v2_summary = summarize_run(&[v2.clone()], "run-1", "T1");
+        assert!(!v2_summary.failed, "{:?}", v2_summary.failure_reasons);
+        v2.verify_ok = Some(false);
+        assert_eq!(exit_code_for_rows(&[v2]), 1);
+    }
+
+    #[test]
+    fn cache_signals_fail_closed_and_descriptive_expectations_stay_separate() {
+        let mut dynamic = clean_sample("heavy", 100, 50);
+        dynamic.cache_expectation = Some("dynamic".into());
+        dynamic.cache_expected_ok = None;
+        let mut observed = clean_sample("heavy", 100, 50);
+        observed.cache_expectation = Some("observed".into());
+        observed.cache_expected_ok = None;
+        let ineligible = clean_sample("light", 100, 50);
+        let mut descriptive_rows = vec![dynamic, observed, ineligible];
+        normalize_run_rows(&mut descriptive_rows);
+        let descriptive = summarize_run(&descriptive_rows, "run-1", "T1");
+        assert!(!descriptive.failed, "{:?}", descriptive.failure_reasons);
+        let heavy = descriptive.classes.get("heavy").expect("heavy class");
+        assert_eq!(heavy.cache_expected_checked, 0);
+        assert_eq!(heavy.cache_expected_mismatches, 0);
+        assert_eq!(heavy.cache_expected_missing, 0);
+        assert_eq!(
+            heavy.cache_expectation_counts.get("dynamic"),
+            Some(&1),
+            "{:?}",
+            heavy.cache_expectation_counts
+        );
+        assert_eq!(heavy.cache_expectation_counts.get("observed"), Some(&1));
+        let light = descriptive.classes.get("light").expect("light class");
+        assert_eq!(light.cache_expected_checked, 0);
+        assert_eq!(light.cache_expectation_counts.get("ineligible"), Some(&1));
+
+        let mut pass = clean_sample("heavy", 100, 50);
+        pass.cache_expectation = Some("hit_required".into());
+        pass.cache_expected_ok = Some(true);
+        assert_eq!(exit_code_for_rows(&[pass.clone()]), 0);
+        let pass_summary = summarize_run(&[pass], "run-1", "T1");
+        assert!(!pass_summary.failed, "{:?}", pass_summary.failure_reasons);
+        let pass_class = pass_summary.classes.get("heavy").expect("heavy class");
+        assert_eq!(pass_class.cache_expected_checked, 1);
+        assert_eq!(pass_class.cache_expected_mismatches, 0);
+        assert_eq!(pass_class.cache_expected_missing, 0);
+        assert_eq!(
+            pass_class.cache_expectation_counts.get("hit_required"),
+            Some(&1)
+        );
+
+        let mut mismatch = clean_sample("heavy", 100, 50);
+        mismatch.cache_expectation = Some("hit_required".into());
+        mismatch.cache_expected_ok = Some(false);
+        let mut missing = clean_sample("heavy", 100, 50);
+        missing.cache_expectation = Some("miss_required".into());
+        missing.cache_expected_ok = None;
+        for (row, expected_field) in [
+            (mismatch, "cache_expected_mismatches"),
+            (missing, "cache_expected_missing"),
+        ] {
+            assert_eq!(exit_code_for_rows(&[row.clone()]), 1, "{expected_field}");
+            let summary = summarize_run(&[row], "run-1", "T1");
+            let class = summary.classes.get("heavy").expect("heavy class");
+            assert!(summary.failed, "{expected_field}");
+            assert_eq!(class.cache_expected_checked, 1);
+            let is_mismatch = expected_field == "cache_expected_mismatches";
+            assert_eq!(
+                class.cache_expected_mismatches,
+                if is_mismatch { 1 } else { 0 },
+                "{expected_field}"
+            );
+            assert_eq!(
+                class.cache_expected_missing,
+                if is_mismatch { 0 } else { 1 },
+                "{expected_field}"
+            );
+            assert!(
+                class
+                    .failure_reasons
+                    .iter()
+                    .any(|reason| reason.starts_with(&format!("{expected_field}=1")))
+            );
+        }
+
+        let mut ineligible_strict = clean_sample("light", 100, 50);
+        ineligible_strict.cache_expectation = Some("hit_required".into());
+        ineligible_strict.cache_expected_ok = Some(true);
+        assert_eq!(exit_code_for_rows(&[ineligible_strict.clone()]), 1);
+        let strict_ineligible_summary = summarize_run(&[ineligible_strict], "run-1", "T1");
+        let strict_ineligible_class = strict_ineligible_summary
+            .classes
+            .get("light")
+            .expect("light class");
+        assert_eq!(strict_ineligible_class.cache_expected_checked, 1);
+        assert_eq!(strict_ineligible_class.cache_signal_invalid, 1);
+        assert_eq!(strict_ineligible_class.cache_expected_missing, 0);
+
+        let mut missing_expectation = clean_sample("heavy", 100, 50);
+        missing_expectation.cache_expectation = None;
+        assert_eq!(exit_code_for_rows(&[missing_expectation.clone()]), 1);
+        let missing_expectation_summary = summarize_run(&[missing_expectation], "run-1", "T1");
+        let missing_expectation_class = missing_expectation_summary
+            .classes
+            .get("heavy")
+            .expect("heavy class");
+        assert_eq!(missing_expectation_class.cache_expectation_missing, 1);
+        assert_eq!(missing_expectation_class.cache_expected_checked, 0);
+        assert_eq!(
+            missing_expectation_class
+                .cache_expectation_counts
+                .get("legacy_unknown"),
+            Some(&1)
+        );
+
+        let mut unknown = clean_sample("heavy", 100, 50);
+        unknown.cache_expectation = Some("mystery".into());
+        let mut inconsistent = clean_sample("heavy", 100, 50);
+        inconsistent.cache_expectation = Some("ineligible".into());
+        for row in [unknown, inconsistent] {
+            assert_eq!(exit_code_for_rows(&[row.clone()]), 1);
+            let summary = summarize_run(&[row], "run-1", "T1");
+            assert_eq!(
+                summary
+                    .classes
+                    .get("heavy")
+                    .expect("heavy class")
+                    .cache_signal_invalid,
+                1
+            );
+        }
+
+        let mut v2missing = clean_sample("heavy", 100, 50);
+        v2missing.schema = SAMPLE_SCHEMA_V2.into();
+        v2missing.cache_expectation = None;
+        assert_eq!(exit_code_for_rows(&[v2missing]), 1);
+
+        let mut v1legacy = clean_sample("heavy", 100, 50);
+        v1legacy.schema = SAMPLE_SCHEMA_V1.into();
+        v1legacy.verify_required = None;
+        v1legacy.cache_expectation = None;
+        v1legacy.cache_expected_ok = Some(false);
+        assert_eq!(exit_code_for_rows(&[v1legacy.clone()]), 0);
+        let legacy_summary = summarize_run(&[v1legacy], "run-1", "T1");
+        assert!(
+            !legacy_summary.failed,
+            "{:?}",
+            legacy_summary.failure_reasons
+        );
+        assert_eq!(
+            legacy_summary
+                .classes
+                .get("heavy")
+                .expect("heavy class")
+                .cache_expectation_counts
+                .get("legacy_unknown"),
+            Some(&1)
+        );
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gperf-harness-test-{}-{nanos}-{tag}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_rows(path: &std::path::Path, rows: &[Sample]) {
+        let mut text = String::new();
+        for row in rows {
+            text.push_str(&serde_json::to_string(row).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn offline_summary_reports_empty_files_pooled_failures_and_run_prefixes() {
+        let dir = temp_test_dir("offline");
+        let good = dir.join("good.jsonl");
+        let empty = dir.join("empty.jsonl");
+        write_rows(&good, &[clean_sample("heavy", 100, 50)]);
+        std::fs::write(&empty, "  \n\r\n").unwrap();
+
+        let summary = summarize_files(&[good.clone(), empty.clone()]).unwrap();
+        assert_eq!(summary.schema, OFFLINE_SUMMARY_SCHEMA);
+        assert!(summary.failed);
+        assert_eq!(summary.empty_files, vec![empty.display().to_string()]);
+        let empty_reason = format!("empty_raw_file:{}", empty.display());
+        assert!(
+            summary
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == &empty_reason),
+            "{:?}",
+            summary.failure_reasons
+        );
+        assert_eq!(summary.runs.len(), 1);
+        assert!(!summary.runs[0].failed);
+        assert!(!summary.pooled.failed);
+
+        let only_empty = summarize_files(&[empty.clone()]).unwrap();
+        assert!(only_empty.failed);
+        assert!(only_empty.runs.is_empty());
+        assert!(only_empty.pooled.failed);
+        assert!(
+            only_empty
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "no_runs")
+        );
+        assert!(
+            only_empty
+                .failure_reasons
+                .iter()
+                .any(|reason| reason.starts_with("pooled: "))
+        );
+
+        // Mixed configs: each run looks green on its own, but the pooled view
+        // must surface mixed_configs and make the top-level summary fail.
+        let mixed_configs = dir.join("mixed-configs.jsonl");
+        let mut other_config = clean_sample("heavy", 120, 55);
+        other_config.run_id = "run-2".into();
+        other_config.config = "T0".into();
+        other_config.task_id = "T0-000000-heavy".into();
+        write_rows(
+            &mixed_configs,
+            &[clean_sample("heavy", 100, 50), other_config],
+        );
+        let mixed = summarize_files(&[mixed_configs]).unwrap();
+        assert_eq!(mixed.runs.len(), 2);
+        assert!(mixed.runs.iter().all(|run| !run.failed));
+        assert!(mixed.pooled.failed);
+        assert!(mixed.failed);
+        assert!(
+            mixed
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "pooled: mixed_configs=2"),
+            "{:?}",
+            mixed.failure_reasons
+        );
+
+        // Mixed observer modes/schemas across runs cannot be pooled either.
+        let mixed_modes = dir.join("mixed-modes.jsonl");
+        let mut full = clean_sample("heavy", 120, 55);
+        full.run_id = "run-2".into();
+        full.task_id = "T1-000000-heavy-full".into();
+        full.observer_mode = Some("full".into());
+        let mut v1 = clean_sample("heavy", 130, 56);
+        v1.run_id = "run-3".into();
+        v1.task_id = "T1-000000-heavy-v1".into();
+        v1.schema = SAMPLE_SCHEMA_V1.into();
+        v1.verify_required = None;
+        write_rows(&mixed_modes, &[clean_sample("heavy", 100, 50), full, v1]);
+        let mixed_modes_summary = summarize_files(&[mixed_modes]).unwrap();
+        assert!(mixed_modes_summary.runs.iter().all(|run| !run.failed));
+        assert!(mixed_modes_summary.failed);
+        assert!(mixed_modes_summary.pooled.failed);
+        for expected in [
+            "pooled: mixed_observer_modes=2",
+            "pooled: mixed_sample_schemas=2",
+        ] {
+            assert!(
+                mixed_modes_summary
+                    .failure_reasons
+                    .iter()
+                    .any(|reason| reason == expected),
+                "missing {expected}: {:?}",
+                mixed_modes_summary.failure_reasons
+            );
+        }
+
+        // A failing run inside a file is carried both with its run id and as a
+        // pooled reason, never only as an inner field.
+        let failed_raw = dir.join("failed.jsonl");
+        let mut aborted = clean_sample("heavy", 100, 50);
+        aborted.outcome = "aborted".into();
+        aborted.reason = Some("cancelled".into());
+        write_rows(&failed_raw, &[aborted]);
+        let failed_summary = summarize_files(&[failed_raw]).unwrap();
+        assert!(failed_summary.failed);
+        for expected in [
+            "run[run-1]: heavy: outcome:aborted=1",
+            "pooled: heavy: outcome:aborted=1",
+        ] {
+            assert!(
+                failed_summary
+                    .failure_reasons
+                    .iter()
+                    .any(|reason| reason == expected),
+                "missing {expected}: {:?}",
+                failed_summary.failure_reasons
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn offline_summary_rejects_truncated_or_unstamped_v3_runs() {
+        let dir = temp_test_dir("truncated");
+        let mut rows = vec![
+            clean_sample("heavy", 100, 50),
+            clean_sample("heavy", 120, 60),
+        ];
+        rows[1].task_id = "T1-000000-heavy-b".into();
+        rows[1].iteration = 1;
+        normalize_run_rows(&mut rows);
+        let valid = dir.join("valid.jsonl");
+        write_rows(&valid, &rows);
+        let good = summarize_files(&[valid]).unwrap();
+        assert!(!good.failed, "{:?}", good.failure_reasons);
+        assert_eq!(
+            good.runs[0]
+                .classes
+                .get("heavy")
+                .expect("heavy class")
+                .tasks,
+            2
+        );
+
+        // A v3 row announces two expected rows; a file containing only the
+        // first line is a truncated member, not a green two-sample run.
+        let truncated = dir.join("truncated.jsonl");
+        write_rows(&truncated, &rows[..1]);
+        let short = summarize_files(&[truncated]).unwrap();
+        assert!(short.failed);
+        assert!(short.runs[0].failed);
+        assert!(
+            short.runs[0]
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "incomplete_run_rows=1_of_2_expected"),
+            "{:?}",
+            short.runs[0].failure_reasons
+        );
+        assert!(
+            short
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "run[run-1]: incomplete_run_rows=1_of_2_expected")
+        );
+
+        // Deleting the completeness metadata from a v3 row cannot bypass it.
+        let mut unstamped = rows.clone();
+        unstamped[1].run_rows_expected = None;
+        let unstamped_path = dir.join("unstamped.jsonl");
+        write_rows(&unstamped_path, &unstamped);
+        let missing = summarize_files(&[unstamped_path]).unwrap();
+        assert!(missing.failed);
+        assert!(
+            missing.runs[0]
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "run_completeness_metadata_missing=1"),
+            "{:?}",
+            missing.runs[0].failure_reasons
+        );
+
+        // Duplicate ordinals or inconsistent expected counts are invalid.
+        let mut duplicate = rows.clone();
+        duplicate[1].run_row_ordinal = Some(0);
+        let duplicate_path = dir.join("duplicate-ordinal.jsonl");
+        write_rows(&duplicate_path, &duplicate);
+        let dup = summarize_files(&[duplicate_path]).unwrap();
+        assert!(dup.failed);
+        assert!(
+            dup.runs[0]
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "row_ordinals_invalid=unique_1_of_2")
+        );
+
+        let mut inconsistent = rows;
+        inconsistent[1].run_rows_expected = Some(3);
+        let inconsistent_path = dir.join("inconsistent-expected.jsonl");
+        write_rows(&inconsistent_path, &inconsistent);
+        let mismatch = summarize_files(&[inconsistent_path]).unwrap();
+        assert!(mismatch.failed);
+        assert!(
+            mismatch.runs[0]
+                .failure_reasons
+                .iter()
+                .any(|reason| reason == "inconsistent_rows_expected=2")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn verify_spec(expected_min_body: usize) -> RecorderSpec {
+        RecorderSpec {
+            probe: Probe::new(false),
+            primary_marker: "PRIMARY".into(),
+            primary_class: "heavy".into(),
+            light_marker: Some("LIGHT".into()),
+            expected_urls: Arc::new(vec!["https://img/0".into(), "https://img/1".into()]),
+            expected_min_body,
+            verify: true,
+            opens: Mutex::new(Vec::new()),
+            fallback_scans: AtomicU64::new(0),
+            dump_dir: None,
+            response: DONE_SSE,
+        }
+    }
+
+    #[test]
+    fn verify_body_positive_and_negative_bodies() {
+        let spec = verify_spec(1);
+        let heavy = serde_json::to_string(&json!({
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "PRIMARY: look"},
+                    {"type": "input_image", "image_url": "https://img/0"},
+                    {"type": "input_image", "image_url": "https://img/1"}
+                ]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(spec.verify_body(&heavy, "heavy"), (Some(2), true, None));
+        let light = serde_json::to_string(&json!({
+            "input": [{
+                "role": "user",
+                "content": [{"type": "input_text", "text": "LIGHT: ping"}]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(spec.verify_body(&light, "light"), (Some(0), true, None));
+
+        let wrong_order = heavy.replacen("https://img/0", "https://img/swap", 1);
+        let (images, ok, error) = spec.verify_body(&wrong_order, "heavy");
+        assert_eq!(images, Some(2));
+        assert!(!ok);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|text| text.contains("image URL order/identity mismatch"))
+        );
+
+        let wrong_count = serde_json::to_string(&json!({
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "PRIMARY"},
+                    {"type": "input_image", "image_url": "https://img/0"}
+                ]
+            }]
+        }))
+        .unwrap();
+        let (images, ok, _) = spec.verify_body(&wrong_count, "heavy");
+        assert_eq!(images, Some(1));
+        assert!(!ok);
+
+        let (images, ok, error) = spec.verify_body("not json", "heavy");
+        assert!(images.is_none());
+        assert!(!ok);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|text| text.contains("body is not JSON"))
+        );
+
+        let (images, ok, error) = spec.verify_body("{\"input\":[{\"role\":\"user\"}]}", "heavy");
+        assert!(images.is_none());
+        assert!(!ok);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|text| text.contains("no content array"))
+        );
+
+        let floor_spec = verify_spec(heavy.len() + 1);
+        let (images, ok, error) = floor_spec.verify_body(&heavy, "heavy");
+        assert_eq!(images, Some(2));
+        assert!(!ok);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|text| text.contains("below the expected URL floor"))
+        );
+    }
+
+    #[test]
+    fn cli_backend_mode_and_pair_offset_bounds() {
+        let default = parse_cli(&[]).unwrap();
+        assert_eq!(default.backend_mode, BackendMode::Done);
+        for (text, expected) in [
+            ("done", BackendMode::Done),
+            ("text", BackendMode::Text),
+            ("action", BackendMode::Action),
+            ("fail", BackendMode::Fail),
+        ] {
+            let options = parse_cli(&["--backend-mode", text]).unwrap();
+            assert_eq!(options.backend_mode, expected, "{text}");
+        }
+        let bad_mode = parse_cli(&["--backend-mode", "bogus"]).unwrap_err();
+        assert!(bad_mode.contains("unknown --backend-mode"));
+
+        let paired_args = |extra: &[&str]| {
+            let mut values = vec![
+                "--config",
+                "T5-miss",
+                "--raw",
+                "run.jsonl",
+                "--pair-arrival-offset-us",
+            ];
+            values.extend_from_slice(extra);
+            parse_run(
+                &values
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let at_cap = paired_args(&["1000000"]).unwrap();
+        assert_eq!(at_cap.pair_arrival_offset_us, Some(1_000_000));
+        let too_big = paired_args(&["1000001"]).unwrap_err();
+        assert!(too_big.contains("<= 1000000"), "{too_big}");
+        let over_timeout = parse_run(
+            &[
+                "--config",
+                "T5-miss",
+                "--raw",
+                "run.jsonl",
+                "--timeout-ms",
+                "100",
+                "--pair-arrival-offset-us",
+                "200000",
+            ]
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>(),
+        )
+        .unwrap_err();
+        assert!(over_timeout.contains("<= --timeout-ms"), "{over_timeout}");
     }
 }

@@ -106,25 +106,49 @@ cargo run --release --locked --manifest-path kernel/Cargo.toml --example bench_g
 ```
 
 Run `--verify` in a separate process; it parses the body and checks the image
-URL order/count, so timed runs must not pass it. `--freeze-host-clock` fixes
+URL order/count, so timed runs must not pass it. In v3 raw, timed runs carry
+`verify_required=false` and `verify_ok=null`; a verify run carries
+`verify_required=true` and requires `verify_ok=true`. `--freeze-host-clock` fixes
 only the Host logical clock used to build requests; it is a controlled
 diagnostic for the encoded-body hit path, not production clock semantics. The
 pilot does not claim a P99 target; formal release runs need 5 independent
 processes x 10,000 observations per configuration.
+
+Backend selection is `--backend-mode done|text|action|fail` (default `done`,
+also recorded in meta as `backend_mode`). `done` is the original
+completion-only `DONE_SSE`; its token/action/TTFA fields are null.
+`text`, `action` and `fail` select local scripted SSE fixtures, never a
+Provider: `text` emits a token stream and exercises the positive
+`first_token_us` path; `action` emits a `move` function call (a non-element
+pointer tool, since the fixture has no scene element) followed by completion
+and exercises positive `first_action_us`/`ttfa_us` through a real effect
+dispatch; `fail` emits `response.failed` and is expected to produce a real
+`round.aborted` row and exit 1. These arms are mechanical diagnostic probes,
+not Provider latency or benchmark acceptance arms. The bounded immediate host
+steps below are only used when an LLM round is still live after a step (the
+`action` path); they are not sleeps, a sampling cadence or wall-clock polling.
 
 ### Instrument modes, timing fields and failure exit
 
 `--observer-mode auto` is the default: it resolves to `lean` for timing runs
 and `full` when `--events` or `--stage-probe` is requested, so diagnostics
 never silently lose their event log. `--observer-mode full|lean` and
-`--lean-observer` select explicitly. `lean` skips EventLog allocation and
-returns irrelevant events before any clock read or mutex, while keeping the
-terminal / round-start / committed / first-token / first-action bookkeeping raw
-needs. `full` records an EventLog row and clock read for every event; it is the
-only mode accepted with `--events` or `--stage-probe` (explicit lean plus
-either is a CLI error). Raw and meta record the resolved `observer_mode`.
-Lean and full are different instruments: never mix their numbers in one
-comparison, and use the same mode for both arms.
+`--lean-observer` select explicitly. `lean` is a reduced synchronous
+EventObserver, **not observer-off and not product-only latency**. Its callback
+still runs for every event and does a kind match; irrelevant events perform no
+EventLog allocation, clock read, lock or per-event atomic. Round start/commit,
+first-token, first-action, `round.timeline`, terminal and effect-progress
+events still do their small bookkeeping (the first six read the Probe clock
+and lock a state map; effect progress only calls `StopHandle::wake`). All such
+observer work is inside `T_local_finish` and must not be described as
+zero-observer or observer-free. Lean has no per-event event counter, so meta
+`observed_events` is `null` (and `observer_event_log_records` is 0); full
+reports the retained EventLog count as `observed_events`. `full` records an
+EventLog row and clock read for every event; it is the only mode accepted with
+`--events` or `--stage-probe` (explicit lean plus either is a CLI error). Raw
+and meta record the resolved `observer_mode`. Lean and full are different
+instruments: never mix their numbers in one comparison or in one pooled
+summary, and use the same mode for both arms.
 
 `--stage-probe PATH` writes one JSONL row per measured iteration
 (`gperf-stage-probe-v1`) with EventObserver receipt timestamps for existing
@@ -143,7 +167,11 @@ a host step, harness waits call the existing
 `HttpTransport::wait_quiescent(remaining)` and
 `ArchiveHost::await_writes(remaining)` with one shared `--timeout-ms` deadline,
 then recheck the full predicate; only residual Host/device work uses the Host
-StopHandle notification. No fixed sleep or 100 ms polling bound is used. Raw
+StopHandle notification. No fixed sleep or 100 ms polling bound is used. After
+a host step, if an LLM round is still live, up to four immediate synchronous
+host steps let an already-woken action round finish internal transitions
+(completion-only rounds return on the first step and never enter this loop);
+these are host work, not sleeping or a sampling interval. Raw
 rows record `terminal_wait_us`, `quiescence_timeout`, and `quiescence_waits`
 (`transport_idle_us`, `archive_visible_us`, `host_stop_us`, calls and sequence).
 A deadline expiry records `quiescent=false` and `quiescence_timeout=true`,
@@ -151,8 +179,10 @@ keeps the raw row and makes the process exit 1; it is not a completed cleanup.
 Old pilot quiescent columns taken before this fix are diagnostic only and are
 not precise idle times.
 
-Sample schema is `gperf-sample-v2`; every added field is optional/defaulted so
-v1 raw still loads in `--summarize`. Additive fields:
+Sample schema is `gperf-sample-v3`; every added v2/v3 field is
+optional/defaulted only so v1/v2 raw still loads in `--summarize`. v3
+semantics fail closed where signals are required; v1/v2 compatibility is
+described below. Additive fields:
 
 - Prep and cycle: `prep_started_us` is taken at iteration start before
   force_miss staging, open-counter reset and stat snapshots; `prep_us =
@@ -164,41 +194,110 @@ v1 raw still loads in `--summarize`. Additive fields:
   creation through Host drop. The primary series stays `local_finish_us`.
 - T5 pair: `pair_arrival_offset_us = light.started_us - heavy.started_us`,
   `pair_complete_us = max(heavy.finished, light.finished) - heavy.started_us`
-  (only when both terminals exist), and `pair_arrival_planned_offset_us`. By
-  default light is delivered immediately after heavy's synchronous deliver
-  returns, so the offset depends on that duration and is now recorded.
-  `--pair-arrival-offset-us N` (paired configs only) waits until
+  (only when both terminals exist), and `pair_arrival_planned_offset_us`.
+  These three pair metrics are stored **only on the primary/heavy row**
+  (`pair_metrics_owner="primary"`); light rows leave them null, so
+  `pair_complete_us.n` / `pair_arrival_offset_us.n` in the heavy class is the
+  unique pair count. Never add pair counts across heavy and light classes
+  (light has n=0). By default light is delivered immediately after heavy's
+  synchronous deliver returns, so the offset depends on that duration and is
+  recorded. `--pair-arrival-offset-us N` (paired configs only) waits until
   heavy.started + N when still ahead, so actual >= planned and both are in raw.
-  This remains a synchronous sequential pair: it does not prove simultaneous
-  arrival or open-loop load.
+  N is validated at parse time as <= 1,000,000 us and <= `--timeout-ms` * 1000
+  regardless of argument order. This remains a synchronous sequential pair;
+  the wait is a bounded busy-spin lower bound, not natural simultaneous
+  arrival and not open-loop load.
 - First token/action: `first_token_us` / `first_action_us` are observer real
   times of `round.first_token` / `round.first_action` minus the leg start.
   `ttfa_us` and `opportunity_ttfa_us` are kernel `round.timeline` host-clock
   anchors (`sent_us -> first_action_us`, `opportunity_us -> first_action_us`)
   and are populated only on a real (non-frozen) host clock when an action
-  exists. Missing stamps remain null. The DONE_SSE recording backend has no
-  tokens or action, so these are null; `T_local_finish` is the primary local
-  completion proxy and no TTFA is claimed. These local fields are never
-  Provider TTFA.
+  exists. Missing stamps remain null and are never inferred. Default
+  `--backend-mode done` has no tokens or action, so these are null; scripted
+  `text` populates first_token and scripted `action` populates
+  first_action/ttfa as local positive-path diagnostics. `T_local_finish` is
+  the primary local completion proxy and no Provider TTFA is claimed. These
+  local fields are never Provider TTFA.
 - Cache expectation: `cache_expectation` is ineligible | dynamic | observed |
-  hit_required | miss_required. Only hit_required (T1/T5-hit with
-  `--freeze-host-clock`) and miss_required (T2/T5-miss) rows make
-  `cache_expected_ok=false` a hard failure. Real-clock T1/T5-hit are dynamic
-  and classified only from raw hits/misses. `warmup_hit_confirmed` and
-  `hot_arm_eligible` (freeze + hit config + warmup hit) remain in meta; a
-  controlled hit arm needs freeze plus warmup and strict rows.
+  hit_required | miss_required. `hit_required` (T1/T5-hit with
+  `--freeze-host-clock`) and `miss_required` (T2/T5-miss) are strict: the
+  summary requires `cache_expected_ok=Some(true)`. `false` is
+  `cache_expected_mismatches`; null/missing is `cache_expected_missing` and
+  also fails. A strict expectation on an ineligible row, an eligible row
+  claiming `ineligible`, or an unknown value is `cache_signal_invalid` and
+  fails. Real-clock T1/T5-hit are `dynamic` and classified only from raw
+  hits/misses, never counted as strict. v2/v3 rows must carry an explicit
+  `cache_expectation`; v1 rows without it are `legacy_unknown` and stay
+  non-strict. Per-class `cache_expectation_counts` shows the distribution of
+  all rows (including `legacy_unknown`). `cache_expected_checked` counts strict
+  rows only. `warmup_hit_confirmed` and `hot_arm_eligible` (freeze + hit config
+  + warmup hit) remain in meta; a controlled hit arm needs freeze plus warmup
+  and strict rows.
+- Verify: every v3 row carries `verify_required`. A timed run writes
+  `verify_required=false`; a non-null `verify_ok=Some(true)` on such a row is
+  an inconsistency, `verify_signal_invalid`, and fails. A verify run writes
+  `verify_required=true` and passes only with `verify_ok=Some(true)`; null is
+  `verify_missing_required` and false is `verify_failures`. A missing v3
+  `verify_required` is also invalid. Any row with `verify_ok=Some(false)`
+  always fails as `verify_failures` (checked before the required flag),
+  including v1/v2. v1/v2 have no `verify_required` and are not reclassified merely for
+  lacking it; their explicit false still fails. Summary reports
+  `verify_required_rows`, `verify_failures`, `verify_missing_required` and
+  `verify_signal_invalid`.
+- Delta scopes (v3): `cache_delta_scope="leg"` and the four
+  `cache_*_delta` values are per leg. Only the cache-eligible primary row
+  owns lookup deltas; light/ineligible paired rows are zero. Class cache sums
+  still filter `cache_eligible` rows. `transport_delta_scope="iteration"`:
+  `requests_delta`, `completed_delta`, `failed_delta`,
+  `cancelled_delta` are whole-iteration transport totals duplicated on both
+  paired rows and must not be summed across paired rows.
+  `leg_requests=open_count` and `leg_finished` (true only for
+  `round.finished`, any kernel outcome) carry the per-leg facts that can be
+  attributed without guessing. v2 raw lacks these scope markers and carried
+  iteration cache totals on both rows; treat its cache deltas as legacy and
+  do not aggregate raw v2 rows by adding both legs.
+- Run completeness (v3): every measured raw row carries
+  `run_rows_expected = count * legs` and a zero-based `run_row_ordinal`.
+  Offline per-run checks require both fields on every v3 row, one consistent
+  expected value, observed v3 row count == expected, and ordinals exactly
+  `0..n-1` once each. Otherwise the run gains
+  `run_completeness_metadata_missing=...`, `inconsistent_rows_expected=...`,
+  `incomplete_run_rows=...` or `row_ordinals_invalid=...`, and the top-level
+  `failed`/exit are 1. This catches a truncated non-empty member and field
+  stripping, not only zero-line files. v1/v2 raw predates these fields and is
+  not retroactively judged by them (legacy completeness remains unknown).
 
-Summary schema is `gperf-summary-v2`. Per class it records `tasks`,
+Summary schema is `gperf-summary-v3`. Per class it records `tasks`,
 `completed`, `non_completed`, `outcomes`, per-metric `coverage`
 (`{present, missing}`), and nearest-rank quantiles whose `n` is that metric's
 denominator (never silently tasks). `local_finish_us` keeps failed rows that
-have a terminal stamp. `failed` and `failure_reasons` mark any non-completed
-outcome (`aborted`, `deliver_refused`, `timeout`, `unfinished`, ...), verify
-failure, quiescent timeout, missing `local_finish_us`, completed row missing
-`ser_us`, or strict cache mismatch. The same rule drives process exit 1, as
-do a missing row / row-count mismatch / harness abort; `--summarize` exits 1
-when any run has `failed`. Failed rows stay in raw and denominators: no
-filtering, winsorizing or rerun-to-green.
+have a terminal stamp. `row_is_failure`, class/run summaries and process exit
+all share the same verify/cache helpers (never an exit path that defaults a
+missing signal to pass). A round.finished is `completed` only when its
+`kernel_outcome` is `Continued`; `Stale`, `Stopped`, `ScheduleGrace`, other
+values and missing outcome become `kernel_stale`, `kernel_stopped`,
+`kernel_schedule_grace`, `kernel_not_continued` and `kernel_outcome_missing`;
+`round.aborted` stays `aborted`. `failed` and `failure_reasons` mark every
+non-completed outcome, verify failures/missing/invalid signals, quiescent
+timeout, missing `local_finish_us`, completed row missing `ser_us`, strict
+cache mismatch/missing signal, missing/unknown/invalid cache expectations,
+and empty raw file members / mixed configs, observer modes or sample schemas.
+The same rule drives process exit 1, as do a missing row / row-count mismatch /
+harness abort. Failed rows stay in raw and denominators: no filtering,
+winsorizing or rerun-to-green.
+
+Offline summary schema is `gperf-offline-summary-v3`. It adds `empty_files`,
+top-level `failed` and `failure_reasons`. The top-level failed state is true
+when any input file has zero valid JSONL rows (`empty_raw_file:<path>`), no
+runs exist (`no_runs`), any run has failed (including a truncated or
+metadata-stripped v3 run reported by `run[<run_id>]: incomplete_run_rows=...`),
+or the pooled run itself has failed
+— including when every individual run looked green, e.g. `pooled:
+mixed_configs=2`, `pooled: mixed_observer_modes=2` or `pooled:
+mixed_sample_schemas=2`. Run reasons are prefixed `run[<run_id>]: ...` and
+pooled reasons `pooled: ...` so the source is unambiguous. `--summarize`
+exits 1 whenever this top-level `failed` is true; empty and failed members are
+never silently dropped.
 
 ABBA/BAAB stays an external runner responsibility: one process and `run_id`
 is one arm slot; GPerf does not schedule or label arms itself. Predeclare the
