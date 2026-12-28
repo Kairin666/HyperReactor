@@ -7925,7 +7925,7 @@ fn request_cache_shadow_matches_history_produced_by_archive_edit_as() {
     let original = ArchivePoint::committed(
         vec![
             json!({"role": "system", "content": "stable policy"}),
-            json!({"role": "user", "content": vec![{"type": "input_text", "text": "original body"}]}),
+            json!({"role": "user", "content": [{"type": "input_text", "text": "original body"}]}),
         ],
         assembly::core_tools(),
         WireProtocol::Functions,
