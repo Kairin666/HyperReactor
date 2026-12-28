@@ -8,10 +8,10 @@
 use hyperreactor_kernel::{
     Handle, Rights, Ring,
     adapter::Candidate,
-    contract::config::{ExternalSpec, HostConfig, RpmClass, SourceKind, TargetKind},
+    contract::config::{ExternalSpec, RpmClass, SourceKind, TargetKind},
     contract::TriggerConfig,
     host::{
-        Host, HostDeps, ManualClock,
+        Host, HostDeps, ManualClock, config::HostConfig,
         program::tools::task_hash,
         testing::{ActScript, RecordingDevice, scene},
     },
