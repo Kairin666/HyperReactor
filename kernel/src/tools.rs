@@ -738,6 +738,28 @@ impl Kernel {
         Ok(stream)
     }
 
+    /// An input already waiting when the scene changed, or a new input still
+    /// based on an old change sample, must not start in the new scene. Keep
+    /// reservations and receipts of in-flight jobs intact. A release is
+    /// cleanup, and output-only jobs do not target the document.
+    pub(crate) fn expire_program_inputs(&mut self, only: Option<Stream>, now: u64) {
+        for round in &mut self.tools.rounds {
+            if only.is_some_and(|stream| stream != round.stream)
+                || !round.effect
+                || round.turn.target().program_id().is_none()
+            {
+                continue;
+            }
+            let Some(call) = round.calls.first() else { continue };
+            if call.state == Status::Waiting
+                && !matches!(call.resources, Claim::Output(_))
+                && !matches!(call.action, Some(Action::KeyUp { .. } | Action::ButtonUp { .. }))
+            {
+                round.deadline = Some(round.deadline.map_or(now, |old| old.min(now)));
+            }
+        }
+    }
+
     /// Submit one device effect on behalf of a model round's macro step. The
     /// effect gets its own local kernel stream so that it passes the same
     /// permission, resource-reservation and final-validation path as any other

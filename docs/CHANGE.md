@@ -156,6 +156,12 @@ Trigger age limits to this invocation. A subsequent effect waiting for a resourc
 Later captures and repeat reads cannot refresh that deadline. Unread samples and failed
 reads add no limit to the program's actions.
 
+When the host detects a new scene generation, it expires program input still waiting
+for dispatch. A program that read the old change sample also gets `Stale` for new
+input based on that invocation, even if the page returns to its previous URL. A DOM
+revision alone does not change the generation. In-flight actions keep their actual
+receipts. Output and explicit key or button releases keep their existing checks.
+
 Ordinary captures continue to supply `latest_frame()`. Watcher samples remain in the
 bounded media timeline and never replace the program publisher. A program that needs
 the triggering pixels should use `change_frame()`. Delegated call frames still use

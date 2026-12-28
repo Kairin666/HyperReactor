@@ -5697,6 +5697,9 @@ impl Host {
     }
 
     fn on_scene_changed(&mut self, now: u64, initial_observation: bool) {
+        if !initial_observation {
+            self.harness.kernel_mut().expire_program_inputs(None, now);
+        }
         self.bridge.invalidate_candidates(self.scene.epoch);
         self.preroll.invalidate(self.scene.generation, now, &self.bus);
         self.expire_views(now);

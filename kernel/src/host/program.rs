@@ -1527,6 +1527,13 @@ impl InProcRunner {
                     }
                 };
                 if let Ok(stream) = &result {
+                    // A successful change_frame read binds later inputs to the
+                    // original scene, even if the worker kept the pixels.
+                    if running.turn.as_ref().is_some_and(|turn| turn.evidence_us().is_some())
+                        && host.change_sample_moved(running.round)
+                    {
+                        host.kernel_mut().expire_program_inputs(Some(*stream), now);
+                    }
                     host.bridge_mut().track_local(*stream);
                     running.effects.push((call, *stream));
                     if let Some(state) = host.rounds_mut().get_mut(running.round) {
