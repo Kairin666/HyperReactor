@@ -149,7 +149,7 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 | `Effect(any / track)` | **模型轮不能直接用 `program_any_click_dynamic` / `program_track_click`**（内核要求程序轮 Turn）。改为投给宿主绑定的工具 Trigger：`Host::bind_tool_handle("any" / "track", handle)`；句柄存在时用 `kernel.call` 投递负载（`any`：`{"task","count","selector"}`；`track`：`{"track"}`；有显式额外资源类时两者另带 `extra_resources`，由内置工具程序绑定到最终本地 click），程序轮执行后回复作为该调用的工具结果；句柄不存在时返回明确错误回执、不执行任何效果。工具 Trigger 只能被**调用**到达（带回复通道），信号不行 |
 | `Manage` | `harness.tg(&mut turn, line, now)`（流中即时执行），回执作为该调用的工具结果；Ring 2 由 tg 暴露策略只接受 `+`；`new self` 仍等提交阶段 |
 | `Signal` | 配方路由名 → `kernel.signal_with`（带 `harness.has(…, "signal")` 授权）；`Tn` 编号 → 同上；否则按信号名 `kernel.signal_named_with`；负载与认证发送者随信号进入轮次，`Signal` 输入块由内核放进提示；超限负载由内核拒绝并变成明确回执；子轮次由宿主接管 |
-| `Call` | `kernel.call`，子轮次由宿主接管，`Reply::poll` 的返回值作为工具结果（流上轮询）；超时或取消变成错误回执 |
+| `Call` | `kernel.call` 后宿主接管子轮次，将 `Reply::poll` 的返回值作为工具结果。若 `programs.call_timeout_ms` 为正，宿主从接收调用起计时，将回复期限纳入 `next_wake_us`。期限到达时仍未收到回复或调用被取消会产生错误回执。零值不给模型发起的调用另设回复期限 |
 | `Reply` | `kernel.reply(&mut turn, value)`（流中即时执行） |
 | `Edit` / `Sql` | 本基线没有接上下文归档，返回明确错误回执 |
 | `Program` | 按名字或编号在 `ProgramRegistry` 里找修订，再找绑定该修订的实例并投递；找不到时错误回执 |

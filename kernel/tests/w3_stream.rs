@@ -425,7 +425,12 @@ struct ManualRig {
 
 impl ManualRig {
     fn new(symbols: Vec<HCfgSymbol>, registry: ProgramRegistry) -> Self {
+        Self::with_call_timeout(symbols, registry, 0)
+    }
+
+    fn with_call_timeout(symbols: Vec<HCfgSymbol>, registry: ProgramRegistry, timeout_ms: u64) -> Self {
         let mut config = HostConfig::default();
+        config.programs.call_timeout_ms = timeout_ms;
         config.tools.enabled = false;
         config.concurrency.slots = 16;
         config.symbols = symbols;
@@ -2597,6 +2602,169 @@ fn w3_r1a_menu_follows_installed_macro_handler_ring_and_protocol() {
     for index in 0..4 {
         let _ = rig.transport.sink(index).send(done());
     }
+}
+
+#[test]
+fn model_call_wake_uses_the_deadline_before_and_after_stream_completion() {
+    for (complete, barrier) in [(false, false), (true, false), (true, true)] {
+        let (mut rig, parent, caller) = start_model_call(100);
+        if barrier {
+            assert!(caller.send(args_done("wait", "wait", json!({"ms":1}))));
+            assert!(caller.send(args_done("after", "speak", json!({"text":"settled"}))));
+        }
+        if complete {
+            assert!(caller.send(args_done("renew", "renew", json!({}))));
+            assert!(caller.send(done()));
+        }
+        rig.step();
+        let deadline = rig
+            .host
+            .llm_rounds()
+            .iter()
+            .find(|r| r.source == parent)
+            .and_then(|r| r.pending_calls.first())
+            .and_then(|call| call.deadline);
+        assert_eq!(
+            deadline,
+            Some(rig.now + 100 * MS),
+            "refused {:?}",
+            rig.refused()
+        );
+        let deadline = deadline.unwrap();
+        let callee = rig.transport.sink(1);
+        for _ in 0..4 {
+            rig.step();
+        }
+        assert_eq!(
+            rig.host.next_wake_us(),
+            Some(deadline),
+            "completed={complete}"
+        );
+        rig.now = deadline - 1;
+        rig.host.step(rig.now);
+        assert!(rig.refused().is_empty());
+        assert!(rig.spoken().is_empty());
+        assert_eq!(rig.host.next_wake_us(), Some(deadline));
+        rig.now = deadline;
+        rig.host.step(rig.now);
+        let refused = rig.refused();
+        assert_eq!(refused.len(), 1, "completed={complete} {refused:?}");
+        assert!(
+            refused[0].data["reason"]
+                .as_str()
+                .unwrap()
+                .contains("did not answer in time")
+        );
+        if !complete {
+            assert!(caller.send(args_done("renew", "renew", json!({}))));
+            assert!(caller.send(done()));
+        }
+        assert!(callee.send(args_done("late", "reply", json!({"value":"late"}))));
+        assert!(callee.send(args_done("continue", "renew", json!({}))));
+        assert!(callee.send(done()));
+        assert!(rig.until(|r| r.host.llm_rounds().is_empty()));
+        assert_eq!(
+            rig.refused()
+                .iter()
+                .filter(|event| event.data["op"] == "call")
+                .count(),
+            1
+        );
+        assert_eq!(rig.spoken().len(), usize::from(barrier));
+    }
+}
+
+#[test]
+fn model_call_wake_is_idle_without_a_timeout_and_forgets_an_answered_call() {
+    for timeout_ms in [0, 100] {
+        let (mut rig, parent, caller) = start_model_call(timeout_ms);
+        rig.step();
+        let callee = rig.transport.sink(1);
+        let at = rig.now + 100 * MS;
+        let idle = 3_600_000_000; // Only the Trigger lifetime remains.
+        assert_eq!(
+            rig.host.next_wake_us(),
+            Some(if timeout_ms == 0 { idle } else { at })
+        );
+        assert!(callee.send(args_done("ok", "reply", json!({"value":1}))));
+        rig.step();
+        let round = rig
+            .host
+            .llm_rounds()
+            .iter()
+            .find(|r| r.source == parent)
+            .unwrap();
+        assert!(round.pending_calls.is_empty());
+        assert_eq!(rig.host.next_wake_us(), Some(idle));
+        rig.now = at;
+        rig.host.step(at);
+        assert!(rig.refused().is_empty());
+        for sink in [caller, callee] {
+            assert!(sink.send(args_done("keep", "renew", json!({}))));
+            assert!(sink.send(done()));
+        }
+        assert!(rig.until(|r| r.host.llm_rounds().is_empty()));
+        assert!(rig.refused().is_empty());
+    }
+}
+
+#[test]
+fn model_call_wake_tracks_the_earliest_outstanding_reply() {
+    let (mut rig, parent, caller) = start_model_call(100);
+    register_model_callee(&mut rig, parent, 2);
+    rig.step();
+    let first = rig.transport.sink(1);
+    let first_due = rig.now + 100 * MS;
+    rig.now += 20 * MS;
+    assert!(caller.send(args_done("second", "call", json!({"to":"T3","args":{}}))));
+    rig.step();
+    let second = rig.transport.sink(2);
+    let second_due = rig.now + 100 * MS;
+    assert_eq!(rig.host.next_wake_us(), Some(first_due));
+    assert!(first.send(args_done("ok", "reply", json!({"value":1}))));
+    rig.step();
+    assert_eq!(rig.host.next_wake_us(), Some(second_due));
+    rig.now = first_due;
+    rig.host.step(rig.now);
+    assert!(rig.refused().is_empty());
+    assert_eq!(rig.host.next_wake_us(), Some(second_due));
+    rig.now = second_due;
+    rig.host.step(rig.now);
+    assert_eq!(rig.refused().len(), 1);
+    assert_eq!(rig.refused()[0].data["seq"], 2);
+    for sink in [first, second, caller] {
+        assert!(sink.send(args_done("keep", "renew", json!({}))));
+        assert!(sink.send(done()));
+    }
+    assert!(rig.until(|r| r.host.llm_rounds().is_empty()));
+}
+
+fn start_model_call(timeout_ms: u64) -> (ManualRig, Handle, EventSink) {
+    let mut rig = ManualRig::with_call_timeout(vec![], ProgramRegistry::new(), timeout_ms);
+    let parent = rig.register(
+        0,
+        Ring::System,
+        model_trigger("parent", Protocol::Functions, vec!["call", "speak"]),
+    );
+    register_model_callee(&mut rig, parent, 1);
+    rig.fire("parent");
+    assert!(rig.until(|r| r.requests().len() == 1));
+    let caller = rig.transport.sink(0);
+    assert!(caller.send(args_done("query", "call", json!({"to":"T2","args":{}}))));
+    (rig, parent, caller)
+}
+
+fn register_model_callee(rig: &mut ManualRig, parent: Handle, slot: usize) {
+    let mut child = model_trigger("unused", Protocol::Functions, vec!["reply"]);
+    child.source.kind = SourceKind::Signal;
+    child.source.external = None;
+    child.source.signal = Some(SignalSpec { name: "*".into() });
+    child.source.call_only = Some(true);
+    let target = rig.register(slot, Ring::Reactor, child);
+    rig.host
+        .harness_mut()
+        .allow(parent, target, "signal")
+        .unwrap();
 }
 
 #[test]
