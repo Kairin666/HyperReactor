@@ -1079,10 +1079,7 @@ fn lifecycle_verb(line: &str) -> Option<&'static str> {
 }
 
 fn lifecycle_allows(round: &ModelRound, verb: &str) -> bool {
-    round.config.as_ref().is_none_or(|config| {
-        config.output.lifecycle.is_empty()
-            || config.output.lifecycle.iter().any(|allowed| allowed == verb)
-    })
+    round.config.as_ref().is_none_or(|config| config.output.permits_lifecycle(verb))
 }
 
 fn lifecycle_allows_line(round: &ModelRound, line: &str) -> bool {
@@ -1097,10 +1094,10 @@ fn lifecycle_allows_line(round: &ModelRound, line: &str) -> bool {
     // verb if a future config accepts it). It may never bypass NEW/COMMIT/
     // STOP grants; this is only the output allowlist.
     if line.trim().split_whitespace().next() == Some("sleep") {
-        let has = |verb: &str| config.output.lifecycle.iter().any(|a| a == verb);
+        let has = |verb: &str| config.output.permits_lifecycle(verb);
         return has("sleep") || (has("new") && has("stop"));
     }
-    lifecycle_verb(line).is_some_and(|verb| config.output.lifecycle.iter().any(|a| a == verb))
+    lifecycle_verb(line).is_some_and(|verb| config.output.permits_lifecycle(verb))
 }
 
 /// A shared Functions name does not authorize all of its target forms.

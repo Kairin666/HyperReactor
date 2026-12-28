@@ -584,6 +584,145 @@ fn reset_is_refused_without_authorization_and_exclusive_with_it() {
 }
 
 #[test]
+fn program_renew_respects_the_fired_lifecycle_allowlist_until_finish() {
+    use hyperreactor_kernel::contract::ConfigVersion;
+    for (mode, verbs, allowed, revoke) in [
+        (RenewMode::Explicit, vec!["pause"], false, false),
+        (RenewMode::Explicit, vec!["renew"], true, false),
+        (RenewMode::Explicit, vec![], true, false),
+        (RenewMode::Auto, vec!["pause"], false, false),
+        (RenewMode::Explicit, vec!["renew"], true, true),
+    ] {
+        let gate = Arc::new(AtomicBool::new(false));
+        let worker_gate = gate.clone();
+        let worker = ProgramSpec::new(91, limits()).entry(EntrySpec {
+            name: "renew".into(),
+            access: Access::Exclusive,
+            default: Policy::Ordered,
+            rights: Rights::ALL,
+            body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+                ctx.renew();
+                ctx.renew();
+                let _ = ctx.act(Action::Speak {
+                    text: "ready".into(),
+                });
+                let deadline = Instant::now() + WAIT_LIMIT;
+                while !worker_gate.load(Ordering::SeqCst)
+                    && !ctx.cancelled()
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            })),
+        });
+        let mut world = World::build(vec![worker], |_| {});
+        let mut config = to_function(external("go"), 91, "renew");
+        config.lifecycle.renew_mode = mode;
+        config.output.lifecycle = verbs.iter().map(|s| s.to_string()).collect();
+        let source = world.register(0, config.clone()).unwrap();
+        let event = Event::ExternalChannel {
+            channel: "go".into(),
+        };
+        assert_eq!(world.host.deliver(event, world.clock.now()), 1);
+        wait_condition("worker crossed the renew requests", || {
+            let now = world.clock.advance(100);
+            world.host.step(now);
+            !world.output.spoken().is_empty()
+        });
+        let requested = world.host.rounds().iter().any(|r| r.renew);
+        // Tighten or relax the next invocation while the first still owns
+        // its turn. Its Finish message must use the same policy as Renew.
+        if revoke {
+            assert!(
+                world
+                    .host
+                    .kernel_mut()
+                    .revoke(None, source, Rights::RENEW, |_, _, _| true)
+            );
+        } else if allowed || mode == RenewMode::Auto {
+            let mut next = config;
+            next.output.lifecycle = vec![if allowed { "pause" } else { "renew" }.into()];
+            let now = world.clock.now();
+            world
+                .host
+                .kernel_mut()
+                .replace_config(source, Arc::new(next), ConfigVersion::new(2).unwrap(), now)
+                .unwrap();
+        }
+        gate.store(true, Ordering::SeqCst);
+        pump_until_idle(&mut world);
+        let first = world
+            .host
+            .bus()
+            .snapshot(0)
+            .into_iter()
+            .find(|e| e.kind == EventKind::RoundFinished)
+            .unwrap();
+        let outcome = if revoke {
+            "Stopped"
+        } else if allowed || mode == RenewMode::Auto {
+            "Continued"
+        } else {
+            "ScheduleGrace"
+        };
+        assert_eq!(
+            (requested, &first.data["outcome"]),
+            (allowed, &json!(outcome)),
+            "{mode:?} {verbs:?}"
+        );
+        let running = world
+            .host
+            .kernel()
+            .state(source)
+            .is_some_and(|state| state.status().as_str() == "running");
+        assert_eq!(running, !revoke && (allowed || mode == RenewMode::Auto));
+        let refusals = |world: &World| {
+            world
+                .host
+                .bus()
+                .snapshot(0)
+                .into_iter()
+                .filter(|event| {
+                    event.kind.as_str() == "intent.refused" && event.data["op"] == "renew"
+                })
+                .collect::<Vec<_>>()
+        };
+        let first_refusals = refusals(&world)
+            .into_iter()
+            .filter(|event| event.round == first.round)
+            .collect::<Vec<_>>();
+        assert_eq!(first_refusals.len(), usize::from(!allowed));
+        if !allowed {
+            assert!(
+                first_refusals[0].data["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("output.lifecycle")
+            );
+        }
+        if running {
+            let count = refusals(&world).len();
+            assert_eq!(
+                world.host.deliver(
+                    Event::ExternalChannel {
+                        channel: "go".into()
+                    },
+                    world.clock.now()
+                ),
+                1
+            );
+            pump_until_idle(&mut world);
+            assert_eq!(
+                refusals(&world).len() > count,
+                allowed,
+                "the next call uses the edited policy"
+            );
+        }
+    }
+}
+
+#[test]
 fn program_output_boundaries_return_refusals_and_reset_on_the_next_round() {
     use hyperreactor_kernel::{host::program::ProgramError, tools::Status};
     let observed = Arc::new(Mutex::new(Vec::new()));

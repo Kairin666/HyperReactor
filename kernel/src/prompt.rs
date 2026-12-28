@@ -1822,8 +1822,7 @@ impl Kernel {
                     RenewMode::Auto => t.is_grace(),
                     RenewMode::Once => false,
                 };
-                useful && (c.output.lifecycle.is_empty()
-                    || c.output.lifecycle.iter().any(|verb| verb == "renew"))
+                useful && c.output.permits_lifecycle("renew")
             });
         Ok(t.profile().request_with_renewal(Value::Array(input), tools, hint))
     }

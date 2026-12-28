@@ -205,6 +205,7 @@ Preparing → Executing → Draining → Committing → Finished
 
 **程序轮的输出边界**随触发时的配置生效。热改从下一轮开始，同一 Trigger 的并发调用分别计数。
 
+- `ProgramCtx::renew()` 每轮最多提出一次续订请求。`output.lifecycle` 非空时必须含有 `renew`，否则宿主记录 `intent.refused`，程序结束消息也不能重新提出该请求。内核在轮次结束时检查实时续订权限。自动续期和静默宽限仍遵循 Trigger 的生命周期配置。
 - `output.actions` 非空时，程序提交的中间效果和最终内核动作都要列在其中。可用内核入口名，也可用 `dblclick` 表示 `dbl_click`、`fill` 表示 `type` 或 `fill_at`、`scroll` 表示滚动或坐标滚动、`key_down` 表示 `hold_key`。声明不会增加权限，派发时仍检查实时授权。
 - `output.max_actions` 默认每轮 128 个。每次入队扣一次，失败、取消或读取回执都不退还。未受理的请求不扣额度。长驻程序若要提交更多动作，应显式设置所需上限。旧式无配置槽位沿用原行为。
 - `submit` 和 `act` 在入队前遭拒时返回 `ProgramError::Refused`，宿主记录 `intent.refused`，不计作设备结算。直接以被禁止的内核动作为目标时，轮次中止并说明 `output.actions` 限制。
