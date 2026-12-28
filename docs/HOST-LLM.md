@@ -172,6 +172,8 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
 - `uncertain` 表示结果无法确认。宿主不会重放该动作，也不会放行依赖其成功的动作。
 - `rejected` 表示执行被拒绝或失败。内核还能给出 `denied`、`condition_failed`、`stale`、`skipped` 和 `cancelled`。入队前拒绝的调用沿用原错误回执。
 
+**委托动作回执**由内置 `any`、`track` 工具 Trigger 返回。成功时保留各自的选择结果。已下发的单次动作若以设备拒绝或结果不确定结束，仍有权收取回复的调用方会得到 `status` 为 `rejected` 或 `uncertain` 的错误回执。两种结果都阻止依赖其成功的动作，设备诊断留在宿主。动作只计入子轮账本。下发前被守卫拦截或回复权限失效时不附带设备状态。普通程序返回的同形 JSON 仍按程序值处理。
+
 **共享工具的输出范围**取触发时的配置，叠加当前权限和实际提供的入口。菜单、工具搜索和执行都按目标区分。特别是 `output.actions` 仅含 `type` 时，坐标填入也会被拒绝。原来依靠 `type` 填入坐标的配置应显式增加 `fill_at`，并在工具列表中提供该入口。
 
 | `output.actions` 中的名称 | 模型可使用的形式 |

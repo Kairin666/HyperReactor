@@ -969,6 +969,15 @@ impl Kernel {
         decision: crate::Decision,
         result: serde_json::Value,
     ) -> Result<(Status, crate::Outcome), Error> {
+        self.collect_answer(s, decision, Ok(result))
+    }
+
+    pub(crate) fn collect_answer(
+        &mut self,
+        s: Stream,
+        decision: crate::Decision,
+        answer: Result<serde_json::Value, crate::signals::DeviceFailure>,
+    ) -> Result<(Status, crate::Outcome), Error> {
         let i = self
             .tools
             .rounds
@@ -988,8 +997,13 @@ impl Kernel {
             return Err(Error::Busy);
         }
         let mut r = self.tools.rounds.remove(i);
-        if state == Status::Success && !r.aborted {
-            self.reply(&mut r.turn, result);
+        if !r.aborted
+            && matches!(
+                (state, &answer),
+                (Status::Success, Ok(_)) | (Status::Failed, Err(_))
+            )
+        {
+            self.answer(&mut r.turn, answer);
         }
         let outcome = self.complete(r.turn, (!r.aborted).then_some(decision));
         Ok((state, outcome))

@@ -86,10 +86,20 @@ impl From<(Value, ResourceRef)> for CallArgs {
     }
 }
 
+// A device failure is a terminal non-answer. Keep it out of the value
+// namespace: a program may legitimately return any JSON, including "status".
+#[derive(Debug)]
+pub(crate) enum DeviceFailure {
+    Rejected,
+    Uncertain,
+}
+
+type Answer = Result<Value, DeviceFailure>;
+
 // The sender is dropped before the wake guard, so a woken caller can always
 // observe either a value or disconnection. Bare kernel calls have no waiter.
 struct ReplySender {
-    tx: SyncSender<Value>,
+    tx: SyncSender<Answer>,
     wake: Option<WakeCaller>,
 }
 
@@ -220,7 +230,7 @@ pub struct Reply {
     sequence: u64,
     cancelled: Option<crate::programs::Cancellation>,
     grant: Option<crate::programs::Cancellation>,
-    rx: Receiver<Value>,
+    rx: Receiver<Answer>,
 }
 #[derive(Debug, PartialEq)]
 pub enum Poll {
@@ -230,6 +240,10 @@ pub enum Poll {
 }
 impl Reply {
     pub fn poll(&self, k: &Kernel, caller: &Turn) -> Poll {
+        self.poll_with_failure(k, caller).unwrap_or(Poll::Cancelled)
+    }
+
+    pub(crate) fn poll_with_failure(&self, k: &Kernel, caller: &Turn) -> Result<Poll, DeviceFailure> {
         if self.grant.as_ref().is_some_and(|g| g.cancelled())
             || caller.source != self.caller
             || caller.sequence != self.sequence
@@ -237,12 +251,12 @@ impl Reply {
             || !k.permits(self.caller, Rights::SIGNAL)
             || self.cancelled.as_ref().is_some_and(|c| c.cancelled())
         {
-            return Poll::Cancelled;
+            return Ok(Poll::Cancelled);
         }
         match self.rx.try_recv() {
-            Ok(v) => Poll::Returned(v),
-            Err(TryRecvError::Empty) => Poll::Pending,
-            Err(TryRecvError::Disconnected) => Poll::Cancelled,
+            Ok(answer) => answer.map(Poll::Returned),
+            Err(TryRecvError::Empty) => Ok(Poll::Pending),
+            Err(TryRecvError::Disconnected) => Ok(Poll::Cancelled),
         }
     }
 }
@@ -579,6 +593,10 @@ impl Kernel {
 
     /// Return only on the authenticated call's own reply channel.
     pub fn reply(&self, callee: &mut Turn, value: Value) -> bool {
+        self.answer(callee, Ok(value))
+    }
+
+    pub(crate) fn answer(&self, callee: &mut Turn, answer: Answer) -> bool {
         if !self.can_execute(callee) {
             return false;
         }
@@ -589,6 +607,6 @@ impl Kernel {
             return false;
         };
         msg.from.is_some_and(|from| self.permits(from, Rights::SIGNAL))
-            && port.tx.try_send(value).is_ok()
+            && port.tx.try_send(answer).is_ok()
     }
 }

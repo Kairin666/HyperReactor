@@ -1178,6 +1178,125 @@ fn prepare_tool_observation(rig: &mut Rig, mode: &str) -> Option<Tracker> {
 }
 
 #[test]
+fn selector_receipts_report_device_rejection_in_the_next_request() {
+    for mode in ["any", "track"] {
+        check_selector_receipt(mode, "rejected");
+    }
+}
+
+#[test]
+fn selector_receipts_distinguish_uncertain_effects_without_replay() {
+    for mode in ["any", "track"] {
+        check_selector_receipt(mode, "uncertain");
+    }
+}
+
+#[test]
+fn selector_receipts_keep_the_success_payload_and_release_dependents() {
+    for mode in ["any", "track"] {
+        check_selector_receipt(mode, "applied");
+    }
+}
+
+#[test]
+fn selector_receipts_hide_device_state_after_signal_revocation_or_before_dispatch() {
+    for mode in ["any", "track"] {
+        check_selector_receipt(mode, "revoked");
+        check_selector_receipt(mode, "guard");
+    }
+}
+
+fn check_selector_receipt(mode: &str, expected: &str) {
+    use hyperreactor_kernel::host::testing::ActScript;
+    let mut script = tool_script(mode);
+    script.insert(1, call("follow", "click", r#"{"x":17,"y":23,"after":[1]}"#));
+    let state = GuardPrograms::new();
+    let mut rig = Rig::new(vec![script, vec![completed()]], programs(&state));
+    let _tracker = prepare_tool_observation(&mut rig, mode);
+    let mut config = model_config();
+    if expected == "guard" {
+        config.validity.guards = vec![program_guard("click", "P17.deny")];
+    }
+    config.schedule.max_inflight = Some(1);
+    config.context.follow = true;
+    let caller = rig.register(config);
+    rig.device.script([match expected {
+        "applied" => ActScript::applied(),
+        "rejected" => ActScript::rejected("private device detail"),
+        "uncertain" | "revoked" | "guard" => ActScript::uncertain("private device detail"),
+        _ => unreachable!(),
+    }]);
+    if expected == "revoked" {
+        rig.device.hold_acts(true);
+        assert!(rig.host.deliver(Event::External, rig.now) >= 1);
+        assert!(rig.until(|r| r.acts().len() == 1));
+        assert!(
+            rig.host
+                .kernel_mut()
+                .revoke(None, caller, Rights::SIGNAL, |_, _, _| true)
+        );
+        rig.device.start_acts();
+        assert!(rig.drive_until(|_| true));
+        assert_eq!(rig.events(&EventKind::EffectUncertain).len(), 1);
+    } else {
+        rig.fire_and_settle();
+    }
+    rig.fire_and_settle();
+    let applied = expected == "applied";
+    assert_eq!(
+        rig.acts().len(),
+        if applied {
+            2
+        } else if expected == "guard" {
+            0
+        } else {
+            1
+        },
+        "{mode} {expected}"
+    );
+    let requests = rig.transport.requests();
+    assert_eq!(requests.len(), 2);
+    let input = &requests[1].input;
+    let receipt = |id: &str| {
+        let items: Vec<_> = input.iter().filter(|item| item["call_id"] == id).collect();
+        assert_eq!(items.len(), 2, "{mode} {expected} {id}: {items:?}");
+        assert_eq!(items[0]["type"], "function_call");
+        assert_eq!(items[1]["type"], "function_call_output");
+        serde_json::from_str::<serde_json::Value>(items[1]["output"].as_str().unwrap()).unwrap()
+    };
+    let result = receipt("c1");
+    let follow = receipt("follow");
+    let committed = rig.events(&EventKind::RoundCommitted);
+    let first = committed
+        .iter()
+        .find(|e| e.trigger == Some(caller))
+        .unwrap();
+    assert_eq!(first.data["effect_ledger"]["queued"], u64::from(applied));
+    if applied {
+        assert_eq!(follow["status"], "applied");
+        assert!(result.get("error").is_none());
+        if mode == "any" {
+            assert_eq!(result["count"], 1);
+        } else {
+            assert!(result["track"].is_string());
+        }
+    } else {
+        assert!(follow["error"].is_string(), "{mode} {follow}");
+        if matches!(expected, "revoked" | "guard") {
+            assert!(result.get("status").is_none(), "{mode} {result}");
+        } else {
+            assert_eq!(result["status"], expected, "{mode} {result}");
+        }
+        assert!(result["error"].is_string(), "{mode} {result}");
+        assert!(
+            !serde_json::to_string(input)
+                .unwrap()
+                .contains("private device detail")
+        );
+    }
+}
+
+#[test]
 fn declared_caller_guards_cover_direct_any_and_track_allow_deny_and_absent() {
     for mode in ["direct", "any", "track"] {
         for (reference, expect_act, needle) in [
