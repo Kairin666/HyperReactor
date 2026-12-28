@@ -434,6 +434,8 @@ steps.into_outbound()?;                             // 还有没人取走的轮�
 
 `kernel/src/host/macro_host.rs` 已把 T-MAC1 的注册表、版本化授权与调用器接到统一宿主。
 
+宏步骤的 `hold_key`、`key_down` 和 `hold_button` 由发起调用的轮次负责清理。直接宏目标使用自己的 Trigger 轮，模型调用宏时使用调用方的模型轮。跨步骤按住的输入会保留到显式抬起成功或该轮结束。设备拒绝按下时无需清理，结果不确定时按可能已经按下处理。清理回执记在所属轮的 `input.released` 或 `input.release_failed` 中，宏的效果账本仍按原动作及设备回执计数。
+
 - **入口**：Ring 1（或 Ring 0）的模型输出 `define`。旧形状 `{"target":"T2","code":"A","steps":[...]}` 会翻译成版本化宏 `id="T2.A"`，`version` 按已有版本递增；富形状 `{"macro":<MacroDef>,"bind":{"target":"T2","code":"A"},"grant":["T2"]}` 直接发布完整定义。无 `steps` 的旧形状收回字符绑定并退役所绑版本。Ring 2 的 `define` 被注册表按 Ring 方向拒绝且不落记录。
 - **旧式步骤依赖（T6）**：旧形状的每个步骤是 `{"<op>":{...},"after"?:[...]}`。`after` 沿用显式依赖语义：整数是 0 起步骤下标，字符串是 `sN` 步骤 id；`legacy_def` 把引用原样映射为宏步骤 `after`，不再全部置空。被依赖步骤必须成功（`effect` 收到应用回执、`program` 收到回复、`signal` 投递成功）；失败或未知结果让后继跳过并使宏返回失败，撤权/退役取消未开始步骤，自引用/环在发布时以 `StepCycle` 拒绝，未知引用在翻译时拒绝且不发布/不授权/不绑定。无 `after` 的步骤保持无依赖并可并行，返回步骤仍统计全部步骤。`signal` 成功只表示已投递，需下游结果时用 `program` 调用等回执或完整宏。旧式步骤里除 `after` 外的额外字段（`id`/`output`/`branch` 等）、`wait`、`any`/`track` 等不可表达的简写明确拒绝并提示改用完整宏；解析器只把“单个受支持操作 + 可选 `after`”的旧式步骤规范化，其余旧式步骤形状（额外同级字段、多个操作、非对象等）原样转交宿主 `legacy_def`，由调用轮的 `intent.refused` 给出清晰原因并保持零发布/零授权/零绑定/零动作，不再以通用 malformed-command 中止模型流。`define` 工具描述同步给出语法。
 - **发布者权限与禁止扩权**：发布前检查发布者（Ring 0 批准者同样是发布者）当前内核权限必须覆盖 `MacroDef.required_rights`（编译期保证它是全部步骤实际执行权限的并集：effect 含动作所需位；signal 含 `signal`；model 含 `inference`；program **同时**要求 `run` + `signal`，因为调用程序等于向程序 Trigger 发信号、`MacroStepHost::program` 会同时校验调用者的 `SIGNAL`）。缺少任一权限（例如无 `HID` 的 Ring 1 发布 click 宏，或无 `SIGNAL` 的 Ring 1 仅持 `RUN` 发布 program 宏）即通过调用轮次的 `intent.refused` 拒绝，不发布、不授权、不落字符绑定。Ring 2 不能发布宏。

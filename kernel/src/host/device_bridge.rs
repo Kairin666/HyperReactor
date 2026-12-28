@@ -221,6 +221,8 @@ pub enum MacroEffectTerminal {
 #[derive(Clone, Debug)]
 struct MacroEffectState {
     origin: MacroEffectOrigin,
+    /// Supplied only by the running step. Public audit fields carry no ownership.
+    input_owner: Option<RoundId>,
     /// True once this macro job reached the bridge commit point. A macro
     /// effect refused by a kernel guard before submission stays false.
     dispatched: bool,
@@ -618,10 +620,19 @@ impl DeviceBridge {
     /// queued/dispatched/settled events carry the same root, parent, invocation,
     /// step and stream. Re-registering the same stream replaces the entry.
     pub fn track_macro_effect(&mut self, origin: MacroEffectOrigin) {
+        self.register_macro_effect(origin, None);
+    }
+
+    pub(super) fn track_macro_step(&mut self, origin: MacroEffectOrigin, owner: RoundId) {
+        self.register_macro_effect(origin, Some(owner));
+    }
+
+    fn register_macro_effect(&mut self, origin: MacroEffectOrigin, input_owner: Option<RoundId>) {
         let stream = origin.stream;
         self.macro_effects.retain(|entry| entry.origin.stream != stream);
         self.macro_effects.push(MacroEffectState {
             origin,
+            input_owner,
             dispatched: false,
             terminal: None,
         });
@@ -1562,11 +1573,12 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
     let stream = job.ticket.stream();
     let round = state.rounds.by_stream(stream);
     let ledger_round = round.or_else(|| state.rounds.effect_round(stream));
-    let macro_origin = state
+    let macro_effect = state
         .macro_effects
         .iter()
-        .find(|entry| entry.origin.stream == stream)
-        .map(|entry| entry.origin.clone());
+        .find(|entry| entry.origin.stream == stream);
+    let macro_input_owner = macro_effect.and_then(|entry| entry.input_owner);
+    let macro_origin = macro_effect.map(|entry| entry.origin.clone());
     // The id the effect was queued under is the one the kernel call carries
     // on this stream. The bridge never invents a second, dispatch-order id:
     // an effect denied before this point keeps its queued id and does not
@@ -1872,7 +1884,7 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
             // Use only a direct round or a runner-registered owner. The
             // device's receipt decides which holds need eventual cleanup.
             let track = |input, action| PendingInput {
-                owner: round.or_else(|| {
+                owner: round.or(macro_input_owner).or_else(|| {
                     state.local.iter().find(|entry| entry.stream == stream)?.input_owner
                 }),
                 input,
