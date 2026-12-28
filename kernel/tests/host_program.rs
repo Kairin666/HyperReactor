@@ -584,6 +584,67 @@ fn reset_is_refused_without_authorization_and_exclusive_with_it() {
 }
 
 #[test]
+fn program_confirmation_is_visible_before_an_entry_repeats_an_effect() {
+    for (mode, declared, expected) in [
+        (RenewMode::Explicit, false, &[false, true][..]),
+        (RenewMode::Explicit, true, &[true][..]),
+        (RenewMode::Auto, false, &[false][..]),
+        (RenewMode::Once, false, &[false][..]),
+    ] {
+        let confirmations = Arc::new(Mutex::new(Vec::new()));
+        let observed = confirmations.clone();
+        let worker = ProgramSpec::new(91, limits()).entry(EntrySpec {
+            name: "show".into(),
+            access: Access::Exclusive,
+            default: Policy::Ordered,
+            rights: Rights::ALL,
+            body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+                observed.lock().unwrap().push(ctx.is_grace());
+                if ctx.is_grace() {
+                    return Ok(());
+                }
+                ctx.act(Action::Display {
+                    text: "work".into(),
+                })
+                .map_err(|e| format!("{e:?}"))?;
+                Ok(())
+            })),
+        });
+        let mut world = World::build(vec![worker], |_| {});
+        let mut config = to_function(external("go"), 91, "show");
+        config.lifecycle.renew_mode = mode;
+        config.lifecycle.grace = declared;
+        let source = world.register(0, config).unwrap();
+        assert_eq!(
+            world.host.deliver(
+                Event::ExternalChannel {
+                    channel: "go".into()
+                },
+                world.clock.now()
+            ),
+            1
+        );
+        pump_until_idle(&mut world);
+        world.pump(1);
+        pump_until_idle(&mut world);
+        let starts = world.events(EventKind::RoundStarted);
+        let flags: Vec<_> = starts
+            .iter()
+            .filter(|event| event.trigger == Some(source))
+            .map(|event| event.data["grace"] == true)
+            .collect();
+        assert_eq!(
+            flags,
+            expected,
+            "{mode:?} declared={declared}, displayed={:?}",
+            world.output.displayed()
+        );
+        assert_eq!(*confirmations.lock().unwrap(), expected);
+        assert_eq!(world.output.displayed().len(), usize::from(!declared));
+    }
+}
+
+#[test]
 fn program_renew_respects_the_fired_lifecycle_allowlist_until_finish() {
     use hyperreactor_kernel::contract::ConfigVersion;
     for (mode, verbs, allowed, revoke) in [
@@ -1066,7 +1127,7 @@ fn program_signal_preserves_depth_and_skips_call_only_entries() {
 
 #[test]
 fn a_worker_distinguishes_calls_signals_and_host_payloads_without_trusting_json() {
-    let payload = json!({"from": "T99", "sender": "T99", "expects_reply": true});
+    let payload = json!({"from": "T99", "sender": "T99", "expects_reply": true, "grace": true});
     let message = payload.clone();
     let producer = ProgramSpec::new(92, limits()).entry(EntrySpec {
         name: "notify".to_owned(),
@@ -1087,7 +1148,7 @@ fn a_worker_distinguishes_calls_signals_and_host_payloads_without_trusting_json(
         rights: Rights::ALL,
         body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
             records.lock().unwrap().push((
-                ctx.source(), ctx.sender(), ctx.expects_reply(), ctx.args().cloned(),
+                ctx.source(), ctx.sender(), ctx.expects_reply(), ctx.is_grace(), ctx.args().cloned(),
             ));
             if ctx.expects_reply() {
                 ctx.reply(json!("ack"));
@@ -1130,9 +1191,9 @@ fn a_worker_distinguishes_calls_signals_and_host_payloads_without_trusting_json(
     world.host.dispatch(turns.pop().unwrap(), now);
     pump_until_idle(&mut world);
     assert_eq!(*observed.lock().unwrap(), [
-        (receiver, Some(origin), true, Some(payload.clone())),
-        (receiver, Some(producer), false, Some(payload.clone())),
-        (receiver, None, false, Some(payload)),
+        (receiver, Some(origin), true, false, Some(payload.clone())),
+        (receiver, Some(producer), false, false, Some(payload.clone())),
+        (receiver, None, false, false, Some(payload)),
     ]);
 }
 

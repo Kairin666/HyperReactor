@@ -271,6 +271,7 @@ pub struct ProgramCtx {
     program: u64,
     function: String,
     event: u64,
+    grace: bool,
     sender: Option<Handle>,
     expects_reply: bool,
     args: Option<Value>,
@@ -299,6 +300,13 @@ impl ProgramCtx {
     /// Opaque host-owned reference of the event that started the round.
     pub fn event(&self) -> u64 {
         self.event
+    }
+
+    /// True for a confirmation turn, whether scheduled after silence or
+    /// declared by the Trigger. Check before repeating a completed effect.
+    /// Only the kernel's turn supplies this flag, never the argument payload.
+    pub fn is_grace(&self) -> bool {
+        self.grace
     }
 
     /// Immediate sender recorded by the kernel for this call or payload.
@@ -1376,6 +1384,7 @@ impl InProcRunner {
             .unwrap_or_default();
         let exclusive = host.rounds().get(round).is_some_and(|r| r.exclusive);
         let source = invocation.turn.source();
+        let grace = invocation.turn.is_grace();
         let sender = invocation.turn.sender();
         let expects_reply = invocation.turn.expects_reply();
         let args = invocation.turn.arguments().cloned();
@@ -1410,6 +1419,7 @@ impl InProcRunner {
                 program: context_program,
                 function: context_function,
                 event,
+                grace,
                 sender,
                 expects_reply,
                 args,
