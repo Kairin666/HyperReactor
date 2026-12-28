@@ -3560,6 +3560,7 @@ impl Host {
     /// until the round ends.
     pub fn begin_round(&mut self, turn: Turn, now: u64) -> RoundId {
         let source = turn.source();
+        let grace = turn.is_grace();
         let origin = self.pending_round_origin.take();
         let id = self.rounds.begin(turn, now);
         // Capture the event cursor before this round's first event is emitted.
@@ -3590,6 +3591,9 @@ impl Host {
             |r| (r.kind, r.version.get(), r.attribution_json()),
         );
         let mut data = json!({"target": kind.as_str(), "version": version});
+        if grace {
+            data["grace"] = json!(true);
+        }
         if let (Some(target), Some(attribution)) = (data.as_object_mut(), attribution.as_object()) {
             for (key, value) in attribution {
                 target.insert(key.clone(), value.clone());

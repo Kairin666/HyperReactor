@@ -607,6 +607,10 @@ fn silence_schedules_exactly_one_grace_round_and_grace_silence_ends() {
     // round ends: `settle` steps until nothing is in flight, so it has run.
     fixture.settle();
     assert_eq!(fixture.transport.requests().len(), 2, "exactly one Grace round");
+    let starts = fixture.events(&EventKind::RoundStarted);
+    assert_eq!(starts.len(), 2);
+    assert!(starts[0].data.get("grace").is_none());
+    assert_eq!(starts[1].data["grace"], true);
     assert_ne!(fixture.status(handle), Status::PendingGrace);
     assert_ne!(fixture.status(handle), Status::InGrace);
     assert_eq!(fixture.events(&EventKind::RoundFinished).len(), 2);
