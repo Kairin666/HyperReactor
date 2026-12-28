@@ -3019,7 +3019,9 @@ impl StepHost for MacroStepHost<'_> {
         // Register before the same drive's `dispatch_effects` can run, so the
         // bridge enriches dispatched/applied/rejected/uncertain with the same
         // tuple. The queued event is emitted here exactly once.
-        self.host.bridge_mut().track_macro_effect(origin.clone());
+        // Keep holds with the invoking round across step boundaries. Device
+        // policy and the invocation's own effect ledger remain independent.
+        self.host.bridge_mut().track_macro_step(origin.clone(), self.caller_round);
         self.host.bus.emit(
             self.now,
             EventKind::EffectQueued,

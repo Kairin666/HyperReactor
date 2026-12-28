@@ -1050,6 +1050,204 @@ fn high_risk_def(id: &str, version: u32) -> Value {
     )
 }
 
+fn hold_def(op: &str, text: &str) -> Value {
+    macro_def(
+        "41",
+        1,
+        json!([]),
+        "bool",
+        json!([
+            {"id": "down", "after": [], "rights": ["hid"], "body": {"kind": "effect", "op": op, "args": {"text": text}, "resources": ["hid"], "high_risk": true}},
+            {"id": "ret", "after": ["down"], "rights": [], "body": {"kind": "return", "value": true}}
+        ]),
+        json!(["hid"]),
+        json!({"actions": [op], "resources": ["hid"], "max_effects": 1, "allow_high_risk": true}),
+    )
+}
+
+#[test]
+fn macro_input_cleanup_follows_direct_round_and_keeps_the_real_effect_receipt() {
+    use hyperreactor_kernel::adapter::{DeviceRequest, MouseButton, ReleaseRequest};
+    for (op, text, expected) in [
+        ("hold_key", "Shift", ReleaseRequest::keys(&["Shift"])),
+        ("key_down", "Shift", ReleaseRequest::keys(&["Shift"])),
+        (
+            "hold_button",
+            "left",
+            ReleaseRequest::buttons(&[MouseButton::Left]),
+        ),
+    ] {
+        for (answer, event, success, cleanup) in [
+            (ActScript::applied(), EventKind::EffectApplied, true, true),
+            (
+                ActScript::rejected("busy"),
+                EventKind::EffectRejected,
+                false,
+                false,
+            ),
+            (
+                ActScript::uncertain("interrupted"),
+                EventKind::EffectUncertain,
+                false,
+                true,
+            ),
+        ] {
+            let mut rig = Rig::start_without_model(&direct_only_without_model(41, None, "auto", 5));
+            let source = rig.handle("T1");
+            publish(&mut rig, &hold_def(op, text), &[source]);
+            rig.device.script([answer]);
+            rig.deliver("r2");
+            let finished = rig.events("macro.finished");
+            assert_eq!(finished.len(), 1, "{op}");
+            assert_eq!(
+                finished[0].data["kind"] == "returned",
+                success,
+                "{op}: {finished:?}"
+            );
+            assert_eq!(rig.acts().len(), 1, "{op}");
+            let effects = rig.events_of(event);
+            assert_eq!(effects.len(), 1, "{op}");
+            assert!(finished[0].round.is_some());
+            assert_eq!(effects[0].data["parent_round"], json!(finished[0].round));
+            assert_eq!(
+                effects[0].data["invocation"],
+                finished[0].data["invocation"]
+            );
+            assert_eq!(finished[0].data["derived_effect_ledger"]["queued"], 1);
+            let releases: Vec<_> = rig
+                .device
+                .requests()
+                .into_iter()
+                .filter_map(|(_, request, _)| match request {
+                    DeviceRequest::Release(release) => Some(release),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                releases,
+                vec![expected.clone(); usize::from(cleanup)],
+                "{op}"
+            );
+            if cleanup {
+                assert!(rig.until(|r| !r.events("input.released").is_empty()));
+                let receipts = rig.events("input.released");
+                assert_eq!(receipts.len(), 1);
+                assert_eq!(receipts[0].round, finished[0].round);
+            }
+            assert!(rig.transport.requests().is_empty());
+        }
+    }
+}
+
+#[test]
+fn macro_input_cleanup_does_not_repeat_an_explicit_lift() {
+    use hyperreactor_kernel::adapter::DeviceRequest;
+    for (down, up, text) in [
+        ("hold_key", "key_up", "Shift"),
+        ("hold_button", "button_up", "left"),
+    ] {
+        let mut rig = Rig::start_without_model(&direct_only_without_model(41, None, "auto", 5));
+        let source = rig.handle("T1");
+        let mut def = hold_def(down, text);
+        def["effects"]["actions"] = json!([down, up]);
+        def["effects"]["max_effects"] = json!(2);
+        def["steps"][1]["after"] = json!(["lift"]);
+        def["steps"].as_array_mut().unwrap().insert(
+            1,
+            json!({
+                "id": "lift", "after": ["down"], "rights": ["hid"],
+                "body": {"kind": "effect", "op": up, "args": {"text": text},
+                    "resources": ["hid"], "high_risk": true}
+            }),
+        );
+        publish(&mut rig, &def, &[source]);
+        rig.deliver("r2");
+        let finished = rig.events("macro.finished");
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].data["kind"], "returned", "{up}: {finished:?}");
+        assert_eq!(finished[0].data["derived_effect_ledger"]["applied"], 2);
+        assert!(rig.events("input.released").is_empty());
+        let releases = rig
+            .device
+            .requests()
+            .into_iter()
+            .filter(|(_, request, _)| matches!(request, DeviceRequest::Release(_)))
+            .count();
+        // Only button_up itself uses the release request on the wire.
+        assert_eq!(releases, usize::from(up == "button_up"));
+    }
+}
+
+#[test]
+fn macro_input_cleanup_model_call_uses_the_invoking_round() {
+    use hyperreactor_kernel::adapter::{DeviceRequest, ReleaseRequest};
+    let mut rig = Rig::start(
+        &host_config(vec![publisher(0, "supervisor", "run")]),
+        vec![vec![answer("m1", "macro", r#"{"id":"41"}"#), done()]],
+    );
+    let h = rig.handle("T1");
+    publish(&mut rig, &hold_def("hold_key", "Shift"), &[h]);
+    rig.deliver("run");
+    let invoked = rig.events("macro.invoked");
+    assert_eq!(
+        invoked.len(),
+        1,
+        "refusals: {:?}",
+        rig.events("intent.refused")
+    );
+    let finished = rig.events("macro.finished");
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].data["kind"], "returned");
+    assert_eq!(rig.acts().len(), 1);
+    assert!(rig.until(|r| !r.events("input.released").is_empty()));
+    let releases = rig.events("input.released");
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].round, invoked[0].round);
+    assert!(
+        rig.device
+            .requests()
+            .iter()
+            .any(|(_, request, _)| matches!(request,
+                DeviceRequest::Release(r) if *r == ReleaseRequest::keys(&["Shift"])
+            ))
+    );
+}
+
+#[test]
+fn macro_input_cleanup_after_run_revocation_keeps_the_late_receipt() {
+    let mut rig = Rig::start_without_model(&direct_only_without_model(41, None, "auto", 5));
+    let source = rig.handle("T1");
+    publish(&mut rig, &hold_def("hold_button", "left"), &[source]);
+    rig.device.hold_acts(true);
+    assert_eq!(rig.start_delivery("r2"), 1);
+    rig.wait_for_held_act(1);
+    let ticket = rig.device.held_tickets()[0];
+    assert!(rig.device.start_held(ticket));
+    assert!(
+        rig.host
+            .kernel_mut()
+            .revoke(None, source, Rights::RUN, |_, _, _| true)
+    );
+    let id = *rig.host.macro_runner().invocations().last().unwrap();
+    wait_for_cancelled_outcome(&mut rig, id, "CallerCancelled");
+    assert!(rig.events("macro.finished").is_empty());
+    assert!(rig.device.answer_held(ticket, ActScript::applied()));
+    rig.settle();
+    let finished = rig.events("macro.finished");
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].data["kind"], "cancelled");
+    assert_eq!(finished[0].data["derived_effect_ledger"]["applied"], 1);
+    assert_eq!(rig.acts().len(), 1);
+    assert_eq!(rig.events_of(EventKind::EffectApplied).len(), 1);
+    assert!(rig.until(|r| !r.events("input.released").is_empty()));
+    let releases = rig.events("input.released");
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].round, finished[0].round);
+    assert_eq!(releases[0].data["requested"]["buttons"], json!(["left"]));
+    assert_eq!(releases[0].data["requested"]["keys"], json!([]));
+    assert_eq!(rig.try_deliver("r2"), 0);
+}
+
 #[test]
 fn direct_macro_program_signal_and_model_steps_use_the_existing_macro_runner() {
     let (programs, log) = step_programs();
