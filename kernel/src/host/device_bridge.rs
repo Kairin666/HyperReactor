@@ -853,7 +853,7 @@ impl DeviceBridge {
                 Err(_) => break,
             }
         }
-        self.settle_local(kernel, ctx);
+        self.settle_local(kernel, ctx, now);
         sent
     }
 
@@ -931,7 +931,7 @@ impl DeviceBridge {
                 }
             }
         }
-        for (stream, status) in self.settle_local(kernel, ctx) {
+        for (stream, status) in self.settle_local(kernel, ctx, now) {
             out.push(BridgeEvent::LocalSettled { stream, status });
         }
         out
@@ -1372,6 +1372,7 @@ impl DeviceBridge {
         &mut self,
         kernel: &mut Kernel,
         ctx: &mut BridgeContext<'_>,
+        now: u64,
     ) -> Vec<(Stream, Status)> {
         let mut settled = Vec::new();
         self.local.retain(|stream| match kernel.collect_local(*stream) {
@@ -1387,20 +1388,43 @@ impl DeviceBridge {
             self.watched_local.retain(|known| known != stream);
         }
         for (stream, status) in &settled {
-            let terminal = self.local_events.iter().position(|(known, _)| known == stream).map(|index| self.local_events.remove(index).1);
-            if let Some(state) = ctx.rounds.effect_round(*stream).and_then(|id| ctx.rounds.get_mut(id))
-            {
-                match terminal {
-                    Some(EventKind::EffectApplied) => state.ledger.applied += 1,
-                    Some(EventKind::EffectRejected) => state.ledger.rejected += 1,
-                    Some(EventKind::EffectUncertain) => state.ledger.uncertain += 1,
-                    Some(_) | None => match status {
-                        Status::Success => state.ledger.applied += 1,
-                        Status::Cancelled | Status::Denied | Status::Stale => {
-                            state.ledger.rejected += 1
+            let terminal = self.local_events.iter()
+                .position(|(known, _)| known == stream)
+                .map(|index| self.local_events.remove(index).1);
+            let Some(state) = ctx.rounds.effect_round(*stream).and_then(|id| ctx.rounds.get_mut(id))
+            else {
+                continue;
+            };
+            // A real device or output receipt always wins. The kernel can
+            // also terminate an action without ever calling submit. In that
+            // case no adapter receipt will close its queued event.
+            match terminal {
+                Some(EventKind::EffectApplied) => state.ledger.applied += 1,
+                Some(EventKind::EffectRejected) => state.ledger.rejected += 1,
+                Some(EventKind::EffectUncertain) => state.ledger.uncertain += 1,
+                _ if *status == Status::Success => state.ledger.applied += 1,
+                _ => {
+                    let reason = match status {
+                        Status::Cancelled => "cancelled before dispatch",
+                        Status::Denied => "denied before dispatch",
+                        Status::Stale => "stale before dispatch",
+                        Status::ConditionFailed => "final guard did not hold",
+                        Status::Skipped => "skipped before dispatch",
+                        _ => {
+                            state.ledger.uncertain += 1;
+                            continue;
                         }
-                        _ => state.ledger.uncertain += 1,
-                    },
+                    };
+                    state.ledger.rejected += 1;
+                    if let Some(effect_id) = state.local_effect_id(*stream) {
+                        ctx.bus.emit(
+                            now,
+                            EventKind::EffectRejected,
+                            Some(state.source),
+                            Some(state.id.get()),
+                            json!({"effect_id": effect_id, "op": "program", "reason": reason}),
+                        );
+                    }
                 }
             }
         }

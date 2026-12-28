@@ -91,8 +91,15 @@ fn program_registry() -> ProgramRegistry {
         ctx.act(Action::Click { x: 31, y: 42 }).map_err(|e| format!("{e:?}"))?;
         Ok(())
     });
+    let pair = Arc::new(|ctx: &mut ProgramCtx| -> Result<(), String> {
+        let first = ctx.submit(Action::Click { x: 31, y: 42 }).map_err(|e| format!("{e:?}"))?;
+        ctx.act(Action::Click { x: 32, y: 42 }).map_err(|e| format!("{e:?}"))?;
+        ctx.wait_effect(first).map_err(|e| format!("{e:?}"))?;
+        Ok(())
+    });
     let mut registry = ProgramRegistry::new();
     registry.install(ProgramSpec::new(70, limits())
+        .entry(EntrySpec { name: "pair".to_owned(), access: Access::Exclusive, default: QueuePolicy::Ordered, rights: Rights::ALL, body: Body::Thread(pair) })
         .entry(EntrySpec { name: "run".to_owned(), access: Access::Concurrent(1.try_into().unwrap()), default: QueuePolicy::Ordered, rights: Rights::ALL, body: Body::Thread(run) })
         .entry(EntrySpec { name: "abort".to_owned(), access: Access::Concurrent(1.try_into().unwrap()), default: QueuePolicy::Ordered, rights: Rights::ALL, body: Body::Thread(abort) })
         .entry(EntrySpec { name: "reject".to_owned(), access: Access::Concurrent(1.try_into().unwrap()), default: QueuePolicy::Ordered, rights: Rights::ALL, body: Body::Thread(reject) }));
@@ -104,7 +111,7 @@ fn program_cfg(function: &str) -> TriggerConfig {
     c.target.kind = TargetKind::Program; c.target.program = Some(ProgramRef { id: 70, version: None, function: function.to_owned() });
     c.limits.max_fires = Some(10); c.limits.expires_at_us = Some(1_000_000_000); c.lifecycle.renew_mode = RenewMode::Auto; c
 }
-fn program_host(function: &str, hold_acts: bool) -> (Host, Arc<RecordingDevice>, EventBus, u64) {
+fn program_scene(hold_acts: bool) -> (Host, Arc<RecordingDevice>, EventBus, u64) {
     let mut hc = hyperreactor_kernel::host::config::HostConfig::default(); hc.security.policy = open_policy(); hc.concurrency.slots = 8; hc.tools.enabled = false;
     let bus = EventBus::new(1 << 16);
     let device = Arc::new(RecordingDevice::default());
@@ -112,6 +119,11 @@ fn program_host(function: &str, hold_acts: bool) -> (Host, Arc<RecordingDevice>,
     let mut h = Host::new(hc, HostDeps { device: device.clone(), output: Arc::new(RecordingOutput::new()), model: None, bus: bus.clone(), programs: program_registry(), runners: Vec::new(), clock: Arc::new(ManualClock::new(NOW)) });
     let t = T::default(); let mut now = NOW;
     pump(&mut h, &t, &bus, &mut now, |h, _, _| h.scene().observed, "program scene observed");
+    (h, device, bus, now)
+}
+
+fn program_host(function: &str, hold_acts: bool) -> (Host, Arc<RecordingDevice>, EventBus, u64) {
+    let (mut h, device, bus, now) = program_scene(hold_acts);
     h.register(0, Ring::Reactor, Rights::ALL, Arc::new(program_cfg(function)), now).unwrap();
     h.deliver(Event::ExternalChannel { channel: "p".to_owned() }, now + 1);
     (h, device, bus, now)
@@ -143,6 +155,141 @@ fn program_host(function: &str, hold_acts: bool) -> (Host, Arc<RecordingDevice>,
     assert!(aborted.data["reason"].as_str().unwrap_or_default().contains("ledger-program-abort"), "reason: {}", aborted.data);
     let applied: Vec<_> = ev.iter().filter(|e| e.kind == EventKind::EffectApplied).collect();
     assert_eq!(applied.len(), 1); assert_eq!(applied[0].round, Some(1));
+}
+
+#[test]
+fn program_unsent_guard_is_rejected_once_in_the_ledger_and_projection() {
+    use hyperreactor_kernel::entries::Builtin;
+    let (mut h, device, bus, mut now) = program_scene(false);
+    let source = h
+        .register(
+            0,
+            Ring::Reactor,
+            Rights::ALL,
+            Arc::new(program_cfg("reject")),
+            now,
+        )
+        .unwrap();
+    assert!(
+        h.kernel_mut()
+            .set_guard(source, Builtin::Click, |_, permit| {
+                permit.reject("private guard diagnostic");
+            })
+    );
+    assert_eq!(
+        h.deliver(
+            Event::ExternalChannel {
+                channel: "p".into()
+            },
+            now + 1
+        ),
+        1
+    );
+    pump(
+        &mut h,
+        &T::default(),
+        &bus,
+        &mut now,
+        |_, _, b| count(b, EventKind::RoundFinished) == 1,
+        "guard refusal",
+    );
+    assert!(device.acts().is_empty());
+    let events = bus.snapshot(0);
+    let finished = events
+        .iter()
+        .find(|e| e.kind == EventKind::RoundFinished)
+        .unwrap();
+    assert_eq!(
+        finished.data["effect_ledger"],
+        json!({"queued":1,"dispatched":0,"applied":0,"rejected":1,"uncertain":0})
+    );
+    let rejected = events
+        .iter()
+        .find(|e| e.kind == EventKind::EffectRejected)
+        .unwrap();
+    assert_eq!(rejected.trigger, Some(source));
+    assert!(
+        !rejected
+            .data
+            .to_string()
+            .contains("private guard diagnostic")
+    );
+    let mut projection = Projection::new();
+    projection.apply_all(events.iter());
+    let summary = projection.summary();
+    assert_eq!(summary.counts.effects_rejected, 1);
+    assert_eq!(summary.effects.len(), 1);
+    assert_eq!(summary.effects[0].key, "1:1");
+    assert_eq!(summary.effects[0].status, "rejected");
+}
+
+#[test]
+fn program_unsent_revoke_does_not_replace_the_first_real_device_receipt() {
+    check_unsent_pair(false);
+}
+
+#[test]
+fn program_unsent_estop_closes_both_queued_effects_without_replaying_either() {
+    check_unsent_pair(true);
+}
+
+fn check_unsent_pair(estop: bool) {
+    use hyperreactor_kernel::host::testing::ActScript;
+    let (mut h, device, bus, mut now) = program_host("pair", true);
+    let t = T::default();
+    pump(
+        &mut h,
+        &t,
+        &bus,
+        &mut now,
+        |_, _, b| device.held() == 1 && count(b, EventKind::EffectQueued) == 2,
+        "one held and one queued program click",
+    );
+    let ticket = device.held_tickets()[0];
+    assert!(device.start_held(ticket));
+    let source = bus
+        .snapshot(0)
+        .iter()
+        .find(|e| e.kind == EventKind::EffectQueued)
+        .unwrap()
+        .trigger
+        .unwrap();
+    let end = if estop {
+        h.estop("operator stop");
+        EventKind::RoundAborted
+    } else {
+        assert!(
+            h.kernel_mut()
+                .revoke(None, source, Rights::HID, |_, _, _| true)
+        );
+        assert!(device.answer_held(ticket, ActScript::uncertain("device did not confirm")));
+        EventKind::RoundFinished
+    };
+    pump(
+        &mut h,
+        &t,
+        &bus,
+        &mut now,
+        |_, _, b| count(b, end.clone()) == 1,
+        "mixed program receipts",
+    );
+    assert_eq!(device.acts().len(), 1);
+    let events = bus.snapshot(0);
+    let finished = events.iter().find(|e| e.kind == end).unwrap();
+    assert_eq!(
+        finished.data["effect_ledger"],
+        json!({"queued":2,"dispatched":1,"applied":0,"rejected":1,"uncertain":1})
+    );
+    assert_eq!(count(&bus, EventKind::EffectApplied), 0);
+    for (id, kind) in [
+        (1, EventKind::EffectUncertain),
+        (2, EventKind::EffectRejected),
+    ] {
+        let terminal: Vec<_> = events.iter().filter(|e| e.kind == kind).collect();
+        assert_eq!(terminal.len(), 1, "{kind:?}");
+        assert_eq!(terminal[0].round, finished.round);
+        assert_eq!(terminal[0].data["effect_id"], id);
+    }
 }
 
 #[test] fn program_device_click_rejected_counts_rejected_not_uncertain() {

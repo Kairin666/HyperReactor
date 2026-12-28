@@ -1145,6 +1145,47 @@ fn check_change_evidence(sample: SampleRead, release_ms: u64) {
             .unwrap();
         assert_eq!(click.ttl_ms, read.then(|| 400 - release_ms));
     }
+    let events = world.host.bus().snapshot(0);
+    let queued: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::EffectQueued)
+        .collect();
+    assert_eq!(queued.len(), 4);
+    for effect in &queued {
+        let terminals: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.trigger == effect.trigger
+                    && e.round == effect.round
+                    && e.data["effect_id"] == effect.data["effect_id"]
+                    && matches!(
+                        e.kind,
+                        EventKind::EffectApplied
+                            | EventKind::EffectRejected
+                            | EventKind::EffectUncertain
+                    )
+            })
+            .collect();
+        assert_eq!(
+            terminals.len(),
+            1,
+            "round {:?} effect {}",
+            effect.round,
+            effect.data["effect_id"]
+        );
+        if stale && effect.trigger == Some(source) && effect.data["effect_id"] != 1 {
+            assert_eq!(terminals[0].kind, EventKind::EffectRejected);
+            assert_eq!(terminals[0].data["op"], "program");
+            assert!(
+                terminals[0].data["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("stale")
+            );
+        } else {
+            assert_eq!(terminals[0].kind, EventKind::EffectApplied);
+        }
+    }
     assert_eq!(world.changes().len(), 1);
     assert!(world.host.rounds().is_empty());
 }
