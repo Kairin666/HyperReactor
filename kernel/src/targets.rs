@@ -8,7 +8,7 @@
 //! [`TaskKey`] and consumes a member only after the host confirms success.
 use crate::{Handle, Kernel, Turn, roi::Roi, tools::Stream, tracking::Identity};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak,
         atomic::{AtomicU64, Ordering},
@@ -302,32 +302,104 @@ struct TaskLedger {
     // The same identities as `consumed`, oldest first.
     order: VecDeque<Identity>,
     quarantined: HashMap<Identity, QuarantinedMember>,
+    // Identities whose consumed/quarantined entry was restored from a checkpoint.
+    // They are recovered fences: scene switches, observation gaps, idle TTL,
+    // eviction and ordinary reservations never remove them. Only an explicit
+    // confirm/release or a quarantine resolution changes them; a Consumed
+    // resolution keeps the resulting consumed entry recovered.
+    recovered_consumed: HashSet<Identity>,
+    recovered_quarantined: HashSet<Identity>,
     created: u64,
     last_active: u64,
 }
 impl TaskLedger {
-    /// An identity that reappeared after a gap is a different member.
+    /// An identity that reappeared after a gap is a different member. A
+    /// recovered consumed fence is never forgotten by this observation rule.
     fn forget(&mut self, id: &Identity) {
+        if self.recovered_consumed.contains(id) {
+            return;
+        }
         if self.consumed.remove(id) {
             self.order.retain(|c| c != id);
         }
     }
-    fn consume(&mut self, id: Identity, limit: usize) {
+    fn consume(&mut self, id: Identity, limit: usize, recovered: bool) -> bool {
         if self.consumed.contains(&id) {
-            return;
+            if recovered {
+                self.recovered_consumed.insert(id);
+            }
+            return true;
         }
-        if self.consumed.len() >= limit
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.consumed.remove(&oldest);
+        if self.consumed.len() >= limit {
+            // Recycle ordinary entries first so restored fences survive capacity
+            // pressure. If every consumed entry is a recovered fence, only an
+            // explicit operator resolution (recovered = true) may recycle the
+            // oldest recovered identity; ordinary new work is refused admission
+            // by `reserve` while full, so a recovered guard is never dropped
+            // without an operator decision.
+            let victim = self
+                .order
+                .iter()
+                .copied()
+                .find(|old| !self.recovered_consumed.contains(old));
+            let victim = match victim {
+                Some(oldest) => Some(oldest),
+                None if recovered => self.order.front().copied(),
+                None => None,
+            };
+            if let Some(oldest) = victim {
+                self.order.retain(|c| *c != oldest);
+                self.consumed.remove(&oldest);
+                self.recovered_consumed.remove(&oldest);
+            } else {
+                // Ordinary consumption never evicts a recovered fence, and an
+                // empty order log cannot make room. Do not record past the
+                // bounded limit; `reserve` already refuses this ordinary path.
+                return false;
+            }
         }
         self.consumed.insert(id);
+        if recovered {
+            self.recovered_consumed.insert(id);
+        }
         self.order.push_back(id);
+        true
     }
     fn clear(&mut self) {
         self.consumed.clear();
         self.order.clear();
         self.quarantined.clear();
+        self.recovered_consumed.clear();
+        self.recovered_quarantined.clear();
+    }
+    fn is_empty(&self) -> bool {
+        self.consumed.is_empty() && self.quarantined.is_empty()
+    }
+    fn has_recovered_fence(&self) -> bool {
+        !self.recovered_consumed.is_empty() || !self.recovered_quarantined.is_empty()
+    }
+    /// A scene switch clears ordinary runtime entries but keeps every recovered
+    /// fence in place. `order` stays oldest-first.
+    fn drop_ordinary_for_scene(&mut self) {
+        let recovered_consumed = std::mem::take(&mut self.recovered_consumed);
+        self.consumed.retain(|id| recovered_consumed.contains(id));
+        let consumed = &self.consumed;
+        self.order.retain(|id| consumed.contains(id));
+        self.recovered_consumed = recovered_consumed;
+        let recovered_quarantined = std::mem::take(&mut self.recovered_quarantined);
+        self.quarantined.retain(|id, _| recovered_quarantined.contains(id));
+        self.recovered_quarantined = recovered_quarantined;
+    }
+    /// Idle TTL reclaims only ordinary consumed entries. Recovered consumed
+    /// fences and every quarantine entry stay until an explicit disposition.
+    fn drop_ordinary_consumed(&mut self) -> bool {
+        let before = self.consumed.len();
+        let recovered = std::mem::take(&mut self.recovered_consumed);
+        self.consumed.retain(|id| recovered.contains(id));
+        let consumed = &self.consumed;
+        self.order.retain(|id| consumed.contains(id));
+        self.recovered_consumed = recovered;
+        self.consumed.len() < before
     }
 }
 
@@ -420,7 +492,13 @@ impl DynamicState {
             // that no read can find.
             self.scene = Some(obs.scene);
             self.snapshot.clear();
-            self.tasks.clear();
+            // Ordinary runtime ledgers belong to the previous scene. Recovered
+            // checkpoint fences are sticky and survive this scene reset until
+            // an operator explicitly disposes of them.
+            for ledger in self.tasks.values_mut() {
+                ledger.drop_ordinary_for_scene();
+            }
+            self.tasks.retain(|_, ledger| !ledger.is_empty());
             self.quarantine_notices.clear();
         }
         // An object number that comes back after a gap without a new generation
@@ -467,7 +545,8 @@ impl DynamicState {
             .tasks
             .iter()
             .filter(|(task, ledger)| {
-                ledger.quarantined.is_empty()
+                !ledger.has_recovered_fence()
+                    && ledger.quarantined.is_empty()
                     && !self
                         .reservations
                         .iter()
@@ -524,14 +603,18 @@ impl DynamicState {
         }
     }
 
+    fn record_consumed(&mut self, task: TaskKey, member: Identity, recovered: bool, now: u64) -> bool {
+        let limit = self.limits.consumed_limit;
+        let ledger = self.tasks.entry(task).or_default();
+        let recorded = ledger.consume(member, limit, recovered);
+        ledger.last_active = now;
+        recorded
+    }
     fn consume(&mut self, task: TaskKey, member: Identity, scene: Scene, now: u64) {
         if Some(scene) != self.scene {
             return;
         }
-        let limit = self.limits.consumed_limit;
-        let ledger = self.tasks.entry(task).or_default();
-        ledger.consume(member, limit);
-        ledger.last_active = now;
+        let _ = self.record_consumed(task, member, false, now);
     }
 
     /// Settle one reservation by the timeout rule. An effect that cannot have
@@ -591,7 +674,13 @@ impl DynamicState {
         self.clock = self.clock.max(now);
         self.scene = None;
         self.snapshot.clear();
-        self.tasks.clear();
+        // Sealing discards ordinary task ledgers of the old scene. Recovered
+        // checkpoint fences are not scene-scoped and remain until an operator
+        // confirms/releases or resolves each quarantined member.
+        for ledger in self.tasks.values_mut() {
+            ledger.drop_ordinary_for_scene();
+        }
+        self.tasks.retain(|_, ledger| !ledger.is_empty());
         // Notices still queued for the tasks just discarded are void too. A
         // Host that observed a real epoch switch must not later publish an old
         // quarantine that its own sealed ledger can no longer show.
@@ -625,16 +714,18 @@ impl DynamicState {
             ..
         } = self;
         for (task, ledger) in tasks.iter_mut() {
-            if ledger.consumed.is_empty() || now.saturating_sub(ledger.last_active) <= ttl {
+            // Recovered consumed fences never idle-expire. Ordinary consumed
+            // entries still follow the configured TTL when nothing is undecided.
+            if ledger.consumed.len() == ledger.recovered_consumed.len()
+                || now.saturating_sub(ledger.last_active) <= ttl
+            {
                 continue;
             }
             let undecided = !ledger.quarantined.is_empty()
                 || reservations
                     .iter()
                     .any(|(_, r)| r.task == *task && Some(r.scene) == scene);
-            if !undecided {
-                ledger.consumed.clear();
-                ledger.order.clear();
+            if !undecided && ledger.drop_ordinary_consumed() {
                 swept.tasks += 1;
             }
         }
@@ -676,6 +767,18 @@ impl DynamicState {
         // Every in-flight reservation must still fit in the quarantine.
         let quarantined = self.tasks.get(&task).map_or(0, |l| l.quarantined.len());
         if quarantined + self.held(task) >= self.limits.quarantine_limit {
+            return None;
+        }
+        // Recovered consumed fences are not recycled by ordinary new work. If
+        // every consumed entry for this key is recovered and the consumed limit
+        // is full, refuse admission until an operator confirms/releases (or an
+        // explicit Consumed resolution frees capacity). Existing capacity is
+        // never exceeded and a guard is never silently dropped.
+        if let Some(ledger) = self.tasks.get(&task)
+            && !ledger.recovered_consumed.is_empty()
+            && ledger.consumed.len() == ledger.recovered_consumed.len()
+            && ledger.consumed.len() >= self.limits.consumed_limit
+        {
             return None;
         }
         let member = *self.snapshot.iter().find(|m| {
@@ -755,19 +858,23 @@ impl DynamicState {
         // or reclassifies that entry, so the returned prior is complete and
         // release/resolve cannot swallow the timeout transition.
         self.expire(now);
-        let Some(scene) = self.scene else {
+        // A recovered quarantine fence has no current-scene dependency: the
+        // operator may resolve it before the first new observation, after a
+        // scene switch, or while no scene is active at all. Non-recovered
+        // runtime quarantine entries were already cleared by scene seal/switch.
+        let Some(ledger) = self.tasks.get_mut(&task) else {
             return (Disposition::Unknown, None);
         };
-        let Some(previous) = self
-            .tasks
-            .get_mut(&task)
-            .and_then(|l| l.quarantined.remove(&member))
-        else {
+        let Some(previous) = ledger.quarantined.remove(&member) else {
             return (Disposition::Unknown, None);
         };
+        let recovered = ledger.recovered_quarantined.remove(&member);
         let disposition = match resolution {
             Resolution::Consumed => {
-                self.consume(task, member, scene, now);
+                // A recovered quarantine resolved as Consumed stays a recovered
+                // consumed fence: later scene resets and idle TTL do not erase
+                // the operator's decision.
+                let _ = self.record_consumed(task, member, recovered, now);
                 Disposition::Consumed
             }
             Resolution::Released => Disposition::Released,
@@ -824,6 +931,42 @@ impl DynamicState {
             || self.held(task) > 0;
         !undecided && self.release(task, now)
     }
+}
+
+fn identity_from_checkpoint(id: crate::checkpoint::AnyFenceIdentity) -> Identity {
+    Identity {
+        namespace: id[0],
+        object: id[1],
+        generation: id[2],
+    }
+}
+
+fn reason_from_checkpoint(reason: crate::checkpoint::AnyFenceReasonCheckpoint) -> QuarantineReason {
+    use crate::checkpoint::AnyFenceReasonCheckpoint as Reason;
+    match reason {
+        Reason::Uncertain => QuarantineReason::Uncertain,
+        Reason::SuccessWithoutDeviceSuccess => QuarantineReason::SuccessWithoutDeviceSuccess,
+        Reason::NoDeviceReport => QuarantineReason::NoDeviceReport,
+        Reason::Unconfirmed => QuarantineReason::Unconfirmed,
+    }
+}
+
+fn reason_to_checkpoint(reason: QuarantineReason) -> crate::checkpoint::AnyFenceReasonCheckpoint {
+    use crate::checkpoint::AnyFenceReasonCheckpoint as Reason;
+    match reason {
+        QuarantineReason::Uncertain => Reason::Uncertain,
+        QuarantineReason::SuccessWithoutDeviceSuccess => Reason::SuccessWithoutDeviceSuccess,
+        QuarantineReason::NoDeviceReport => Reason::NoDeviceReport,
+        QuarantineReason::Unconfirmed => Reason::Unconfirmed,
+    }
+}
+
+/// Full coordinate range used only while a restored dynamic ledger has no
+/// scene viewport yet. A fresh restored Host has no observation to select from;
+/// its first scene sync reconfigures the real viewport/age in place.
+pub(crate) fn unrestricted_region() -> Roi {
+    Roi::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX)
+        .expect("the full coordinate range is a nonempty region")
 }
 
 pub struct TargetSet {
@@ -1120,7 +1263,9 @@ impl TargetSet {
         let ttl = d.limits.task_ttl_us;
         let scene = d.scene;
         for (task, ledger) in &d.tasks {
-            if ledger.consumed.is_empty() {
+            // Recovered consumed fences never idle-expire, so a task holding
+            // only recovered consumed entries must not offer a TTL wake.
+            if ledger.consumed.len() == ledger.recovered_consumed.len() {
                 continue;
             }
             let undecided = !ledger.quarantined.is_empty()
@@ -1212,6 +1357,253 @@ impl TargetSet {
         self.dynamic
             .as_ref()
             .map_or(0, |d| d.unconfirmed.load(Ordering::Relaxed))
+    }
+
+    /// Export the bounded, deterministic fence snapshot for this dynamic
+    /// AnyMatching ledger. Returns `None` for a published (non-dynamic) set or
+    /// when the ledger holds no fence entries or pending leases. State that
+    /// cannot fit the versioned format bounds is an error: a checkpoint must
+    /// never silently drop or truncate Any guards.
+    pub fn checkpoint_export(
+        &self,
+        captured_us: u64,
+    ) -> Result<Option<crate::checkpoint::AnyFenceCheckpoint>, String> {
+        let Some(dynamic) = &self.dynamic else {
+            return Ok(None);
+        };
+        let d = DynamicState::guard(&dynamic.state);
+        let mut tasks: Vec<crate::checkpoint::AnyFenceTaskCheckpoint> = Vec::new();
+        for (task, ledger) in &d.tasks {
+            if ledger.is_empty() {
+                continue;
+            }
+            let mut consumed: Vec<crate::checkpoint::AnyFenceIdentity> =
+                Vec::with_capacity(ledger.consumed.len());
+            let mut seen: HashSet<Identity> = HashSet::new();
+            for id in &ledger.order {
+                if ledger.consumed.contains(id) && seen.insert(*id) {
+                    consumed.push([id.namespace, id.object, id.generation]);
+                }
+            }
+            if consumed.len() != ledger.consumed.len() {
+                // Defensive: keep the oldest-first order above, then include any
+                // consumed identity that the order log missed, deterministically.
+                let mut missing: Vec<Identity> = ledger
+                    .consumed
+                    .iter()
+                    .copied()
+                    .filter(|id| !seen.contains(id))
+                    .collect();
+                missing.sort_by_key(|id| (id.namespace, id.object, id.generation));
+                consumed.extend(
+                    missing
+                        .into_iter()
+                        .map(|id| [id.namespace, id.object, id.generation]),
+                );
+            }
+            let mut quarantined: Vec<crate::checkpoint::AnyFenceQuarantineCheckpoint> = ledger
+                .quarantined
+                .values()
+                .map(|member| crate::checkpoint::AnyFenceQuarantineCheckpoint {
+                    member: [member.id.namespace, member.id.object, member.id.generation],
+                    reason: reason_to_checkpoint(member.reason),
+                    since_us: member.since_us,
+                })
+                .collect();
+            quarantined.sort_by_key(|entry| {
+                (
+                    entry.since_us,
+                    entry.member[0],
+                    entry.member[1],
+                    entry.member[2],
+                )
+            });
+            tasks.push(crate::checkpoint::AnyFenceTaskCheckpoint {
+                task: [task.scope, task.id],
+                consumed,
+                quarantined,
+                last_active_us: ledger.last_active,
+            });
+        }
+        tasks.sort_by_key(|entry| (entry.task[0], entry.task[1]));
+        // A member can be held in more than one scene before its old lease
+        // settles. The recovery fence is per (task, member): coalesce those into
+        // one pending entry so restore cannot count the same guard twice.
+        let mut pending: BTreeMap<([u64; 2], [u64; 3]), u64> = BTreeMap::new();
+        for (_, reservation) in &d.reservations {
+            let key = (
+                [reservation.task.scope, reservation.task.id],
+                [
+                    reservation.member.namespace,
+                    reservation.member.object,
+                    reservation.member.generation,
+                ],
+            );
+            pending
+                .entry(key)
+                .and_modify(|expires_us| *expires_us = (*expires_us).max(reservation.expires))
+                .or_insert(reservation.expires);
+        }
+        let pending: Vec<crate::checkpoint::AnyFencePendingCheckpoint> = pending
+            .into_iter()
+            .map(|((task, member), expires_us)| crate::checkpoint::AnyFencePendingCheckpoint {
+                task,
+                member,
+                expires_us,
+            })
+            .collect();
+        if tasks.is_empty() && pending.is_empty() {
+            return Ok(None);
+        }
+        let snapshot = crate::checkpoint::AnyFenceCheckpoint {
+            version: crate::checkpoint::ANY_FENCE_CHECKPOINT_VERSION,
+            captured_us,
+            tasks,
+            pending,
+        };
+        snapshot
+            .validate()
+            .map_err(|error| format!("AnyMatching checkpoint fence cannot be exported: {error}"))?;
+        Ok(Some(snapshot))
+    }
+
+    /// Restore a validated checkpoint fence snapshot into a fresh dynamic set.
+    /// Every consumed/quarantine entry becomes a recovered fence; every pending
+    /// lease becomes `QuarantineReason::Uncertain` at `captured_us` (no lease is
+    /// recreated, re-reserved or replayed). Counts are checked against the live
+    /// `LedgerLimits` before anything is inserted, so over-limit state is
+    /// rejected rather than trimmed.
+    pub fn checkpoint_restore(
+        &self,
+        snapshot: &crate::checkpoint::AnyFenceCheckpoint,
+    ) -> Result<(), String> {
+        snapshot.validate()?;
+        let Some(dynamic) = &self.dynamic else {
+            return Err("published target sets do not carry an AnyMatching task ledger".to_owned());
+        };
+        let mut d = DynamicState::guard(&dynamic.state);
+        if d.scene.is_some()
+            || d.version != 0
+            || d.captured != 0
+            || !d.snapshot.is_empty()
+            || !d.tasks.is_empty()
+            || !d.reservations.is_empty()
+            || !d.quarantine_notices.is_empty()
+        {
+            return Err(
+                "AnyMatching recovery fences can only be restored into a fresh dynamic set"
+                    .to_owned(),
+            );
+        }
+        // Validate against the live limits before mutating. `validate` already
+        // checked the versioned format bounds; a smaller live ledger must reject
+        // rather than drop guards.
+        let mut task_keys: BTreeSet<[u64; 2]> = BTreeSet::new();
+        let mut quarantine_by_task: BTreeMap<[u64; 2], BTreeSet<[u64; 3]>> = BTreeMap::new();
+        for task in &snapshot.tasks {
+            task_keys.insert(task.task);
+            if task.consumed.len() > d.limits.consumed_limit {
+                return Err(format!(
+                    "AnyMatching checkpoint has {} consumed members for one task but the ledger limit is {}",
+                    task.consumed.len(),
+                    d.limits.consumed_limit
+                ));
+            }
+            let members = quarantine_by_task.entry(task.task).or_default();
+            members.extend(task.quarantined.iter().map(|entry| entry.member));
+        }
+        for entry in &snapshot.pending {
+            task_keys.insert(entry.task);
+            quarantine_by_task
+                .entry(entry.task)
+                .or_default()
+                .insert(entry.member);
+        }
+        if task_keys.len() > d.limits.task_limit {
+            return Err(format!(
+                "AnyMatching checkpoint names {} task keys but the ledger limit is {}",
+                task_keys.len(),
+                d.limits.task_limit
+            ));
+        }
+        if let Some((_, members)) = quarantine_by_task
+            .iter()
+            .find(|(_, members)| members.len() > d.limits.quarantine_limit)
+        {
+            return Err(format!(
+                "AnyMatching checkpoint has {} quarantined or pending members for one task but the ledger limit is {}",
+                members.len(),
+                d.limits.quarantine_limit
+            ));
+        }
+        // All validation passed: build and install every recovered ledger.
+        for task in &snapshot.tasks {
+            let key = TaskKey {
+                scope: task.task[0],
+                id: task.task[1],
+            };
+            let mut consumed: HashSet<Identity> = HashSet::new();
+            let mut order: VecDeque<Identity> = VecDeque::new();
+            for id in &task.consumed {
+                let identity = identity_from_checkpoint(*id);
+                if consumed.insert(identity) {
+                    order.push_back(identity);
+                }
+            }
+            let recovered_consumed = consumed.clone();
+            let mut quarantined: HashMap<Identity, QuarantinedMember> = HashMap::new();
+            let mut recovered_quarantined: HashSet<Identity> = HashSet::new();
+            for entry in &task.quarantined {
+                let id = identity_from_checkpoint(entry.member);
+                quarantined.insert(
+                    id,
+                    QuarantinedMember {
+                        id,
+                        since_us: entry.since_us,
+                        reason: reason_from_checkpoint(entry.reason),
+                    },
+                );
+                recovered_quarantined.insert(id);
+            }
+            d.tasks.insert(
+                key,
+                TaskLedger {
+                    consumed,
+                    order,
+                    quarantined,
+                    recovered_consumed,
+                    recovered_quarantined,
+                    created: snapshot.captured_us,
+                    last_active: task.last_active_us,
+                },
+            );
+        }
+        let captured_us = snapshot.captured_us;
+        for entry in &snapshot.pending {
+            let key = TaskKey {
+                scope: entry.task[0],
+                id: entry.task[1],
+            };
+            let id = identity_from_checkpoint(entry.member);
+            let ledger = d.tasks.entry(key).or_insert_with(|| TaskLedger {
+                created: captured_us,
+                last_active: captured_us,
+                ..TaskLedger::default()
+            });
+            if !ledger.quarantined.contains_key(&id) {
+                ledger.quarantined.insert(
+                    id,
+                    QuarantinedMember {
+                        id,
+                        since_us: captured_us,
+                        reason: QuarantineReason::Uncertain,
+                    },
+                );
+                ledger.recovered_quarantined.insert(id);
+            }
+        }
+        d.clock = d.clock.max(captured_us);
+        Ok(())
     }
 }
 
@@ -1685,5 +2077,700 @@ mod lifecycle_notice_tests {
         }
         assert!(set.take_quarantine_notices().is_empty());
         assert!(set.quarantine_entries().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod recovery_fence_tests {
+    use super::*;
+    use crate::checkpoint::{
+        ANY_FENCE_CHECKPOINT_VERSION, ANY_FENCE_MAX_BYTES, AnyFenceCheckpoint,
+        AnyFencePendingCheckpoint, AnyFenceQuarantineCheckpoint, AnyFenceReasonCheckpoint,
+        AnyFenceTaskCheckpoint,
+    };
+
+    const CAPTURED: u64 = 1_000;
+
+    fn identity(object: u64) -> Identity {
+        Identity {
+            namespace: 1,
+            object,
+            generation: 1,
+        }
+    }
+    fn identity_tuple(object: u64) -> [u64; 3] {
+        [1, object, 1]
+    }
+    fn task(id: u64) -> TaskKey {
+        TaskKey { scope: 7, id }
+    }
+    fn task_tuple(task: TaskKey) -> [u64; 2] {
+        [task.scope, task.id]
+    }
+    fn scene(epoch: u64) -> Scene {
+        Scene {
+            namespace: 1,
+            epoch,
+        }
+    }
+    fn limits() -> LedgerLimits {
+        LedgerLimits::new(2_000_000, 60_000_000)
+    }
+    fn tiny_limits() -> LedgerLimits {
+        LedgerLimits {
+            lease_ttl_us: 10_000,
+            task_ttl_us: 10_000,
+            consumed_limit: 2,
+            quarantine_limit: 2,
+            task_limit: 1,
+        }
+    }
+    fn observation(scene: Scene, version: u64, captured_us: u64, ids: &[u64]) -> Observation {
+        Observation {
+            scene,
+            version,
+            captured_us,
+            members: ids
+                .iter()
+                .map(|object| Member {
+                    id: Identity {
+                        namespace: scene.namespace,
+                        object: *object,
+                        generation: 1,
+                    },
+                    bounds: Roi::new(10, 10, 20, 20).unwrap(),
+                    visible: true,
+                })
+                .collect(),
+        }
+    }
+    fn source_set(limits: LedgerLimits) -> (TargetSet, Arc<Mutex<Option<Observation>>>) {
+        let cell: Arc<Mutex<Option<Observation>>> = Arc::new(Mutex::new(None));
+        let source = cell.clone();
+        let set = TargetSet::with_source(
+            Roi::new(0, 0, 100, 100).unwrap(),
+            1_000_000,
+            move |_now| source.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            limits,
+        )
+        .unwrap();
+        (set, cell)
+    }
+    fn empty_set(limits: LedgerLimits) -> TargetSet {
+        source_set(limits).0
+    }
+    fn fence_snapshot(
+        tasks: Vec<AnyFenceTaskCheckpoint>,
+        pending: Vec<AnyFencePendingCheckpoint>,
+        captured_us: u64,
+    ) -> AnyFenceCheckpoint {
+        AnyFenceCheckpoint {
+            version: ANY_FENCE_CHECKPOINT_VERSION,
+            captured_us,
+            tasks,
+            pending,
+        }
+    }
+    fn task_fence(
+        task: TaskKey,
+        consumed: Vec<u64>,
+        quarantined: Vec<(u64, AnyFenceReasonCheckpoint, u64)>,
+        last_active_us: u64,
+    ) -> AnyFenceTaskCheckpoint {
+        AnyFenceTaskCheckpoint {
+            task: task_tuple(task),
+            consumed: consumed.into_iter().map(identity_tuple).collect(),
+            quarantined: quarantined
+                .into_iter()
+                .map(|(object, reason, since_us)| AnyFenceQuarantineCheckpoint {
+                    member: identity_tuple(object),
+                    reason,
+                    since_us,
+                })
+                .collect(),
+            last_active_us,
+        }
+    }
+
+    #[test]
+    fn checkpoint_restore_preserves_consumed_quarantine_and_converts_pending_to_uncertain() {
+        let set = empty_set(limits());
+        let first = task(1);
+        let second = task(2);
+        let third = task(3);
+        let snapshot = fence_snapshot(
+            vec![
+                task_fence(
+                    first,
+                    vec![1, 2],
+                    vec![(3, AnyFenceReasonCheckpoint::SuccessWithoutDeviceSuccess, 120)],
+                    200,
+                ),
+                task_fence(
+                    second,
+                    Vec::new(),
+                    vec![(3, AnyFenceReasonCheckpoint::NoDeviceReport, 130)],
+                    210,
+                ),
+            ],
+            vec![
+                AnyFencePendingCheckpoint {
+                    task: task_tuple(first),
+                    member: identity_tuple(5),
+                    expires_us: 9_000,
+                },
+                AnyFencePendingCheckpoint {
+                    task: task_tuple(third),
+                    member: identity_tuple(4),
+                    expires_us: 8_000,
+                },
+            ],
+            CAPTURED,
+        );
+        snapshot.validate().unwrap();
+        set.checkpoint_restore(&snapshot).unwrap();
+
+        let stats = set.ledger_stats(first);
+        assert_eq!((stats.consumed, stats.quarantined, stats.held), (2, 2, 0), "{stats:?}");
+        assert_eq!(stats.last_active_us, Some(200));
+        let quarantined = set.quarantined(first);
+        assert_eq!(
+            quarantined,
+            vec![
+                QuarantinedMember {
+                    id: identity(3),
+                    since_us: 120,
+                    reason: QuarantineReason::SuccessWithoutDeviceSuccess,
+                },
+                QuarantinedMember {
+                    id: identity(5),
+                    since_us: CAPTURED,
+                    reason: QuarantineReason::Uncertain,
+                },
+            ],
+            "original quarantine keeps reason/since; pending lease became uncertain at capture"
+        );
+        let stats2 = set.ledger_stats(second);
+        assert_eq!((stats2.consumed, stats2.quarantined, stats2.held), (0, 1, 0));
+        assert_eq!(
+            set.quarantined(second),
+            vec![QuarantinedMember {
+                id: identity(3),
+                since_us: 130,
+                reason: QuarantineReason::NoDeviceReport,
+            }]
+        );
+        let stats3 = set.ledger_stats(third);
+        assert_eq!((stats3.consumed, stats3.quarantined, stats3.held), (0, 1, 0));
+        assert_eq!(stats3.last_active_us, Some(CAPTURED));
+        assert_eq!(
+            set.quarantined(third),
+            vec![QuarantinedMember {
+                id: identity(4),
+                since_us: CAPTURED,
+                reason: QuarantineReason::Uncertain,
+            }]
+        );
+        assert_eq!(set.quarantine_entries().len(), 4);
+        assert_eq!(set.next_deadline_us(CAPTURED + 1), None, "recovered fences offer no wake");
+        assert_eq!(set.sweep(CAPTURED + 10 * limits().task_ttl_us), Swept::default());
+        assert_eq!(set.ledger_stats(first).consumed, 2, "consumed fences do not idle-expire");
+        let _ = set.seal_scene(CAPTURED + 100);
+        assert_eq!((set.ledger_stats(first).consumed, set.ledger_stats(first).quarantined), (2, 2));
+
+        let exported = set.checkpoint_export(5_000).unwrap().expect("fences export on re-checkpoint");
+        assert_eq!(exported.captured_us, 5_000);
+        assert!(exported.pending.is_empty(), "pending became explicit quarantine fences");
+        assert_eq!(exported.tasks.len(), 3);
+        let first_export = exported.tasks.iter().find(|entry| entry.task == task_tuple(first)).unwrap();
+        assert_eq!(first_export.consumed, vec![identity_tuple(1), identity_tuple(2)]);
+        assert_eq!(first_export.quarantined.len(), 2);
+        assert_eq!(first_export.last_active_us, 200);
+        let copy = empty_set(limits());
+        copy.checkpoint_restore(&exported).unwrap();
+        assert_eq!(copy.quarantined(first), quarantined);
+        assert_eq!(copy.ledger_stats(third).quarantined, 1);
+    }
+
+    #[test]
+    fn recovered_fences_survive_first_observation_scene_switch_and_object_reappearance() {
+        let (set, source) = source_set(limits());
+        let task_a = task(10);
+        let snapshot = fence_snapshot(
+            vec![task_fence(
+                task_a,
+                vec![1],
+                vec![(2, AnyFenceReasonCheckpoint::Uncertain, 110)],
+                100,
+            )],
+            Vec::new(),
+            CAPTURED,
+        );
+        set.checkpoint_restore(&snapshot).unwrap();
+        assert_eq!((set.ledger_stats(task_a).consumed, set.ledger_stats(task_a).quarantined), (1, 1));
+
+        // First observed scene after restore.
+        *source.lock().unwrap() = Some(observation(scene(1), 1, 1_000, &[1, 2, 3]));
+        assert!(set.refresh(1_100));
+        assert_eq!(
+            (set.ledger_stats(task_a).consumed, set.ledger_stats(task_a).quarantined),
+            (1, 1),
+            "first Scene observe must not clear recovered fences"
+        );
+
+        // Observation gap + object-number reappearance without generation bump:
+        // ordinary consumed entries are forgotten, recovered fences are not.
+        *source.lock().unwrap() = Some(observation(scene(1), 2, 1_101, &[2, 3]));
+        assert!(set.refresh(1_102));
+        *source.lock().unwrap() = Some(observation(scene(1), 3, 1_103, &[1, 2, 3]));
+        assert!(set.refresh(1_104));
+        assert_eq!(set.ledger_stats(task_a).consumed, 1, "recovered consumed survives reappearance");
+        assert_eq!(set.ledger_stats(task_a).quarantined, 1);
+
+        // A real new Scene resets ordinary ledgers but not recovered fences.
+        *source.lock().unwrap() = Some(observation(scene(2), 4, 2_000, &[1, 2, 3]));
+        assert!(set.refresh(2_100));
+        assert_eq!(
+            (set.ledger_stats(task_a).consumed, set.ledger_stats(task_a).quarantined, set.ledger_stats(task_a).held),
+            (1, 1, 0),
+            "new scene keeps recovered fences"
+        );
+        assert_eq!(set.quarantined(task_a)[0].since_us, 110);
+
+        // Host epoch seal (after withdrawing the source) keeps them as well.
+        *source.lock().unwrap() = None;
+        assert_eq!(set.seal_scene(2_200), Swept::default());
+        assert_eq!(set.snapshot(), None);
+        assert_eq!((set.ledger_stats(task_a).consumed, set.ledger_stats(task_a).quarantined), (1, 1));
+
+        // Another fresh scene after seal still cannot clear the fence.
+        *source.lock().unwrap() = Some(observation(scene(3), 5, 3_000, &[1, 2]));
+        assert!(set.refresh(3_100));
+        assert_eq!((set.ledger_stats(task_a).consumed, set.ledger_stats(task_a).quarantined), (1, 1));
+        assert_eq!(set.sweep(3_000 + 10 * limits().task_ttl_us), Swept::default());
+        assert_eq!(set.quarantine_entries().len(), 1);
+    }
+
+    #[test]
+    fn runtime_entries_and_recovered_fences_keep_distinct_lifetimes() {
+        let (set, source) = source_set(limits());
+        let task_a = task(21);
+        let task_b = task(22);
+        let snapshot = fence_snapshot(
+            vec![
+                task_fence(
+                    task_a,
+                    vec![1],
+                    vec![(2, AnyFenceReasonCheckpoint::Uncertain, 110)],
+                    100,
+                ),
+                task_fence(task_b, vec![4], Vec::new(), 100),
+            ],
+            Vec::new(),
+            CAPTURED,
+        );
+        set.checkpoint_restore(&snapshot).unwrap();
+        *source.lock().unwrap() = Some(observation(scene(1), 1, 1_000, &[1, 2, 3, 4, 5]));
+        assert!(set.refresh(1_100));
+        {
+            let mut d = set.ledger().unwrap();
+            // Ordinary runtime entries for the same task keys.
+            d.consume(task_a, identity(3), scene(1), 1_500);
+            d.consume(task_b, identity(3), scene(1), 1_500);
+            assert_eq!(d.tasks.get(&task_a).map(|l| l.consumed.len()), Some(2));
+            assert_eq!(d.tasks.get(&task_b).map(|l| l.consumed.len()), Some(2));
+            assert_eq!(d.tasks.get(&task_a).map(|l| l.recovered_consumed.len()), Some(1));
+        }
+        let due = 1_500 + limits().task_ttl_us + 1;
+        assert_eq!(set.next_deadline_us(1_500), Some(due));
+        let swept = set.sweep(due);
+        assert_eq!(swept.tasks, 1, "only task_b's ordinary consumed entry was idle-reclaimed");
+        let stats_a = set.ledger_stats(task_a);
+        assert_eq!((stats_a.consumed, stats_a.quarantined), (2, 1), "quarantine keeps task_a undecided");
+        let stats_b = set.ledger_stats(task_b);
+        assert_eq!((stats_b.consumed, stats_b.quarantined), (1, 0), "recovered consumed stays; ordinary consumed dropped");
+        {
+            let mut d = set.ledger().unwrap();
+            d.quarantine(task_b, identity(5), scene(1), QuarantineReason::Uncertain, due + 5);
+            assert_eq!(d.tasks.get(&task_b).map(|l| l.quarantined.len()), Some(1));
+            assert_eq!(d.tasks.get(&task_b).map(|l| l.recovered_quarantined.len()), Some(0));
+        }
+
+        // New scene: ordinary runtime entries are cleared, recovered fences stay.
+        *source.lock().unwrap() = Some(observation(scene(2), 2, due + 10, &[1, 2, 3, 4, 5]));
+        assert!(set.refresh(due + 20));
+        let stats_a = set.ledger_stats(task_a);
+        assert_eq!((stats_a.consumed, stats_a.quarantined), (1, 1), "runtime consumed id3 was scene-scoped");
+        let stats_b = set.ledger_stats(task_b);
+        assert_eq!((stats_b.consumed, stats_b.quarantined), (1, 0), "runtime quarantine id5 was scene-scoped");
+    }
+
+    #[test]
+    fn operator_resolution_confirm_and_release_change_recovered_fences_only_explicitly() {
+        let set = empty_set(limits());
+        let task_a = task(31);
+        let task_b = task(32);
+        let task_c = task(33);
+        let task_d = task(34);
+        let snapshot = fence_snapshot(
+            vec![
+                task_fence(
+                    task_a,
+                    vec![1],
+                    vec![(2, AnyFenceReasonCheckpoint::Uncertain, 110)],
+                    100,
+                ),
+                task_fence(task_b, vec![4], Vec::new(), 100),
+                task_fence(task_c, Vec::new(), vec![(5, AnyFenceReasonCheckpoint::NoDeviceReport, 120)], 100),
+                task_fence(task_d, Vec::new(), vec![(6, AnyFenceReasonCheckpoint::Unconfirmed, 130)], 100),
+            ],
+            vec![AnyFencePendingCheckpoint {
+                task: task_tuple(task_a),
+                member: identity_tuple(3),
+                expires_us: 8_000,
+            }],
+            CAPTURED,
+        );
+        set.checkpoint_restore(&snapshot).unwrap();
+
+        // No scene is active: an operator may still inspect and dispose of a
+        // recovered quarantine, but confirm must be refused while it exists.
+        assert!(!set.confirm_task(task_a, 600));
+        assert_eq!((set.ledger_stats(task_a).consumed, set.ledger_stats(task_a).quarantined), (1, 2));
+        assert_eq!(set.resolve_quarantine_host(task_a, identity(99), Resolution::Released, 700), (Disposition::Unknown, None));
+        let (disposition, previous) = set.resolve_quarantine_host(task_a, identity(3), Resolution::Consumed, 700);
+        assert_eq!(disposition, Disposition::Consumed);
+        let previous = previous.expect("resolved recovered quarantine is returned");
+        assert_eq!(previous.id, identity(3));
+        assert_eq!(previous.since_us, CAPTURED);
+        assert_eq!(previous.reason, QuarantineReason::Uncertain);
+        let stats = set.ledger_stats(task_a);
+        assert_eq!((stats.consumed, stats.quarantined), (2, 1), "Consumed moves the member but keeps it deduplicated");
+        assert_eq!(set.quarantined(task_a).len(), 1);
+        // The Consumed resolution is itself a recovered fence for later scenes.
+        let _ = set.seal_scene(750);
+        assert_eq!(set.ledger_stats(task_a).consumed, 2);
+        // The original quarantined member still needs an explicit disposition.
+        let (disposition, previous) = set.resolve_quarantine_host(task_a, identity(2), Resolution::Released, 800);
+        assert_eq!(disposition, Disposition::Released);
+        assert_eq!(previous.map(|entry| (entry.reason, entry.since_us)), Some((QuarantineReason::Uncertain, 110)));
+        assert_eq!((set.ledger_stats(task_a).consumed, set.ledger_stats(task_a).quarantined), (2, 0));
+        assert!(set.confirm_task(task_a, 900), "confirm is allowed once recovered quarantine is resolved");
+        let cleared = set.ledger_stats(task_a);
+        assert_eq!((cleared.consumed, cleared.quarantined, cleared.last_active_us), (0, 0, None));
+
+        assert!(set.confirm_task(task_b, 900), "consumed-only recovered key is confirmed explicitly");
+        assert_eq!(set.ledger_stats(task_b).consumed, 0);
+        assert!(set.release_task(task_d, 1_000), "raw explicit release also clears a recovered key");
+        assert_eq!(set.ledger_stats(task_d).quarantined, 0);
+        let released = set.resolve_quarantine(task_c, identity(5), Resolution::Released, 1_000);
+        assert_eq!(released, Disposition::Released);
+        assert_eq!(set.ledger_stats(task_c).quarantined, 0);
+        assert!(set.quarantine_entries().is_empty());
+    }
+
+    #[test]
+    fn restored_fence_pins_full_task_limit_and_restore_rejects_over_live_limits() {
+        let limits = tiny_limits();
+        let valid = fence_snapshot(
+            vec![task_fence(task(1), vec![1, 2], Vec::new(), 100)],
+            Vec::new(),
+            CAPTURED,
+        );
+        valid.validate().unwrap();
+
+        let set = empty_set(limits);
+        set.checkpoint_restore(&valid).unwrap();
+        {
+            let mut d = set.ledger().unwrap();
+            assert!(!d.touch(task(2), 200), "a recovered fence pins its task-limit slot against eviction");
+            assert_eq!(d.tasks.len(), 1);
+        }
+        assert!(set.checkpoint_restore(&valid).is_err(), "restore only into a fresh dynamic set");
+        assert_eq!(set.ledger_stats(task(1)).consumed, 2, "refused second restore changed nothing");
+
+        // Live limits smaller than the versioned format limits reject before
+        // mutating anything instead of trimming the fence.
+        let too_many_consumed = fence_snapshot(
+            vec![task_fence(task(1), vec![1, 2, 3], Vec::new(), 100)],
+            Vec::new(),
+            CAPTURED,
+        );
+        too_many_consumed.validate().expect("format allows this, live limit does not");
+        let rejected = empty_set(limits);
+        assert!(rejected.checkpoint_restore(&too_many_consumed).is_err());
+        assert_eq!(rejected.ledger_stats(task(1)), LedgerStats::default(), "no partial restore");
+
+        let too_many_quarantined = fence_snapshot(
+            vec![task_fence(
+                task(1),
+                Vec::new(),
+                vec![
+                    (1, AnyFenceReasonCheckpoint::Uncertain, 1),
+                    (2, AnyFenceReasonCheckpoint::Uncertain, 2),
+                    (3, AnyFenceReasonCheckpoint::Uncertain, 3),
+                ],
+                100,
+            )],
+            Vec::new(),
+            CAPTURED,
+        );
+        too_many_quarantined.validate().unwrap();
+        let rejected = empty_set(limits);
+        assert!(rejected.checkpoint_restore(&too_many_quarantined).is_err());
+        assert!(rejected.quarantine_entries().is_empty());
+
+        let too_many_tasks = fence_snapshot(
+            vec![
+                task_fence(task(1), vec![1], Vec::new(), 100),
+                task_fence(task(2), vec![2], Vec::new(), 100),
+            ],
+            Vec::new(),
+            CAPTURED,
+        );
+        too_many_tasks.validate().unwrap();
+        let rejected = empty_set(limits);
+        assert!(rejected.checkpoint_restore(&too_many_tasks).is_err());
+        assert_eq!(rejected.ledger_stats(task(1)), LedgerStats::default());
+
+        let too_many_pending = fence_snapshot(
+            Vec::new(),
+            vec![
+                AnyFencePendingCheckpoint { task: task_tuple(task(1)), member: identity_tuple(1), expires_us: 1 },
+                AnyFencePendingCheckpoint { task: task_tuple(task(1)), member: identity_tuple(2), expires_us: 2 },
+                AnyFencePendingCheckpoint { task: task_tuple(task(1)), member: identity_tuple(3), expires_us: 3 },
+            ],
+            CAPTURED,
+        );
+        too_many_pending.validate().unwrap();
+        let rejected = empty_set(limits);
+        assert!(rejected.checkpoint_restore(&too_many_pending).is_err());
+        assert!(rejected.quarantine_entries().is_empty());
+
+        // Explicit release frees the pinned slot for later ordinary tasks.
+        let reopened = empty_set(limits);
+        reopened.checkpoint_restore(&valid).unwrap();
+        {
+            let mut d = reopened.ledger().unwrap();
+            assert!(d.release(task(1), 300));
+            assert!(d.touch(task(2), 400));
+        }
+    }
+
+    #[test]
+    fn format_validation_and_decode_reject_bad_or_over_limit_fence_snapshots() {
+        let base = fence_snapshot(
+            vec![task_fence(task(1), vec![1], vec![(2, AnyFenceReasonCheckpoint::Uncertain, 10)], 100)],
+            Vec::new(),
+            CAPTURED,
+        );
+        base.validate().unwrap();
+
+        let mut wrong_version = base.clone();
+        wrong_version.version = 2;
+        assert!(wrong_version.validate().is_err());
+        let mut zero_version = base.clone();
+        zero_version.version = 0;
+        assert!(zero_version.validate().is_err());
+
+        let many_tasks = fence_snapshot(
+            (0..=64u64).map(|index| task_fence(task(index), vec![1], Vec::new(), 100)).collect(),
+            Vec::new(),
+            CAPTURED,
+        );
+        assert!(many_tasks.validate().is_err(), "65 task fences exceed the format bound");
+
+        let many_consumed = fence_snapshot(
+            vec![task_fence(task(1), (1..=4_097).collect(), Vec::new(), 100)],
+            Vec::new(),
+            CAPTURED,
+        );
+        assert!(many_consumed.validate().is_err(), "4097 consumed exceed the per-task bound");
+
+        let many_quarantined = fence_snapshot(
+            vec![task_fence(
+                task(1),
+                Vec::new(),
+                (1..=65).map(|object| (object, AnyFenceReasonCheckpoint::Uncertain, object)).collect(),
+                100,
+            )],
+            Vec::new(),
+            CAPTURED,
+        );
+        assert!(many_quarantined.validate().is_err(), "65 quarantined exceed the per-task bound");
+
+        let combined = fence_snapshot(
+            vec![task_fence(
+                task(1),
+                Vec::new(),
+                (1..=64).map(|object| (object, AnyFenceReasonCheckpoint::Uncertain, object)).collect(),
+                100,
+            )],
+            vec![AnyFencePendingCheckpoint { task: task_tuple(task(1)), member: identity_tuple(65), expires_us: 100 }],
+            CAPTURED,
+        );
+        assert!(combined.validate().is_err(), "quarantine + pending distinct members exceed the per-task bound");
+
+        let duplicate_tasks = fence_snapshot(
+            vec![
+                task_fence(task(1), vec![1], Vec::new(), 100),
+                task_fence(task(1), vec![2], Vec::new(), 100),
+            ],
+            Vec::new(),
+            CAPTURED,
+        );
+        assert!(duplicate_tasks.validate().is_err());
+        let duplicate_consumed = fence_snapshot(
+            vec![AnyFenceTaskCheckpoint {
+                task: task_tuple(task(1)),
+                consumed: vec![identity_tuple(1), identity_tuple(1)],
+                quarantined: Vec::new(),
+                last_active_us: 100,
+            }],
+            Vec::new(),
+            CAPTURED,
+        );
+        assert!(duplicate_consumed.validate().is_err());
+        let duplicate_quarantined = fence_snapshot(
+            vec![AnyFenceTaskCheckpoint {
+                task: task_tuple(task(1)),
+                consumed: Vec::new(),
+                quarantined: vec![
+                    AnyFenceQuarantineCheckpoint { member: identity_tuple(1), reason: AnyFenceReasonCheckpoint::Uncertain, since_us: 1 },
+                    AnyFenceQuarantineCheckpoint { member: identity_tuple(1), reason: AnyFenceReasonCheckpoint::Uncertain, since_us: 2 },
+                ],
+                last_active_us: 100,
+            }],
+            Vec::new(),
+            CAPTURED,
+        );
+        assert!(duplicate_quarantined.validate().is_err());
+        let duplicate_pending = fence_snapshot(
+            Vec::new(),
+            vec![
+                AnyFencePendingCheckpoint { task: task_tuple(task(1)), member: identity_tuple(1), expires_us: 1 },
+                AnyFencePendingCheckpoint { task: task_tuple(task(1)), member: identity_tuple(1), expires_us: 2 },
+            ],
+            CAPTURED,
+        );
+        assert!(duplicate_pending.validate().is_err());
+        let empty_task = fence_snapshot(
+            vec![AnyFenceTaskCheckpoint { task: task_tuple(task(1)), consumed: Vec::new(), quarantined: Vec::new(), last_active_us: 100 }],
+            Vec::new(),
+            CAPTURED,
+        );
+        assert!(empty_task.validate().is_err());
+
+        // Serde itself fails closed on unknown fields and reason strings; only
+        // the fixed four reason names round-trip.
+        let json = serde_json::to_value(&base).unwrap();
+        let mut unknown_field = json.clone();
+        unknown_field["tasks"][0]["natural_language"] = serde_json::json!("secret");
+        assert!(serde_json::from_value::<AnyFenceCheckpoint>(unknown_field).is_err());
+        let mut bad_reason = json.clone();
+        bad_reason["tasks"][0]["quarantined"][0]["reason"] = serde_json::json!("maybe");
+        assert!(serde_json::from_value::<AnyFenceCheckpoint>(bad_reason).is_err());
+        let mut unknown_version = json.clone();
+        unknown_version["version"] = serde_json::json!(99);
+        let parsed: AnyFenceCheckpoint = serde_json::from_value(unknown_version).unwrap();
+        assert!(parsed.validate().is_err());
+        for reason in [
+            AnyFenceReasonCheckpoint::Uncertain,
+            AnyFenceReasonCheckpoint::SuccessWithoutDeviceSuccess,
+            AnyFenceReasonCheckpoint::NoDeviceReport,
+            AnyFenceReasonCheckpoint::Unconfirmed,
+        ] {
+            let value = serde_json::to_value(reason).unwrap();
+            assert_eq!(serde_json::from_value::<AnyFenceReasonCheckpoint>(value).unwrap(), reason);
+        }
+        assert_eq!(serde_json::to_value(AnyFenceReasonCheckpoint::SuccessWithoutDeviceSuccess).unwrap(), serde_json::json!("success_without_device_success"));
+
+        // A published (non-dynamic) set has no Any task ledger to snapshot or
+        // restore.
+        let published = TargetSet::new(Roi::new(0, 0, 100, 100).unwrap(), 1_000);
+        assert_eq!(published.checkpoint_export(0), Ok(None));
+        assert!(published.checkpoint_restore(&base).is_err());
+    }
+
+    #[test]
+    fn full_capacity_recovered_fences_roundtrip_without_loss() {
+        let limits = limits();
+        let mut tasks = Vec::new();
+        let full_consumed: Vec<u64> = (1..=limits.consumed_limit as u64).collect();
+        tasks.push(task_fence(task(0), full_consumed, Vec::new(), 100));
+        for index in 1..limits.task_limit as u64 {
+            let quarantined: Vec<(u64, AnyFenceReasonCheckpoint, u64)> = (1..=limits.quarantine_limit as u64)
+                .map(|object| {
+                    let reason = match object % 4 {
+                        0 => AnyFenceReasonCheckpoint::Uncertain,
+                        1 => AnyFenceReasonCheckpoint::SuccessWithoutDeviceSuccess,
+                        2 => AnyFenceReasonCheckpoint::NoDeviceReport,
+                        _ => AnyFenceReasonCheckpoint::Unconfirmed,
+                    };
+                    (object, reason, index * 1_000 + object)
+                })
+                .collect();
+            tasks.push(AnyFenceTaskCheckpoint {
+                task: task_tuple(task(index)),
+                consumed: Vec::new(),
+                quarantined: quarantined
+                    .into_iter()
+                    .map(|(object, reason, since_us)| AnyFenceQuarantineCheckpoint {
+                        member: identity_tuple(object),
+                        reason,
+                        since_us,
+                    })
+                    .collect(),
+                last_active_us: 200 + index,
+            });
+        }
+        let snapshot = fence_snapshot(tasks, Vec::new(), CAPTURED);
+        snapshot.validate().unwrap();
+        let summary = snapshot.summary();
+        assert_eq!(summary.tasks, limits.task_limit);
+        assert_eq!(summary.consumed, limits.consumed_limit);
+        assert_eq!(summary.quarantined, (limits.task_limit - 1) * limits.quarantine_limit);
+        let serialized = serde_json::to_vec(&snapshot).unwrap().len();
+        assert!(serialized <= ANY_FENCE_MAX_BYTES, "full legal fence snapshot fits the byte bound: {serialized}");
+
+        let set = empty_set(limits);
+        set.checkpoint_restore(&snapshot).unwrap();
+        assert_eq!(set.ledger_stats(task(0)).consumed, limits.consumed_limit);
+        assert_eq!(set.ledger_stats(task(0)).quarantined, 0);
+        assert_eq!(set.quarantined(task(0)).len(), 0);
+        for index in 1..limits.task_limit as u64 {
+            let stats = set.ledger_stats(task(index));
+            assert_eq!((stats.consumed, stats.quarantined), (0, limits.quarantine_limit), "task {index}");
+        }
+        assert_eq!(set.quarantine_entries().len(), (limits.task_limit - 1) * limits.quarantine_limit);
+        let exported = set.checkpoint_export(9_999).unwrap().expect("full snapshot re-exports");
+        assert_eq!(exported.captured_us, 9_999);
+        assert_eq!(exported.tasks, snapshot.tasks, "every task, order, reason, since and last_active is preserved");
+        assert!(exported.pending.is_empty());
+        assert_eq!(exported.summary(), summary);
+        assert_eq!(exported.summary().pending, 0);
+
+        // At full recovered consumed capacity, ordinary consumption must not
+        // recycle a recovered guard; only an explicit operator Consumed
+        // resolution (recovered = true) may recycle the oldest recovered entry
+        // to keep the ledger bounded.
+        let gated = empty_set(limits);
+        gated.checkpoint_restore(&snapshot).unwrap();
+        {
+            let mut d = gated.ledger().unwrap();
+            let ledger = d.tasks.get_mut(&task(0)).unwrap();
+            let attacker = identity(50_000);
+            assert!(!ledger.consume(attacker, limits.consumed_limit, false));
+            assert_eq!(ledger.consumed.len(), limits.consumed_limit, "capacity is still bounded");
+            assert!(ledger.consumed.contains(&identity(1)), "oldest recovered guard is not dropped by ordinary work");
+            assert!(!ledger.consumed.contains(&attacker));
+            assert_eq!(ledger.recovered_consumed.len(), limits.consumed_limit);
+            assert!(ledger.consume(attacker, limits.consumed_limit, true));
+            assert_eq!(ledger.consumed.len(), limits.consumed_limit);
+            assert!(ledger.consumed.contains(&attacker));
+            assert!(!ledger.consumed.contains(&identity(1)), "only explicit Consumed recycles the oldest recovered entry");
+            assert_eq!(ledger.order.front().copied(), Some(identity(2)));
+        }
+        assert_eq!(gated.ledger_stats(task(0)).consumed, limits.consumed_limit);
     }
 }

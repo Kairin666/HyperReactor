@@ -9,8 +9,8 @@ use super::round::{RoundId, RoundKind};
 use super::config::HostConfig;
 use super::Host;
 use crate::checkpoint::{
-    ArchiveRef, CheckpointPayload, HandleCheckpoint, HostCheckpoint, MacroBindingCheckpoint,
-    DeviceRecord, PendingCheckpoint, PendingItem, SCHEMA_VERSION,
+    AnyFenceSummary, ArchiveRef, CheckpointPayload, HandleCheckpoint, HostCheckpoint,
+    MacroBindingCheckpoint, DeviceRecord, PendingCheckpoint, PendingItem, SCHEMA_VERSION,
 };
 use crate::Handle;
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,19 @@ pub struct RecoveryReport {
     pub restored_permissions: usize,
     pub restored_macros: usize,
     pub restored_macro_grants: usize,
+    /// Effective AnyMatching recovery fences retained by this restore. Counts
+    /// are distinct task keys, consumed identities, quarantined members
+    /// (including pending leases converted to uncertain quarantine) and the
+    /// number of pending lease entries that produced them. All zero when the
+    /// checkpoint has no `host.any_fences` snapshot.
+    #[serde(default)]
+    pub restored_any_tasks: usize,
+    #[serde(default)]
+    pub restored_any_consumed: usize,
+    #[serde(default)]
+    pub restored_any_quarantined: usize,
+    #[serde(default)]
+    pub restored_any_pending: usize,
     pub restored_triggers: Vec<HandleCheckpoint>,
     pub paused_triggers: Vec<HandleCheckpoint>,
     pub interrupted: Vec<PendingItem>,
@@ -83,11 +96,14 @@ pub struct RecoveryInspection { pub report: RecoveryReport, pub before: serde_js
 /// Shared classification used by live restore and read-only inspection so a
 /// pending descriptor appears exactly once and is never replayed.
 fn report_for_checkpoint(cp: &CheckpointPayload, restored_triggers: Vec<HandleCheckpoint>, paused_triggers: Vec<HandleCheckpoint>, archive_visible_version: i64) -> RecoveryReport {
+    let any = cp.host.any_fences.as_ref().map_or_else(AnyFenceSummary::default, |fences| fences.summary());
     let mut report = RecoveryReport {
         recovered: true, schema_version: cp.schema_version, revision: cp.revision, saved_at_us: cp.saved_at_us,
         archive_visible_version, restart_policy: "pause".to_owned(),
         restored_configs: cp.harness.configs.len(), restored_permissions: cp.permissions.grants.len(),
         restored_macros: cp.macros.registry.entries.len(), restored_macro_grants: cp.macros.grants.grants.len(),
+        restored_any_tasks: any.tasks, restored_any_consumed: any.consumed,
+        restored_any_quarantined: any.quarantined, restored_any_pending: any.pending,
         restored_triggers, paused_triggers,
         interrupted: Vec::new(), abandoned: Vec::new(), uncertain: Vec::new(),
     };
@@ -320,7 +336,8 @@ fn build_payload_forced(host: &Host, saved_at_us: u64, revision: u64, forced: Op
             }
         }
     }
-    let host_cp = HostCheckpoint { now: saved_at_us, builtin_tools, macro_bindings, caller_scopes, archive_acl, archive_owned, archive_grants, archive_identities };
+    let any_fences = host.tools.export_any_fences(saved_at_us)?;
+    let host_cp = HostCheckpoint { now: saved_at_us, builtin_tools, macro_bindings, caller_scopes, archive_acl, archive_owned, archive_grants, archive_identities, any_fences };
     #[cfg(feature = "sqlite")]
     validate_p05_credentials(&harness, &host_cp)?;
     Ok(CheckpointPayload {
@@ -526,6 +543,18 @@ pub fn restore_on_start(host: &mut Host, envelope: crate::checkpoint::Checkpoint
     #[cfg(feature = "sqlite")]
     validate_archive_acl_mismatches(host, &cp.host.archive_acl)?;
     validate_p05_credentials(&cp.harness, &cp.host)?;
+    if let Some(fences) = &cp.host.any_fences {
+        fences
+            .validate()
+            .map_err(|e| format!("invalid AnyMatching checkpoint fence snapshot: {e}"))?;
+    }
+    // Restore recovered Any fences before any Trigger can run. Counts are
+    // checked against the live ledger limits inside the dynamic set; an
+    // over-limit or invalid snapshot fails the whole restore instead of
+    // dropping guards. This creates the one host set only when fences exist.
+    let any_max_age_us = host.candidate_max_age_us();
+    host.tools
+        .restore_any_fences(cp.host.any_fences.as_ref(), any_max_age_us)?;
     let (handles, bindings) = restore_with_tools(&host.config, host.harness.kernel_mut(), &cp)?;
     host.tools.handles = bindings;
     host.harness.checkpoint_restore(&cp.harness, &cp.permissions)?;
