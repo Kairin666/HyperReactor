@@ -482,6 +482,8 @@ struct Job {
 struct Entry {
     lane: Lane,
     phase: State,
+    /// An optional one-shot waiter for a host driving this ticket.
+    wake: Option<crate::wait::DeadlineWait>,
     token: CancelToken,
     value: Option<Erased>,
     cancelled: bool,
@@ -496,11 +498,19 @@ impl Entry {
         Self {
             lane,
             phase: State::Queued,
+            wake: None,
             token,
             value: None,
             cancelled: false,
             panic: None,
             cancel_counted: false,
+        }
+    }
+
+    fn cancel_queued(&mut self) {
+        self.phase = State::Cancelled;
+        if let Some(wait) = self.wake.take() {
+            wait.wake();
         }
     }
 
@@ -616,7 +626,7 @@ impl Shared {
             for job in jobs {
                 job.token.cancel();
                 if let Some(entry) = ledger.tickets.get_mut(&job.id) {
-                    entry.phase = State::Cancelled;
+                    entry.cancel_queued();
                 }
                 counters.cancelled_queued.fetch_add(1, Ordering::Relaxed);
                 queued += 1;
@@ -740,7 +750,7 @@ fn next_job(shared: &Shared, lane: Lane) -> Option<Job> {
             // token that was set while the job waited both keep it from running.
             if job.token.cancelled() || ledger.shutdown {
                 if let Some(entry) = ledger.tickets.get_mut(&job.id) {
-                    entry.phase = State::Cancelled;
+                    entry.cancel_queued();
                 }
                 shared
                     .counters
@@ -786,6 +796,12 @@ fn run_job(shared: &Shared, job: Job) {
     let cancelled = token.cancelled();
 
     let mut ledger = shared.lock();
+    let mut wake = None;
+    // A detached task may return or panic after its ticket was retired.
+    // Count the work even when nobody is waiting for a result.
+    if result.is_err() {
+        counters.panicked.fetch_add(1, Ordering::Relaxed);
+    }
     if let Some(entry) = ledger.tickets.get_mut(&job.id) {
         match result {
             Ok(value) => {
@@ -796,11 +812,14 @@ fn run_job(shared: &Shared, job: Job) {
             Err(payload) => {
                 entry.panic = Some(panic_message(payload.as_ref()));
                 entry.phase = State::Panicked;
-                counters.panicked.fetch_add(1, Ordering::Relaxed);
             }
         }
+        wake = entry.wake.take();
     }
     drop(ledger);
+    if let Some(wait) = wake {
+        wait.wake();
+    }
     shared.done_cv.notify_all();
 }
 
@@ -1030,14 +1049,33 @@ impl Pool {
     /// this pool never issued; a ticket of another pool is
     /// `Err(TicketError::Foreign)`.
     pub fn poll(&self, ticket: Ticket) -> Result<Option<Outcome>, TicketError> {
+        self.poll_with_wake(ticket, None)
+    }
+
+    /// Register the driving host under the same lock as the pending check.
+    /// Repeated polls keep one registration and terminal polls consume it.
+    pub(crate) fn poll_with_wake(
+        &self,
+        ticket: Ticket,
+        wake: Option<&crate::wait::DeadlineWait>,
+    ) -> Result<Option<Outcome>, TicketError> {
         let ticket = self.own(ticket)?;
         let mut ledger = self.inner.shared.lock();
-        let phase = ledger.tickets.get(&ticket.id).map(|entry| entry.phase);
-        match phase {
-            None => Ok(None),
-            Some(State::Queued) => Ok(Some(Outcome::Queued)),
-            Some(State::Running) => Ok(Some(Outcome::Running)),
-            Some(State::Finished | State::Cancelled | State::Panicked) => {
+        let Some(entry) = ledger.tickets.get_mut(&ticket.id) else {
+            return Ok(None);
+        };
+        match entry.phase {
+            State::Queued | State::Running => {
+                if let Some(wait) = wake {
+                    entry.wake.get_or_insert_with(|| wait.clone());
+                }
+                Ok(Some(if entry.phase == State::Queued {
+                    Outcome::Queued
+                } else {
+                    Outcome::Running
+                }))
+            }
+            State::Finished | State::Cancelled | State::Panicked => {
                 let entry = ledger.tickets.remove(&ticket.id);
                 Ok(entry.map(Entry::into_outcome))
             }
@@ -1080,6 +1118,22 @@ impl Pool {
     /// sets the same token again and counts the task once. Neither case needs
     /// a free worker, so a pool with no idle thread still cancels.
     pub fn cancel(&self, ticket: Ticket) -> Result<CancelOutcome, TicketError> {
+        self.cancel_inner(ticket, false)
+    }
+
+    /// After the host's cancellation grace, retire only a still-running
+    /// ticket. The worker keeps its cancelled token and counts toward the
+    /// pool's thread limit until it actually exits the task. Queued tasks
+    /// are cancelled normally and completed outcomes remain collectible.
+    pub(crate) fn cancel_or_detach(&self, ticket: Ticket) -> bool {
+        matches!(self.cancel_inner(ticket, true), Ok(CancelOutcome::Running))
+    }
+
+    fn cancel_inner(
+        &self,
+        ticket: Ticket,
+        detach_running: bool,
+    ) -> Result<CancelOutcome, TicketError> {
         let ticket = self.own(ticket)?;
         let shared = &self.inner.shared;
         let mut ledger = shared.lock();
@@ -1092,7 +1146,7 @@ impl Pool {
                 if let Some(job) = Shared::remove_queued(&mut ledger, lane, ticket.id) {
                     job.token.cancel();
                     if let Some(entry) = ledger.tickets.get_mut(&ticket.id) {
-                        entry.phase = State::Cancelled;
+                        entry.cancel_queued();
                     }
                     shared
                         .counters
@@ -1117,6 +1171,9 @@ impl Pool {
                         .counters
                         .cancelled_running
                         .fetch_add(1, Ordering::Relaxed);
+                }
+                if detach_running {
+                    ledger.tickets.remove(&ticket.id);
                 }
                 Ok(CancelOutcome::Running)
             }
@@ -1209,6 +1266,112 @@ impl Pool {
 mod tests {
     use super::*;
     use crate::programs::Cancellation;
+
+    #[test]
+    fn pending_host_polls_wake_once_per_settled_ticket() {
+        let pool = Pool::new(PoolConfig {
+            short_workers: 1,
+            short_queue: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let limit = Duration::from_secs(10);
+        let first = pool
+            .submit_short(
+                move |_| {
+                    started.send(()).unwrap();
+                    gate.recv_timeout(limit).unwrap();
+                },
+                CancelToken::new(),
+            )
+            .unwrap();
+        ready.recv_timeout(limit).unwrap();
+        let second = pool
+            .submit_short(|_| panic!("cancelled task ran"), CancelToken::new())
+            .unwrap();
+        let token = CancelToken::new();
+        let third = pool
+            .submit_short(|_| panic!("cancelled task ran"), token.clone())
+            .unwrap();
+        let wait = crate::wait::DeadlineWait::new();
+        let seen = wait.generation();
+        for _ in 0..3 {
+            for ticket in [first, second, third] {
+                let outcome = pool.poll_with_wake(ticket, Some(&wait)).unwrap().unwrap();
+                assert!(matches!(outcome, Outcome::Queued | Outcome::Running));
+            }
+        }
+        assert_eq!(wait.generation(), seen);
+        assert!(!pool.cancel_or_detach(second));
+        assert_eq!(wait.generation(), seen + 1);
+        assert!(matches!(pool.poll(second), Ok(Some(Outcome::Cancelled))));
+        token.cancel();
+        release.send(()).unwrap();
+        let deadline = Instant::now() + limit;
+        loop {
+            let current = wait.generation();
+            if current >= seen + 3 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing terminal notification");
+            wait.wait_until(deadline, current);
+        }
+        assert!(!pool.cancel_or_detach(first));
+        assert!(matches!(
+            pool.poll(first),
+            Ok(Some(Outcome::Finished { .. }))
+        ));
+        assert!(matches!(pool.poll(third), Ok(Some(Outcome::Cancelled))));
+        assert_eq!(wait.generation(), seen + 3);
+        assert!(pool.inner.shared.lock().tickets.is_empty());
+    }
+
+    #[test]
+    fn detached_body_keeps_its_worker_but_no_ticket_or_wake() {
+        let limit = Duration::from_secs(10);
+        let pool = Pool::new(PoolConfig {
+            short_workers: 1,
+            long_workers: 1,
+            shutdown_grace: limit,
+            ..Default::default()
+        })
+        .unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let (left, cancelled) = std::sync::mpsc::channel();
+        let ticket = pool
+            .spawn_long(
+                move |token| {
+                    started.send(()).unwrap();
+                    gate.recv_timeout(limit).unwrap();
+                    left.send(token.cancelled()).unwrap();
+                },
+                CancelToken::new(),
+            )
+            .unwrap();
+        ready.recv_timeout(limit).unwrap();
+        let wait = crate::wait::DeadlineWait::new();
+        let seen = wait.generation();
+        assert!(matches!(
+            pool.poll_with_wake(ticket, Some(&wait)),
+            Ok(Some(Outcome::Running))
+        ));
+        assert!(pool.cancel_or_detach(ticket));
+        assert!(pool.poll(ticket).unwrap().is_none());
+        assert!(matches!(
+            pool.spawn_long(|_| (), CancelToken::new()),
+            Err(SubmitError::PoolFull { .. })
+        ));
+        release.send(()).unwrap();
+        assert!(cancelled.recv_timeout(limit).unwrap());
+        assert_eq!(pool.shutdown().threads_left, 0);
+        assert_eq!(pool.metrics().finished, 1);
+        assert_eq!(pool.metrics().cancelled_running, 1);
+        assert!(pool.inner.shared.lock().tickets.is_empty());
+        assert_eq!(wait.generation(), seen);
+    }
 
     /// The bridge a host round uses: the kernel's own token reaches a pool
     /// task through `from_source`.

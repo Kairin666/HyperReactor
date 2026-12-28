@@ -188,6 +188,8 @@ Preparing → Executing → Draining → Committing → Finished
 
 **线程体跑在常驻池上。** `InProcRunner` 在 `Host::new` 时建一个 `kernel/src/pool.rs` 的 `Pool`（契约见 `docs/POOL.md`），程序体走长道 `spawn_long`：一条长线程在第一次需要时创建，之后常驻，调用之间复用；一个运行中的调用仍然独占一条线程，语义与“每个调用一条新线程”相同，只是线程不再随调用创建与销毁。池的上限是 `programs.pool_long_workers`（默认 64），达到上限时提交被拒，轮次以 `no program thread: …` 明确失败并把 `Turn` 交回内核（`kernel.fail`）——不排队重试。`advance()` 每步 `poll` 一次票，四种终态（`Finished` / `Panicked` / `Cancelled` / 票已退休）都算“线程体已离开”：`Panicked` 的调用按失败结束轮次，`Cancelled`（排队中被取消、从未运行）按取消结束，都不会留在 `running` 里。池令牌跟随轮次的取消；超时与 `cancel_all` 显式置位。宿主销毁时 `pool.cancel_all()` 后 `pool.shutdown()`（有界等待，不理令牌的任务体被留下并报告）。`Host::program_pool_metrics()` 给出池的计数。
 
+宿主查询到仍在排队或运行的任务时，会在同一把锁下登记一次完成通知。工作池记录返回、异常或排队取消后唤醒宿主，即使程序没有发出 `Finish` 也能结算。先收到 `Finish` 时仍需取走工作池的最终结果。取消宽限期结束后，只有仍在运行的任务会被分离。宿主放弃其结果，工作线程继续占用池内名额，直到任务实际退出。
+
 `ProgramCtx` 给程序提供：
 
 - `submit` / `act` / `wait_effect`：提交效果（`program_effect`）并等回执；
