@@ -950,6 +950,27 @@ struct Running {
 }
 
 impl Running {
+    fn publish_result(&self, host: &mut Host, error: Option<&str>, now: u64) {
+        host.finish_program_text(
+            format!("program:{}.{}", self.program, self.function),
+            self.source,
+            self.round,
+            error,
+            now,
+        );
+    }
+
+    /// No worker Finish will follow. Internal errors (including panic
+    /// payloads) belong in host diagnostics, never in a model input block.
+    fn finish_without_report(&mut self, host: &mut Host, error: Option<String>, now: u64) {
+        self.publish_result(host, Some("details withheld"), now);
+        self.finished = Some(Finish {
+            renew: false,
+            reply: None,
+            error,
+        });
+    }
+
     fn permits_renewal_request(&self) -> bool {
         self.turn.as_ref().is_some_and(|turn| {
             turn.config().is_none_or(|config| config.output.permits_lifecycle("renew"))
@@ -1708,7 +1729,6 @@ impl InProcRunner {
                 // The worker mirrors its request in Finish. Apply the same
                 // fired output policy before either recording or using it.
                 let renew = accepting && renew && running.permits_renewal_request();
-                let source = format!("program:{}.{}", running.program, running.function);
                 let public_error = error.as_deref().map(|reason| {
                     if accepting && running.permits_text(host) {
                         reason
@@ -1716,13 +1736,7 @@ impl InProcRunner {
                         "details withheld"
                     }
                 });
-                host.finish_program_text(
-                    source,
-                    running.source,
-                    running.round,
-                    public_error,
-                    now,
-                );
+                running.publish_result(host, public_error, now);
                 if let Some(state) = host.rounds_mut().get_mut(running.round) {
                     state.renew |= renew;
                     if state.phase == Phase::Executing {
@@ -1813,6 +1827,9 @@ impl InProcRunner {
             running.cancel.cancel();
             if !running.fenced {
                 running.fenced = true;
+                // The body can still be running. Remove incomplete text now
+                // and keep any later successful Finish from restoring it.
+                running.publish_result(host, Some("details withheld"), now);
                 for index in 0..running.effects.len() {
                     let stream = running.effects[index].1;
                     if host.kernel().status(stream, 1) == Some(Status::Waiting) {
@@ -1861,11 +1878,8 @@ impl InProcRunner {
                 }
                 Ok(Some(Outcome::Panicked(message))) => {
                     running.ticket = None;
-                    running.finished = Some(Finish {
-                        renew: false,
-                        reply: None,
-                        error: Some(format!("the program panicked: {message}")),
-                    });
+                    let error = format!("the program panicked: {message}");
+                    running.finish_without_report(host, Some(error), now);
                 }
                 Ok(Some(Outcome::Cancelled)) => {
                     // Cancelled while queued: the body never ran and will
@@ -1875,32 +1889,22 @@ impl InProcRunner {
                         running.cancelled = Some("cancelled before it ran".to_owned());
                     }
                     if running.finished.is_none() {
-                        running.finished = Some(Finish {
-                            renew: false,
-                            reply: None,
-                            error: None,
-                        });
+                        running.finish_without_report(host, None, now);
                     }
                 }
                 Ok(None) => {
                     // The ticket was retired: nothing more will come.
                     running.ticket = None;
                     if running.finished.is_none() {
-                        running.finished = Some(Finish {
-                            renew: false,
-                            reply: None,
-                            error: Some("the program task ended without a result".to_owned()),
-                        });
+                        let error = "the program task ended without a result".to_owned();
+                        running.finish_without_report(host, Some(error), now);
                     }
                 }
                 Err(error) => {
                     // A ticket of another pool: a wiring error, never retried.
                     running.ticket = None;
-                    running.finished = Some(Finish {
-                        renew: false,
-                        reply: None,
-                        error: Some(format!("the program ticket is not this pool's: {error}")),
-                    });
+                    let error = format!("the program ticket is not this pool's: {error}");
+                    running.finish_without_report(host, Some(error), now);
                 }
             }
         }

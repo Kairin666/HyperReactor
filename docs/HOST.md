@@ -219,6 +219,8 @@ Preparing → Executing → Draining → Committing → Finished
 
 每个入口的正文或错误详情最多保留 4096 字节的完整 UTF-8 前缀，截断会附带提示。其他 Trigger 读取正文、错误及其更新时间需要对当前结果的生产者有 `read` 权限。只有宿主清除内容后留下的停止标记可以在撤权后显示。
 
+进程内程序被取消或超时后，宿主立即撤下未完成的文本，无需等工作线程退出。程序异常退出、未能提交结束消息时也会清除原有结果。获准读取的输入块显示 `failed: details withheld`，原始异常信息保留在宿主诊断中。迟到的结束消息不能恢复这段文本，更新轮次已发布的结果不会受影响。
+
 **持续运行**：一次性 Trigger 触发的程序保持在途，反复产生效果与信号，直到它返回、RUN 被撤、到期或被取消。取消一个调用者只取消它自己的轮次（内核的取消令牌按槽位隔离）。`target.exclusive_instance` 的轮次在撤权后由宿主确认结束：进程内程序是协作式取消，宿主在程序返回后发 `program.finished {status:"cancelled", confirmed:true, exclusive:true}`（线程不可强抢占，超时不返回时另报 `confirmed:false, detached:true` 与 `limitation`）；托管的独占实例由操作系统 Job 强停，`program.finished` 的 `report` 给出 `Terminated { exit_code: Some(..) }`。独占绑定只要求该版本仅绑定这一个 Trigger（来源可以是 once、periodic 或事件驱动）：撤 RUN 取消的所有调用都属于它；若版本仍被其他 Trigger 共享，`bind_exclusive` 拒绝绑定，共享工作进程不会为某一个调用者终止。`hr-host` 的 `ManagedHost` 在仍有在途调用、构建中或正在停止/排空的版本时继续每个 `MANAGED_POLL_US` 泵一次部署器，因此退出确认不会因为轮次已经结束而丢失；部署器的看门狗与宿主期限同取 `programs.call_timeout_ms`。
 
 **Kernel Program 目标走同一条队列。** `Target::Kernel(b)` 的轮次先 `enqueue_program` 进内核程序队列，由运行器 `next_program(KERNEL_ID, now)` 出队后才 `invoke_kernel`（内核的 `can_execute` 要求轮次已出队）。终结后 `collect_result`。
