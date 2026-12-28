@@ -3793,6 +3793,8 @@ fn main() {
         sink_id = id.0;
         (id, downstream)
     });
+    let pinned = Arc::new(AtomicBool::new(false));
+    let pin_ready = pinned.clone();
     deps.programs
         .install(ProgramSpec::new(17, limits()).entry(EntrySpec {
             name: "run".into(),
@@ -3804,6 +3806,7 @@ fn main() {
                 let pin = ctx
                     .pin_frame(Roi::new(11, 20, if tiled { 2 } else { 1 }, 1))
                     .ok_or("no pin")?;
+                pin_ready.store(true, Ordering::SeqCst);
                 let answer = ctx
                     .call_with_frame(next, json!(mode), &pin)
                     .and_then(|t| ctx.wait_call(t));
@@ -3947,8 +3950,18 @@ fn main() {
     let mut revoked = false;
     let mut moved = false;
     let mut expired = false;
-    wait_condition("managed ROI reply", || {
-        host.step(clock.advance(100));
+    // Deliver the fresh turn and let real worker/thread startup run at that
+    // instant. Advancing simulated time in this polling loop made freshness
+    // depend on CI scheduling: a slow startup could expire the pin before the
+    // caller reached it, so the caller failed before publishing `done` and the
+    // reply wait could only report its wall-clock timeout. Only the expiry
+    // modes below move this clock, after the first ROI grant is observed.
+    host.step(clock.advance(100));
+    wait_condition(&format!("managed ROI reply ({mode})"), || {
+        host.step(clock.now());
+        if !pinned.load(Ordering::SeqCst) {
+            return false;
+        }
         // The worker pauses before its terminal FWD1. Once the first ROI2
         // grant has consumed a reserved tile, a new scene generation or a
         // clock past the inherited deadline must stop the relay before it
