@@ -46,6 +46,9 @@ const MAX_OPERATOR_HEADERS: usize = 32;
 const MAX_OPERATOR_CONNECTIONS: usize = 16;
 const MAX_OPERATOR_PENDING: usize = 32;
 const OPERATOR_IO_TIMEOUT: Duration = Duration::from_secs(3);
+/// Nonblocking reads that would block wait in short bounded slices while the
+/// same absolute Instant deadline remains authoritative.
+const OPERATOR_READ_POLL: Duration = Duration::from_millis(2);
 const OPERATOR_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pending reply state. Worker timeout and Host poll race only through this
 /// compare-exchange: exactly one of them may own the request.
@@ -848,22 +851,46 @@ fn read_timeout_error() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::TimedOut, "operator request read deadline expired")
 }
 
-/// Read one bounded line against the SAME absolute deadline. `SO_RCVTIMEO` is
-/// only a per-syscall timeout: every fresh fill of the BufReader recomputes the
-/// remaining wall-clock budget before it can block. Receiving one byte does
-/// not reset or extend that budget.
+fn read_would_block(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+    )
+}
+
+/// Sleep at most one short polling slice, never past the absolute deadline.
+fn pause_until_next_read_poll(deadline: Instant) {
+    if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if !remaining.is_zero() {
+            thread::sleep(remaining.min(OPERATOR_READ_POLL));
+        }
+    }
+}
+
+/// Read one bounded line against the SAME absolute deadline. The socket is
+/// nonblocking, so a missing byte returns `WouldBlock` immediately; the loop
+/// rechecks one wall-clock Instant and sleeps only a bounded slice. `SO_RCVTIMEO`
+/// is deliberately not used: on the Windows target a trickling peer could keep
+/// blocking recv calls alive even when the socket timeout was recomputed from
+/// this deadline before each call. Receiving more bytes never resets the budget.
 fn read_bounded_line(
     reader: &mut BufReader<TcpStream>,
-    stream: &TcpStream,
     max: usize,
     deadline: Instant,
 ) -> std::io::Result<BoundedLine> {
     let mut line: Vec<u8> = Vec::new();
     loop {
-        if !set_read_deadline(stream, deadline) || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(read_timeout_error());
         }
-        let available = reader.fill_buf()?;
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error) if read_would_block(&error) => {
+                pause_until_next_read_poll(deadline);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         // A read racing the deadline is not allowed to make a late line valid.
         if Instant::now() >= deadline {
             return Err(read_timeout_error());
@@ -887,24 +914,26 @@ fn read_bounded_line(
     }
 }
 
-/// Read the declared body against the same absolute deadline. `read_exact`
-/// would retain the first syscall timeout across all its partial reads; this
-/// loop recomputes the remaining budget before every read instead.
+/// Read the declared body against the same absolute nonblocking deadline.
+/// Partial progress never resets the wall-clock budget: each empty poll checks
+/// that deadline directly and sleeps only a bounded slice.
 fn read_body_before_deadline(
     reader: &mut BufReader<TcpStream>,
-    stream: &TcpStream,
     body: &mut [u8],
     deadline: Instant,
 ) -> std::io::Result<()> {
     let mut offset = 0;
     while offset < body.len() {
-        if !set_read_deadline(stream, deadline) {
+        if Instant::now() >= deadline {
             return Err(read_timeout_error());
         }
         match reader.read(&mut body[offset..]) {
             Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "operator request body ended early")),
             Ok(read) => offset += read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if read_would_block(&error) => {
+                pause_until_next_read_poll(deadline);
+                continue;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -912,16 +941,6 @@ fn read_body_before_deadline(
         return Err(read_timeout_error());
     }
     Ok(())
-}
-
-fn set_read_deadline(stream: &TcpStream, deadline: Instant) -> bool {
-    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-        return false;
-    };
-    if remaining.is_zero() {
-        return false;
-    }
-    stream.set_read_timeout(Some(remaining)).is_ok()
 }
 
 fn parse_content_length(headers: &[(String, String)]) -> Option<usize> {
@@ -942,11 +961,14 @@ fn parse_content_length(headers: &[(String, String)]) -> Option<usize> {
 fn serve_operator_connection(stream: TcpStream, shared: Arc<OperatorShared>) {
     let _slot = ConnectionSlot { shared: shared.clone() };
     let mut stream = stream;
-    let _ = stream.set_write_timeout(Some(OPERATOR_IO_TIMEOUT));
-    let deadline = Instant::now() + OPERATOR_IO_TIMEOUT;
     let Ok(reader_stream) = stream.try_clone() else { return; };
+    // One nonblocking socket for both directions. Every read loop below checks
+    // the same wall-clock Instant; socket timeout rounding/restart behavior is
+    // not part of the deadline. Responses switch back to blocking in the writer.
+    if stream.set_nonblocking(true).is_err() || reader_stream.set_nonblocking(true).is_err() { return; }
+    let deadline = Instant::now() + OPERATOR_IO_TIMEOUT;
     let mut reader = BufReader::new(reader_stream);
-    let request_line = match read_bounded_line(&mut reader, &stream, MAX_OPERATOR_REQUEST_LINE_BYTES, deadline) {
+    let request_line = match read_bounded_line(&mut reader, MAX_OPERATOR_REQUEST_LINE_BYTES, deadline) {
         Ok(BoundedLine::Eof) => return,
         Ok(BoundedLine::TooLong) => {
             let _ = write_json_response(&mut stream, 414, &json!({"ok": false, "error": "RequestLineTooLong"}));
@@ -984,7 +1006,7 @@ fn serve_operator_connection(stream: TcpStream, shared: Arc<OperatorShared>) {
     let mut headers = WipeHeaders::new();
     let mut header_bytes = request_line.len();
     loop {
-        match read_bounded_line(&mut reader, &stream, MAX_OPERATOR_HEADER_BYTES, deadline) {
+        match read_bounded_line(&mut reader, MAX_OPERATOR_HEADER_BYTES, deadline) {
             Ok(BoundedLine::TooLong) => {
                 let _ = write_json_response(&mut stream, 400, &json!({"ok": false, "error": "HeadersTooLarge"}));
                 return;
@@ -1045,12 +1067,15 @@ fn serve_operator_connection(stream: TcpStream, shared: Arc<OperatorShared>) {
         // this 413 instead of seeing a reset because bytes were left unread.
         let mut remaining = content_length.min(MAX_OPERATOR_BODY_BYTES + 4096);
         let mut scratch = [0u8; 512];
-        while remaining > 0 {
-            if !set_read_deadline(&stream, deadline) { break; }
+        while remaining > 0 && Instant::now() < deadline {
             let wanted = remaining.min(scratch.len());
             match reader.read(&mut scratch[..wanted]) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(read) => remaining -= read,
+                Err(error) if read_would_block(&error) => {
+                    pause_until_next_read_poll(deadline);
+                }
+                Err(_) => break,
             }
         }
         if remaining > 0 && Instant::now() >= deadline {
@@ -1062,7 +1087,7 @@ fn serve_operator_connection(stream: TcpStream, shared: Arc<OperatorShared>) {
     }
     let mut body = vec![0u8; content_length];
     if content_length > 0
-        && read_body_before_deadline(&mut reader, &stream, &mut body, deadline).is_err()
+        && read_body_before_deadline(&mut reader, &mut body, deadline).is_err()
     {
         let _ = write_json_response(&mut stream, 408, &json!({"ok": false, "error": "RequestTimeout"}));
         return;
@@ -1135,6 +1160,11 @@ fn write_json_response(stream: &mut TcpStream, status: u16, value: &Value) -> st
 }
 
 fn write_operator_response(stream: &mut TcpStream, response: &OperatorResponse) -> std::io::Result<()> {
+    // Reads used a nonblocking socket with an explicit Instant deadline. Once
+    // the response is ready, restore blocking writes with the bounded send
+    // timeout so a tiny JSON refusal cannot be dropped merely due to EAGAIN.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(OPERATOR_IO_TIMEOUT));
     let reason = match response.status {
         200 => "OK",
         400 => "Bad Request",
