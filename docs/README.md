@@ -31,7 +31,7 @@ Each command should select one test. For the full first run, see the [five-branc
 | Question | Read | Inspect |
 | --- | --- | --- |
 | Why separate fast execution from slow planning? | [Philosophy](PHILOSOPHY.md) · [设计原则](DESIGN-COMPASS.md) · [Rings](RINGS.md) | [Ring autonomy tests](../kernel/tests/ring_autonomy.rs) |
-| How does a trigger run? | [架构](ARCHITECTURE.md) · [内核](KERNEL.md) · [宿主](HOST.md) | [Example](../kernel/examples/tg_demo.rs) |
+| How does a trigger run? | [架构](ARCHITECTURE.md) · [内核](KERNEL.md) · [宿主](HOST.md) · [事件到回执](REQUEST-FLOW.md) | [Example](../kernel/examples/tg_demo.rs) |
 | How do I configure it? | [配置](CONFIG.md) · [字段表](CONTRACT.md) · [运行指南](RUNBOOK.md) · [宏](MACROS.md) | [Registry](../kernel/src/contract/) |
 | What goes to the model? | [模型轮](HOST-LLM.md) · [组装](REQUEST-ASSEMBLY.md) · [预算](BUDGET.md) | [Input tests](../kernel/tests/w5_input.rs) |
 | When can the host act? | [流式处理](STREAM-DRAIN.md) · [协议](PROTOCOLS.md) · [传输](TRANSPORT.md) | [Stream tests](../kernel/tests/w3_stream.rs) |
