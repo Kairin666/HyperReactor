@@ -1415,7 +1415,7 @@ impl Kernel {
         let (rights, resources) = cmd.action.claims();
         let scene_expired = r.scene_expired
             && !matches!(resources, Claim::Output(_))
-            && !matches!(&cmd.action, Some(Action::KeyUp { .. } | Action::ButtonUp { .. }));
+            && !matches!(&cmd.action, Action::KeyUp { .. } | Action::ButtonUp { .. });
         r.calls.push(Call {
             id,
             deps,
