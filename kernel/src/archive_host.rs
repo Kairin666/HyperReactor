@@ -2215,6 +2215,17 @@ impl ArchiveHost {
     /// [`ArchiveEvent::Edited`] is recorded, and the outcome carries the
     /// complete prefix for the next round.
     pub fn edit(&mut self, round: &RoundRef, intent: &[EditOp]) -> Result<EditOutcome, Error> {
+        self.edit_with_head_check(round, intent, false)
+    }
+
+    /// An in-flight model round can require its actual base to still be the
+    /// mapped head. Direct callers can continue to edit an ancestor.
+    pub(crate) fn edit_with_head_check(
+        &mut self,
+        round: &RoundRef,
+        intent: &[EditOp],
+        require_current: bool,
+    ) -> Result<EditOutcome, Error> {
         if self.archive.is_none() {
             return Err(Error::NoArchive);
         }
@@ -2271,6 +2282,13 @@ impl ArchiveHost {
             if !archive.may_edit(&who, source, round.into) {
                 return Err(Error::NotAuthorized);
             }
+        }
+        // Falling back to the mapped node cannot prove that an unstamped
+        // prefix was the one this model actually saw.
+        if require_current && (round.node != Some(source) || mapped_node != Some(Some(source))) {
+            return Err(Error::Rejected(
+                "stale edit: the round prefix is not the exact current head".into(),
+            ));
         }
         if round.trigger.is_some()
             && let Some(head) = mapped_node.flatten()
