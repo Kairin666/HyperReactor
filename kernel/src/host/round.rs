@@ -651,10 +651,13 @@ mod managed_evidence_merge_tests {
     #[test]
     fn zero_generation_is_a_real_minimum_not_absence() {
         let zero = (Some(T), Some(T + 400), Some(0));
+        // Each field still takes its own minimum: generation 0 remains Some(0)
+        // and cannot be raised by 2, while the new shorter deadline T+300
+        // independently tightens the old T+400 deadline.
         assert_eq!(
             merge_evidence(zero.0, zero.1, zero.2, adopted(T + 10, T + 300, 2)),
-            zero,
-            "a later fresh generation can never raise the earliest generation zero"
+            (Some(T), Some(T + 300), Some(0)),
+            "generation zero is not absence: it stays zero while the shorter deadline still tightens"
         );
         assert_eq!(
             merge_evidence(Some(T + 30), Some(T + 90), None, adopted(T + 10, T + 150, 0)),
