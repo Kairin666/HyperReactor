@@ -294,26 +294,26 @@ impl GrantStore {
     /// Take back every grant of one holder, whatever issued it. The host calls
     /// this when an instance is destroyed.
     pub fn revoke_holder(&mut self, holder: Principal) -> Vec<GrantId> {
-        let doomed: Vec<GrantId> = self
-            .grants
-            .iter()
-            .filter(|grant| grant.is_live() && grant.holder == holder)
-            .map(|grant| grant.id)
-            .collect();
-        let mut all = doomed.clone();
-        for id in &doomed {
-            for other in self.closure_of(*id) {
-                if !all.contains(&other) {
-                    all.push(other);
-                }
-            }
-        }
-        for id in &all {
-            if let Some(grant) = self.grants.iter().find(|grant| grant.id == *id) {
+        let mut doomed = Vec::new();
+        for grant in &self.grants {
+            if grant.is_live() && grant.holder == holder {
                 grant.token.cancel();
+                doomed.push(grant.id);
             }
         }
-        all
+        if doomed.is_empty() {
+            return doomed;
+        }
+        for grant in &self.grants {
+            if grant.is_live()
+                && grant.upstream.is_some_and(|parent| doomed.contains(&parent))
+                && !doomed.contains(&grant.id)
+            {
+                grant.token.cancel();
+                doomed.push(grant.id);
+            }
+        }
+        doomed
     }
 
     /// The first live `use` grant of the holder on this macro version.
@@ -348,11 +348,16 @@ impl GrantStore {
             .collect()
     }
 
-    /// Live grants of the holder on every macro version, in issue order.
-    pub fn list_all(&self, holder: Principal) -> Vec<GrantView> {
+    /// Live grants of the holder on every macro version without view cloning.
+    pub fn live_of(&self, holder: Principal) -> impl Iterator<Item = &MacroGrant> {
         self.grants
             .iter()
-            .filter(|grant| grant.is_live() && grant.holder == holder)
+            .filter(move |grant| grant.is_live() && grant.holder == holder)
+    }
+
+    /// Live grants of the holder on every macro version, in issue order.
+    pub fn list_all(&self, holder: Principal) -> Vec<GrantView> {
+        self.live_of(holder)
             .map(|grant| self.view_of(grant))
             .collect()
     }
@@ -446,5 +451,73 @@ impl GrantStore {
         if grants.iter().any(|g| g.id.0 > cp.next_id) { return Err("checkpoint next macro grant id is behind existing grants".to_owned()); }
         self.grants = grants; self.next_id = cp.next_id;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macros::def::{
+        DataScope, EffectScope, MacroBudget, MacroDef, MacroLifetime, ReturnStep, RightsSpec, Step,
+        StepBody, ValueTemplate, ValueType,
+    };
+
+    #[test]
+    fn live_of_and_revoke_holder_cancel_downstream_closure() {
+        let mut registry = Registry::new();
+        let def = MacroDef {
+            id: "m".to_owned(),
+            version: 1,
+            name: "m".to_owned(),
+            description: String::new(),
+            owner: "host".to_owned(),
+            ring: Ring::Supervisor,
+            params: Vec::new(),
+            returns: ValueType::Text,
+            required_rights: RightsSpec::default(),
+            steps: vec![Step {
+                id: "s".to_owned(),
+                after: Vec::new(),
+                output: None,
+                rights: RightsSpec::default(),
+                body: StepBody::Return(ReturnStep {
+                    value: ValueTemplate::new(serde_json::json!("ok")),
+                }),
+            }],
+            effects: EffectScope::default(),
+            data_scope: DataScope::default(),
+            lifetime: MacroLifetime::default(),
+            budget: MacroBudget {
+                max_steps: 4,
+                ..MacroBudget::default()
+            },
+        };
+        registry.publish(None, def, 1).unwrap();
+
+        let h1 = Handle { kernel: 1, slot: 0, generation: 1 };
+        let h2 = Handle { kernel: 1, slot: 1, generation: 1 };
+        let mut store = GrantStore::new();
+        let root_use = store
+            .grant(Grantor::host(), Principal::Trigger(h1), "m", 1, Level::Use, &registry, 2)
+            .unwrap();
+        let _mgr = store
+            .grant(Grantor::host(), Principal::Trigger(h1), "m", 1, Level::Manage, &registry, 3)
+            .unwrap();
+        let child = store
+            .grant(
+                Grantor::trigger(h1, Ring::Supervisor),
+                Principal::Trigger(h2),
+                "m",
+                1,
+                Level::Use,
+                &registry,
+                4,
+            )
+            .unwrap();
+        assert_eq!(store.live_of(Principal::Trigger(h1)).count(), 2);
+        let revoked = store.revoke_holder(Principal::Trigger(h1));
+        assert!(revoked.contains(&root_use) && revoked.contains(&child));
+        assert_eq!(store.live_of(Principal::Trigger(h1)).count(), 0);
+        assert_eq!(store.live_of(Principal::Trigger(h2)).count(), 0);
     }
 }
