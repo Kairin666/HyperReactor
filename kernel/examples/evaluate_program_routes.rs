@@ -1,6 +1,7 @@
 //! Evaluate two fixed program proposals on a disposable Host. The driver sends
 //! only measurements. Labels, splits and the adoption rule stay with the judge.
 //! Run with cargo run --offline --locked --no-default-features --example evaluate_program_routes.
+//! Append `-- --max-calls 33` to interrupt the second proposal and verify rollback.
 
 use hyperreactor_kernel::{
     Handle, Rights, Ring,
@@ -20,7 +21,7 @@ use hyperreactor_kernel::{
     },
     obs::EventKind,
     programs::{Limits, Policy},
-    triggers::{Event, ReplaceError},
+    triggers::{Event, ReplaceError, TargetError},
 };
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -112,17 +113,24 @@ struct Trial {
     worker: Handle,
     driver: Handle,
     slot: Arc<Mutex<Exchange>>,
+    // One unit per admitted measurement, including failed calls and confirmations.
+    calls_left: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum CallFailure {
+    Budget,
     Unsettled,
     Unverified,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum TrialFailure {
+    InvalidCallLimit,
+    BudgetBeforeTrial,
+    BudgetRestored { revision: u64 },
     Edit(ReplaceError),
+    NoRollbackRevision,
     Baseline(CallFailure),
     Unsettled,
     Restored { revision: u64 },
@@ -200,6 +208,7 @@ impl Trial {
             worker,
             driver,
             slot,
+            calls_left: usize::MAX,
         }
     }
 
@@ -207,10 +216,25 @@ impl Trial {
         self.host.kernel().config_version(self.worker).unwrap()
     }
 
+    fn next_revision(&self, expected: u64) -> Result<ConfigVersion, ReplaceError> {
+        let current = self
+            .host
+            .kernel()
+            .config_version(self.worker)
+            .and_then(ConfigVersion::new)
+            .ok_or(ReplaceError::Unknown)?;
+        let given = ConfigVersion::new(expected.saturating_add(1)).unwrap();
+        if current.get() != expected || given <= current {
+            return Err(ReplaceError::Version { current, given });
+        }
+        Ok(given)
+    }
+
     // Only this disposable Host is edited. Use the revision the trial owns,
     // never advance past another editor's accepted or parked replacement.
     fn select(&mut self, expected: u64, route: Route) -> Result<u64, ReplaceError> {
         assert!(self.host.rounds().is_empty() && !self.host.programs_busy());
+        let version = self.next_revision(expected)?;
         let mut next = self
             .host
             .kernel()
@@ -218,10 +242,13 @@ impl Trial {
             .unwrap()
             .as_ref()
             .clone();
-        let target = next.target.program.as_mut().unwrap();
+        let target = next
+            .target
+            .program
+            .as_mut()
+            .ok_or(ReplaceError::Target(TargetError::NoProgram))?;
         target.id = route.id;
         target.version = Some(route.pin);
-        let version = ConfigVersion::new(expected.checked_add(1).unwrap()).unwrap();
         self.host.kernel_mut().replace_config(
             self.worker,
             Arc::new(next),
@@ -233,6 +260,9 @@ impl Trial {
     }
 
     fn classify(&mut self, route: Route, reading: Reading) -> Result<bool, CallFailure> {
+        if self.calls_left == 0 {
+            return Err(CallFailure::Budget);
+        }
         let cursor = self.host.bus().stats().latest_seq;
         {
             let mut slot = self.slot.lock().unwrap();
@@ -243,7 +273,7 @@ impl Trial {
             channel: "measure".into(),
         };
         match self.host.deliver(event, self.clock.now_us()) {
-            1 => {}
+            1 => self.calls_left -= 1,
             0 => {
                 self.slot.lock().unwrap().input = None;
                 return Err(CallFailure::Unverified);
@@ -265,7 +295,9 @@ impl Trial {
         {
             return Err(CallFailure::Unsettled);
         }
-        for (source, program) in [(self.driver, DRIVER), (self.worker, route.id)] {
+        for (source, program, entry) in
+            [(self.driver, DRIVER, "ask"), (self.worker, route.id, ENTRY)]
+        {
             let of_kind = |kind| {
                 events
                     .iter()
@@ -277,9 +309,11 @@ impl Trial {
             if started.len() != 1
                 || finished.len() != 1
                 || started[0].data["program"] != program
+                || started[0].data["function"] != entry
                 || started[0].round.is_none()
                 || started[0].round != finished[0].round
                 || finished[0].data["program"] != program
+                || finished[0].data["function"] != entry
                 || finished[0].data["status"] != "finished"
             {
                 return Err(CallFailure::Unverified);
@@ -294,6 +328,10 @@ impl Trial {
     fn score(&mut self, route: Route, cases: &[Case; 4]) -> Result<Score, CallFailure> {
         let mut score = Score::default();
         for &(reading, expected) in cases {
+            // Keep the last measurement for confirmation, including rollback.
+            if self.calls_left <= 1 {
+                return Err(CallFailure::Budget);
+            }
             let alert = self.classify(route, reading)?;
             score.correct += u8::from(alert == expected);
             score.false_alarms += u8::from(alert && !expected);
@@ -317,6 +355,25 @@ impl Trial {
         proposal: Route,
         held_out: &[Case; 4],
     ) -> Result<(Route, u64, serde_json::Value), TrialFailure> {
+        // Do not spend a held-out case on an externally changed baseline.
+        // Even the last legal candidate revision needs a successor for undo.
+        if !self.host.rounds().is_empty() || self.host.programs_busy() {
+            return Err(TrialFailure::Unsettled);
+        }
+        let next = self.next_revision(revision).map_err(TrialFailure::Edit)?;
+        if next.next().is_none() {
+            return Err(TrialFailure::NoRollbackRevision);
+        }
+        let target = &self.host.kernel().config(self.worker).unwrap().target;
+        if !target.program.as_ref().is_some_and(|p| {
+            p.id == active.id && p.version == Some(active.pin) && p.function == ENTRY
+        }) {
+            return Err(TrialFailure::Baseline(CallFailure::Unverified));
+        }
+        // A complete baseline, at least one candidate input and a confirmation.
+        if self.calls_left < CALIBRATION.len() + held_out.len() + 2 {
+            return Err(TrialFailure::BudgetBeforeTrial);
+        }
         let scores = |trial: &mut Trial, route| -> Result<_, CallFailure> {
             Ok([
                 trial.score(route, &CALIBRATION)?,
@@ -347,7 +404,10 @@ impl Trial {
                     .map_err(|_| TrialFailure::RestoreUnconfirmed { revision })?;
                 // A failed call supplies no score. Report the failure only
                 // after verifying the restored route by its own receipts.
-                let (scores, _) = rejected.map_err(|_| TrialFailure::Restored { revision })?;
+                let (scores, _) = rejected.map_err(|error| match error {
+                    CallFailure::Budget => TrialFailure::BudgetRestored { revision },
+                    _ => TrialFailure::Restored { revision },
+                })?;
                 (scores, active, revision, alert)
             }
         };
@@ -376,14 +436,13 @@ fn improves(old: [Score; 2], new: [Score; 2]) -> bool {
         && new[1].false_alarms <= old[1].false_alarms
 }
 
-fn evaluate() -> Result<(), TrialFailure> {
-    let mut trial = Trial::new();
+fn evaluate(trial: &mut Trial, trials: [(Route, [Case; 4]); 2]) -> Result<(), TrialFailure> {
     let mut active = ORIGINAL;
     let mut revision = trial.revision();
-    for (proposal, held_out) in TRIALS {
+    for (proposal, held_out) in trials {
         let report;
         (active, revision, report) = trial.compare(active, revision, proposal, &held_out)?;
-        assert_eq!(report["confirmation_alert"], report["keep"]);
+        assert_eq!(report["confirmation_alert"], active != ORIGINAL);
         assert_eq!(report["keep"], proposal == CONTRAST);
         println!("{report}");
     }
@@ -392,12 +451,123 @@ fn evaluate() -> Result<(), TrialFailure> {
 }
 
 fn main() -> Result<(), TrialFailure> {
-    evaluate()
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let limit = match args.as_slice() {
+        [] => return evaluate(&mut Trial::new(), TRIALS),
+        [flag, n] if flag == "--max-calls" => n
+            .parse::<usize>()
+            .map_err(|_| TrialFailure::InvalidCallLimit)?,
+        _ => return Err(TrialFailure::InvalidCallLimit),
+    };
+    let mut trial = Trial::new();
+    trial.calls_left = limit;
+    let result = evaluate(&mut trial, TRIALS);
+    eprintln!("measurements={} limit={limit}", limit - trial.calls_left);
+    result
+}
+
+#[cfg(test)]
+fn check_calls(trial: &Trial, driver: usize, worker: usize) {
+    let events = trial.host.bus().snapshot(0);
+    for (source, count) in [(trial.driver, driver), (trial.worker, worker)] {
+        for kind in [EventKind::ProgramStarted, EventKind::ProgramFinished] {
+            let actual = events
+                .iter()
+                .filter(|e| e.trigger == Some(source) && e.kind == kind)
+                .count();
+            assert_eq!(actual, count, "{source:?} {kind:?}");
+        }
+    }
 }
 
 #[test]
 fn rollback_and_adoption_are_confirmed_by_later_calls() {
-    evaluate().unwrap();
+    let mut seen = std::collections::BTreeSet::from([(6, 2)]);
+    for (reading, _) in CALIBRATION
+        .into_iter()
+        .chain(TRIALS.into_iter().flat_map(|(_, split)| split))
+    {
+        assert!(seen.insert(reading), "a validation input was already used");
+    }
+    for order in [TRIALS, [TRIALS[1], TRIALS[0]]] {
+        let mut trial = Trial::new();
+        evaluate(&mut trial, order).unwrap();
+        // In reverse order the second rollback restores a previous winner.
+        check_calls(&trial, 34, 34);
+    }
+}
+
+#[test]
+fn the_call_limit_spans_trials_and_reserves_a_real_rollback_confirmation() {
+    use TrialFailure::{BudgetBeforeTrial, BudgetRestored};
+    for (limit, used, outcome, revision, active) in [
+        (0, 0, Err(BudgetBeforeTrial), 1, ORIGINAL),
+        (9, 0, Err(BudgetBeforeTrial), 1, ORIGINAL),
+        (10, 10, Err(BudgetRestored { revision: 3 }), 3, ORIGINAL),
+        (17, 17, Err(BudgetBeforeTrial), 3, ORIGINAL),
+        (33, 33, Err(BudgetRestored { revision: 5 }), 5, ORIGINAL),
+        (34, 34, Ok(()), 4, CONTRAST),
+    ] {
+        let mut trial = Trial::new();
+        trial.calls_left = limit;
+        assert_eq!(evaluate(&mut trial, TRIALS), outcome);
+        assert_eq!(limit - trial.calls_left, used);
+        check_calls(&trial, used, used);
+        assert_eq!(trial.revision(), revision);
+        let target = &trial.host.kernel().config(trial.worker).unwrap().target;
+        let program = target.program.as_ref().unwrap();
+        assert_eq!((program.id, program.version), (active.id, Some(active.pin)));
+    }
+}
+
+#[test]
+fn trials_check_ownership_and_reserve_the_rollback_before_scoring() {
+    for (external, expected) in [
+        (2, 1),
+        (2, 3),
+        (u64::MAX - 1, u64::MAX - 1),
+        (u64::MAX - 2, u64::MAX - 2),
+    ] {
+        let mut trial = Trial::new();
+        let mut config = (**trial.host.kernel().config(trial.worker).unwrap()).clone();
+        config.limits.max_fires = Some(500);
+        trial
+            .host
+            .kernel_mut()
+            .replace_config(
+                trial.worker,
+                Arc::new(config),
+                ConfigVersion::new(external).unwrap(),
+                trial.clock.now_us(),
+            )
+            .unwrap();
+        let result = trial.compare(ORIGINAL, expected, SENSITIVE, &TRIALS[0].1);
+        if external == u64::MAX - 2 {
+            let (active, revision, _) = result.unwrap();
+            assert_eq!((active, revision), (ORIGINAL, u64::MAX));
+            continue;
+        } else if external == expected {
+            assert_eq!(result, Err(TrialFailure::NoRollbackRevision));
+        } else {
+            assert!(matches!(
+                result,
+                Err(TrialFailure::Edit(ReplaceError::Version { .. }))
+            ));
+            assert_eq!(
+                trial.compare(CONTRAST, external, SENSITIVE, &TRIALS[0].1),
+                Err(TrialFailure::Baseline(CallFailure::Unverified))
+            );
+        }
+        assert_eq!(trial.revision(), external);
+        assert!(
+            trial
+                .host
+                .bus()
+                .snapshot(0)
+                .iter()
+                .all(|e| e.kind != EventKind::ProgramStarted)
+        );
+    }
 }
 
 #[test]
@@ -447,6 +617,7 @@ fn failed_candidate_calls_restore_and_confirm_the_original_pin() {
 #[test]
 fn a_denied_candidate_call_restores_the_route_without_restoring_its_grant() {
     let mut trial = Trial::new();
+    trial.calls_left = 21;
     let entry = trial.host.kernel().resolve(SENSITIVE.id, ENTRY).unwrap();
     assert!(
         trial
@@ -471,6 +642,8 @@ fn a_denied_candidate_call_restores_the_route_without_restoring_its_grant() {
             .all(|e| { e.kind != EventKind::ProgramStarted || e.data["program"] != SENSITIVE.id })
     );
     assert_eq!(trial.confirm(ORIGINAL), Ok(false));
+    assert_eq!(trial.calls_left, 0);
+    check_calls(&trial, 21, 19);
 }
 
 #[test]
@@ -483,6 +656,19 @@ fn a_finished_call_with_the_wrong_confirmation_also_rolls_back() {
         Err(TrialFailure::Restored { revision: 3 })
     );
     assert_eq!(trial.confirm(ORIGINAL), Ok(false));
+
+    // The losing confirmation spent the last unit. Restore the pin but
+    // never claim that the restored worker ran without a fresh call.
+    let mut capped = Trial::with_detectors(detectors);
+    capped.calls_left = 17;
+    assert_eq!(
+        capped.compare(ORIGINAL, 1, CONTRAST, &TRIALS[1].1),
+        Err(TrialFailure::RestoreUnconfirmed { revision: 3 })
+    );
+    assert_eq!(capped.calls_left, 0);
+    check_calls(&capped, 17, 17);
+    let target = &capped.host.kernel().config(capped.worker).unwrap().target;
+    assert_eq!(target.program.as_ref().unwrap().id, ORIGINAL.id);
 }
 
 #[test]
@@ -518,7 +704,6 @@ fn stale_rollback_does_not_overwrite_a_newer_edit() {
 
 #[test]
 fn unavailable_pin_leaves_the_existing_route_callable() {
-    use hyperreactor_kernel::triggers::TargetError;
     let mut trial = Trial::new();
     let original = trial.revision();
     let missing = Route {
