@@ -79,6 +79,8 @@ HTTP 和路由发送前还会检查工具策略。若 `send_tools=false`，请�
 
 回归见 `transport::dispatch::tests` 与 `tests/http_image_delivery.rs`。后者在 HTTP 编码前替换现场图像，验证字节预算、同 URL 不同标注、下一轮历史和替换后的新图。
 
+核对 DeepSeek 图片请求可在仓库根目录运行 `cargo test --offline --locked --manifest-path kernel/Cargo.toml --test http_image_delivery deepseek_preset`。默认构建包含 `browser-host` 的 JPEG 编码器。该用例保留 `deepseek-official` 的预设地址，通过正式配置解析、Trigger 派发和 HTTP 序列化，把合成的 JPEG 送入内存后端。断言覆盖 Responses 地址、`deepseek-flash`、流式开关、用户消息中的 `input_image`、完整图片数据和标注。用例不读取密钥或连接供应商，不能证明账号权限、在线响应或计费。纯文本端点的降级与拒绝路径见 `tests/w5_input.rs` 的 `w5_4_capabilities_accept_or_explain_each_media_modality`。
+
 ### 同请求不可变编码体复用（Phase20 本地候选，待审；Phase17 原型的 rebase）
 
 - `HttpRequest.body` 从 `String` 改为公开的只读 `HttpBody`（内部 `Arc<String>`，无额外拷贝：fresh `String` 直接移入 Arc）。`HttpBody` 保留 `Clone`、`PartialEq`、`Eq`、`Debug`、`Deref<Target=str>`、`AsRef<str>`、`as_str()`、`len()`、`is_empty()`、`Display`；`HttpRequest` 其余字段（URL、Authorization、Accept）每次依旧从 transport 当前配置 fresh 构造，缓存只存 body，绝不存凭据/头。`HttpBackend::open(&HttpRequest)` 仍只读借用。调用方构造 `HttpRequest` 若有 `String` body 需 `.into()`；读取 body 的 `.len()/as_str()/解引用` 不变。
