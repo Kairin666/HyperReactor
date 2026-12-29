@@ -290,13 +290,62 @@ fn archive_ref(host: &Host) -> Result<ArchiveRef, String> {
     Ok(ArchiveRef { path, present, visible_version, head_count, heads, item_labels })
 }
 
+#[cfg(feature = "sqlite")]
+fn needs_archive_node(point: &crate::prompt::CachePoint) -> bool {
+    point.parent().is_some() || point.origin.is_some() || point.inherited_provenance().is_some()
+}
+
 /// Build a complete checkpoint payload from live Host state. Definitions live in
 /// Kernel/Harness/Macro registry; only their controlled exports are read.
 pub fn build_payload(host: &Host, saved_at_us: u64, revision: u64) -> Result<CheckpointPayload, String> {
-    build_payload_forced(host, saved_at_us, revision, None)
-}
-fn build_payload_forced(host: &Host, saved_at_us: u64, revision: u64, forced: Option<&PendingItem>) -> Result<CheckpointPayload, String> {
+    #[cfg(feature = "sqlite")]
+    let kernel = crate::checkpoint::export_kernel_with_prefix(host.harness.kernel(), |point| {
+        let node = host.archive.node_of(point);
+        // Host-supplied definition roots may be inline. A conversation
+        // branch must never fall back to its old anchor or copied messages.
+        if node.is_none() && needs_archive_node(point) {
+            return Err(crate::checkpoint::CheckpointError::Corrupt(
+                "committed recipe prefix has no node in this archive".into(),
+            ));
+        }
+        Ok(node)
+    }).map_err(|e| e.to_string())?;
+    #[cfg(not(feature = "sqlite"))]
     let kernel = crate::checkpoint::export_kernel(host.harness.kernel()).map_err(|e| e.to_string())?;
+    assemble_payload(host, kernel, saved_at_us, revision, None)
+}
+
+fn payload_for_save(host: &mut Host, saved_at_us: u64, revision: u64, forced: Option<&PendingItem>) -> Result<CheckpointPayload, String> {
+    #[cfg(feature = "sqlite")]
+    let kernel = crate::checkpoint::export_kernel_with_prefix(host.harness.kernel(), |point| {
+        let node = host.archive.node_of(point);
+        // Direct Kernel commits and freshly trimmed anchors may have no
+        // writer ticket. Save their exact immutable point once, before the
+        // checkpoint reads the archive watermark. Do not select a new head.
+        if node.is_none() && needs_archive_node(point) {
+            return host.archive.save_prefix(point).map(Some).map_err(|error| {
+                crate::checkpoint::CheckpointError::Corrupt(format!("cannot persist recipe prefix: {error}"))
+            });
+        }
+        Ok(node)
+    }).map_err(|e| e.to_string())?;
+    #[cfg(not(feature = "sqlite"))]
+    let kernel = crate::checkpoint::export_kernel(host.harness.kernel()).map_err(|e| e.to_string())?;
+    // A child may have been activated, or its trimmed root first archived,
+    // between steps. Finish the same one-time binding as Host::step before
+    // publishing the snapshot. Recovery must never need to create a grant.
+    #[cfg(feature = "sqlite")]
+    for (handle, node) in host.new_dynamic_prefixes() {
+        host.bind_dynamic_prefix(handle, node)
+            .map_err(|e| format!("cannot bind dynamic recipe prefix {node}: {e}"))?;
+    }
+    assemble_payload(host, kernel, saved_at_us, revision, forced)
+}
+
+fn assemble_payload(
+    host: &Host, kernel: crate::checkpoint::KernelCheckpoint, saved_at_us: u64, revision: u64,
+    forced: Option<&PendingItem>,
+) -> Result<CheckpointPayload, String> {
     let harness = host.harness.checkpoint_export()?;
     let permissions = host.harness.checkpoint_permissions();
     let registry = host.macro_runner.registry().checkpoint_export(saved_at_us)?;
@@ -368,6 +417,19 @@ fn signature_for_save(mut payload: CheckpointPayload) -> Result<(CheckpointPaylo
     payload.revision = revision;
     payload.saved_at_us = saved_at;
     Ok((payload, signature))
+}
+
+fn validate_prefix_nodes(cp: &CheckpointPayload) -> Result<(), String> {
+    for recipe in cp.kernel.slots.iter().filter_map(|slot| slot.recipe.as_ref()) {
+        let Some(node) = recipe.prefix_node else { continue; };
+        if node <= 0 || node > cp.archive.visible_version {
+            return Err(format!("checkpoint prefix node {node} is outside the saved archive"));
+        }
+        if recipe.fresh_items.is_some() || recipe.fresh_core.is_some() {
+            return Err(format!("checkpoint prefix node {node} conflicts with an inline prefix"));
+        }
+    }
+    Ok(())
 }
 
 fn check_archive(host: &Host, saved: &ArchiveRef) -> Result<i64, String> {
@@ -543,6 +605,7 @@ fn validate_archive_acl_mismatches(host: &Host, entries: &[crate::checkpoint::Ar
 pub fn restore_on_start(host: &mut Host, envelope: crate::checkpoint::CheckpointEnvelope) -> Result<RecoveryReport, String> {
     let cp = envelope.payload;
     if cp.schema_version != SCHEMA_VERSION { return Err(format!("unsupported checkpoint schema version {}", cp.schema_version)); }
+    validate_prefix_nodes(&cp)?;
     let visible = check_archive(host, &cp.archive)?;
     if cp.saved_at_us > 0 && host.config.recovery.on_restart != super::config::RecoveryRestartMode::Pause {
         return Err("recovery.on_restart is not pause; schema v1 only implements safe pause".to_owned());
@@ -580,7 +643,7 @@ pub fn restore_on_start(host: &mut Host, envelope: crate::checkpoint::Checkpoint
     for sc in &cp.kernel.slots {
         let Some(recipe) = &sc.recipe else { continue; };
         let h = Handle { kernel: cp.kernel.kernel_id, slot: sc.slot, generation: sc.generation };
-        let point = if let Some(node) = recipe.anchor_node {
+        let point = if let Some(node) = recipe.prefix_node.or(recipe.anchor_node) {
             host.archive.prefix(node).map_err(|e| format!("checkpoint archive cannot provide prefix node {node}: {e}"))?
         } else {
             crate::prompt::checkpoint_fresh_point(recipe)?
@@ -648,6 +711,15 @@ pub fn restore_on_start(host: &mut Host, envelope: crate::checkpoint::Checkpoint
                 let branch = host.archive.branch_root(node).unwrap_or_else(|_| cp.host.archive_grants.iter().find(|entry| entry.handle == *saved).map_or(0, |entry| entry.branch));
                 host.archive_grants.insert(h, branch);
             }
+        }
+        // Treat every restored prefix as already bootstrapped, including
+        // legacy snapshots and snapshots made before a later revocation.
+        // Never reconstruct access from a recipe or an earlier grant list.
+        host.archive_prefix_reads.clear();
+        for (handle, node) in host.new_dynamic_prefixes() {
+            let chain = host.archive.chain(node)
+                .map_err(|e| format!("checkpoint archive cannot resolve prefix {node}: {e}"))?;
+            host.archive_prefix_reads.extend(chain.into_iter().map(|id| (handle, id)));
         }
         // Archive-backing check for restored root/delegated Read sources: if the
         // archive DB no longer authorizes the target node (for example W6.6
@@ -740,7 +812,7 @@ impl Host {
         let Some(store) = self.checkpoint.as_ref() else { return; };
         let revision = store.revision().saturating_add(1);
         let result = (|| -> Result<(), String> {
-            let mut payload = build_payload(self, now, revision)?;
+            let mut payload = payload_for_save(self, now, revision, None)?;
             payload.pending.step_write_ahead = Some(mark);
             let store = self.checkpoint.as_mut().expect("checkpoint checked");
             store.save(payload).map_err(|e| e.to_string())?;
@@ -769,7 +841,7 @@ impl Host {
         let Some(store) = self.checkpoint.as_ref() else { return true; };
         let revision = store.revision().saturating_add(1);
         let result = (|| -> Result<(), String> {
-            let payload = build_payload_forced(self, now, revision, Some(&item))?;
+            let payload = payload_for_save(self, now, revision, Some(&item))?;
             let (payload, signature) = signature_for_save(payload)?;
             let store = self.checkpoint.as_mut().expect("checkpoint checked");
             store.save(payload).map_err(|e| e.to_string())?;
@@ -815,7 +887,7 @@ impl Host {
         let Some(store) = self.checkpoint.as_ref() else { return true; };
         let revision = store.revision().saturating_add(1);
         let result = (|| -> Result<(), String> {
-            let mut payload = build_payload(self, now, revision)?;
+            let mut payload = payload_for_save(self, now, revision, None)?;
             // Do not cache these in checkpoint_dispatches. After send, the
             // bridge owns pending tickets. Preserve any earlier tickets still
             // awaiting receipts even if this round has more work to send.
@@ -842,10 +914,11 @@ impl Host {
 
     fn commit_checkpoint(&mut self, now: u64, explicit: bool) -> Result<u64, String> {
         let Some(store) = self.checkpoint.as_ref() else { return Err("checkpoint.mode is off".to_owned()); };
-        let revision = store.revision().saturating_add(1);
-        let payload = build_payload(self, now, revision)?;
+        let previous = store.revision();
+        let revision = previous.saturating_add(1);
+        let payload = payload_for_save(self, now, revision, None)?;
         let (payload, signature) = signature_for_save(payload)?;
-        if !explicit && self.checkpoint_last_state.as_deref() == Some(signature.as_str()) { return Ok(store.revision()); }
+        if !explicit && self.checkpoint_last_state.as_deref() == Some(signature.as_str()) { return Ok(previous); }
         let store = self.checkpoint.as_mut().expect("checkpoint checked above");
         let saved = store.save(payload).map_err(|e| e.to_string())?;
         self.checkpoint_last_state = Some(signature);
@@ -992,7 +1065,8 @@ fn read_checkpoint_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 #[cfg(feature = "sqlite")]
-fn inspect_archive_readonly(configured: Option<&str>, saved: &ArchiveRef) -> Result<i64, String> {
+fn inspect_archive_readonly(configured: Option<&str>, cp: &CheckpointPayload) -> Result<i64, String> {
+    let saved = &cp.archive;
     let current = configured.map(str::trim).filter(|p| !p.is_empty());
     match (saved.path.as_deref(), current) {
         (Some(old), Some(now)) if normalized_path(old) == normalized_path(now) => {}
@@ -1009,7 +1083,7 @@ fn inspect_archive_readonly(configured: Option<&str>, saved: &ArchiveRef) -> Res
         return Ok(0);
     };
     if !Path::new(path).exists() {
-        if saved.present || saved.item_labels.is_some() { return Err("checkpoint archive mismatch: the archive file is missing".to_owned()); }
+        if saved.present || saved.visible_version > 0 || saved.item_labels.is_some() { return Err("checkpoint archive mismatch: the archive file is missing".to_owned()); }
         return Ok(0);
     }
     // SQLite's normal read-only WAL open still creates/maps -wal/-shm and can
@@ -1037,6 +1111,13 @@ fn inspect_archive_readonly(configured: Option<&str>, saved: &ArchiveRef) -> Res
     }
     let visible = crate::history::Archive::durable_node_max_from_db(&db)
         .map_err(|e| format!("checkpoint archive mismatch: archive evidence cannot be read: {e:?}"))?;
+    for node in cp.kernel.slots.iter().filter_map(|slot| slot.recipe.as_ref()?.prefix_node) {
+        let present: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM checkpoints WHERE id=?1)", [node], |r| r.get(0))
+            .map_err(|e| format!("checkpoint archive mismatch: prefix node {node} cannot be read: {e}"))?;
+        if !present {
+            return Err(format!("checkpoint archive mismatch: prefix node {node} is unavailable"));
+        }
+    }
     for expected in &saved.heads {
         let present: i64 = db.query_row("SELECT COUNT(*) FROM checkpoints WHERE id=?1", rusqlite::params![expected.node], |r| r.get(0))
             .map_err(|e| format!("checkpoint archive mismatch: saved head node {} cannot be read: {e}", expected.node))?;
@@ -1063,7 +1144,8 @@ fn inspect_archive_readonly(configured: Option<&str>, saved: &ArchiveRef) -> Res
 }
 
 #[cfg(not(feature = "sqlite"))]
-fn inspect_archive_readonly(_configured: Option<&str>, saved: &ArchiveRef) -> Result<i64, String> {
+fn inspect_archive_readonly(_configured: Option<&str>, cp: &CheckpointPayload) -> Result<i64, String> {
+    let saved = &cp.archive;
     if saved.present || saved.visible_version > 0 || !saved.heads.is_empty() || saved.item_labels.is_some() {
         return Err("checkpoint contains archive evidence but this build has no archive support".to_owned());
     }
@@ -1102,7 +1184,8 @@ pub fn inspect_recovery_checkpoint(config: &HostConfig, planned: &[super::config
         return Err("recovery.on_restart is not pause; schema v1 only implements safe pause".to_owned());
     }
     if let Some(reason) = self_test_marker_refusal(&path, &bytes, cp.revision)? { return Err(reason); }
-    let visible = inspect_archive_readonly(config.archive.path.as_deref(), &cp.archive)?;
+    validate_prefix_nodes(&cp)?;
+    let visible = inspect_archive_readonly(config.archive.path.as_deref(), &cp)?;
     validate_p05_credentials(&cp.harness, &cp.host)?;
     validate_planned_static(&cp, planned)?;
     // Apply the same capacity check as Host::try_new before accepting routes.

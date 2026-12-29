@@ -485,6 +485,10 @@ fn reincarnation_cannot_detach_a_sleep_child_from_the_parent_commit() {
     }
 }
 
+#[cfg(feature = "sqlite")]
+#[path = "notice_tests/handoff.rs"]
+mod handoff;
+
 #[test]
 fn tg_sleep_commit_fault_is_refused_before_any_effect() {
     let mut rig = Rig::new(vec![vec![tg_sleep("c1", 250), tg_line("renew2", "+"), text("NOT_COMMITTED"), completed()]], NOW);

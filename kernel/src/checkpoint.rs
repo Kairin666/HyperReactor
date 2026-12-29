@@ -98,8 +98,12 @@ fn is_zero(value: &u64) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeCheckpoint {
-    /// Empty when the prefix is an archive node loaded through `ArchiveHost::prefix`.
+    /// Original archive binding retained across commits and handoffs.
     pub anchor_node: Option<i64>,
+    /// Exact durable prefix when it differs from the original binding.
+    /// Omitting it preserves the serialized bytes of earlier checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_node: Option<i64>,
     pub routes: Vec<(String, HandleCheckpoint)>,
     pub advanced_tg: bool,
     pub macro_only: bool,
@@ -985,6 +989,15 @@ fn restore_entry_denials(
 /// and recipe descriptors) out of a live Kernel. Legacy slots and ephemeral
 /// locks/tokens/threads never cross the boundary.
 pub fn export_kernel(kernel: &crate::Kernel) -> Result<KernelCheckpoint, CheckpointError> {
+    export_kernel_with_prefix(kernel, |_| Ok(None))
+}
+
+/// Resolve a point against the Host's own archive. The same point can have
+/// stamps from multiple archives or be shared by several Trigger generations.
+pub(crate) fn export_kernel_with_prefix(
+    kernel: &crate::Kernel,
+    mut stored: impl FnMut(&Arc<crate::prompt::CachePoint>) -> Result<Option<i64>, CheckpointError>,
+) -> Result<KernelCheckpoint, CheckpointError> {
     let mut slots = Vec::new();
     for (index, slot) in kernel.slots.iter().enumerate() {
         let Some(config) = &slot.config else { continue };
@@ -1017,7 +1030,12 @@ pub fn export_kernel(kernel: &crate::Kernel) -> Result<KernelCheckpoint, Checkpo
             terminal: slot.terminal.as_ref().map(|t| serde_json::to_value(t).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "running".to_owned())),
             terminal_at: slot.terminal_at,
             runtime: RuntimeCheckpoint { base: runtime.base, tick: runtime.tick, matched: runtime.matched, cooldown_until: runtime.cooldown_until, last: runtime.last, owed: runtime.owed, spent: runtime.spent, owed_due: runtime.owed_due.iter().copied().collect(), pending_due: runtime.pending_due, trailing_due: runtime.trailing_due, opportunities: runtime.opportunities, ticks_skipped: runtime.ticks_skipped, ticks_coalesced: runtime.ticks_coalesced, ticks_admission_refused: runtime.ticks_admission_refused, pending_event: runtime.pending_offer.as_ref().map(|pending| { let (source, name) = match &pending.event { crate::triggers::Event::ConditionNamed { name, .. } => ("condition", Some(name.clone())), crate::triggers::Event::Condition(_) => ("condition", None), crate::triggers::Event::Signal { name } => ("signal", Some(name.clone())), crate::triggers::Event::ExternalChannel { channel } => ("external", Some(channel.clone())), crate::triggers::Event::External => ("external", None), _ => ("event", None) }; PendingEventCheckpoint { source: source.to_owned(), name, opportunity_us: pending.opportunity_us, first_refused_us: pending.first_refused_us, attempts: pending.attempts, superseded: pending.superseded, deadline_us: pending.deadline_us, last_reason: pending.last_reason.to_owned() } }), event_offered: runtime.event_offered, event_admitted: runtime.event_admitted, event_merged: runtime.event_merged, event_dropped: runtime.event_dropped },
-            recipe: slot.recipe.as_ref().map(|recipe| recipe.checkpoint_export()),
+            recipe: match &slot.recipe {
+                Some(recipe) if slot.awaiting.is_none() => {
+                    Some(recipe.checkpoint_export(stored(&recipe.point)?))
+                }
+                _ => None,
+            },
         };
         if slot.awaiting.is_some() {
             // The issuing turn will not be replayed, so this reservation can
@@ -1029,7 +1047,6 @@ pub fn export_kernel(kernel: &crate::Kernel) -> Result<KernelCheckpoint, Checkpo
             saved.paused = false;
             saved.pending_grace = false;
             saved.runtime = RuntimeCheckpoint::default();
-            saved.recipe = None;
         }
         slots.push(saved);
     }

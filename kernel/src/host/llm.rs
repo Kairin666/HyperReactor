@@ -127,6 +127,14 @@ pub struct PendingCall {
     pub deadline: Option<u64>,
 }
 
+/// A durable handoff waiting for its archive stamp. The Host alone can
+/// construct it or inspect the not-yet-published conversation.
+#[cfg(feature = "sqlite")]
+pub struct PendingPublication {
+    pub(super) point: Arc<crate::prompt::CachePoint>,
+    pub(super) deadline: u64,
+}
+
 /// One model round the host drives.
 pub struct ModelRound {
     pub id: RoundId,
@@ -150,6 +158,10 @@ pub struct ModelRound {
     /// step retries commit after the writer notifier wakes the host. This is
     /// not a terminal error and suppresses the `now + 1` self-retry wake.
     pub archive_backpressure: bool,
+    /// Enqueued once, still unpublished. The original turn owns its staged
+    /// children until this exact point is durable or the round is cancelled.
+    #[cfg(feature = "sqlite")]
+    pub pending_publication: Option<PendingPublication>,
     /// A stale Edit conflict: the round is aborted at the commit point so a
     /// concurrent in-flight round cannot overwrite the winning edit prefix.
     pub archive_conflict: Option<String>,
@@ -299,6 +311,10 @@ impl ModelRound {
                     && (self.aborted.is_some() || self.may_collect())
             }
             ModelState::Committing => {
+                #[cfg(feature = "sqlite")]
+                if self.pending_publication.is_some() {
+                    return false;
+                }
                 self.pending_calls.is_empty()
                     && self.pending_macros.is_empty()
                     && !self.archive_backpressure
@@ -928,6 +944,8 @@ fn start_at(host: &mut Host, id: RoundId, now: u64, compaction_depth: u8) {
         config: host.round(id).and_then(|state| state.config.clone()),
         archive_wait_since: None,
         archive_backpressure: false,
+        #[cfg(feature = "sqlite")]
+        pending_publication: None,
         archive_conflict: None,
         archive_head_version: {
             #[cfg(feature = "sqlite")]
@@ -1729,14 +1747,6 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
         .config
         .as_ref()
         .is_none_or(|config| config.context.follow);
-    // The prefix this round was assembled from: `context.rewind_after` counts
-    // commits from here and returns the following branch to it. The base is
-    // never re-parented onto a head the round did not actually request.
-    let base_point = round
-        .turn
-        .as_ref()
-        .and_then(|turn| turn.recipe.as_ref())
-        .map(|recipe| recipe.point.clone());
     #[cfg(feature = "sqlite")]
     if host.archive().is_wired() {
         let head_changed =
@@ -1811,6 +1821,13 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
             }
         }
     }
+    // A writer wake must pass the same head and edit checks as the initial
+    // handoff. Never pair, materialize, enqueue or dispatch a second time.
+    #[cfg(feature = "sqlite")]
+    if round.pending_publication.is_some() {
+        publish_when_stored(host, round, follow, now);
+        return;
+    }
     // Archive backpressure is a temporary condition, not a failed commit.
     // Preflight it here, after stale-edit/head conflict checks and before any
     // destructive step (pair_searches, turn.take, suffix/output take,
@@ -1876,6 +1893,20 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
     let branch = host.kernel_mut().commit_branch_deferred_shared(&mut turn, delta);
     #[cfg(feature = "sqlite")]
     if let Some(point) = branch.clone() {
+        if host.checkpoint.is_some() && (follow || turn.staged) {
+            let queued = host.archive().enqueue_commit(&point);
+            round.turn = Some(turn);
+            if let Err(error) = queued {
+                abort(host, round, &format!("archive commit failed: {error}"), now);
+                return;
+            }
+            round.pending_publication = Some(PendingPublication {
+                point,
+                deadline: now.saturating_add(super::ARCHIVE_WAIT_TIMEOUT_US),
+            });
+            publish_when_stored(host, round, follow, now);
+            return;
+        }
         // Archive the committed point asynchronously. Its node id becomes
         // known once the writer catches up; SQL rounds wait non-blockingly.
         if let Err(error) = host.archive().commit(Some(round.source), point.clone()) {
@@ -1887,9 +1918,40 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
             abort(host, round, &reason, now);
             return;
         }
-        // The archive accepted the point: queue it for opted-in dynamic SQL
-        // Programs. A no-op when the Host never opted in; observe only queues.
-        host.observe_sql_commit(&point);
+    }
+    finish_commit(host, round, turn, branch, follow, now);
+}
+
+#[cfg(feature = "sqlite")]
+fn publish_when_stored(host: &mut Host, round: &mut ModelRound, follow: bool, now: u64) {
+    let Some(PendingPublication { point, deadline }) = &round.pending_publication else { return; };
+    if !host.kernel().permits(round.source, crate::Rights::COMMIT) {
+        abort(host, round, "commit revoked while waiting for archive", now);
+        return;
+    }
+    if host.archive().node_of(point).is_none() {
+        if now >= *deadline {
+            abort(host, round, "archive commit visibility timed out", now);
+        }
+        return;
+    }
+    let PendingPublication { point, .. } = round.pending_publication.take().unwrap();
+    let turn = round.turn.take().expect("pending publication retains its turn");
+    host.archive().publish_commit(Some(round.source), point.clone());
+    finish_commit(host, round, turn, Some(point), follow, now);
+}
+
+fn finish_commit(
+    host: &mut Host,
+    round: &mut ModelRound,
+    mut turn: Turn,
+    branch: Option<Arc<crate::prompt::CachePoint>>,
+    follow: bool,
+    now: u64,
+) {
+    #[cfg(feature = "sqlite")]
+    if let Some(point) = branch.as_ref() {
+        host.observe_sql_commit(point);
     }
     // The archive accepted the point (or no archive is wired): now activate
     // any deferred `new`/`sleep` children against that exact point.
@@ -1899,6 +1961,9 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
     if let Some(point) = branch.clone()
         && follow
     {
+        // Rewind from the actual request base, even if the head moved while
+        // this round waited for its immutable point to become visible.
+        let base_point = turn.recipe.as_ref().map(|recipe| recipe.point.clone());
         // `context.rewind_after`: after that many commits the following branch
         // returns to the prefix the cycle started from instead of following
         // the newest commit. The committed branch itself stays archived and
@@ -2074,7 +2139,9 @@ fn edited_context_point(
         // a bounded wait lets the new branch node become visible so the edit
         // can hang under it. A writer that is slow or failed is reported, not
         // waited on forever.
-        let _ = host.archive().await_writes(std::time::Duration::from_millis(50));
+        if host.archive().node_of(point).is_none() {
+            let _ = host.archive().await_writes(std::time::Duration::from_millis(50));
+        }
         if let Some(node) = host.archive().node_of(point) {
             let archive_ops: Vec<ArchiveEditOp> = ops
                 .iter()

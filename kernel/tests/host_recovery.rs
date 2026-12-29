@@ -647,19 +647,40 @@ fn durable_restart_preserves_only_committed_children_and_their_authority() {
         host.harness_mut().tg(&mut turn, command, NOW).unwrap();
         let child = host.harness().resolve("T2").unwrap();
         host.allow_root(parent, child, "delete").unwrap();
+        #[cfg(feature = "sqlite")]
+        let parent_head = host.archive().head(Some(parent));
+        let mut child_point = None;
         if committed {
             let kernel = host.kernel_mut();
             let stream = kernel.open_stream(turn, NOW).unwrap();
             kernel.close_stream(stream, NOW).unwrap();
             let mut turn = kernel.collect_stream(stream, &mut Window::new(1)).unwrap().unwrap();
-            assert!(kernel.commit_branch(&mut turn, vec![json!({"role":"assistant","content":"ok"})]).is_some());
+            child_point = Some(kernel.commit_branch(&mut turn, vec![json!({"role":"assistant","content":"ok"})]).unwrap());
             kernel.finish(turn, hyperreactor_kernel::Decision::Renew);
         }
+        #[cfg(feature = "sqlite")]
+        if let Some(point) = &child_point {
+            assert!(host.archive().node_of(point).is_none());
+            assert!(hyperreactor_kernel::host::recovery::build_payload(&host, NOW, 1).is_err());
+        }
         host.checkpoint_now().unwrap();
+        #[cfg(feature = "sqlite")]
+        let child_node = child_point.as_ref().map(|point| host.archive().node_of(point).unwrap());
+        #[cfg(feature = "sqlite")]
+        assert_eq!(host.archive().head(Some(parent)), parent_head, "saving a child must not select a parent head");
+        drop(child_point);
         drop(host);
         // A second save and restart must not reintroduce a rejected child.
         for _ in 0..2 {
             let mut host = reopen(&dir);
+            #[cfg(feature = "sqlite")]
+            if let Some(expected) = child_node {
+                let payload = hyperreactor_kernel::host::recovery::build_payload(&host, NOW, 1).unwrap();
+                let slot = payload.kernel.slots.iter().find(|slot| slot.slot == child.slot()).unwrap();
+                let recipe = slot.recipe.as_ref().unwrap();
+                assert_eq!(recipe.prefix_node, Some(expected));
+                assert!(recipe.fresh_items.is_none());
+            }
             let expected = if committed { Status::Paused } else { Status::Revoked };
             assert_eq!(host.kernel().state(child).unwrap().status(), expected);
             assert_eq!(host.harness().has(parent, child, "delete"), committed);
