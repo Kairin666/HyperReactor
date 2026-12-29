@@ -850,3 +850,245 @@ fn field_restricted_archive_read_and_sql_projection_survive_checkpoint_restart()
     assert_eq!(leak[0][0], json!(0), "SQL predicate on hidden content cannot infer it");
     drop(peer); drop(host2); let _ = std::fs::remove_dir_all(dir);
 }
+
+fn receipt_policy() -> hyperreactor_kernel::security::Policy {
+    let mut policy = hyperreactor_kernel::security::Policy::default();
+    for rule in [
+        hyperreactor_kernel::security::Rule::TargetIdentity,
+        hyperreactor_kernel::security::Rule::HitTestMissing,
+        hyperreactor_kernel::security::Rule::HitTestFailed,
+        hyperreactor_kernel::security::Rule::UnidentifiedTarget,
+    ] {
+        policy.set(rule, hyperreactor_kernel::security::Mode::Off);
+    }
+    policy
+}
+
+fn receipt_registry(entries: &[(&str, u64, Arc<AtomicU64>)]) -> ProgramRegistry {
+    let limits = || Limits {
+        concurrency: 4.try_into().unwrap(),
+        pending_per_trigger: 8.try_into().unwrap(),
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+    };
+    let mut spec = ProgramSpec::new(78, limits());
+    for (name, count, done) in entries {
+        let count = *count;
+        let done = done.clone();
+        let body = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+            for index in 0..count {
+                ctx.act(hyperreactor_kernel::tools::Action::Click { x: 10 + (index % 200) as i32, y: 20 })
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+            done.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        spec = spec.entry(EntrySpec {
+            name: (*name).to_owned(),
+            access: Access::Concurrent(1.try_into().unwrap()),
+            default: Policy::Ordered,
+            rights: Rights::ALL,
+            body: Body::Thread(body),
+        });
+    }
+    let mut registry = ProgramRegistry::new();
+    registry.install(spec);
+    registry
+}
+
+fn receipt_trigger(channel: &str, function: &str, max_fires: u32) -> TriggerConfig {
+    let mut config = TriggerConfig::default();
+    config.source.kind = SourceKind::External;
+    config.source.external = Some(ExternalSpec { channel: channel.to_owned() });
+    config.target.kind = TargetKind::Program;
+    config.target.program = Some(ProgramRef { id: 78, version: None, function: function.to_owned() });
+    config.limits.max_fires = Some(max_fires);
+    config.limits.expires_at_us = Some(NOW + 5_000_000_000);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    config
+}
+
+fn open_receipt_host(dir: &Path, device: Arc<RecordingDevice>, registry: ProgramRegistry) -> Host {
+    let mut config = durable_config(dir);
+    config.security.policy = receipt_policy();
+    let mut deps = HostDeps::new(device);
+    deps.output = Arc::new(RecordingOutput::new());
+    deps.programs = registry;
+    deps.clock = Arc::new(ManualClock::new(NOW));
+    Host::try_new(config, deps).expect("open durable receipt Host")
+}
+
+fn receipt_handle(envelope: &hyperreactor_kernel::checkpoint::CheckpointEnvelope) -> hyperreactor_kernel::checkpoint::HandleCheckpoint {
+    let slot = envelope.payload.kernel.slots.iter().find(|slot| slot.slot == 0).expect("slot 0 checkpoint");
+    hyperreactor_kernel::checkpoint::HandleCheckpoint {
+        kernel: envelope.payload.kernel.kernel_id,
+        slot: slot.slot,
+        generation: slot.generation,
+    }
+}
+
+fn synthetic_receipt(handle: &hyperreactor_kernel::checkpoint::HandleCheckpoint, index: u64) -> hyperreactor_kernel::checkpoint::DeviceRecord {
+    use hyperreactor_kernel::checkpoint::{DeviceActionId, DeviceOutcome, DeviceRecord};
+    DeviceRecord {
+        id: DeviceActionId { session: 1, stream: (1, index), call: 1 },
+        trigger: handle.clone(),
+        round: Some(1),
+        effect_id: index,
+        invocation: None,
+        ticket: Some(index + 100),
+        outcome: DeviceOutcome::Applied,
+        at_us: NOW + index,
+    }
+}
+
+fn seal_receipt_checkpoint(dir: &Path, envelope: &mut hyperreactor_kernel::checkpoint::CheckpointEnvelope) {
+    envelope.checksum = hyperreactor_kernel::checkpoint::payload_checksum(&envelope.payload).unwrap();
+    write_checkpoint_text(dir, &serde_json::to_string(envelope).unwrap());
+}
+
+fn pump_receipt_done(host: &mut Host, now: &mut u64, done: &AtomicU64, label: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while done.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timeout waiting {label}: pending={} receipts={}",
+            host.pending_device_effects(),
+            host.device_receipts().count()
+        );
+        *now += 1000;
+        host.step(*now);
+        std::thread::yield_now();
+    }
+    for _ in 0..3 {
+        *now += 1000;
+        host.step(*now);
+    }
+}
+
+#[test]
+fn restored_receipt_history_lists_a_pending_ticket_outside_the_256_history_and_evicts_fifo_on_settle() {
+    use hyperreactor_kernel::checkpoint::{CheckpointEnvelope, DeviceOutcome, DeviceRecord};
+    use hyperreactor_kernel::host::testing::ActScript;
+    let dir = temp_dir("receipts-restore");
+    let done_base = Arc::new(AtomicU64::new(0));
+    {
+        let device = Arc::new(RecordingDevice::new(scene("https://example.com/receipts", 1, 1)));
+        let mut host = open_receipt_host(&dir, device, receipt_registry(&[("one", 1, done_base.clone())]));
+        host.register(0, Ring::Reactor, Rights::ALL, Arc::new(receipt_trigger("go", "one", 5)), NOW).unwrap();
+        host.checkpoint_now().unwrap();
+    }
+    let mut envelope: CheckpointEnvelope = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    let handle = receipt_handle(&envelope);
+    let seeded: Vec<DeviceRecord> = (0..256).map(|index| synthetic_receipt(&handle, index)).collect();
+    envelope.payload.pending.device_records = seeded.clone();
+    seal_receipt_checkpoint(&dir, &mut envelope);
+
+    let device = Arc::new(RecordingDevice::new(scene("https://example.com/receipts", 1, 1)));
+    let done = Arc::new(AtomicU64::new(0));
+    let mut host = open_receipt_host(&dir, device.clone(), receipt_registry(&[("one", 1, done.clone())]));
+    let mut now = NOW;
+    assert_eq!(host.device_receipts().collect::<Vec<_>>(), seeded, "valid 256-record history restores in stored order");
+    let restored = host.contract_trigger_at(0).expect("restored slot 0").0;
+    assert_eq!(host.kernel().state(restored).unwrap().status(), hyperreactor_kernel::contract::Status::Paused);
+    host.deliver(Event::ExternalChannel { channel: "go".into() }, now + 1);
+    for _ in 0..5 { now += 10; host.step(now); }
+    assert!(device.acts().is_empty() && host.device_receipts().collect::<Vec<_>>() == seeded, "paused delivery changes neither device nor receipts");
+    host.resume_recovered(restored).unwrap();
+    device.hold_acts(true);
+    host.deliver(Event::ExternalChannel { channel: "go".into() }, now + 100);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        now += 1000;
+        host.step(now);
+        if device.held_tickets().len() == 1 && host.device_receipts().count() == 257 { break; }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timeout waiting held pending receipt: held={} receipts={} pending={}",
+            device.held_tickets().len(),
+            host.device_receipts().count(),
+            host.pending_device_effects()
+        );
+        std::thread::yield_now();
+    }
+    let ticket = device.held_tickets()[0];
+    let during: Vec<DeviceRecord> = host.device_receipts().collect();
+    assert_eq!(during.len(), 257, "one pending ticket is listed in addition to the 256 settled history");
+    assert_eq!(during[..256], seeded[..], "the pending ticket does not evict or reorder settled history");
+    let pending = during[256].clone();
+    assert_eq!(pending.outcome, DeviceOutcome::Pending);
+    assert_eq!(pending.ticket, Some(ticket.get()));
+    assert_eq!(pending.trigger.slot, 0);
+    assert_eq!(pending.trigger, handle, "pending attribution names the restored Trigger handle");
+    assert!(seeded.iter().all(|record| record.id != pending.id), "pending action id is distinct from history");
+    host.checkpoint_now().unwrap();
+    let raw: CheckpointEnvelope = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(raw.payload.pending.device_records.len(), 257, "checkpoint stores 256 history plus the outstanding pending record");
+    assert_eq!(raw.payload.pending.device_records, during);
+    assert!(device.answer_held(ticket, ActScript::applied()));
+    pump_receipt_done(&mut host, &mut now, &done, "pending receipt settle");
+    let after: Vec<DeviceRecord> = host.device_receipts().collect();
+    assert_eq!(after.len(), 256, "settling the pending ticket enters history and evicts the oldest record");
+    assert_eq!(after[..255], seeded[1..]);
+    let settled = &after[255];
+    assert_eq!(settled.id, pending.id, "the settled receipt keeps the action id shown while pending");
+    assert_eq!(settled.ticket, pending.ticket);
+    assert_eq!(settled.outcome, DeviceOutcome::Applied);
+    assert_eq!(settled.trigger.slot, 0);
+    assert!(settled.id.session > seeded[255].id.session, "new session exceeds restored receipt session");
+    assert!(seeded.iter().all(|record| record.id != settled.id));
+    host.checkpoint_now().unwrap();
+    let sealed: CheckpointEnvelope = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(sealed.payload.pending.device_records, after, "checkpoint keeps the bounded post-settle history");
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn restoring_a_pending_record_into_full_history_converts_it_to_uncertain_and_stays_bounded() {
+    use hyperreactor_kernel::checkpoint::{CheckpointEnvelope, DeviceActionId, DeviceOutcome, DeviceRecord};
+    let dir = temp_dir("receipts-pending-restore");
+    let done_base = Arc::new(AtomicU64::new(0));
+    {
+        let device = Arc::new(RecordingDevice::new(scene("https://example.com/receipts", 1, 1)));
+        let mut host = open_receipt_host(&dir, device, receipt_registry(&[("one", 1, done_base.clone())]));
+        host.register(0, Ring::Reactor, Rights::ALL, Arc::new(receipt_trigger("go", "one", 1)), NOW).unwrap();
+        host.checkpoint_now().unwrap();
+    }
+    let mut envelope: CheckpointEnvelope = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    let handle = receipt_handle(&envelope);
+    let seeded: Vec<DeviceRecord> = (0..256).map(|index| synthetic_receipt(&handle, index)).collect();
+    let pending = DeviceRecord {
+        id: DeviceActionId { session: 1, stream: (1, 9000), call: 1 },
+        trigger: handle.clone(),
+        round: Some(1),
+        effect_id: 1,
+        invocation: None,
+        ticket: Some(9000),
+        outcome: DeviceOutcome::Pending,
+        at_us: NOW + 9000,
+    };
+    envelope.payload.pending.device_records = seeded.iter().cloned().chain(std::iter::once(pending.clone())).collect();
+    assert_eq!(envelope.payload.pending.device_records.len(), 257);
+    seal_receipt_checkpoint(&dir, &mut envelope);
+
+    let device = Arc::new(RecordingDevice::new(scene("https://example.com/receipts", 1, 1)));
+    let done = Arc::new(AtomicU64::new(0));
+    let mut host = open_receipt_host(&dir, device.clone(), receipt_registry(&[("one", 1, done.clone())]));
+    let restored: Vec<DeviceRecord> = host.device_receipts().collect();
+    assert_eq!(restored.len(), 256, "raw 256 history plus one pending stays bounded at 256 after restore");
+    assert_eq!(restored[..255], seeded[1..], "the oldest settled record is dropped when the pending record joins history");
+    let tail = &restored[255];
+    assert_eq!(tail.outcome, DeviceOutcome::Uncertain, "restored pending is reported uncertain, never replayed");
+    assert_eq!(tail.id, pending.id);
+    assert_eq!(tail.ticket, pending.ticket);
+    assert_eq!(tail.trigger, handle);
+    assert_eq!(tail.at_us, pending.at_us);
+    let mut now = NOW + 10_000;
+    for _ in 0..5 { now += 100; host.step(now); }
+    assert!(device.acts().is_empty() && host.device_receipts().collect::<Vec<_>>() == restored, "restored pending evidence produces no device action");
+    let restored_trigger = host.contract_trigger_at(0).expect("restored slot 0").0;
+    host.resume_recovered(restored_trigger).unwrap();
+    assert!(device.acts().is_empty(), "explicit resume alone does not replay the uncertain ticket");
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
+}
