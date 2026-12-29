@@ -1065,6 +1065,45 @@ fn a_rejected_hold_cannot_release_another_rounds_key() {
 }
 
 #[test]
+fn side_buttons_neither_touch_the_device_nor_release_another_rounds_middle_button() {
+    use hyperreactor_kernel::{adapter::ReleaseRequest, input::Button};
+    for button in [Button::X1, Button::X2] {
+        for (action, op) in [
+            (Action::HoldButton { button }, "hold_button"),
+            (Action::ButtonUp { button }, "release"),
+        ] {
+            let mut f = Fixture::new(open_policy());
+            let (owner, held) = f.begin_round(NOW, &[Action::HoldButton { button: Button::Middle }]);
+            assert_eq!(f.dispatch(NOW), 1);
+            f.poll(NOW);
+            assert_eq!(f.kernel.status(held, 1), Some(Status::Success));
+            assert_eq!(f.device.acts()[0].text.as_deref(), Some("middle"));
+
+            let (other, side) = f.begin_round(NOW + 1, &[action]);
+            assert_eq!(f.dispatch(NOW + 1), 0, "{op} {button:?}");
+            assert_eq!(f.kernel.status(side, 1), Some(Status::Failed));
+            let rejected = f.events(EventKind::EffectRejected);
+            assert_eq!(rejected.len(), 1);
+            assert_eq!(rejected[0].round, Some(other.get()));
+            assert_eq!(rejected[0].data["op"], op);
+            assert!(rejected[0].data["reason"].as_str().unwrap().contains(&format!("{button:?}")));
+            assert_eq!(f.bridge.release_for(Some(other), NOW + 2), 0);
+            assert_eq!(f.device.requests().len(), 1, "only the middle hold was sent");
+
+            assert_eq!(f.bridge.release_for(Some(owner), NOW + 3), 1);
+            f.poll(NOW + 4);
+            let requests = f.device.requests();
+            assert_eq!(requests.len(), 2);
+            assert!(matches!(&requests[1].1, DeviceRequest::Release(r)
+                if *r == ReleaseRequest::buttons(&[MouseButton::Middle])));
+            let receipts = f.events(EventKind::Other("input.released".into()));
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].round, Some(owner.get()));
+        }
+    }
+}
+
+#[test]
 fn overlapping_holds_release_only_after_the_last_owner_leaves() {
     use hyperreactor_kernel::{adapter::ReleaseRequest, input::Button};
     for (hold, expected) in [

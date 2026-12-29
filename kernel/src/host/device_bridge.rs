@@ -1985,13 +1985,11 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
             };
             let input = match &job.action {
                 Action::HoldKey { code } => Some(track(Held::Key(key_name(*code)), InputAction::Hold)),
-                Action::HoldButton { button } => {
-                    Some(track(Held::Button(mouse_button(*button)), InputAction::Hold))
-                }
+                Action::HoldButton { button } => mouse_button(*button)
+                    .map(|b| track(Held::Button(b), InputAction::Hold)),
                 Action::KeyUp { code } => Some(track(Held::Key(key_name(*code)), InputAction::Release)),
-                Action::ButtonUp { button } => {
-                    Some(track(Held::Button(mouse_button(*button)), InputAction::Release))
-                }
+                Action::ButtonUp { button } => mouse_button(*button)
+                    .map(|b| track(Held::Button(b), InputAction::Release)),
                 _ => None,
             };
             let ticket = state.device.send(request, at);
@@ -2243,27 +2241,34 @@ fn translate(
                 ActOp::HoldKey.as_str(),
             )
         }
-        Action::HoldButton { button } => {
+        Action::HoldButton { button } | Action::ButtonUp { button } => {
+            let lift = matches!(action, Action::ButtonUp { .. });
+            // Only hold buttons that a scoped protocol release can name.
+            let Some(button) = mouse_button(*button) else {
+                return Translated {
+                    request: None,
+                    effect,
+                    op: if lift { "release" } else { ActOp::HoldButton.as_str() },
+                    refused: Some(format!("unsupported device button `{button:?}`")),
+                };
+            };
+            effect.button = Some(security_button(button));
+            if lift {
+                effect.op = EffectOp::Move;
+                return Translated {
+                    request: Some(DeviceRequest::Release(ReleaseRequest::buttons(&[button]))),
+                    effect,
+                    op: "release",
+                    refused: None,
+                };
+            }
             // A held button is a press at the current pointer position, so
             // the engine's element rules apply to it as they do to a click.
             effect.op = EffectOp::Click;
-            effect.button = Some(security_button(*button));
             (
-                ActRequest::new(ActOp::HoldButton, epoch).with_text(button_name(*button)),
+                ActRequest::new(ActOp::HoldButton, epoch).with_text(mouse_button_name(button)),
                 ActOp::HoldButton.as_str(),
             )
-        }
-        Action::ButtonUp { button } => {
-            effect.op = EffectOp::Move;
-            effect.button = Some(security_button(*button));
-            return Translated {
-                request: Some(DeviceRequest::Release(ReleaseRequest::buttons(&[
-                    mouse_button(*button),
-                ]))),
-                effect,
-                op: "release",
-                refused: None,
-            };
         }
         Action::FillAt { x, y, text } => {
             effect.op = EffectOp::Fill;
@@ -2513,16 +2518,6 @@ pub fn key_name(code: u8) -> String {
     named.to_owned()
 }
 
-fn button_name(button: Button) -> &'static str {
-    match button {
-        Button::Left => "left",
-        Button::Right => "right",
-        Button::Middle => "middle",
-        Button::X1 => "x1",
-        Button::X2 => "x2",
-    }
-}
-
 fn mouse_button_name(button: MouseButton) -> &'static str {
     match button {
         MouseButton::Left => "left",
@@ -2531,18 +2526,19 @@ fn mouse_button_name(button: MouseButton) -> &'static str {
     }
 }
 
-fn mouse_button(button: Button) -> MouseButton {
+fn mouse_button(button: Button) -> Option<MouseButton> {
     match button {
-        Button::Left => MouseButton::Left,
-        Button::Right => MouseButton::Right,
-        Button::Middle | Button::X1 | Button::X2 => MouseButton::Middle,
+        Button::Left => Some(MouseButton::Left),
+        Button::Right => Some(MouseButton::Right),
+        Button::Middle => Some(MouseButton::Middle),
+        Button::X1 | Button::X2 => None,
     }
 }
 
-fn security_button(button: Button) -> security::Button {
+fn security_button(button: MouseButton) -> security::Button {
     match button {
-        Button::Left => security::Button::Left,
-        Button::Right => security::Button::Right,
-        Button::Middle | Button::X1 | Button::X2 => security::Button::Middle,
+        MouseButton::Left => security::Button::Left,
+        MouseButton::Right => security::Button::Right,
+        MouseButton::Middle => security::Button::Middle,
     }
 }
