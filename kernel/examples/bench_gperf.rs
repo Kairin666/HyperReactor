@@ -2530,7 +2530,12 @@ fn summarize_run(rows: &[Sample], run_id: &str, config: &str) -> RunSummary {
             },
         );
     }
-    let mut iterations: Vec<usize> = rows.iter().map(|row| row.iteration).collect();
+    // Each process starts at iteration zero. Both legs of a T5 pair share
+    // the same iteration within that run.
+    let mut iterations: Vec<_> = rows
+        .iter()
+        .map(|row| (row.run_id.as_str(), row.iteration))
+        .collect();
     iterations.sort_unstable();
     iterations.dedup();
     let mut run_failure_reasons: Vec<String> = Vec::new();
@@ -4443,6 +4448,36 @@ mod harness_contract_tests {
             text.push('\n');
         }
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn offline_iterations_distinguish_runs_but_count_paired_legs_once() {
+        let dir = temp_test_dir("pooled-iterations");
+        let mut primary = clean_sample("heavy", 100, 50);
+        primary.pair_metrics_owner = Some("primary".into());
+        primary.pair_complete_us = Some(900);
+        primary.pair_arrival_offset_us = Some(100);
+        primary.pair_arrival_planned_offset_us = Some(100);
+        let mut light = clean_sample("light", 40, 20);
+        light.pair_metrics_owner = Some("light".into());
+        let mut pair = [primary, light];
+        normalize_run_rows(&mut pair);
+        let files = [dir.join("a.jsonl"), dir.join("b.jsonl")];
+        for (run, file) in files.iter().enumerate() {
+            for row in &mut pair {
+                row.config = "T5-miss".into();
+                row.run_id = format!("run-{run}");
+                row.iteration = 0;
+            }
+            write_rows(file, &pair);
+        }
+        let summary = summarize_files(&files).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!summary.failed, "{:?}", summary.failure_reasons);
+        assert_eq!(summary.runs.len(), 2);
+        assert!(summary.runs.iter().all(|run| run.iterations == 1));
+        assert_eq!(summary.pooled.samples, 4);
+        assert_eq!(summary.pooled.iterations, 2);
     }
 
     #[test]

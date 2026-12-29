@@ -338,6 +338,11 @@ pooled reasons `pooled: ...` so the source is unambiguous. `--summarize`
 exits 1 whenever this top-level `failed` is true; empty and failed members are
 never silently dropped.
 
+`pooled.samples` counts raw rows. `pooled.iterations` counts distinct
+`(run_id, iteration)` pairs. Two independent T5 runs of 24 iterations each
+produce 96 samples and 48 iterations because each iteration includes one
+heavy task and one light task.
+
 ABBA/BAAB stays an external runner responsibility: one process and `run_id`
 is one arm slot; GPerf does not schedule or label arms itself. Predeclare the
 arm order outside raw, keep every slot, and compare only same-mode, same-config,
