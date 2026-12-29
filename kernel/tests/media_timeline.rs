@@ -1255,6 +1255,53 @@ fn css_scale_accepts_fractional_ratios_and_unity() {
     assert_eq!(ids(&timeline.select(&device_feed, clock.now())), vec![2]);
 }
 
+#[test]
+fn css_scale_below_unity_matches_the_reported_physical_size() {
+    // Each valid CSS image covers 7.5 x 4.5 physical pixels, rounded up to
+    // 8 x 5. At 0.25 the rounding alone spans two CSS pixels.
+    let geometry = roi(0, 0, 8, 5);
+    let window = Window::Latest { count: 1, max_age_ms: 1000 };
+    let css = FeedSpec::new("css", Scale::Css, window);
+    let device = FeedSpec::new("device", Scale::Device, window);
+    for (dpr, w, h, too_wide, too_tall) in [
+        (0.75, 10, 6, 12, 8),
+        (0.5, 15, 9, 17, 11),
+        (0.25, 30, 18, 34, 22),
+    ] {
+        let mut timeline = Timeline::new(1 << 20, 5_000_000);
+        timeline.set_viewport(geometry, dpr);
+        for (id, width, height) in [(1, w, h), (2, too_wide, h), (3, w, too_tall), (4, 8, 5)] {
+            let at = BASE + id;
+            let frame = StoredFrame {
+                width,
+                height,
+                geometry,
+                pixels: tagged(id, at, width as usize * height as usize * 4),
+                ..tiny(id, at, 1)
+            };
+            assert!(matches!(timeline.push(frame), PushOutcome::Stored { .. }));
+        }
+        let now = BASE + 4;
+        assert_eq!(ids(&timeline.select(&css, now)), [1], "DPR {dpr}");
+        assert_eq!(ids(&timeline.select_prepared(&css, now, now)), [1], "DPR {dpr}");
+        assert_eq!(ids(&timeline.select(&device, now)), [4]);
+    }
+}
+
+#[test]
+fn css_scale_rejects_non_positive_and_non_finite_ratios() {
+    let mut timeline = Timeline::new(1 << 20, 5_000_000);
+    timeline.push(tiny(1, BASE, 1));
+    let css = FeedSpec::new("css", Scale::Css, Window::AtMs { at_ms: 0 });
+    for dpr in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        timeline.set_viewport(TINY(), dpr);
+        assert_eq!(timeline.device_pixel_ratio(), None);
+        let selection = timeline.select(&css, BASE);
+        assert!(selection.frames.is_empty());
+        assert_eq!(selection.missing[0].reason, MissingReason::ViewportUnknown);
+    }
+}
+
 // ------------------------------------------------------- preroll and specs
 
 #[test]

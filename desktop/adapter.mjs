@@ -24,9 +24,13 @@ export class SyntheticWindow {
     const { w, h, dpr } = this.viewport;
     if (!Number.isFinite(at?.x) || !Number.isFinite(at?.y)) return { code: "invalid_request" };
     if (at.x < 0 || at.y < 0 || at.x >= w || at.y >= h) return { code: "out_of_viewport" };
-    // Fractional CSS coordinates from Host can represent an exact device pixel.
-    const x = this.origin.x + Math.min(Math.round(at.x * dpr), w * dpr - 1);
-    const y = this.origin.y + Math.min(Math.round(at.y * dpr), h * dpr - 1);
+    // Match the Host's whole-pixel viewport. When a dimension rounds down,
+    // the first outside device pixel can still lie inside the CSS rectangle.
+    const width = Math.round(w * dpr);
+    const height = Math.round(h * dpr);
+    if (at.x >= width / dpr || at.y >= height / dpr) return { code: "out_of_viewport" };
+    const x = this.origin.x + Math.min(Math.round(at.x * dpr), width - 1);
+    const y = this.origin.y + Math.min(Math.round(at.y * dpr), height - 1);
     const previous = this.pointer;
     this.pointer = { x, y };
     if (restore) this.pointer = previous;

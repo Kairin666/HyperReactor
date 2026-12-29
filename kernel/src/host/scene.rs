@@ -174,7 +174,7 @@ impl SceneState {
     pub fn dpr(&self) -> f64 {
         self.viewport
             .map(|v| v.dpr)
-            .filter(|dpr| dpr.is_finite() && *dpr >= 1.0)
+            .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
             .unwrap_or(1.0)
     }
 
@@ -189,7 +189,29 @@ impl SceneState {
 
     /// A physical-pixel rectangle as the adapter's CSS-pixel `Rect`.
     pub fn css_rect(&self, roi: Roi) -> Option<adapter::Rect> {
-        css_rect_of(roi, self.dpr())
+        let dpr = self.dpr();
+        if dpr < 1.0
+            && let Some(viewport) = self.viewport
+            && let Some(bounds) = self.viewport_roi()
+            && bounds.contains(roi)
+        {
+            // Several CSS edges may name one device edge. Use the reported
+            // far edge at the viewport boundary. In the interior invert both
+            // edges: rounding a length independently can add a device pixel.
+            let span = |start: i32, len: u32, physical: u32, css: u32| {
+                let end = u32::try_from(start).ok()?.checked_add(len)?;
+                let near = u32::try_from(unscale_i32(start, dpr)?).ok()?;
+                let far = if end == physical { css } else { unscale(end, dpr)? };
+                Some((i32::try_from(near).ok()?, far.checked_sub(near)?))
+            };
+            let (x, y) = roi.desktop(0, 0)?;
+            let (w, h) = roi.dimensions();
+            let (pw, ph) = bounds.dimensions();
+            let (x, width) = span(x, w, pw, viewport.w)?;
+            let (y, height) = span(y, h, ph, viewport.h)?;
+            return Some(adapter::Rect { x, y, width, height });
+        }
+        css_rect_of(roi, dpr)
     }
 
     /// Whether an observation is recent enough to plan an effect against.
@@ -350,6 +372,12 @@ mod tests {
         // rectangle is the viewport itself and a region inside it.
         for (dpr, viewport, region, expected) in [
             (
+                0.75,
+                Roi::new(0, 0, 600, 450).expect("a viewport"),
+                Roi::new(75, 36, 150, 75).expect("a region"),
+                adapter::Rect { x: 100, y: 48, width: 200, height: 100 },
+            ),
+            (
                 1.0,
                 Roi::new(0, 0, 800, 600).expect("a viewport"),
                 Roi::new(100, 50, 200, 100).expect("a region"),
@@ -375,6 +403,32 @@ mod tests {
             assert_eq!(scene.viewport_roi(), Some(viewport), "dpr {dpr}");
             assert_eq!(scene.css_rect(viewport), Some(adapter::Rect { x: 0, y: 0, width: 800, height: 600 }), "dpr {dpr}");
             assert_eq!(scene.css_rect(region), Some(expected), "dpr {dpr}");
+        }
+    }
+
+    #[test]
+    fn subunit_viewport_preserves_reported_edges_and_physical_spans() {
+        let mut info = info(1, 1);
+        for (w, h, dpr) in [(642, 402, 0.75), (641, 401, 0.75), (15, 11, 0.5), (30, 18, 0.25)] {
+            info.viewport = adapter::Viewport { w, h, dpr };
+            let mut scene = SceneState::new();
+            scene.observe(&info, 10);
+            let full = scene.viewport_roi().unwrap();
+            assert_eq!(
+                scene.css_rect(full),
+                Some(adapter::Rect { x: 0, y: 0, width: w, height: h })
+            );
+            let (pw, ph) = full.dimensions();
+            for (rw, rh) in [(pw - 2, ph - 2), (2, 2)] {
+                let rect = scene.css_rect(Roi::new(2, 2, rw, rh).unwrap()).unwrap();
+                let right = rect.x as u32 + rect.width;
+                let bottom = rect.y as u32 + rect.height;
+                assert!(right <= w && bottom <= h);
+                assert_eq!(scale(rect.x as u32, dpr), Some(2));
+                assert_eq!(scale(rect.y as u32, dpr), Some(2));
+                assert_eq!(scale(right, dpr), Some(2 + rw));
+                assert_eq!(scale(bottom, dpr), Some(2 + rh));
+            }
         }
     }
 
