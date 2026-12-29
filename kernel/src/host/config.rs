@@ -1433,8 +1433,8 @@ pub static FIELDS: &[FieldDoc] = &[
     field("device.adapter", Kind::String, "\"browser/adapter.mjs\"", "适配器脚本路径；相对路径以配置文件所在目录为基准"),
     field("device.url", Kind::String, "\"\"", "适配器打开的页面；不带协议时视为本地文件（以配置文件所在目录为基准）"),
     field("device.headless", Kind::Bool, "true", "无窗口运行浏览器"),
-    field("device.user_data_dir", Kind::NullableString, "null", "持久化浏览器配置目录"),
-    field("device.channel", Kind::NullableString, "null", "适配器启动的浏览器通道（`chrome`、`msedge` 等）"),
+    field("device.user_data_dir", Kind::NullableString, "null", "持久化浏览器配置目录，省略或设为 `null` 使用临时目录，拒绝空白值和 NUL"),
+    field("device.channel", Kind::NullableString, "null", "浏览器通道（`chrome`、`msedge` 等），省略或设为 `null` 使用适配器默认值，拒绝空白值和 NUL"),
     field("device.viewport", Kind::NullableString, "null", "适配器请求的视口：`native` 或 `WxH`（两边为正整数）；`null` 表示适配器默认 1280x720"),
     field("device.device_scale_factor", Kind::NullableNumber, "null", "设备像素比，指定时须为正的有限数。随附适配器在固定视口下默认使用 1，`native` 下须留为 `null` 并使用浏览器实际值"),
     field("device.capture_format", Kind::String, "\"jpeg\"", "`capture` 请求的图像格式"),
@@ -1866,6 +1866,14 @@ struct Draft {
     rights: Rights,
 }
 
+// Some editors write a UTF-8 BOM. Only a configuration document may
+// start with one, so keep the shared command parser unchanged.
+fn parse_config_document(text: &str) -> Result<Value, Vec<ConfigError>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    super::unique_json::parse(text.as_bytes())
+        .map_err(|error| vec![ConfigError::new("<document>", format!("invalid JSON: {error}"))])
+}
+
 impl HostConfig {
     /// Read, parse and shape-check a configuration file.
     pub fn load(path: &Path) -> Result<Self, Vec<ConfigError>> {
@@ -1887,8 +1895,7 @@ impl HostConfig {
     /// reports the unknown fields, the type errors and the semantic problems
     /// together.
     pub fn check(text: &str, now_us: u64) -> Result<(Self, Resolved), Vec<ConfigError>> {
-        let value = super::unique_json::parse(text.as_bytes())
-            .map_err(|error| vec![ConfigError::new("<document>", format!("invalid JSON: {error}"))])?;
+        let value = parse_config_document(text)?;
         let mut errors = Vec::new();
         let clean = check_shape(&value, "", &mut errors);
         let Some(config) = Self::from_cleaned(clean, &mut errors) else {
@@ -1912,9 +1919,7 @@ impl HostConfig {
     /// Parse and shape-check a configuration document: every unknown field
     /// and wrong JSON type is reported, section by section.
     pub fn from_json_str(text: &str) -> Result<Self, Vec<ConfigError>> {
-        let value = super::unique_json::parse(text.as_bytes())
-            .map_err(|error| vec![ConfigError::new("<document>", format!("invalid JSON: {error}"))])?;
-        Self::from_value(value)
+        Self::from_value(parse_config_document(text)?)
     }
 
     /// Shape-check a parsed document and build the typed configuration.
@@ -2311,6 +2316,16 @@ impl HostConfig {
         }
         if self.device.url.trim().is_empty() {
             errors.push(ConfigError::new("device.url", "the page the adapter opens must be named"));
+        }
+        // An empty profile path would resolve to the configuration directory.
+        // An empty channel would bypass the adapter's default channel.
+        for (field, value) in [
+            ("device.user_data_dir", &self.device.user_data_dir),
+            ("device.channel", &self.device.channel),
+        ] {
+            if value.as_deref().is_some_and(|s| s.trim().is_empty() || s.contains('\0')) {
+                errors.push(ConfigError::new(field, "omit this option or supply a nonblank value without null characters"));
+            }
         }
         if let Some(viewport) = &self.device.viewport {
             let size = viewport.split_once('x').is_some_and(|(w, h)| {
@@ -3499,6 +3514,31 @@ mod tests {
         assert!(config.model.is_none());
         assert_eq!(config.security.policy, security::Policy::default());
         assert_eq!(config.panel.port, DEFAULT_PANEL_PORT);
+    }
+
+    #[test]
+    fn browser_profile_and_channel_must_be_named_if_set() {
+        let defaults = parse("{}").device;
+        let nulls = parse(r#"{"device":{"user_data_dir":null,"channel":null}}"#);
+        assert!(nulls.resolve(0).is_ok());
+        assert_eq!(nulls.device, defaults);
+        assert!(defaults.user_data_dir.is_none() && defaults.channel.is_none());
+
+        let named = parse(r#"{"device":{"user_data_dir":"profiles/site A","channel":"custom-channel"}}"#);
+        assert!(named.resolve(0).is_ok());
+        assert_eq!(named.device.user_data_dir.as_deref(), Some("profiles/site A"));
+        assert_eq!(named.device.channel.as_deref(), Some("custom-channel"));
+
+        for field in ["user_data_dir", "channel"] {
+            for invalid in ["", " \t", "a\0b"] {
+                let mut config = serde_json::json!({"device":{"url":"about:blank"}});
+                config["device"][field] = invalid.into();
+                let errors = HostConfig::check(&config.to_string(), 0).err()
+                    .unwrap_or_else(|| panic!("accepted device.{field}={invalid:?}"));
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert_eq!(errors[0].path, format!("device.{field}"));
+            }
+        }
     }
 
     #[test]

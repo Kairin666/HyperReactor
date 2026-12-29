@@ -44,7 +44,7 @@ pub enum Stage {
     /// The first action passed validation and holds its resources (T-L1
     /// `first_action_us`): `round.first_action`.
     ResourcesHeld,
-    /// The device confirmed the first effect: `effect.applied`.
+    /// First `effect.applied` with a device ticket or matching dispatch.
     DeviceAck,
     /// The effect was observed (T-L1 `observed_us`). No event kind carries it.
     VisibleChange,
@@ -162,9 +162,9 @@ pub struct RoundDurations {
     pub to_commit_us: Option<u64>,
     /// `finished − started`.
     pub span_us: Option<u64>,
-    /// `effect_dispatched − effect_queued` of the first effect.
+    /// Dispatch minus queue time of the first dispatched effect.
     pub first_effect_queue_us: Option<u64>,
-    /// `device_ack − effect_dispatched` of the first effect.
+    /// First device acknowledgement minus that effect's own dispatch time.
     pub first_device_commit_us: Option<u64>,
 }
 
@@ -878,6 +878,7 @@ struct RoundBuilder {
     branch: Option<String>,
     effects: Vec<EffectBuilder>,
     effect_index: HashMap<u64, usize>,
+    first_dispatch: Option<usize>,
     admission_waits: u32,
     admission_denied: u32,
     admission_waited_us: u64,
@@ -965,6 +966,10 @@ impl RoundBuilder {
             EventKind::AdmissionDenied => self.admission_denied += 1,
             kind if is_effect_kind(kind) => {
                 let slot = effect_slot(&mut self.effects, &mut self.effect_index, event);
+                if event.kind == EventKind::EffectDispatched {
+                    // Events arrive in (host time, bus sequence) order.
+                    self.first_dispatch.get_or_insert(slot);
+                }
                 apply_effect(&mut self.effects[slot], event);
             }
             _ => {}
@@ -1013,17 +1018,17 @@ impl RoundBuilder {
         let mut effect_queue_us: Option<u64> = None;
         let mut device_us: Option<u64> = None;
         let mut queued_to_settled_us = 0u64;
+        let dispatched = self.first_dispatch.map(|slot| &self.effects[slot]);
+        stages.effect_dispatched_us = dispatched.and_then(|effect| effect.dispatched_us);
+        // Effect order follows the first event for each id, not receipt order.
+        // Resolve the final state first so a superseded outcome never counts.
+        let acknowledged = self.effects.iter()
+            .filter(|effect| effect.status == Some(EffectStatus::Applied) && effect.ack_key.is_some())
+            .min_by_key(|effect| effect.ack_key);
+        stages.device_ack_us = acknowledged.and_then(|effect| effect.settled_us);
         for effect in &self.effects {
             if let Some(at) = effect.queued_us {
                 earliest(&mut stages.effect_queued_us, at);
-            }
-            if let Some(at) = effect.dispatched_us {
-                earliest(&mut stages.effect_dispatched_us, at);
-            }
-            if effect.status == Some(EffectStatus::Applied)
-                && let Some(at) = effect.settled_us
-            {
-                earliest(&mut stages.device_ack_us, at);
             }
             let settle = span(effect.dispatched_us, effect.settled_us, &mut contradictions);
             if let Some(wait) = span(effect.queued_us, effect.dispatched_us, &mut contradictions) {
@@ -1059,12 +1064,12 @@ impl RoundBuilder {
             to_commit_us: span(stages.started_us, stages.committed_us, &mut contradictions),
             span_us: span(stages.started_us, stages.finished_us, &mut contradictions),
             first_effect_queue_us: span(
-                stages.effect_queued_us,
+                dispatched.and_then(|effect| effect.queued_us),
                 stages.effect_dispatched_us,
                 &mut contradictions,
             ),
             first_device_commit_us: span(
-                stages.effect_dispatched_us,
+                acknowledged.and_then(|effect| effect.dispatched_us),
                 stages.device_ack_us,
                 &mut contradictions,
             ),
@@ -1213,6 +1218,7 @@ struct EffectBuilder {
     queued_us: Option<u64>,
     dispatched_us: Option<u64>,
     settled_us: Option<u64>,
+    ack_key: Option<EventKey>,
     reason: Option<String>,
     rule: Option<String>,
     origin: Option<String>,
@@ -1321,7 +1327,8 @@ fn apply_effect(effect: &mut EffectBuilder, event: &ObsEvent) {
     {
         effect.stream = Some(vec![kernel, sequence]);
     }
-    if let Some(ticket) = number(data, "ticket") {
+    let ticket = number(data, "ticket");
+    if let Some(ticket) = ticket {
         effect.ticket = Some(ticket);
     }
     let status = match event.kind {
@@ -1337,6 +1344,12 @@ fn apply_effect(effect: &mut EffectBuilder, event: &ObsEvent) {
             // An effect settles once. If a stream reports two outcomes, the
             // last one is the state, as in the projection.
             effect.settled_us = Some(event.at_us);
+            // Local outputs also emit effect.applied. A terminal ticket still
+            // identifies a device receipt in a clipped log. Older logs may
+            // have no ticket, but record a dispatch for the same effect id.
+            effect.ack_key = (event.kind == EventKind::EffectApplied
+                && (ticket.is_some() || effect.dispatched_us.is_some()))
+                .then_some((event.at_us, event.seq));
             if let Some(reason) = text(data, "reason") {
                 effect.reason = Some(reason);
             }

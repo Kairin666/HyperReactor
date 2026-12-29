@@ -10,6 +10,8 @@
 //! Only `browser-host` can put a JPEG in the request. Tests that require
 //! successful view delivery (including subsequent pure-view rounds) need
 //! that feature. Refusals, expiration and missing frames also run without it.
+#[cfg(feature = "browser-host")]
+use hyperreactor_kernel::host::assembly::{PreparedBlock, PreparedImage, PreparedSample, capture_feed_key};
 use hyperreactor_kernel::{
     Handle, Rights, Ring,
     adapter::{
@@ -527,6 +529,22 @@ fn assert_encoding_miss(fixture: &Fixture, round: &ObsEvent, feed: u32) {
     }), "missing encoding failure for feed {feed} in {:?}: {missing:?}", round.round);
 }
 
+// These rounds use one image block. Both ends of the reported readiness
+// window must name the selection of that block, even for a multi-frame view.
+#[cfg(feature = "browser-host")]
+fn assert_single_feed_window(fixture: &Fixture, feed: u32) {
+    let assembled = fixture.events(EventKind::RoundAssembled).pop().unwrap();
+    assert_eq!(assembled.data["media"][0]["feed"], feed);
+    let feed = feed.to_string();
+    let selected = fixture.events(EventKind::FrameSelected).into_iter().rev()
+        .find(|e| e.trigger == assembled.trigger && e.seq < assembled.seq && e.data["feed"] == feed)
+        .expect("the feed was selected before assembly");
+    let timeline = fixture.named("round.timeline").into_iter()
+        .find(|e| e.round == assembled.round).expect("timeline of the assembled round");
+    assert_eq!(timeline.data["capture_start_us"], selected.at_us);
+    assert_eq!(timeline.data["capture_end_us"], selected.at_us);
+}
+
 fn assert_default_feed(fixture: &Fixture, content: &[Value]) {
     let rounds = fixture.events(EventKind::RoundAssembled);
     let round = rounds.last().expect("next request assembled");
@@ -599,8 +617,28 @@ fn a_roi_view_reaches_the_next_actual_request_and_never_enters_the_committed_bra
     let label = fixture.host.trigger_label(trigger);
 
     let first = fixture.rounds(1);
-    assert_eq!(suffix_images(&suffix_content(&first[0])).len(), 1);
-    assert!(suffix_text(&suffix_content(&first[0])).contains("Image annotations"));
+    let first_content = suffix_content(&first[0]);
+    let mut first_images = suffix_images(&first_content);
+    assert_eq!(first_images.len(), 1);
+    assert!(suffix_text(&first_content).contains("Image annotations"));
+    assert_single_feed_window(&fixture, 1);
+
+    // The original feed still has a usable staged block, but this round
+    // replaces it with the view. Its timestamp must not enter the window.
+    let generation = fixture.host.scene().generation;
+    fixture.host.staged_for_mut(trigger).unwrap().install(PreparedBlock {
+        feed: capture_feed_key(1),
+        sample: PreparedSample::Images(vec![PreparedImage {
+            url: first_images.pop().unwrap(),
+            width: W,
+            height: H,
+            pinned: false,
+            captured_us: fixture.now,
+            annotations: Vec::new(),
+        }]),
+        prepared_us: fixture.now,
+        generation,
+    });
 
     let second = fixture.rounds(1);
     let req = &second[0];
@@ -648,9 +686,12 @@ fn a_roi_view_reaches_the_next_actual_request_and_never_enters_the_committed_bra
     assert_eq!(served.len(), 1, "{served:?}");
     assert_eq!(served[0].data["mode"], "roi");
     assert_eq!(served[0].data["format"], "raw");
+    assert_single_feed_window(&fixture, VIEW_FEED_ID);
+    fixture.host.staged_for_mut(trigger).unwrap().clear();
     // A third round (round 2's commit became its prefix) is back on the
     // configured feed, and the committed history never carried the view URL.
     let third = fixture.rounds(1);
+    assert_single_feed_window(&fixture, 1);
     let req3 = &third[0];
     let content3 = suffix_content(req3);
     let images3 = suffix_images(&content3);
@@ -748,6 +789,7 @@ fn a_flow_view_with_a_preroll_window_delivers_the_encoded_temporal_image_and_its
     assert_eq!(view_report["complete"], true);
     assert_eq!(view_report["anchor_us"], json!((due + 1_000) * 1_000));
     assert_eq!(view_report["frame_times_us"].as_array().unwrap().len(), 4);
+    assert_single_feed_window(&fixture, VIEW_FEED_ID);
     // The captures were requested with the pre-roll lead and none after the deadline.
     let deadline = (due + 1_000) * 1_000;
     let captures: Vec<_> = fixture
@@ -870,6 +912,8 @@ fn a_view_past_its_ttl_decays_to_the_default_recipe_and_the_next_request_proves_
     let content = suffix_content(&second[0]);
     assert!(!suffix_text(&content).contains("view observation"));
     assert_default_feed(&fixture, &content);
+    #[cfg(feature = "browser-host")]
+    assert_single_feed_window(&fixture, 1);
 }
 
 #[cfg(feature = "browser-host")]

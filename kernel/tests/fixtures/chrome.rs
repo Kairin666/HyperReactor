@@ -82,7 +82,7 @@ fn sample(req: &Value) -> ([u8; 3], String) {
 }
 
 #[test]
-#[ignore = "requires installed Chrome and npm dependencies; run npm run test:browser"]
+#[ignore = "requires an installed Chromium channel and npm dependencies; run npm run test:ring2"]
 fn ring2_first_symbol_precedes_stream_end() {
     let ok = run_case("browser_ring2_first_symbol", |evidence| {
         let mut config: Value =
@@ -157,7 +157,18 @@ fn ring2_first_symbol_precedes_stream_end() {
         let events = read_jsonl(&evidence.path("obs/events.jsonl"));
         diagnostics(evidence, &finished, &events, &[], &mock.requests());
         assert_eq!(finished.code, 0, "{}", finished.stderr);
-        assert_eq!(finished.summary()["drained"], true);
+        let summary = finished.summary();
+        assert_eq!(summary["drained"], true);
+        let engine = &summary["device"]["engine"];
+        let requested = std::env::var("HRT_TEST_CHANNEL")
+            .ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "chrome".into());
+        assert_eq!(engine["channel"], requested);
+        for field in ["product", "version"] {
+            assert!(engine[field].as_str().is_some_and(|s| !s.trim().is_empty()), "{engine}");
+        }
+        println!("BROWSER {}", json!({
+            "channel": requested, "product": engine["product"], "version": engine["version"]
+        }));
         assert_eq!(mock.requests().len(), 1);
         assert_eq!(count_kind(&live, "effect.applied"), 1);
         assert_eq!(count_kind(&live, "round.finished"), 0);

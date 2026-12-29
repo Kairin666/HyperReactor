@@ -127,6 +127,14 @@ pub struct PendingCall {
     pub deadline: Option<u64>,
 }
 
+/// A durable handoff waiting for its archive stamp. The Host alone can
+/// construct it or inspect the not-yet-published conversation.
+#[cfg(feature = "sqlite")]
+pub struct PendingPublication {
+    pub(super) point: Arc<crate::prompt::CachePoint>,
+    pub(super) deadline: u64,
+}
+
 /// One model round the host drives.
 pub struct ModelRound {
     pub id: RoundId,
@@ -150,6 +158,10 @@ pub struct ModelRound {
     /// step retries commit after the writer notifier wakes the host. This is
     /// not a terminal error and suppresses the `now + 1` self-retry wake.
     pub archive_backpressure: bool,
+    /// Enqueued once, still unpublished. The original turn owns its staged
+    /// children until this exact point is durable or the round is cancelled.
+    #[cfg(feature = "sqlite")]
+    pub pending_publication: Option<PendingPublication>,
     /// A stale Edit conflict: the round is aborted at the commit point so a
     /// concurrent in-flight round cannot overwrite the winning edit prefix.
     pub archive_conflict: Option<String>,
@@ -299,6 +311,10 @@ impl ModelRound {
                     && (self.aborted.is_some() || self.may_collect())
             }
             ModelState::Committing => {
+                #[cfg(feature = "sqlite")]
+                if self.pending_publication.is_some() {
+                    return false;
+                }
                 self.pending_calls.is_empty()
                     && self.pending_macros.is_empty()
                     && !self.archive_backpressure
@@ -570,25 +586,36 @@ pub fn start(host: &mut Host, id: RoundId, now: u64) {
 /// the next round must not send raw protected bytes merely because a stale
 /// recipe still points at them. Unarchived prefixes have nothing to gate.
 #[cfg(feature = "sqlite")]
-fn round_prefix_authorized(host: &Host, id: RoundId) -> bool {
+fn round_prefix_authorized(host: &mut Host, id: RoundId) -> bool {
     let Some(state) = host.round(id) else { return true; };
     let Some(turn) = state.turn.as_ref() else { return true; };
     let Some(recipe) = turn.recipe.as_ref() else { return true; };
-    // Only archive/anchored bindings carry provenance (`anchor_node`). A raw
-    // host-bound point (retarget_prompt / bind_prompt) is trusted-host supplied
-    // content; its Arc can acquire a storage stamp when the host later commits
-    // the same point, but it was not read from the archive for this Trigger.
-    if recipe.anchor_node.is_none() { return true; }
     if !host.archive().is_wired() { return true; }
-    let Some(who) = host.archive().principal_for(state.source, turn.ring()) else {
+    // A direct definition and its own follow history stay host-supplied.
+    // A different Trigger inheriting even that same root needs its own Read,
+    // including when the creator had no named archive anchor.
+    let source = state.source;
+    let dynamic = !host.static_archive_owner(source);
+    if recipe.anchor_node.is_none() && !dynamic { return true; }
+    let Some(who) = host.archive().principal_for(source, turn.ring()) else {
         return false;
     };
     let mut cursor = Some(&recipe.point);
     while let Some(point) = cursor {
         if let Some(node) = host.archive().node_of(point) {
-            if host.archive().prefix_for(&who, node).is_err() {
-                return false;
+            // A writer can stamp the point between the grant pass and this
+            // lookup. Only finish a first binding for the current recipe.
+            if dynamic && !host.archive_prefix_reads.contains(&(source, node)) {
+                let current = host.kernel().lookup(source).and_then(|s| s.recipe.as_ref());
+                if !current.is_some_and(|r| Arc::ptr_eq(&r.point, &recipe.point))
+                    || host.bind_dynamic_prefix(source, node).is_err()
+                {
+                    return false;
+                }
             }
+            // prefix_for checks the entire structural chain, including each
+            // ancestor. Do not load the same history again for every parent.
+            return host.archive().prefix_for(&who, node).is_ok();
         } else if let Some(provenance) = point.inherited_provenance() {
             // A budget-trimmed self-contained root is not persisted until its
             // first commit. It carries the source-lineage class union and max
@@ -867,7 +894,7 @@ fn start_at(host: &mut Host, id: RoundId, now: u64, compaction_depth: u8) {
         profile.1,
         image_load,
     );
-    let capture = capture_window(host, id);
+    let capture = capture_window(host, id, recipe.as_deref());
     if let Some(state) = host.round_mut(id) {
         state.stream = Some(stream);
         state.phase = Phase::Executing;
@@ -928,6 +955,8 @@ fn start_at(host: &mut Host, id: RoundId, now: u64, compaction_depth: u8) {
         config: host.round(id).and_then(|state| state.config.clone()),
         archive_wait_since: None,
         archive_backpressure: false,
+        #[cfg(feature = "sqlite")]
+        pending_publication: None,
         archive_conflict: None,
         archive_head_version: {
             #[cfg(feature = "sqlite")]
@@ -1355,7 +1384,9 @@ fn report_undispatched_rejections(host: &mut Host, round: &mut ModelRound, now: 
         if round.settled_effects.contains(&effect_id) || round.dispatched_effects.contains(&effect_id) {
             continue;
         }
-        let Some(status) = host.kernel().status(round.stream, call.id) else {
+        // A short event ring may have evicted both the dispatch and its
+        // terminal. A reported job never needs a synthetic rejection.
+        let Some(status) = host.kernel().unreported_status(round.stream, call.id) else {
             continue;
         };
         let stale = status == crate::tools::Status::Stale;
@@ -1368,7 +1399,6 @@ fn report_undispatched_rejections(host: &mut Host, round: &mut ModelRound, now: 
                 Some(detail) => format!("refused before dispatch: final guard did not hold: {detail}"),
                 None => "refused before dispatch: a final guard did not hold".to_owned(),
             },
-            crate::tools::Status::Failed => "failed before dispatch".to_owned(),
             _ => continue,
         };
         host.bus.emit(
@@ -1729,14 +1759,6 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
         .config
         .as_ref()
         .is_none_or(|config| config.context.follow);
-    // The prefix this round was assembled from: `context.rewind_after` counts
-    // commits from here and returns the following branch to it. The base is
-    // never re-parented onto a head the round did not actually request.
-    let base_point = round
-        .turn
-        .as_ref()
-        .and_then(|turn| turn.recipe.as_ref())
-        .map(|recipe| recipe.point.clone());
     #[cfg(feature = "sqlite")]
     if host.archive().is_wired() {
         let head_changed =
@@ -1811,6 +1833,13 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
             }
         }
     }
+    // A writer wake must pass the same head and edit checks as the initial
+    // handoff. Never pair, materialize, enqueue or dispatch a second time.
+    #[cfg(feature = "sqlite")]
+    if round.pending_publication.is_some() {
+        publish_when_stored(host, round, follow, now);
+        return;
+    }
     // Archive backpressure is a temporary condition, not a failed commit.
     // Preflight it here, after stale-edit/head conflict checks and before any
     // destructive step (pair_searches, turn.take, suffix/output take,
@@ -1876,6 +1905,20 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
     let branch = host.kernel_mut().commit_branch_deferred_shared(&mut turn, delta);
     #[cfg(feature = "sqlite")]
     if let Some(point) = branch.clone() {
+        if host.checkpoint.is_some() && (follow || turn.staged) {
+            let queued = host.archive().enqueue_commit(&point);
+            round.turn = Some(turn);
+            if let Err(error) = queued {
+                abort(host, round, &format!("archive commit failed: {error}"), now);
+                return;
+            }
+            round.pending_publication = Some(PendingPublication {
+                point,
+                deadline: now.saturating_add(super::ARCHIVE_WAIT_TIMEOUT_US),
+            });
+            publish_when_stored(host, round, follow, now);
+            return;
+        }
         // Archive the committed point asynchronously. Its node id becomes
         // known once the writer catches up; SQL rounds wait non-blockingly.
         if let Err(error) = host.archive().commit(Some(round.source), point.clone()) {
@@ -1887,9 +1930,40 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
             abort(host, round, &reason, now);
             return;
         }
-        // The archive accepted the point: queue it for opted-in dynamic SQL
-        // Programs. A no-op when the Host never opted in; observe only queues.
-        host.observe_sql_commit(&point);
+    }
+    finish_commit(host, round, turn, branch, follow, now);
+}
+
+#[cfg(feature = "sqlite")]
+fn publish_when_stored(host: &mut Host, round: &mut ModelRound, follow: bool, now: u64) {
+    let Some(PendingPublication { point, deadline }) = &round.pending_publication else { return; };
+    if !host.kernel().permits(round.source, crate::Rights::COMMIT) {
+        abort(host, round, "commit revoked while waiting for archive", now);
+        return;
+    }
+    if host.archive().node_of(point).is_none() {
+        if now >= *deadline {
+            abort(host, round, "archive commit visibility timed out", now);
+        }
+        return;
+    }
+    let PendingPublication { point, .. } = round.pending_publication.take().unwrap();
+    let turn = round.turn.take().expect("pending publication retains its turn");
+    host.archive().publish_commit(Some(round.source), point.clone());
+    finish_commit(host, round, turn, Some(point), follow, now);
+}
+
+fn finish_commit(
+    host: &mut Host,
+    round: &mut ModelRound,
+    mut turn: Turn,
+    branch: Option<Arc<crate::prompt::CachePoint>>,
+    follow: bool,
+    now: u64,
+) {
+    #[cfg(feature = "sqlite")]
+    if let Some(point) = branch.as_ref() {
+        host.observe_sql_commit(point);
     }
     // The archive accepted the point (or no archive is wired): now activate
     // any deferred `new`/`sleep` children against that exact point.
@@ -1899,6 +1973,9 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
     if let Some(point) = branch.clone()
         && follow
     {
+        // Rewind from the actual request base, even if the head moved while
+        // this round waited for its immutable point to become visible.
+        let base_point = turn.recipe.as_ref().map(|recipe| recipe.point.clone());
         // `context.rewind_after`: after that many commits the following branch
         // returns to the prefix the cycle started from instead of following
         // the newest commit. The committed branch itself stays archived and
@@ -2008,7 +2085,6 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
         state.turn = Some(turn);
         state.renew = decision == Decision::Renew;
         state.timeline = round.timeline;
-        state.timeline.commit_end_us = state.timeline.commit_end_us.or(Some(now));
     }
     let _ = recorded;
     round.state = ModelState::Done;
@@ -2046,9 +2122,8 @@ fn apply_context_edits(
 /// point; the source point is never modified. With an archive wired the edit is
 /// published as an immutable archive node for the host root on the node the
 /// prefix was archived under, and the Trigger's mapped head moves to it; the
-/// source node and its parent stay unchanged. Without an archive (or when the
-/// edit does not fit the prefix, which is reported) nothing is changed and the
-/// caller keeps the unedited prefix.
+/// source node and its parent stay unchanged. Without an archive only the
+/// in-memory prefix changes. A refused edit leaves the prefix intact.
 fn edited_context_point(
     host: &mut Host,
     source: Handle,
@@ -2057,7 +2132,7 @@ fn edited_context_point(
     now: u64,
 ) -> Option<(Arc<crate::prompt::CachePoint>, Option<i64>)> {
     let items: Vec<Value> = point.items().cloned().collect();
-    if apply_context_edits(&items, ops).is_none() {
+    let Some(edited) = apply_context_edits(&items, ops) else {
         host.bus.emit(
             now,
             EventKind::Other("context.edit.refused".to_owned()),
@@ -2066,15 +2141,18 @@ fn edited_context_point(
             json!({"reason": "the edit runs past the end of the committed prefix"}),
         );
         return None;
-    }
+    };
     #[cfg(feature = "sqlite")]
     if host.archive().is_wired() {
         use crate::archive_host::{EditOp as ArchiveEditOp, RoundRef};
+        drop(edited); // The archive validates its own splice against the stored prefix.
         // The round's commit is handed to the archive writer asynchronously;
         // a bounded wait lets the new branch node become visible so the edit
         // can hang under it. A writer that is slow or failed is reported, not
         // waited on forever.
-        let _ = host.archive().await_writes(std::time::Duration::from_millis(50));
+        if host.archive().node_of(point).is_none() {
+            let _ = host.archive().await_writes(std::time::Duration::from_millis(50));
+        }
         if let Some(node) = host.archive().node_of(point) {
             let archive_ops: Vec<ArchiveEditOp> = ops
                 .iter()
@@ -2114,7 +2192,16 @@ fn edited_context_point(
     }
     // Without an archive the edit is a purely derived immutable point: the
     // committed prefix it was derived from stays untouched.
-    let edited = apply_context_edits(&items, ops)?;
+    if !crate::prompt::has_complete_tool_pairs(&edited) {
+        host.bus.emit(
+            now,
+            EventKind::Other("context.edit.refused".to_owned()),
+            Some(source),
+            None,
+            json!({"reason": "the edited prefix contains an unpaired tool call or result"}),
+        );
+        return None;
+    }
     crate::prompt::CachePoint::committed(edited, point.core.as_ref().clone(), point.protocol)
         .map(|point| (point, None))
 }
@@ -2371,8 +2458,24 @@ fn release_barriers(host: &mut Host, round: &mut ModelRound, now: u64) {
 
 /// Record the stages this executor observes from the bridge and the ledger.
 fn sync_timeline(host: &Host, round: &mut ModelRound, _now: u64) {
+    let events = host.bus().snapshot(round.bus_cursor);
+    if events.is_empty() {
+        return;
+    }
+    // Another round can evict a dispatch or local output before the next
+    // pump. Prefer the bridge's original timestamp over a later receipt.
+    let mut first_action = round.timeline.first_action_us;
+    if round.next_effect_id != 0
+        && round.timeline.receipt_us.is_none()
+        && let Some(state) = host.round(round.id)
+    {
+        first_action = first_action.or(state.timeline.first_action_us);
+        round.timeline.commit_start_us = state.timeline.commit_start_us;
+        round.timeline.commit_end_us = state.timeline.commit_end_us;
+        round.timeline.receipt_us = state.timeline.receipt_us;
+    }
     let id = round.id.get();
-    for event in host.bus().snapshot(round.bus_cursor) {
+    for event in events {
         round.bus_cursor = round.bus_cursor.max(event.seq);
         if event.round != Some(id) {
             continue;
@@ -2391,48 +2494,26 @@ fn sync_timeline(host: &Host, round: &mut ModelRound, _now: u64) {
                 _ => {}
             }
         }
-        // The stage is stamped with the instant its own event carries.
-        let at = event.at_us;
-        match event.kind {
-            // The action passed validation and holds its resources.
-            EventKind::EffectDispatched => {
-                if round.timeline.first_action_us.is_none() {
-                    round.timeline.first_action_us = Some(at);
-                    host.bus.emit(
-                        at,
-                        EventKind::RoundFirstAction,
-                        Some(round.source),
-                        Some(round.id.get()),
-                        json!({}),
-                    );
-                }
-                if round.timeline.commit_start_us.is_none() {
-                    round.timeline.commit_start_us = Some(at);
-                }
-            }
-            EventKind::EffectApplied | EventKind::EffectUncertain => {
-                if round.timeline.first_action_us.is_none() {
-                    round.timeline.first_action_us = Some(at);
-                    host.bus.emit(
-                        at,
-                        EventKind::RoundFirstAction,
-                        Some(round.source),
-                        Some(round.id.get()),
-                        json!({}),
-                    );
-                }
-                if round.timeline.receipt_us.is_none() {
-                    round.timeline.receipt_us = Some(at);
-                }
-                if round.timeline.commit_end_us.is_none() {
-                    round.timeline.commit_end_us = Some(at);
-                }
-            }
-            EventKind::EffectRejected if round.timeline.receipt_us.is_none() => {
-                round.timeline.receipt_us = Some(at);
-            }
-            _ => {}
+        if first_action.is_none()
+            && matches!(
+                event.kind,
+                EventKind::EffectDispatched | EventKind::EffectApplied | EventKind::EffectUncertain
+            )
+        {
+            first_action = Some(event.at_us);
         }
+    }
+    if round.timeline.first_action_us.is_none()
+        && let Some(at) = first_action
+    {
+        round.timeline.first_action_us = Some(at);
+        host.bus.emit(
+            at,
+            EventKind::RoundFirstAction,
+            Some(round.source),
+            Some(round.id.get()),
+            json!({}),
+        );
     }
 }
 
@@ -2454,43 +2535,23 @@ fn profile_of(host: &Host, id: RoundId) -> (crate::inference::Effort, Protocol) 
 }
 
 /// The window in which the capture blocks of this round became ready.
-fn capture_window(host: &Host, id: RoundId) -> (Option<u64>, Option<u64>) {
-    let Some(state) = host.round(id) else {
+fn capture_window(host: &Host, id: RoundId, recipe: Option<&Recipe>) -> (Option<u64>, Option<u64>) {
+    let (Some(state), Some(recipe)) = (host.round(id), recipe) else {
         return (None, None);
     };
-    let Some(config) = state.config.as_ref() else {
-        return (None, None);
-    };
-    // The recipe numbers a capture feed with the capture offset and a block
-    // feed with the position of its block; the prepared blocks carry the same
-    // keys.
+    // Use the same feed keys as assembly. An active view replaces the
+    // configured capture feeds for this turn only, even if they remain staged.
     let staged = host.staged_for_round(state.source, state.version.get());
     let prepared = assembly::RoundInputs::new(&state.prepared, staged, host.scene().generation);
-    let mut feeds: Vec<u32> = config
-        .capture
-        .feeds
-        .iter()
-        .map(|feed| assembly::capture_feed_key(feed.id))
-        .collect();
-    feeds.extend(
-        config
-            .input
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, block)| block.needs_source())
-            .map(|(position, block)| assembly::block_feed_key(position, block)),
-    );
-    let mut times: Vec<u64> = feeds
-        .iter()
-        .filter_map(|feed| prepared.get(*feed))
-        .map(|block| block.prepared_us)
-        .collect();
-    times.sort_unstable();
-    match (times.first(), times.last()) {
-        (Some(first), Some(last)) => (Some(*first), Some(*last)),
-        _ => (None, None),
-    }
+    let mut times = recipe.blocks.iter().filter_map(|block| match block {
+        Block::Feed(feed) => prepared.get(feed.id).map(|block| block.prepared_us),
+        _ => None,
+    });
+    let Some(first) = times.next() else {
+        return (None, None);
+    };
+    let (start, end) = times.fold((first, first), |(start, end), at| (start.min(at), end.max(at)));
+    (Some(start), Some(end))
 }
 
 fn protocol_name(protocol: Protocol) -> &'static str {

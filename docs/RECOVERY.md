@@ -117,6 +117,8 @@ hr-host --config <你的durable配置.json> --recovery-check --recovery-receipts
 - `persisted_device_receipts` 是**持久化的原始审计证据投影**，不是恢复后的 `Host::device_receipts()`：`pending` 保持 raw `pending`，不转成 `uncertain`、不限制为运行时256条历史、不声称已作身份/会话/唯一性/票据-结果验证（目前仅沿用 checkpoint 解码/serde 形状校验；纯检查不调用 `recover_receipts`，不验证其语义、不授权、不重放）。每条仅输出已脱敏的 typed `DeviceRecord` 字段（`id`、`trigger`、`round`、`effect_id`、`invocation`、`ticket`、`outcome`、`at_us`）：无动作参数、错误原文、帧、路径、原始载荷或可执行句柄；这些数字身份只是关联标签，不能操作设备。该可选投影仍完全只读：不 boot Host、不取锁、不写检查点/JSONL、不写 archive，快照字节与 mtime 不变；损坏仍按既有校验 fail-closed、stdout 为空。`--recovery-receipts` 只允许与纯 `--recovery-check` 同用，和 `--recovery-resume`、其他模式或无 `--recovery-check` 的组合在读取配置前以 typed `invalid_argument`、退出码 2、stdout 空拒绝。
 - 非零退出：配置（含 `resume_rebased` 未实现拒绝）、checkpoint 损坏/校验和不匹配、静态定义不一致、archive 证据不一致或 self-test 标记拒绝均退出 2、stdout 为空、stderr 有带原因的 `hr-host: recovery-check:` / `hr-host: recovery refused:`，且不写任何文件。
 
+`report` 的字段与 `Host::recovery_report()` 返回的公开 `RecoveryReport` 一一对应：`schema_version`/`revision`/`saved_at_us` 标识恢复的检查点；`archive_visible_version` 是本次恢复从当前 durable archive 实际读到的最大节点版本（`durable_node_max`，纯只读检查用只读 SQLite 读取），必须不小于检查点保存的水位——archive 落后于保存水位（回滚或缺失）会 fail-closed 拒绝，严格更新的合法 archive 写盘视为 archive 为准并接受，报告返回实际可见值而不是检查点旧值（旧检查点保存 `visible_version=0` 时同样如此）。`restored_configs` 是恢复的 Harness 配置条目数，`restored_permissions` 是恢复的权限授予条数；`restored_macros`/`restored_macro_grants` 是恢复的已发布宏定义与宏 use 授权条数；`restored_any_*` 是恢复的 AnyMatching 围栏计数（见第 1 节）。`restored_triggers` 列出全部恢复句柄（slot/generation），`paused_triggers` 是其中恢复后为 `paused` 的句柄子集。`interrupted`/`abandoned`/`uncertain` 按 pending 描述符分类各列一次，设备归属字段见 [OBSERVABILITY.md](OBSERVABILITY.md)。报告记录的是启动时事实；随后 `resume_recovered` 只恢复运行状态，不回写或重算报告。
+
 需要显式恢复时才加 `--recovery-resume`（仅与 `--recovery-check` 一起生效；见上方实际命令）。这会先打印恢复报告和 `before`，调用 `resume_all_recovered` 后打印 `after`；`resumed` 为实际恢复数量，`after` 中相应 Trigger 变为 `running`。不加 `--recovery-check` 的普通 `hr-host --config <durable配置.json>` 会恢复状态但保持恢复的 Trigger 暂停，不会擅自重放旧工作；常驻进程或嵌入宿主需要由宿主/调用方通过公开 API `Host::resume_recovered(handle)`（单个）或 `Host::resume_all_recovered()`（全部）显式恢复，并继续驱动 `step`/`deliver`。恢复 Harness 不会重新执行旧根授权；静态配置的 Trigger 定义/Ring/Rights 与检查点不一致时拒绝启动。
 
 ### 2.3 内置工具的恢复
@@ -129,21 +131,57 @@ hr-host --config <你的durable配置.json> --recovery-check --recovery-receipts
 
 未保存绑定的旧快照仍可读取。宿主不会凭槽位推断绑定。嵌入方若需要恢复旧工具，应先核实原定义和权限，再用 `Host::bind_tool_handle` 显式绑定。旧版读取器会拒绝带新字段的文件，回退时使用升级前同一时点的检查点和归档备份。
 
+### 2.4 恢复父子 Trigger 的交接点
+
+父轮通过 `new self` 或 `sleep` 创建子 Trigger 时，子任务接收父轮这一次提交的内容，包括配对的工具调用与回执。父任务随后继续运行，也不会把子任务移到新的分支头。重启后仍需显式恢复子任务，`sleep` 沿用原定的唤醒时刻。
+
+启用持久检查点后，需要跟随提交或激活子任务的模型轮会让归档写入线程先保存该点。等待期间，宿主可继续推进其他轮次。检查点保留上一次已发布的头节点，尚未发布的子任务在重启时撤销。写入完成后，宿主重新核对提交条件，在同一步内切换头节点并更新提示词。取消、等待超时或编辑冲突都不会让子任务取得这次交接。归档中可能留有未被采用的不可变节点。
+
+配方的 `anchor_node` 记录原始绑定。实际前缀与绑定不同时，可选的 `prefix_node` 指向配方所用的归档节点。已归档的交接内容不会复制进 `fresh_items`。读取旧文件时，缺少新字段的配方仍按原绑定或初始定义恢复。旧版读取器会拒绝含新字段的文件，回退时请使用升级前配套保存的检查点和归档。
+
+直接调用 `Kernel::commit_branch` 或按预算裁剪历史，可能得到尚未归档的独立前缀。此时只读的 `build_payload` 会报错。用 `Host::checkpoint_now` 保存时，宿主先归档该前缀，再记录水位，不改变父任务的分支头。裁剪掉的内容不会在重启后重新进入模型输入。
+
+宿主直接提供给静态任务的初始提示词和该任务自己的续轮仍然可用。另一任务通过 `new self` 或 `new T1` 继承同一份内容时，即使原任务没有指定归档锚点，子任务也需要自己的逐节点读取权限。每次调用模型前，宿主检查已归档的整段前缀。未启用持久检查点时，子任务可以在写入线程完成前使用已接收的交接内容。此时先核对已写入的祖先，后续写入不会恢复祖先上已撤销的权限。
+
+新子任务的首次授权由运行中的宿主在绑定时处理。恢复只检查归档中的现行权限，旧检查点也不能补发已撤销的读取权限。若旧版本尚未完成首次授权就保存，恢复后需要由有权限的调用方核实并显式授权。使用 Rust 结构体字面量的嵌入方请补上 `RecipeCheckpoint.prefix_node` 和启用 SQLite 时的 `ModelRound.pending_publication`，新建状态均可填 `None`。
+
+在仓库根目录可复验延迟写入、取消、计时唤醒、裁剪、撤销及旧格式兼容。
+
+```sh
+cargo test --offline --locked --all-features --manifest-path kernel/Cargo.toml --test notice_tests --test host_recovery --test content_classes -- handoff:: durable_restart_preserves rewind_gate_recovers archive_own_branch_read_revoke
+```
+
 ## 3. 报告里三类旧工作与不重放边界
 
 - `abandoned`：旧 Program 轮次/调用未结束（例如程序请求描述符 `program_request` 或 `program:round:N`）；恢复只报告，不把它当作存活轮次继续。动态 Trigger 仍保留为暂停状态，旧轮次本身不恢复为运行中。
 - `uncertain` 包括派发前的保守记录（`device_request`）和等待设备回执的动作（`device_effect`）。候选可能因资源冲突、依赖或守卫未通过而未发出。重启不重放动作，已经发生的物理效果不能回滚。轮次归属与设备所有权分别记录，详见 [OBSERVABILITY.md](OBSERVABILITY.md)。
 - `interrupted`：在途模型/模型请求等被中断的工作；同样报告一次，不把旧模型请求重放。`pending.dispatches` 中仍有 live 粒度的描述符会覆盖对应的粗粒度描述符；恢复报告不是设备收据。
 
-**组合崩溃窗口（真实子进程硬杀）。** 两个重叠模型轮与真实设备动作并存时，恢复只读 durable 文件且不重放；五个回归分别核对：
+**组合崩溃窗口（真实子进程硬杀）。** 两个重叠轮次（模型轮、Program 轮或宏调用）与真实设备动作并存时，恢复只读 durable 文件且不重放；二十一个回归分别核对：
 
 - winner 的点击已 Applied 且归档分支已提交、迟到轮只有 Pending 设备票据：winner 前缀保留，迟到轮的 Pending 收据恢复为 `uncertain` 并保留原 `action_id`/票据/轮次/归属（`kernel/tests/recovery_process/combined_winner_late.rs`）。
 - winner 的点击已 Applied 且归档分支已提交、迟到轮也已 Applied 但模型流未结束且未 abort 时被硬杀：两条收据都保持 `Applied`，`uncertain` 为空，`interrupted` 仅报告一条迟到 `model_request`（`kernel/tests/recovery_process/combined_late_applied.rs`）。
 - winner 的点击已 Applied 且归档分支已提交、迟到轮已完成模型流并 Applied、停在 `Committing` 等待下一次 step 的归档冲突拒绝时被硬杀：两条收据保持 `Applied`，迟到轮的完成输出未进入归档，`interrupted` 仅报告一条粗粒度 `model_round`（流完成时已清除粒度 `model_request` 描述符），`uncertain` 与 `abandoned` 为空（`kernel/tests/recovery_process/combined_conflict_commit.rs`）。
 - winner 已提交、迟到轮 Applied 且其过期基线已被归档冲突检查实际拒绝（`RoundAborted`，原因含 `archive commit conflict` / `stale archive commit`）并结束轮次后硬杀：两条收据保持 `Applied` 与归属，`pending` 中不再残留 `model_round`/`model_request`/`device_effect` 描述符，报告三类待处理项均为空（`kernel/tests/recovery_process/combined_recovery_edges.rs`）。
 - winner 已提交、迟到轮的点击仍被设备适配器持有为 Pending（未应答）时其模型流完成并进入 `Draining` 后硬杀：winner 收据保持 `Applied`、迟到收据恢复为 `Uncertain`，`uncertain` 仅一条 `device_effect`，`interrupted` 仅一条粗粒度 `model_round`（`round:1`），`abandoned` 为空，迟到输出不进入归档（`kernel/tests/recovery_process/combined_recovery_edges.rs`）。
+- winner 模型轮已提交、迟到轮是 Program 轮且其点击仍被设备适配器持有为 Pending 时硬杀：winner 收据保持 `Applied`，Program 收据恢复为 `Uncertain` 并保留归属，`abandoned` 仅一条 `program_request`，`uncertain` 仅一条 `device_effect`，`interrupted` 为空，winner 前缀保留；恢复后新交付分别产生新的模型请求与新的 Program 点击（`kernel/tests/recovery_process/combined_program_pending.rs`）。
+- winner 模型轮已提交、迟到轮是 Program 轮且其点击已 `Applied` 但 Program 轮体尚未结束时硬杀：两条收据都保持 `Applied` 并保留归属，`abandoned` 仅一条 `program_request`，`uncertain` 与 `interrupted` 为空，winner 前缀保留；恢复后新交付分别产生新的模型请求与新的 Program 点击（`kernel/tests/recovery_process/combined_program_applied.rs`）。
+- winner 模型轮已提交、迟到 Program 轮有两个动作且第一个已 `Applied`、第二个仍被适配器持有为 Pending 时硬杀：三条收据保留并各自保留归属/轮次/效果编号/票据（winner `Applied`、Program 第一个 `Applied`、Program 第二个恢复为 `Uncertain`），`abandoned` 仅一条 `program_request`，`uncertain` 仅一条 `device_effect`（只对应仍 Pending 的第二个动作），`interrupted` 为空，winner 前缀保留；恢复后新交付产生新的模型点击与两个新的 Program 点击（`kernel/tests/recovery_process/combined_program_partial.rs`）。
+- winner 模型轮已提交、迟到轮是第二个模型 Trigger 的轮次且其宏调用 `press` 的设备点击仍被适配器持有为 Pending 时硬杀：winner 收据保持 `Applied`，宏收据恢复为 `Uncertain` 并保留归属与 invocation id，`interrupted` 仅一条 `model_request`、`abandoned` 仅一条 `macro_invocation`（`macro_id`/版本保留）、`uncertain` 仅一条 `device_effect`，三项均归属第二个 Trigger，宏定义与 use 授权随检查点恢复，winner 前缀保留；恢复后新交付分别产生新的模型点击与新的宏点击（`kernel/tests/recovery_process/combined_macro_pending.rs`）。
+- winner 模型轮已提交、迟到轮是第二个模型 Trigger 的轮次且其 `press_then_wait` 宏的点击已 `Applied`、宏自身停在等待中的模型步骤时硬杀：两条收据都保持 `Applied` 并保留归属与 invocation id，`interrupted` 仅一条 `macro_model_step`（`macro_id`/版本/epoch 保留、归属第二个 Trigger），`abandoned` 与 `uncertain` 为空（粒度描述符覆盖粗粒度宏调用，不重复报告），宏定义与 use 授权随检查点恢复，winner 前缀保留；恢复后新交付分别产生新的模型点击与新的宏点击（`kernel/tests/recovery_process/combined_macro_applied.rs`）。
+- winner 模型轮已提交、迟到模型 Trigger 的轮次模型流已完成并调用 `press_twice` 宏，宏第一个点击已 `Applied`、第二个仍被适配器持有为 Pending 时硬杀：三条收据保留并各自保留归属/轮次/效果编号/invocation/票据（winner `Applied`、宏第一个 `Applied`、宏第二个恢复为 `Uncertain` 且共享同一 invocation id），`interrupted` 仅一条粗粒度 `model_round`、`abandoned` 仅一条 `macro_invocation`（`press_twice` v1）、`uncertain` 仅一条 `device_effect`（只对应仍 Pending 的第二个动作），三项均归属第二个 Trigger，宏定义与 use 授权随检查点恢复，winner 前缀保留；恢复后新交付产生新的模型点击与两个新的宏点击（`kernel/tests/recovery_process/combined_macro_partial.rs`）。
+- winner 模型轮已提交、迟到 Program 轮有两个动作且第一个被设备 `Rejected`、第二个仍被适配器持有为 Pending 时硬杀：三条收据保留并各自保留归属/轮次/效果编号/票据（winner `Applied`、Program 第一个 `Rejected`、Program 第二个恢复为 `Uncertain`），`abandoned` 仅一条 `program_request`，`uncertain` 仅一条 `device_effect`（只对应仍 Pending 的第二个动作，已 `Rejected` 的终态不转为不确定），`interrupted` 为空，winner 前缀保留；恢复后新交付产生新的模型点击与两个新的 Program 点击（`kernel/tests/recovery_process/combined_program_rejected.rs`）。
+- winner 已提交、迟到直接模型轮（同一 Trigger 的重叠轮次）在模型流仍未结束时发出两个自身点击，第一个已 `Applied`、第二个仍被适配器持有为 Pending 时硬杀：三条收据保留并各自保留归属/轮次/效果编号/票据（winner `Applied`、迟到轮第一个 `Applied`、第二个恢复为 `Uncertain`），`interrupted` 仅一条粒度 `model_request`（迟到轮仍打开），`uncertain` 仅一条 `device_effect`（只对应仍 Pending 的第二个动作），`abandoned` 为空，迟到输出不进入归档，winner 前缀保留；恢复后新交付产生新的模型请求与新的点击（`kernel/tests/recovery_process/combined_model_partial.rs`）。
+- winner 模型轮已提交、迟到 Program 轮把点击交给设备适配器后、Host 尚未拿到票据就在 send 内被硬杀：持久记录保留 winner `Applied` 与 Program 的派发前保守 `Possible`（无票据），恢复 `abandoned` 仅一条 `program_request`、`uncertain` 仅一条 `device_request`（无 `device_effect` 票据描述符，`Possible` 不转为 `Uncertain`），`interrupted` 为空，winner 前缀保留；恢复后新交付产生新的模型点击与新的 Program 点击，旧候选不重放（`kernel/tests/recovery_process/combined_program_possible.rs`）。
+- winner 模型轮已提交、迟到轮是第二个模型 Trigger 的轮次且其 `press` 宏点击进入设备适配器 `send` 后、Host 尚未拿到票据就在 send 内被硬杀：持久记录保留 winner `Applied` 与宏调用的派发前保守 `Possible`（保留 invocation id、无票据），恢复 `interrupted` 仅一条 `model_request`、`abandoned` 仅一条 `macro_invocation`（`press` v1）、`uncertain` 仅一条 `device_request`（无 `device_effect` 票据描述符，`Possible` 不转为 `Uncertain`），三项均归属第二个 Trigger，宏定义与 use 授权随检查点恢复，winner 前缀保留；恢复后新交付产生新的模型点击与新的宏点击，旧候选不重放（`kernel/tests/recovery_process/combined_macro_possible.rs`）。
+- winner 模型轮已提交、迟到直接模型轮（同一 Trigger 的重叠轮次，`max_inflight=2`）在模型流仍未结束时发出一个自身点击并被设备 `Rejected`、流保持打开时硬杀：两条收据保留并各自保留归属/轮次/票据（winner `Applied`、迟到轮 `Rejected` 终态不转为 `Uncertain`），`interrupted` 仅一条粒度 `model_request`（迟到轮仍打开），`abandoned` 与 `uncertain` 为空（被拒点击无 `device_effect` 待处理描述符），迟到输出不进入归档，winner 前缀保留；恢复后新交付产生新的模型请求与新的点击，旧拒绝不重放（`kernel/tests/recovery_process/combined_model_rejected.rs`）。
+- winner 模型轮已提交、迟到轮是第二个模型 Trigger 的轮次且其 `press` 宏点击被设备 `Rejected`、调用者模型流仍未结束时硬杀：两条收据保留并各自保留归属/轮次/票据（winner `Applied`、宏收据 `Rejected` 终态不转为 `Uncertain`，宏 invocation id 保留），`interrupted` 仅一条粒度 `model_request`（`model:round:2`，归属第二个 Trigger），`abandoned` 与 `uncertain` 为空（已失败结束的宏调用清除 `macro_invocation` 描述符，被拒点击无 `device_effect` 描述符），宏定义与 use 授权随检查点恢复，winner 前缀保留；恢复后新交付产生新的模型点击与新的宏点击，旧拒绝不重放（`kernel/tests/recovery_process/combined_macro_rejected.rs`）。
+- winner 模型轮已提交、迟到轮是第二个模型 Trigger 的轮次且其 `press` 宏点击已 `Applied`、宏成功返回但调用者模型流仍未结束时硬杀：两条收据保留并各自保留归属/轮次/票据与 invocation id（winner `Applied`、宏 `Applied`），`interrupted` 仅一条粒度 `model_request`（`model:round:2`，归属第二个 Trigger），`abandoned` 与 `uncertain` 为空（已完成的宏调用清除 `macro_invocation` 描述符，已应用点击无 `device_effect` 描述符），宏定义与 use 授权随检查点恢复，winner 前缀保留；恢复后新交付产生新的模型点击与新的宏点击，旧调用不重放（`kernel/tests/recovery_process/combined_macro_returned.rs`）。
+- winner 模型轮已提交、迟到 Program 轮只有一个点击且被设备 `Rejected`、Program 轮以失败结束（`round.finished`，非 `round.aborted`）并清理待处理描述符后硬杀：两条收据保留并各自保留归属/轮次/票据（winner `Applied`、Program `Rejected` 终态不转为 `Uncertain`），`pending` 无 `program_request`/`device_effect`/`dispatches` 残留，报告 `interrupted`/`abandoned`/`uncertain` 均为空，winner 前缀保留；恢复后新交付产生新的模型点击与新的 Program 点击，旧拒绝不重放（`kernel/tests/recovery_process/combined_program_rejected_end.rs`）。
+- winner 模型轮已提交、迟到直接模型轮（同一 Trigger 的重叠轮次，`max_inflight=2`）在模型流仍未结束时发出一个自身点击并收到设备终态 `Uncertain`、流保持打开时硬杀：两条收据保留并各自保留归属/轮次/票据（winner `Applied`、迟到轮收据保持终态 `Uncertain`），`interrupted` 仅一条粒度 `model_request`（迟到轮仍打开），`abandoned` 与报告内的 `uncertain` 均为空（终态 `Uncertain` 收据不需要待处理 `device_effect` 描述符），迟到输出不进入归档，winner 前缀保留；恢复后新交付产生新的模型请求与新的点击，旧终态动作不重放（`kernel/tests/recovery_process/combined_model_uncertain.rs`）。
+- winner 模型轮已提交、迟到 Program 轮只有一个点击且设备给出终态 `Uncertain`、Program 轮以失败结束并清理待处理描述符后硬杀：两条收据保留并各自保留归属/轮次/票据（winner `Applied`、Program `Uncertain` 终态不转为待处理 uncertain 报告项），`pending` 无 `program_request`/`device_effect`/`dispatches` 残留，报告 `interrupted`/`abandoned`/`uncertain` 均为空，winner 前缀保留；恢复后新交付产生新的模型点击与新的 Program 点击，旧终态动作不重放（`kernel/tests/recovery_process/combined_program_uncertain_end.rs`）。
 
-这些窗口都断言恢复后 Trigger 为 paused、显式 resume 不发出动作或模型请求、新交付只携带 winner 已提交前缀、新动作分配比旧 lineage 更大的 `action_id.session`；不模拟操作系统掉电或磁盘损坏。
+这些窗口都断言恢复后 Trigger 为 paused、显式 resume 不发出动作或模型请求、新模型交付只携带 winner 已提交前缀、新动作分配比旧 lineage 更大的 `action_id.session`；不模拟操作系统掉电或磁盘损坏。
 
 **跨重启核对动作。** 持久模式下，按派发或终态事件的 `action_id` 在 `Host::device_receipts()` 中查找。最近 256 条历史和当前未完成的票据随检查点保存。崩溃时以最后一次成功保存为准。已返回票据但无终态的动作恢复为 `uncertain`，只有派发前证据的候选保留为 `possible`。两者均不可重放。历史记录没有设备操作权。字段、保留范围与降级限制见 [OBSERVABILITY.md](OBSERVABILITY.md)。
 
