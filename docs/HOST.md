@@ -122,6 +122,7 @@ Preparing → Executing → Draining → Committing → Finished
 `DeviceBridge` 是唯一与设备通信的地方，对每个内核作业做四件事：
 
 1. **翻译**：内核 `Action` → 适配器请求。内核坐标是物理像素，适配器要视口 CSS 像素，桥按场景的 `dpr` 换算。每个 `act` 带当前场景 `epoch`（以及计划依据的 `revision`）与剩余时效预算 `ttl_ms`；适配器在两个校验点复核 epoch/revision 并在不匹配时拒绝。
+   对直接给出的物理坐标，桥先按设备报告的视口检查每个点，拖动包含起点和终点。物理宽高分别为 `round(视口 CSS 宽高 × dpr)`，左上角为零，右边界和下边界不包含在内。任何有限正数比例都有效。发送时将坐标除以 `dpr` 并保留小数。例如宽度为 640、比例为 2 时，物理列 1279 对应 CSS 坐标 639.5，列 1280 会被拒绝。图像像素中心的换算另见 [坐标约定](COORDINATES.md)。
 2. **安全评估**：在提交点调用 `security::evaluate(request, scene, context, policy)`，不缓存结果。`Deny` 与没有批准的 `Confirm` 不发设备请求，作业以 `Submission::Failed` 收尾并发射 `effect.rejected`（带规则编号）。
 3. **发送**：请求入队即返回（`Submission::InFlight`），桥记住适配器票据与内核票据的对应关系。
 4. **结算**：回执到达时 `Kernel::job_done`，内核回执缓冲随之写入；`applied` / `rejected` / `uncertain` 分别发射 `effect.applied` / `effect.rejected` / `effect.uncertain`。

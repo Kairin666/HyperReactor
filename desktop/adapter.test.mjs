@@ -52,6 +52,29 @@ test("only this window, epoch and viewport can receive a move", () => {
   assert.deepEqual(target.pointer, { x: -1023, y: 86 });
 });
 
+test("fractional viewport products keep whole pixels and reject the first outside pixel", () => {
+  for (const [w, h, dpr, width, height] of [
+    [641, 401, 0.75, 481, 301],
+    [641, 401, 1.5, 962, 602],
+    [643, 403, 0.75, 482, 302],
+  ]) {
+    const { target, act } = session();
+    target.viewport = { w, h, dpr };
+    const at = { x: (width - 1) / dpr, y: (height - 1) / dpr };
+    const last = { x: target.origin.x + width - 1, y: target.origin.y + height - 1 };
+    const reply = act("move", { at });
+    assert.equal(reply.status, "applied");
+    assert.equal(reply.detail, `pointer=${last.x},${last.y}`);
+    assert.deepEqual(target.pointer, last);
+    for (const [x, y] of [[-1 / dpr, 0], [0, -1 / dpr], [width / dpr, 0], [0, height / dpr], [w, 0], [0, h]]) {
+      const outside = act("move", { at: { x, y } });
+      assert.equal(outside.status, "rejected");
+      assert.equal(outside.code, "out_of_viewport");
+      assert.deepEqual(target.pointer, last);
+    }
+  }
+});
+
 test("selective releases report only actual transitions, malformed requests change nothing", () => {
   const { send, act } = session();
   assert.equal(act("hold_key", { text: "Shift" }).status, "applied");

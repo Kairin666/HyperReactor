@@ -2141,19 +2141,23 @@ fn translate(
 ) -> Translated {
     let dpr = scene.dpr();
     let epoch = scene.epoch;
-    let point = |x: i32, y: i32| Point {
-        x: f64::from(x) / dpr,
-        y: f64::from(y) / dpr,
+    let mut outside_viewport = false;
+    let mut point = |x: i32, y: i32| {
+        // Check the integer raster before conversion. When a dimension
+        // rounds down, even the first outside pixel can project inside CSS.
+        if scene.viewport.is_some() {
+            outside_viewport |= !scene.viewport_roi().is_some_and(|roi| {
+                let (w, h) = roi.dimensions();
+                x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h
+            });
+        }
+        Point { x: f64::from(x) / dpr, y: f64::from(y) / dpr }
     };
+    // Integer geometry describes the CSS cell containing the wire point.
+    // Nearest-integer rounding moves the last half pixel past the edge.
     let security_point = |x: i32, y: i32| security::Point {
-        x: (f64::from(x) / dpr).round() as i32,
-        y: (f64::from(y) / dpr).round() as i32,
-    };
-    let security_pair = |x: i32, y: i32, dpr: f64| {
-        (
-            (f64::from(x) / dpr).round() as i32,
-            (f64::from(y) / dpr).round() as i32,
-        )
+        x: (f64::from(x) / dpr).floor() as i32,
+        y: (f64::from(y) / dpr).floor() as i32,
     };
     let mut effect = EffectRequest::new(EffectOp::Click, scene.epoch, scene.revision);
     effect.scene_url = scene.url.clone();
@@ -2316,7 +2320,8 @@ fn translate(
             // request carries both, so an approval binds to the whole action.
             effect.op = EffectOp::Drag;
             effect.at = Some(security_point(*to_x, *to_y));
-            effect.from = Some(security_pair(*from_x, *from_y, dpr));
+            let start = security_point(*from_x, *from_y);
+            effect.from = Some((start.x, start.y));
             (
                 ActRequest::new(ActOp::Drag, epoch)
                     .with_from(point(*from_x, *from_y))
@@ -2447,6 +2452,9 @@ fn translate(
             };
         }
     };
+    if outside_viewport && refused.is_none() {
+        refused = Some("point outside the physical viewport".to_owned());
+    }
     let mut act = act;
     act.ttl_ms = ttl_ms;
     Translated {

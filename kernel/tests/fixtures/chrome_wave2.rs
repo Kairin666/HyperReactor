@@ -152,6 +152,90 @@ fn event_counts(events: &[Value]) -> Value {
 }
 
 #[test]
+#[ignore = "requires installed Chrome and locked npm dependencies"]
+fn wave2_physical_edges_reach_only_the_intended_page_pixels() {
+    let mut passed = true;
+    for (case, viewport, dpr, x, y) in [
+        // 643 * .75 = 482.25: physical x=482 projects inside CSS but outside the raster.
+        ("wave2_edges_subunit", "643x403", 0.75, 481, 301),
+        ("wave2_edges_double", "640x400", 2.0, 1279, 799),
+    ] {
+        passed &= run_case(case, |evidence| {
+            let page = evidence.write("edge.html", r#"<!doctype html><meta charset="utf-8"><title>Physical edges</title>
+                <script>
+                for (const kind of ["pointerdown", "pointerup"]) addEventListener(kind, e => {
+                  if (e.isTrusted) console.log("edge:" + JSON.stringify([kind, e.clientX, e.clientY, devicePixelRatio]));
+                });
+                </script>"#);
+            let mut script = tool_call(0, "drag", &json!({"from_x":x+1,"from_y":0,"to_x":0,"to_y":0}));
+            script.extend(tool_call(1, "drag", &json!({"from_x":0,"from_y":0,"to_x":0,"to_y":y+1})));
+            script.extend(tool_call(2, "drag", &json!({"from_x":x-24,"from_y":y-12,"to_x":x,"to_y":y})));
+            script.extend(tool_call(3, "move", &json!({"x":24,"y":48})));
+            script.push(completed_event());
+            let mock = MockModel::start(evidence, vec![script]);
+            // Start one period after registration so the page's initial DOM
+            // mutation is observed before this round takes its scene snapshot.
+            let trigger = llm_trigger(
+                json!({"kind":"periodic","period_ms":500}), 1, "once",
+                &["fire", "renew", "commit", "inference", "hid", "view"], basic_grants(),
+                json!([{"kind":"text","text":"Drag on the local test surface."}]),
+                &["drag", "move"], &["drag", "move"], json!({}),
+            );
+            let mut config = base_config(evidence, &mock, &evidence.path("unused.json"), vec![trigger], &["kernel"]);
+            chrome_device(&mut config, &text(&std::path::absolute(page).unwrap()));
+            config["device"]["headless"] = json!(true);
+            config["device"]["viewport"] = json!(viewport);
+            config["device"]["device_scale_factor"] = json!(dpr);
+            config["device"]["channel"] = json!("chrome");
+            let finished = start_wave2(evidence, &config, "2").wait(PATIENCE);
+            assert_eq!(finished.code, 0, "{}", finished.stderr);
+            let events = read_jsonl(&evidence.path("obs/events.jsonl"));
+            assert_reconciled(evidence, &events);
+            let rejected = events_of(&events, "effect.rejected");
+            assert_eq!(rejected.len(), 2);
+            assert!(rejected.iter().all(|e| {
+                e["data"]["op"] == "drag" && e["data"]["ticket"].is_null()
+                    && e["data"]["reason"] == "point outside the physical viewport"
+            }), "unexpected refusal: {rejected:?}");
+            assert_eq!(count_kind(&events, "effect.applied"), 2);
+            let log = wire(evidence);
+            let acts = wire_acts_sent(&log);
+            assert_eq!(acts.len(), 2, "only the valid drag and following move should reach Chrome");
+            assert_eq!(acts[0]["op"], "drag");
+            assert_eq!(acts[1]["op"], "move");
+            let css = |px| f64::from(px) / dpr;
+            let check_point = |point: &Value, px, py| {
+                assert!((point["x"].as_f64().unwrap() - css(px)).abs() < 1e-9);
+                assert!((point["y"].as_f64().unwrap() - css(py)).abs() < 1e-9);
+            };
+            check_point(&acts[1]["at"], 24, 48);
+
+            // Console events can follow the act receipt. Compare page order after shutdown.
+            let points: Vec<Value> = wire_console(&log).iter()
+                .filter_map(|s| s.strip_prefix("edge:").map(|p| serde_json::from_str(p).unwrap()))
+                .collect();
+            assert_eq!(points.len(), 2);
+            for (i, kind, field, px, py) in [
+                (0, "pointerdown", "from", x - 24, y - 12),
+                (1, "pointerup", "at", x, y),
+            ] {
+                check_point(&acts[0][field], px, py);
+                assert_eq!(points[i][0], kind);
+                assert_eq!(points[i][3].as_f64(), Some(dpr));
+                assert!((points[i][1].as_f64().unwrap() - css(px)).abs() < 0.001);
+                assert!((points[i][2].as_f64().unwrap() - css(py)).abs() < 0.001);
+            }
+            let released = events_of(&events, "input.released");
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0]["data"]["purpose"], "shutdown");
+            assert_eq!(released[0]["data"]["requested"]["all"], true);
+            assert_eq!(events.last().unwrap()["kind"], "host.stopped");
+        });
+    }
+    assert!(passed);
+}
+
+#[test]
 #[ignore = "requires installed Chrome, locked npm dependencies and the transparent evidence tee"]
 fn wave2_p07_real_chrome_static_then_local_change_wakes_model_click_changes_page() {
     let ok = run_case("wave2_p07_change_watch_real_chrome", |evidence| {
