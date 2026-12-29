@@ -261,6 +261,140 @@ fn budget_fields_without_the_admission_they_need_are_refused_by_the_config() {
 }
 
 #[test]
+fn ordered_program_receipts_progress_while_a_supervisor_holds_the_only_model_slot() {
+    use hyperreactor_kernel::{
+        contract::config::Policy,
+        host::{
+            program::{Body, EntrySpec, ProgramCtx, ProgramSpec},
+            testing::ActScript,
+        },
+        tools::{Action, Status as ActionStatus},
+    };
+
+    let participant = |channel, ring: &str| {
+        let mut trigger = external_trigger(channel, Value::Null);
+        trigger["ring"] = json!(ring);
+        trigger["rights"] = json!(["fire", "inference", "commit", "renew"]);
+        trigger
+    };
+    let config = parse_doc(json!({
+        "model": model_section(),
+        "kernel": {"admission": {"concurrency": 1}},
+        "triggers": [participant("slow", "supervisor"), participant("waiting", "reactor")]
+    }));
+    let planned = config.resolve(NOW).unwrap().triggers;
+    assert_eq!(planned[0].ring, Ring::Supervisor);
+    assert_eq!(planned[1].ring, Ring::Reactor);
+    let transport = Arc::new(ManualTransport::default());
+    let device = Arc::new(RecordingDevice::default());
+    device.hold_acts(true);
+    let mut deps = HostDeps::new(device.clone());
+    deps.clock = Arc::new(ManualClock::new(NOW));
+    deps.model = Some(transport.clone());
+    let rights = Rights::FIRE | Rights::RUN | Rights::HID;
+    assert!(
+        deps.programs
+            .install(ProgramSpec::new(17, program_limits()).entry(EntrySpec {
+                name: "point".into(),
+                access: Access::Exclusive,
+                default: ProgramPolicy::Ordered,
+                rights,
+                body: Body::Thread(Arc::new(|ctx: &mut ProgramCtx| {
+                    match ctx.act(Action::Move {
+                        x: 12,
+                        y: 7,
+                        restore: false,
+                    }) {
+                        Ok(ActionStatus::Success) => Ok(()),
+                        other => Err(format!("unexpected receipt: {other:?}")),
+                    }
+                })),
+            }))
+    );
+    let mut host = Host::new(config, deps);
+    let slow = host.register_planned(&planned[0], NOW).unwrap();
+    let waiting = host.register_planned(&planned[1], NOW).unwrap();
+    let mut local = program_config(17, None, "point", "local");
+    local.target.policy = Policy::Ordered;
+    local.schedule.max_inflight = Some(2);
+    let worker = host
+        .register(2, Ring::Reactor, rights, Arc::new(local), NOW)
+        .unwrap();
+    let mut now = NOW;
+    pump(&mut host, &mut now, |h| h.scene().observed);
+    assert_eq!(host.deliver(channel_event("slow"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    assert!(transport.sinks.lock().unwrap()[0].send(TransportEvent::TextDelta("draft".into())));
+    pump(&mut host, &mut now, |h| {
+        h.bus()
+            .snapshot(0)
+            .iter()
+            .any(|e| e.trigger == Some(slow) && e.kind == EventKind::RoundFirstToken)
+    });
+    assert_eq!(host.deliver(channel_event("waiting"), now), 0);
+    assert_eq!(host.kernel().event_ledger(waiting).unwrap().pending, 1);
+    for _ in 0..2 {
+        assert_eq!(host.deliver(channel_event("local"), now), 1);
+    }
+
+    // Hold each device reply separately. Neither the waiting model nor
+    // the next ordered invocation may borrow its predecessor's receipt.
+    let mut tickets = Vec::new();
+    for _ in 0..2 {
+        pump(&mut host, &mut now, |_| device.held() == 1);
+        let ticket = device.held_tickets()[0];
+        assert!(device.answer_held(ticket, ActScript::applied()));
+        tickets.push(ticket.get());
+    }
+    pump(&mut host, &mut now, |h| !h.programs_busy());
+    let events = host.bus().snapshot(0);
+    let local_events = |kind| {
+        events
+            .iter()
+            .filter(|e| e.trigger == Some(worker) && e.kind == kind)
+            .collect::<Vec<_>>()
+    };
+    let started = local_events(EventKind::ProgramStarted);
+    let applied = local_events(EventKind::EffectApplied);
+    let finished = local_events(EventKind::ProgramFinished);
+    assert_eq!((started.len(), applied.len(), finished.len()), (2, 2, 2));
+    assert_ne!(started[0].round, started[1].round);
+    assert!(finished[0].seq < started[1].seq);
+    for i in 0..2 {
+        assert_eq!(applied[i].data["ticket"], tickets[i]);
+        assert_eq!(applied[i].round, started[i].round);
+        assert_eq!(finished[i].round, started[i].round);
+        assert!(applied[i].seq < finished[i].seq);
+        assert_eq!(finished[i].data["status"], "finished");
+    }
+    assert_eq!(device.acts().len(), 2);
+    assert_eq!(transport.streams(), 1);
+    assert_eq!(host.kernel().admission_charges(), (1, 1));
+    assert_eq!(host.kernel().event_ledger(waiting).unwrap().pending, 1);
+    assert_eq!(host.llm_rounds().len(), 1);
+    assert_eq!(host.llm_rounds()[0].source, slow);
+
+    transport.complete(0);
+    pump(&mut host, &mut now, |_| transport.streams() == 2);
+    assert_eq!(host.llm_rounds()[0].source, waiting);
+    transport.complete(1);
+    pump(&mut host, &mut now, |h| {
+        h.rounds().is_empty() && h.llm_rounds().is_empty()
+    });
+    let committed: Vec<_> = host
+        .bus()
+        .snapshot(0)
+        .into_iter()
+        .filter(|e| e.kind == EventKind::RoundCommitted)
+        .map(|e| e.trigger)
+        .collect();
+    assert_eq!(committed, [Some(slow), Some(waiting)]);
+    assert_eq!(host.kernel().admission_charges(), (2, 1));
+    assert_eq!(host.kernel().event_ledger(waiting).unwrap().pending, 0);
+    host.shutdown();
+}
+
+#[test]
 fn a_voice_trigger_from_config_uses_the_reserved_lane_when_normal_concurrency_is_full() {
     let transport = Arc::new(ManualTransport::default());
     let doc = json!({
