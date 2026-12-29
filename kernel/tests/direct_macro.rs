@@ -2193,11 +2193,16 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
     rig.host.frames().publish_in_scene(fresh, rig.host.scene().generation);
     assert_eq!(rig.start_delivery("go"), 1, "the tainted Program starts");
     let deadline = captured_us + 1_000 * MS;
+    let at = rig.now;
+    assert!(at < deadline, "the first Macro relay must start before the inherited deadline");
     let wall = Instant::now() + Duration::from_secs(20);
     while log.lock().unwrap().iter().filter(|line| line.as_str() == "wait:enter").count() < 2 {
         assert!(Instant::now() < wall, "both Macro first steps did not reach the holding Program");
-        assert!(rig.now < deadline, "the first Macro relay must start before the inherited deadline");
-        rig.step();
+        assert!(at < deadline, "the first Macro relay must start before the inherited deadline");
+        // The parent read, signal fan-out and both Macro worker starts are real
+        // thread work. Retry the same injected instant while they enter; OS
+        // scheduling must not consume the still-live inherited validity window.
+        rig.host.step(at);
         std::thread::sleep(Duration::from_millis(1));
     }
     let before = log.lock().unwrap().clone();
@@ -2736,7 +2741,18 @@ fn inherited_macro_effect_queued_before_scene_move_expires_before_dispatch() {
     assert_eq!(relay.data["derived_effect_ledger"]["applied"], 0, "no click from the relay was applied");
     assert_eq!(rig.acts().len(), 1, "after the lane is released, only the independent holder click ever reached the device");
     assert_eq!(rig.device.held(), 0, "the expired relay click never reached the held device queue");
-    assert!(rig.events_of(EventKind::EffectRejected).iter().any(|event| event.data.to_string().to_ascii_lowercase().contains("stale")), "the kernel rejects the queued local effect as stale before dispatch");
+    let rejected = rig.events_of(EventKind::EffectRejected);
+    assert_eq!(rejected.len(), 1, "the kernel reports exactly one terminal rejection for the expired Macro effect: {rejected:?}");
+    let rejected = &rejected[0];
+    assert_eq!(rejected.trigger, Some(relay_macro), "the rejection belongs to the inherited-evidence relay Trigger");
+    assert_eq!(rejected.data["effect_id"], json!(1));
+    assert_eq!(rejected.data["op"], json!("click"));
+    assert_eq!(rejected.data["invocation"], relay.data["invocation"], "the terminal event joins macro.finished by invocation");
+    assert_eq!(rejected.data["origin"], json!("macro_step"));
+    assert_eq!(rejected.data["root_round"], relay.data["root_round"]);
+    assert_eq!(rejected.data["parent_round"], relay.data["parent_round"]);
+    assert_eq!(rejected.data["reason"], json!("stale before dispatch"));
+    assert!(rejected.data.to_string().to_ascii_lowercase().contains("stale"), "the kernel rejects the queued local effect as stale before dispatch");
     rig.host.shutdown();
 }
 

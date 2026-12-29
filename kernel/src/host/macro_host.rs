@@ -2337,6 +2337,39 @@ pub fn pump(host: &mut Host, now: u64) {
                     // one authoritative class for this invocation's totals, but
                     // never replace an existing bridge/device terminal.
                     if !had_terminal {
+                        // The kernel can expire a queued effect before the bridge
+                        // ever sees it (for example a Macro's inherited scene
+                        // generation moved while its hid lane was busy). Avoid
+                        // marking such a stream dispatched. The invocation still
+                        // owns one accepted effect and its terminal observation:
+                        // emit the same attribution-bearing rejection a bridge
+                        // refusal would report, exactly once, before the Macro
+                        // runner consumes the collected status.
+                        if status != Status::Success
+                            && let Some(origin) = host.bridge().macro_effect_origin(pending.stream)
+                        {
+                            let reason = match status {
+                                Status::Cancelled => "cancelled before dispatch".to_owned(),
+                                Status::Denied => "denied before dispatch".to_owned(),
+                                Status::Stale => "stale before dispatch".to_owned(),
+                                Status::ConditionFailed => "final guard did not hold".to_owned(),
+                                Status::Skipped => "skipped before dispatch".to_owned(),
+                                _ => format!("the effect ended before dispatch as {status:?}"),
+                            };
+                            let mut data = json!({
+                                "effect_id": origin.effect_id,
+                                "op": pending.op.clone(),
+                                "reason": reason,
+                            });
+                            super::device_bridge::add_macro_fields(&mut data, &origin, pending.stream);
+                            host.bus.emit(
+                                now,
+                                EventKind::EffectRejected,
+                                Some(caller_source),
+                                None,
+                                data,
+                            );
+                        }
                         let audit_terminal = match &result {
                             Ok(_) => MacroEffectTerminal::Applied,
                             Err(StepError::Rejected { .. }) => MacroEffectTerminal::Rejected(String::new()),
