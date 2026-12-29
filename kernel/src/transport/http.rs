@@ -330,6 +330,8 @@ fn interrupt_backend(backend: Arc<dyn HttpBackend>) {
     let _ = backend_call(move || backend.interrupt());
 }
 
+/// Builds one independent backend per reserved lane. Calls for different
+/// lanes can overlap and never hold the shared lane lock.
 pub type BackendFactory = Arc<dyn Fn() -> Box<dyn HttpBackend> + Send + Sync>;
 
 /// Bounds of the lane pool.
@@ -447,7 +449,44 @@ impl AcquireError {
 
 struct Pool {
     lanes: Vec<Lane>,
+    // Factories run outside the lock but already own capacity. This also
+    // covers synchronous prewarm, which has no worker admission guard.
+    creating: usize,
     limits: LaneLimits,
+}
+
+enum LaneChoice {
+    Reuse(usize),
+    Create,
+    Busy(usize),
+}
+
+impl Pool {
+    fn choose_lane(&self) -> LaneChoice {
+        // A runtime limit reduction can leave an idle lane even when all
+        // current capacity is assigned. Count existing leases and factory
+        // reservations before granting either reuse or creation.
+        let mut active = self.creating;
+        let mut idle: Option<usize> = None;
+        for (index, lane) in self.lanes.iter().enumerate() {
+            if lane.busy {
+                active += 1;
+            } else if idle.is_none_or(|i| lane.last_used >= self.lanes[i].last_used) {
+                idle = Some(index);
+            }
+        }
+        if active >= self.limits.max_lanes.max(1) {
+            LaneChoice::Busy(active)
+        } else if let Some(index) = idle {
+            LaneChoice::Reuse(index)
+        } else {
+            LaneChoice::Create
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.creating == 0 && self.lanes.iter().all(|lane| !lane.busy)
+    }
 }
 
 struct Lanes {
@@ -471,26 +510,35 @@ impl Lanes {
     /// lane is busy and the pool is full, waits for a lane to be freed
     /// until `acquire_timeout` runs out.
     fn acquire(&self, cancel: &CancelToken) -> Result<Lease, AcquireError> {
-        let deadline = Instant::now()
-            .checked_add(self.limits_acquire_timeout())
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+        let start = Instant::now();
         let mut pool = self.lock();
+        let timeout = pool.limits.acquire_timeout;
+        let deadline = start
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
         loop {
-            let idle = pool
-                .lanes
-                .iter()
-                .enumerate()
-                .filter(|(_, lane)| !lane.busy)
-                .max_by_key(|(_, lane)| lane.last_used)
-                .map(|(index, _)| index);
-            let index = match idle {
-                Some(index) => {
+            if cancel.is_cancelled() {
+                return Err(AcquireError::Cancelled);
+            }
+            let index = match pool.choose_lane() {
+                LaneChoice::Reuse(index) => {
                     Counters::bump(&self.counters.lanes_reused);
                     index
                 }
-                None if pool.lanes.len() < pool.limits.max_lanes.max(1) => {
-                    let backend = backend_call(|| (self.make)()).map_err(|_| AcquireError::FactoryPanicked)?;
-                    let backend: Arc<dyn HttpBackend> = Arc::from(backend);
+                LaneChoice::Create => {
+                    // A slow factory must not block other leases' interrupt
+                    // hooks, lane returns, timeouts or diagnostics.
+                    pool.creating += 1;
+                    drop(pool);
+                    let made = backend_call(|| Arc::<dyn HttpBackend>::from((self.make)()));
+                    pool = self.lock();
+                    pool.creating -= 1;
+                    let Ok(backend) = made else {
+                        drop(pool);
+                        self.freed.notify_all();
+                        self.idle.notify_all();
+                        return Err(AcquireError::FactoryPanicked);
+                    };
                     pool.lanes.push(Lane {
                         id: self.next_id.fetch_add(1, Ordering::Relaxed),
                         backend,
@@ -503,15 +551,12 @@ impl Lanes {
                     Counters::bump(&self.counters.lanes_created);
                     pool.lanes.len() - 1
                 }
-                None => {
-                    if cancel.is_cancelled() {
-                        return Err(AcquireError::Cancelled);
-                    }
+                LaneChoice::Busy(active) => {
                     let now = Instant::now();
                     if now >= deadline {
                         return Err(AcquireError::Busy {
-                            lanes: pool.lanes.len(),
-                            waited: pool.limits.acquire_timeout,
+                            lanes: active,
+                            waited: timeout,
                         });
                     }
                     pool = self
@@ -534,10 +579,6 @@ impl Lanes {
                 backend: lane.backend.clone(),
             });
         }
-    }
-
-    fn limits_acquire_timeout(&self) -> Duration {
-        self.lock().limits.acquire_timeout
     }
 
     /// Returns a leased lane. A lane is kept only when its last request ended
@@ -619,6 +660,7 @@ impl HttpTransport {
                 make,
                 inner: Mutex::new(Pool {
                     lanes: Vec::new(),
+                    creating: 0,
                     limits: LaneLimits::default(),
                 }),
                 freed: Condvar::new(),
@@ -647,9 +689,11 @@ impl HttpTransport {
         self
     }
 
-    /// Replaces the lane bounds. Takes effect for the next acquisition.
+    /// Update admission limits without revoking current leases or factories.
+    /// Existing waiters keep their deadlines and recheck the new capacity.
     pub fn with_lane_limits(self, limits: LaneLimits) -> Self {
         self.lanes.lock().limits = limits;
+        self.lanes.freed.notify_all();
         self
     }
 
@@ -685,8 +729,7 @@ impl HttpTransport {
     /// and every lane is idle. Does not include archive/device work.
     pub fn quiescent(&self) -> bool {
         let pool = self.lanes.lock();
-        self.lanes.counters.in_flight.load(Ordering::Acquire) == 0
-            && pool.lanes.iter().all(|lane| !lane.busy)
+        self.lanes.counters.in_flight.load(Ordering::Acquire) == 0 && pool.idle()
     }
 
     /// Wait until no transport worker is admitted or running and every lane is
@@ -700,9 +743,7 @@ impl HttpTransport {
         };
         let mut pool = self.lanes.lock();
         loop {
-            if self.lanes.counters.in_flight.load(Ordering::Acquire) == 0
-                && pool.lanes.iter().all(|lane| !lane.busy)
-            {
+            if self.lanes.counters.in_flight.load(Ordering::Acquire) == 0 && pool.idle() {
                 return true;
             }
             let now = Instant::now();
@@ -760,6 +801,8 @@ impl HttpTransport {
         .unwrap_or_else(|failure| Err(failure.into()));
         drop(lease.backend);
         self.lanes.finish(lease.id, result.is_ok());
+        // Synchronous prewarm has no FlightGuard to wake quiescence waiters.
+        self.lanes.idle.notify_all();
         result.map_err(|e| self.authorization.scrub_error(e))
     }
 }
@@ -1062,6 +1105,7 @@ mod tests {
             make: Arc::new(move || Box::new(Idle(interrupts.clone())) as Box<dyn HttpBackend>),
             inner: Mutex::new(Pool {
                 lanes: Vec::new(),
+                creating: 0,
                 limits,
             }),
             freed: Condvar::new(),

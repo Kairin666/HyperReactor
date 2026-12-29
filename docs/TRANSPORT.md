@@ -194,6 +194,8 @@ HTTP 和路由发送前还会检查工具策略。若 `send_tools=false`，请�
 复用按 lane 组织：一条 lane 持有一个 backend（ureq 实现里是一个 `ureq::Agent`），同一时刻只跑一个请求。
 
 - 新请求优先拿最近用过的空闲 lane（它的连接最可能还热）；没有空闲 lane 且没到上限就新建一条。
+- 新建时先占用一个名额，再释放连接池锁调用工厂。不同 lane 的工厂可以并发运行。构建期间其他请求仍可取消、归还或等待 lane。工厂异常会释放名额并唤醒等待者。同步预热也占名额，构建期间 `quiescent()` 返回 false。`lanes_busy` 只统计已经建好且正在使用的 lane。
+- 动态调低 `max_lanes` 会保留已授权的构建和在途请求。只有在两者之和低于当前上限时才能新建或复用连接。调整上限会唤醒等待者重新检查容量，已开始的等待沿用原截止时间。
 - 一条 lane 只有在上一个请求的响应体读到 EOF、且没有取消和中断时才保留；否则关闭并丢弃。空闲 lane 超过 `max_idle_lanes` 时关掉最久没用的。
 - lane 数量有上限（`LaneLimits`）：默认 16 条并发、保留 4 条空闲、等待 2 s，可用 `with_lane_limits` 改。到达上限时请求最多等 `acquire_timeout`，等不到就以 `transport busy` 失败；等待期间可以取消，终止事件是 `Cancelled`。
 - ureq 侧空闲连接保留 `idle_connection_age`（预置 90 s）。
@@ -222,14 +224,14 @@ HTTP 和路由发送前还会检查工具策略。若 `send_tools=false`，请�
 
 ## 9. 测试与夹具
 
-`kernel/tests/transport.rs` 共 79 个测试（默认特性下 78 个，feature `ureq` 下多 1 个），全部离线。分类计数由 `documented_test_counts_match_the_test_file` 核对。
+`kernel/tests/transport.rs` 共 83 个测试（默认启用 `ureq`，关闭 `ureq` 后 82 个），全部离线。分类计数由 `documented_test_counts_match_the_test_file` 核对。
 
 | 分类 | 数量 |
 |---|---:|
 | SSE 解析与映射 | 28 |
 | 逐字节切分 | 4 |
 | 请求体 | 4 |
-| lane 与复用 | 31 |
+| lane 与复用 | 35 |
 | 取消 | 5 |
 | 脚本化传输 | 2 |
 | 归档回放 | 3 |
