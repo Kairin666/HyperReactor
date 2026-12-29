@@ -784,6 +784,12 @@ struct ToolFeedIssuer {
     version: u64,
 }
 
+enum ToolFeedAccess {
+    Refresh(ToolFeedIssuer),
+    /// Only the already admitted call can use the published observation.
+    Finishing,
+}
+
 #[derive(Debug, Clone)]
 struct PendingCandidateRequest {
     ticket: adapter::Ticket,
@@ -1502,20 +1508,33 @@ impl Host {
         self.tools.handles.get(name).copied()
     }
 
-    /// A durable binding survives a restart, but its producer stays dormant
-    /// until that specific Trigger resumes. Use the same check for timers,
-    /// the candidate warm-up wait and actual device requests.
-    fn tool_feed_issuer(&self, name: &str, now: u64) -> Option<ToolFeedIssuer> {
+    /// Admission charges the last fire before the tool resolves its target.
+    /// Preserve the current observation for that turn, subject to the same
+    /// authority and freshness checks. A final turn cannot request more data.
+    fn tool_feed_access(&self, name: &str, now: u64) -> Option<ToolFeedAccess> {
         use crate::Rights;
         let handle = self.tool_handle(name)?;
         let kernel = self.harness.kernel();
         let slot = kernel.lookup(handle)?;
-        (slot.state == crate::State::Running
-            && !slot.stopped && !slot.run_revoked
-            && !crate::triggers::halted(slot) && !crate::triggers::exhausted(slot)
-            && slot.rights.contains(Rights::RUN | Rights::FIRE | Rights::VIEW | Rights::HID)
-            && !kernel.expired_at(handle, now))
-            .then_some(ToolFeedIssuer { handle, version: slot.version.get() })
+        if slot.state != crate::State::Running || slot.stopped || slot.run_revoked
+            || crate::triggers::halted(slot)
+            || !slot.rights.contains(Rights::RUN | Rights::FIRE | Rights::VIEW | Rights::HID)
+            || kernel.expired_at(handle, now)
+        {
+            return None;
+        }
+        if crate::triggers::exhausted(slot) || crate::triggers::single_round(slot) {
+            return (slot.active > 0).then_some(ToolFeedAccess::Finishing);
+        }
+        Some(ToolFeedAccess::Refresh(ToolFeedIssuer { handle, version: slot.version.get() }))
+    }
+
+    /// Timers, warm-up and publication require a producer allowed to refresh.
+    fn tool_feed_issuer(&self, name: &str, now: u64) -> Option<ToolFeedIssuer> {
+        match self.tool_feed_access(name, now)? {
+            ToolFeedAccess::Refresh(issuer) => Some(issuer),
+            ToolFeedAccess::Finishing => None,
+        }
     }
 
     // poll_device may run before the next producer pass. An old answer
@@ -6188,7 +6207,7 @@ impl Host {
         // producer whose VIEW/HID authorizes the listing. If those rights are
         // gone, or the device is gone/estopped, no snapshot may be reused.
         let connected = !self.is_estopped() && !self.bridge.is_closed();
-        let Some(issuer) = self.tool_feed_issuer(tools::ANY_SIGNAL, now).filter(|_| connected) else {
+        let Some(access) = self.tool_feed_access(tools::ANY_SIGNAL, now).filter(|_| connected) else {
             let reason = if connected {
                 "candidate issuer lost view or hid"
             } else {
@@ -6218,6 +6237,10 @@ impl Host {
             self.candidate_feed.last_scene_key = Some(key);
             self.candidate_feed.next_due_us = now;
         }
+        let ToolFeedAccess::Refresh(issuer) = access else {
+            self.abandon_candidate_pending();
+            return;
+        };
         // Bounded wait: one outstanding request may not sit forever. After
         // timeout_ms it is abandoned; a late reply for its ticket is rejected
         // as late and cannot replace whatever a newer request publishes.

@@ -231,7 +231,7 @@ impl Host {
         let interval_us = cfg.refresh_ms.saturating_mul(1_000);
         let timeout_us = cfg.timeout_ms.saturating_mul(1_000);
         let connected = !self.is_estopped() && !self.bridge.is_closed();
-        let Some(issuer) = self.tool_feed_issuer(tools::TRACK_SIGNAL, now).filter(|_| connected) else {
+        let Some(access) = self.tool_feed_access(tools::TRACK_SIGNAL, now).filter(|_| connected) else {
             if !self.vision.active.is_empty() || self.vision.pending.is_some() {
                 self.reset_vision(now, if connected { "track issuer lost view or hid" } else { "device disconnected" });
             }
@@ -259,6 +259,10 @@ impl Host {
             self.vision.scene_key = Some(key);
             self.vision.next_due_us = now;
         }
+        let super::ToolFeedAccess::Refresh(issuer) = access else {
+            self.abandon_vision_pending();
+            return;
+        };
         if let Some(pending) = &self.vision.pending {
             if now.saturating_sub(pending.issued_us) >= timeout_us {
                 let ticket = pending.ticket;
