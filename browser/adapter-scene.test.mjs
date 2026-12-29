@@ -184,7 +184,7 @@ async function fieldFixture(t) {
   const { epoch } = await request("scene");
   assert.equal((await request("candidates")).items[0].object_id, 1);
   const act = (text = "") => request("act", { op: "fill", object_id: 1, text, epoch });
-  return { act, element, field, key, reload, request, wire };
+  return { act, cdp, element, field, key, reload, request, wire };
 }
 
 test("clearing suppresses only the selected field's own Delete during a successful fill", async t => {
@@ -288,6 +288,36 @@ test("a lost cleanup cannot keep a field listener alive, even with no key", asyn
   t.mock.timers.tick(1500);
   assert.equal(field.listenerCount("keydown"), 0);
 });
+
+for (const [read, stop] of [[1, false], [2, false], [2, true]]) {
+  test(`field check ${read} rejects before input on ${stop ? "stop" : "timeout"}`, async t => {
+    const { act, cdp, element, field, key, request, wire } = await fieldFixture(t);
+    const gate = Promise.withResolvers();
+    const current = cdp.read;
+    let reads = 0, fills = 0;
+    cdp.read = () => ++reads === read ? gate.promise : current();
+    element.fill = async () => { fills++; };
+    assert.equal(await act(), undefined);
+    assert.equal(field.listenerCount("keydown"), read - 1);
+    if (stop) await request("estop");
+    else t.mock.timers.tick(2500);
+    await settle();
+    const receipts = () => wire.filter(m => m.type === "act").map(m => [m.status, m.code]);
+    const rejected = [["rejected", stop ? "estop" : "internal"]];
+    assert.deepEqual(receipts(), rejected);
+    assert.equal(field.listenerCount("keydown"), 0);
+    key("Delete");
+    assert.deepEqual(wire.filter(m => m.kind === "user_input").map(m => m.key), ["Delete"]);
+    gate.resolve(current());
+    await settle();
+    assert.deepEqual(receipts(), rejected);
+    assert.equal(fills, 0);
+    if (!stop) {
+      assert.equal((await act("fresh")).status, "applied");
+      assert.equal(fills, 1);
+    }
+  });
+}
 
 test("the isolated script samples the URL at both input and scene observation", async t => {
   const { cdp } = await fixture(t);
@@ -563,6 +593,80 @@ test("loss during capture discards the result and leaves emergency release avail
   assert.equal((await request("capture", { format: "png" })).error?.code, "scene_changed");
   await request("estop");
   assert.deepEqual(buttons, ["down", "up"]);
+});
+
+async function dragFixture(t, readWhileHeld) {
+  const { cdp, page, request, scene, wire } = await fixture(t);
+  const actions = [];
+  let held = false, reads = 0;
+  page.mouse = {
+    move: async x => actions.push(x),
+    down: async () => { held = true; actions.push("down"); },
+    up: async () => { held = false; actions.push("up"); },
+  };
+  cdp.read = () => held ? readWhileHeld(++reads, scene) : scene;
+  const drag = epoch => request("act", { op: "drag", from: { x: 10, y: 10 }, at: { x: 42, y: 10 }, epoch });
+  const receipts = () => wire.filter(m => m.type === "act").map(m => [m.status, m.code]);
+  return { actions, drag, receipts, request, scene };
+}
+
+for (const [step, moves] of [[1, []], [2, [26]], [3, [26, 42]]]) {
+  test(`estop interrupts a frozen drag check after ${moves.length} of 2 steps`, async t => {
+    const gate = Promise.withResolvers();
+    const { actions, drag, receipts, request, scene } = await dragFixture(t,
+      (read, current) => read === step ? gate.promise : current);
+    assert.equal(await drag(1), undefined);
+    const expected = [10, "down", ...moves];
+    assert.deepEqual(actions, expected);
+    await request("estop");
+    assert.deepEqual(actions, [...expected, "up"]);
+    assert.deepEqual(receipts(), [["uncertain", "estop"]]);
+    gate.resolve(scene);
+    await settle();
+    assert.deepEqual((await request("release")).released, []);
+    assert.deepEqual(receipts(), [["uncertain", "estop"]]);
+    assert.deepEqual(actions, [...expected, "up"]);
+  });
+}
+
+test("estop rejects the next drag even while the previous scene read is stuck", async t => {
+  const gate = Promise.withResolvers();
+  const { actions, drag, receipts, request, scene } = await dragFixture(t, () => gate.promise);
+  await drag(1);
+  await drag(1);
+  t.mock.timers.tick(2500);
+  await settle();
+  assert.deepEqual(receipts(), [["uncertain", "internal"]]);
+  await request("estop");
+  const expected = [["uncertain", "internal"], ["rejected", "estop"]];
+  assert.deepEqual(receipts(), expected);
+  gate.resolve(scene);
+  await settle();
+  assert.deepEqual(receipts(), expected);
+  assert.deepEqual(actions, [10, "down", "up"]);
+});
+
+test("failed drag checks release once and a new drag can use the recovered scene", async t => {
+  const gate = Promise.withResolvers();
+  const { actions, drag, receipts, scene } = await dragFixture(t, (read, current) => {
+    if (read === 1) return Object.assign(current, { title: "next" });
+    if (read === 2) return null;
+    if (read === 3) return gate.promise;
+    return current;
+  });
+  const changed = await drag(1);
+  assert.equal(changed.code, "epoch_mismatch");
+  assert.match(changed.detail, /after 0 of 2 steps/);
+  assert.equal((await drag(2)).code, "internal");
+  assert.equal(await drag(2), undefined);
+  t.mock.timers.tick(2500);
+  await settle();
+  assert.deepEqual(receipts(), [["uncertain", "epoch_mismatch"], ["uncertain", "internal"], ["uncertain", "internal"]]);
+  gate.resolve(scene);
+  await settle();
+  assert.deepEqual(actions.splice(0), Array(3).fill([10, "down", "up"]).flat());
+  assert.equal((await drag(2)).status, "applied");
+  assert.deepEqual(actions, [10, "down", 26, 42, "up"]);
 });
 
 test("failed and timed-out reads discard input even when a later refresh succeeds", async t => {
