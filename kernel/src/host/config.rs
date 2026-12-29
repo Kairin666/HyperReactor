@@ -1866,6 +1866,14 @@ struct Draft {
     rights: Rights,
 }
 
+// Some editors write a UTF-8 BOM. Only a configuration document may
+// start with one, so keep the shared command parser unchanged.
+fn parse_config_document(text: &str) -> Result<Value, Vec<ConfigError>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    super::unique_json::parse(text.as_bytes())
+        .map_err(|error| vec![ConfigError::new("<document>", format!("invalid JSON: {error}"))])
+}
+
 impl HostConfig {
     /// Read, parse and shape-check a configuration file.
     pub fn load(path: &Path) -> Result<Self, Vec<ConfigError>> {
@@ -1887,8 +1895,7 @@ impl HostConfig {
     /// reports the unknown fields, the type errors and the semantic problems
     /// together.
     pub fn check(text: &str, now_us: u64) -> Result<(Self, Resolved), Vec<ConfigError>> {
-        let value = super::unique_json::parse(text.as_bytes())
-            .map_err(|error| vec![ConfigError::new("<document>", format!("invalid JSON: {error}"))])?;
+        let value = parse_config_document(text)?;
         let mut errors = Vec::new();
         let clean = check_shape(&value, "", &mut errors);
         let Some(config) = Self::from_cleaned(clean, &mut errors) else {
@@ -1912,9 +1919,7 @@ impl HostConfig {
     /// Parse and shape-check a configuration document: every unknown field
     /// and wrong JSON type is reported, section by section.
     pub fn from_json_str(text: &str) -> Result<Self, Vec<ConfigError>> {
-        let value = super::unique_json::parse(text.as_bytes())
-            .map_err(|error| vec![ConfigError::new("<document>", format!("invalid JSON: {error}"))])?;
-        Self::from_value(value)
+        Self::from_value(parse_config_document(text)?)
     }
 
     /// Shape-check a parsed document and build the typed configuration.
