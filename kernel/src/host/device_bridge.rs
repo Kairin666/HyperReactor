@@ -1966,6 +1966,9 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
             *state.sent += 1;
             if let Some(r) = round.and_then(|id| state.rounds.get_mut(id)) {
                 r.ledger.applied += 1;
+                if model_round {
+                    r.timeline.first_action_us.get_or_insert(at);
+                }
             }
             if state.local.iter().any(|entry| entry.stream == stream) {
                 state.local_events.push((stream, EventKind::EffectApplied));
@@ -2016,6 +2019,7 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
                 && let Some(r) = round.and_then(|id| state.rounds.get_mut(id))
                 && r.timeline.commit_start_us.is_none()
             {
+                r.timeline.first_action_us.get_or_insert(at);
                 r.timeline.commit_start_us = Some(at);
                 first_model_dispatch = true;
             }

@@ -1373,7 +1373,9 @@ fn report_undispatched_rejections(host: &mut Host, round: &mut ModelRound, now: 
         if round.settled_effects.contains(&effect_id) || round.dispatched_effects.contains(&effect_id) {
             continue;
         }
-        let Some(status) = host.kernel().status(round.stream, call.id) else {
+        // A short event ring may have evicted both the dispatch and its
+        // terminal. A reported job never needs a synthetic rejection.
+        let Some(status) = host.kernel().unreported_status(round.stream, call.id) else {
             continue;
         };
         let stale = status == crate::tools::Status::Stale;
@@ -1386,7 +1388,6 @@ fn report_undispatched_rejections(host: &mut Host, round: &mut ModelRound, now: 
                 Some(detail) => format!("refused before dispatch: final guard did not hold: {detail}"),
                 None => "refused before dispatch: a final guard did not hold".to_owned(),
             },
-            crate::tools::Status::Failed => "failed before dispatch".to_owned(),
             _ => continue,
         };
         host.bus.emit(
@@ -2450,12 +2451,14 @@ fn sync_timeline(host: &Host, round: &mut ModelRound, _now: u64) {
     if events.is_empty() {
         return;
     }
-    // Only the device bridge can pair the first dispatch with its receipt.
-    // A host output can still count as the first action below.
+    // Another round can evict a dispatch or local output before the next
+    // pump. Prefer the bridge's original timestamp over a later receipt.
+    let mut first_action = round.timeline.first_action_us;
     if round.next_effect_id != 0
         && round.timeline.receipt_us.is_none()
         && let Some(state) = host.round(round.id)
     {
+        first_action = first_action.or(state.timeline.first_action_us);
         round.timeline.commit_start_us = state.timeline.commit_start_us;
         round.timeline.commit_end_us = state.timeline.commit_end_us;
         round.timeline.receipt_us = state.timeline.receipt_us;
@@ -2480,21 +2483,26 @@ fn sync_timeline(host: &Host, round: &mut ModelRound, _now: u64) {
                 _ => {}
             }
         }
-        if round.timeline.first_action_us.is_none()
+        if first_action.is_none()
             && matches!(
                 event.kind,
                 EventKind::EffectDispatched | EventKind::EffectApplied | EventKind::EffectUncertain
             )
         {
-            round.timeline.first_action_us = Some(event.at_us);
-            host.bus.emit(
-                event.at_us,
-                EventKind::RoundFirstAction,
-                Some(round.source),
-                Some(round.id.get()),
-                json!({}),
-            );
+            first_action = Some(event.at_us);
         }
+    }
+    if round.timeline.first_action_us.is_none()
+        && let Some(at) = first_action
+    {
+        round.timeline.first_action_us = Some(at);
+        host.bus.emit(
+            at,
+            EventKind::RoundFirstAction,
+            Some(round.source),
+            Some(round.id.get()),
+            json!({}),
+        );
     }
 }
 
