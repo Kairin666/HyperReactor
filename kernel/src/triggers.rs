@@ -2994,7 +2994,7 @@ impl Kernel {
 
     /// Apply the current limit after an edit or completion. Keep the last
     /// permit alive until it returns. A fire-only stop retains its slot.
-    fn settle_fire_limit(&mut self, slot: usize, now: u64) -> Option<crate::Outcome> {
+    pub(super) fn settle_fire_limit(&mut self, slot: usize, now: u64) -> Option<crate::Outcome> {
         let s = &self.slots[slot];
         if s.stopped || matches!(s.state, State::Vacant | State::Draining) {
             return None;
