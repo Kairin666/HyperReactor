@@ -2327,6 +2327,132 @@ fn http_worker_interrupt_panic_does_not_unwind_the_cancelling_thread() {
     assert_eq!(http.stats().lanes_created, 2);
 }
 
+// Hold one factory call independently of any established backend. The
+// timeout only catches a lost signal, never orders cancellation or admission.
+fn held_http_factory(after: usize) -> (HttpTransport, Receiver<()>, mpsc::Sender<()>) {
+    let (entered, started) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let next = AtomicUsize::new(0);
+    let make = move || -> Box<dyn HttpBackend> {
+        let id = next.fetch_add(1, Ordering::SeqCst);
+        if id == after {
+            entered.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+            panic!("synthetic backend panic");
+        }
+        let behavior = if id < after {
+            Behavior::BodyThenGate(first_frame("cancel"), Arc::new(Gate::default()))
+        } else {
+            Behavior::Body(fixture("text").as_bytes().to_vec())
+        };
+        Box::new(FakeBackend {
+            id,
+            behavior,
+            interrupted: Arc::new(AtomicBool::new(false)),
+            shared: Arc::new(Shared::default()),
+        })
+    };
+    let http =
+        HttpTransport::with_backend(test_provider(), KEY, Arc::new(make)).with_lane_limits(LaneLimits {
+            max_lanes: after + 1,
+            max_idle_lanes: 1,
+            acquire_timeout: Duration::ZERO,
+        });
+    (http, started, resume)
+}
+
+#[test]
+fn http_factory_cannot_hold_up_another_lanes_cancellation() {
+    let (http, started, resume) = held_http_factory(1);
+    let token = CancelToken::new();
+    let first = http.stream(request(), token.clone());
+    assert!(matches!(first.recv_timeout(Duration::from_secs(5)), Ok(TransportEvent::TextDelta(_))));
+    let other = http.stream(request(), CancelToken::new());
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cancel = token.clone();
+    let caller = thread::spawn(move || cancel.cancel());
+    let settled_while_held = token.wait_acknowledged(Duration::from_secs(2));
+    resume.send(()).unwrap();
+    caller.join().unwrap();
+    assert_eq!(testing::collect(first), [TransportEvent::Cancelled]);
+    assert!(matches!(&testing::collect(other)[..], [TransportEvent::Failed { .. }]));
+    assert!(settled_while_held, "the other factory blocked the first worker's cancellation");
+    assert!(http.wait_quiescent(Duration::from_secs(1)));
+    assert_eq!((http.stats().cancelled, http.stats().failed), (1, 1));
+}
+
+#[test]
+fn http_factory_reserves_capacity_and_prevents_false_prewarm_quiescence() {
+    let (http, started, resume) = held_http_factory(0);
+    let warming = http.clone();
+    let first = thread::spawn(move || warming.prewarm("test-model", None));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let probe = http.clone();
+    let (done, result) = mpsc::channel();
+    let check = thread::spawn(move || {
+        let idle = probe.quiescent();
+        let waited = probe.wait_quiescent(Duration::ZERO);
+        done.send((idle, waited, probe.prewarm("test-model", None))).unwrap();
+    });
+    let while_held = result.recv_timeout(Duration::from_secs(2));
+    resume.send(()).unwrap();
+    assert!(matches!(first.join().unwrap(), Err(TransportError::Backend(_))));
+    check.join().unwrap();
+    let (idle, waited, admission) = while_held.expect("a stalled factory blocked the pool");
+    assert!(!idle && !waited);
+    assert!(matches!(admission, Err(TransportError::Busy { lanes: 1, waited_ms: 0 })));
+    assert!(http.quiescent());
+    assert_eq!(http.stats().lanes_created, 0);
+    http.prewarm("test-model", None).unwrap();
+    assert_eq!(http.stats().lanes_created, 1);
+}
+
+#[test]
+fn http_factory_shrink_counts_a_pending_creation_before_reusing_an_idle_lane() {
+    let (http, started, resume) = held_http_factory(0);
+    let limits = LaneLimits { max_lanes: 2, ..http.lane_limits() };
+    let http = http.with_lane_limits(limits);
+    let warming = http.clone();
+    let first = thread::spawn(move || warming.prewarm("test-model", None));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    http.prewarm("test-model", None).unwrap();
+    let limits = LaneLimits { max_lanes: 1, ..http.lane_limits() };
+    let http = http.with_lane_limits(limits);
+    let during = http.prewarm("test-model", None);
+    resume.send(()).unwrap();
+    assert!(matches!(first.join().unwrap(), Err(TransportError::Backend(_))));
+    assert!(matches!(during, Err(TransportError::Busy { lanes: 1, waited_ms: 0 })), "{during:?}");
+    http.prewarm("test-model", None).unwrap();
+    assert_eq!((http.stats().lanes_created, http.stats().lanes_reused), (1, 1));
+}
+
+#[test]
+fn http_factory_shrink_keeps_older_leases_but_limits_new_work() {
+    let (http, shared) = fake_transport_with_limits(
+        Behavior::FirstStall {
+            first: first_frame("cancel"),
+            then: fixture("text").as_bytes().to_vec(),
+            gate: Arc::new(Gate::default()),
+        },
+        LaneLimits { max_lanes: 2, max_idle_lanes: 1, acquire_timeout: Duration::ZERO },
+    );
+    let token = CancelToken::new();
+    let first = http.stream(request(), token.clone());
+    assert!(first.recv_timeout(Duration::from_secs(5)).is_ok());
+    http.prewarm("test-model", None).unwrap();
+    let limits = LaneLimits { max_lanes: 1, ..http.lane_limits() };
+    let http = http.with_lane_limits(limits);
+    let during = http.prewarm("test-model", None);
+    assert!(!token.is_acknowledged());
+    assert!(!shared.flag(0));
+    token.cancel();
+    assert_eq!(testing::collect(first), [TransportEvent::Cancelled]);
+    assert!(matches!(during, Err(TransportError::Busy { lanes: 1, waited_ms: 0 })), "{during:?}");
+    http.prewarm("test-model", None).unwrap();
+    assert_eq!(shared.lane_ids(), [0, 1, 1]);
+}
+
 #[test]
 fn dropping_the_receiver_stops_the_request() {
     let (transport, shared) = fake_transport(Behavior::Body(fixture("cancel").as_bytes().to_vec()));
@@ -3099,7 +3225,7 @@ fn documented_test_counts_match_the_test_file() {
     assert_eq!(documented, expected, "documented categories");
     assert_eq!(gated, 1, "one test is gated on the ureq feature");
     assert!(
-        doc.contains(&format!("默认特性下 {} 个", total - gated)),
-        "documented default-feature count"
+        doc.contains(&format!("关闭 `ureq` 后 {} 个", total - gated)),
+        "documented count without ureq"
     );
 }
