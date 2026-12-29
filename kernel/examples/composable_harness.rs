@@ -32,6 +32,8 @@ const EXCHANGE: [(&str, &str); 2] = [
     ("How far along is the draft?", "Still drafting."),
     ("Can I send another note?", "Yes, the inbox is open."),
 ];
+const REPLY_READY: &str = "reply-ready";
+const HIGHLIGHT: &str = "highlight";
 
 // The script holds two streams open at explicit boundaries, without sleeps.
 #[derive(Default)]
@@ -128,7 +130,7 @@ fn coordinator(
                 return Err("expected a payload-free host event".into());
             }
             let count = ctx
-                .signal("highlight", Value::Null)
+                .signal(HIGHLIGHT, Value::Null)
                 .map_err(|e| format!("{e:?}"))?;
             deliveries.lock().unwrap().push(count);
             if let Some(refused) = &late_refused {
@@ -140,7 +142,7 @@ fn coordinator(
                     }
                     std::thread::yield_now();
                 }
-                let late = ctx.signal("highlight", Value::Null);
+                let late = ctx.signal(HIGHLIGHT, Value::Null);
                 refused.set(late == Err(ProgramError::Cancelled)).unwrap();
             }
             Ok(())
@@ -161,7 +163,7 @@ fn indicator() -> Arc<TriggerConfig> {
     c.source.kind = SourceKind::Signal;
     c.source.external = None;
     c.source.signal = Some(SignalSpec {
-        name: "highlight".into(),
+        name: HIGHLIGHT.into(),
     });
     Arc::new(c)
 }
@@ -171,12 +173,28 @@ fn revoke(host: &mut Host, handle: Handle) -> bool {
         .revoke(None, handle, Rights::ALL, |_, _, _| true)
 }
 
+// Only handles acquired by this attempt, before any delivery or Host step.
+fn rollback_unstarted(host: &mut Host, acquired: &[Handle]) {
+    assert!(acquired.iter().all(|&h| {
+        host.kernel()
+            .state(h)
+            .is_some_and(|s| s.fires() == 0 && s.inflight() == 0)
+    }));
+    for &handle in acquired.iter().rev() {
+        assert!(revoke(host, handle));
+        // A retry can precede the Host step that drains the end events.
+        // Each release checks the owner, including its generation.
+        host.kernel_mut().unbind_voice(handle);
+        host.kernel_mut().withdraw_burst(handle);
+    }
+}
+
 fn mount_reaction(host: &mut Host, now: u64) -> Result<(Handle, Handle), RegisterError> {
     let relay = host.register(
         2,
         Ring::Supervisor,
         Rights::FIRE | Rights::RUN | Rights::SIGNAL,
-        Arc::new(perf::external_program(17, "relay", "reply-ready", None)),
+        Arc::new(perf::external_program(17, "relay", REPLY_READY, None)),
         now,
     )?;
     let owner = host
@@ -187,11 +205,37 @@ fn mount_reaction(host: &mut Host, now: u64) -> Result<(Handle, Handle), Registe
             indicator(),
             now,
         )
-        .inspect_err(|_| {
-            // The relay is the only handle acquired by this attempt.
-            assert!(revoke(host, relay));
-        })?;
+        .inspect_err(|_| rollback_unstarted(host, &[relay]))?;
     Ok((relay, owner))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MountError {
+    Subscribed(Handle),
+    Register(RegisterError),
+}
+
+// Application opt-in. Call mount_reaction directly for ordinary multicast.
+// Check effective subscriptions, including paused peers. A later edit or
+// install can change this set, so this check grants no permanent reservation.
+fn mount_unique(host: &mut Host, now: u64) -> Result<(Handle, Handle), MountError> {
+    for peer in host.live_handles() {
+        let source = &host.kernel().config(peer).unwrap().source;
+        let (subscription, event) = match source.kind {
+            SourceKind::External => (
+                source.external.as_ref().unwrap().channel.as_str(),
+                REPLY_READY,
+            ),
+            SourceKind::Signal if !source.is_call_only() => {
+                (source.signal.as_ref().unwrap().name.as_str(), HIGHLIGHT)
+            }
+            _ => continue,
+        };
+        if subscription == "*" || subscription == event {
+            return Err(MountError::Subscribed(peer));
+        }
+    }
+    mount_reaction(host, now).map_err(MountError::Register)
 }
 
 #[derive(PartialEq)]
@@ -288,11 +332,11 @@ fn run(mode: Mode, summary: Option<&'static str>) {
             )
             .unwrap();
         assert_eq!(
-            mount_reaction(&mut host, clock.now_us()),
-            Err(RegisterError::Occupied)
+            mount_unique(&mut host, clock.now_us()),
+            Err(MountError::Register(RegisterError::Occupied))
         );
         let ready = Event::ExternalChannel {
-            channel: "reply-ready".into(),
+            channel: REPLY_READY.into(),
         };
         assert_eq!(
             host.deliver(ready, clock.now_us()),
@@ -312,7 +356,7 @@ fn run(mode: Mode, summary: Option<&'static str>) {
         assert!(device.acts().is_empty());
         assert!(revoke(&mut host, peer));
 
-        let (relay, owner) = mount_reaction(&mut host, clock.now_us()).unwrap();
+        let (relay, owner) = mount_unique(&mut host, clock.now_us()).unwrap();
         assert_ne!(owner, peer);
         assert!(host.allow_root(inbox, relay, "signal").is_err());
         assert_eq!(
@@ -359,7 +403,7 @@ fn run(mode: Mode, summary: Option<&'static str>) {
         // Only the application announces the commit. No transcript or model
         // text crosses from the input Trigger to the supervisor.
         let ready = Event::ExternalChannel {
-            channel: "reply-ready".into(),
+            channel: REPLY_READY.into(),
         };
         let active = mounted.filter(|_| id == 1 || !unload_layer);
         assert_eq!(
@@ -413,7 +457,7 @@ fn run(mode: Mode, summary: Option<&'static str>) {
         assert!(ends.next().is_none());
 
         // Only the Triggers were unloaded. The program revision stays reusable.
-        let (new_relay, new_owner) = mount_reaction(&mut host, clock.now_us()).unwrap();
+        let (new_relay, new_owner) = mount_unique(&mut host, clock.now_us()).unwrap();
         for (old, new) in [(owner, new_owner), (relay, new_relay)] {
             assert!(!revoke(&mut host, old));
             assert!(host.kernel().permits(new, Rights::FIRE));
@@ -466,4 +510,127 @@ fn edit_inbox_history_while_drafting() {
 #[test]
 fn unload_both_reactions_while_drafting() {
     run(Mode::UnloadLayer, None);
+}
+
+#[test]
+fn preflight_refuses_overlap_before_consuming_either_slot() {
+    use SourceKind::{External, Signal};
+    for (kind, name, call_only, paused, conflict) in [
+        (External, REPLY_READY, false, false, true),
+        (External, "*", false, true, true),
+        (Signal, HIGHLIGHT, false, true, true),
+        (Signal, "*", false, false, true),
+        (External, HIGHLIGHT, false, false, false),
+        (Signal, REPLY_READY, false, false, false),
+        (Signal, "*", true, false, false),
+    ] {
+        let now = 1_000_000;
+        let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+        assert!(deps.programs.install(coordinator(Default::default(), None)));
+        let mut config = HostConfig::default();
+        config.tools.enabled = false;
+        let mut host = Host::new(config, deps);
+        let mut other = model(name, None);
+        if kind == Signal {
+            other.source.kind = Signal;
+            other.source.external = None;
+            other.source.signal = Some(SignalSpec { name: name.into() });
+            other.source.call_only = Some(call_only);
+        }
+        other.lifecycle.enabled = !paused;
+        let peer = host
+            .register(
+                0,
+                Ring::Reactor,
+                Rights::FIRE | Rights::INFERENCE,
+                Arc::new(other),
+                now,
+            )
+            .unwrap();
+        if paused {
+            assert_eq!(
+                host.kernel().state(peer).unwrap().status(),
+                hyperreactor_kernel::contract::Status::Paused
+            );
+        }
+        if conflict {
+            let before = host.bus().stats().latest_seq;
+            assert_eq!(
+                mount_unique(&mut host, now),
+                Err(MountError::Subscribed(peer))
+            );
+            assert_eq!(host.bus().stats().latest_seq, before);
+            assert_eq!(host.live_handles(), vec![peer]);
+            assert_eq!(host.kernel().state(peer).unwrap().fires(), 0);
+            assert!(revoke(&mut host, peer));
+        }
+        let (relay, listener) = mount_unique(&mut host, now).unwrap();
+        for handle in [relay, listener] {
+            assert_eq!(host.kernel().state(handle).unwrap().generation(), 1);
+        }
+    }
+}
+
+#[cfg(test)]
+fn retry_after_conflict(voice: bool) {
+    let mut config = HostConfig::default();
+    config.tools.enabled = false;
+    config.concurrency.admission = Some(AdmissionConfig {
+        voice_slots: 1,
+        voice_rpm: 4,
+        ..Default::default()
+    });
+    let mut host = Host::new(config, HostDeps::new(Arc::new(RecordingDevice::default())));
+    let now = 1_000_000;
+    let rights = Rights::FIRE | Rights::INFERENCE | Rights::COMMIT | Rights::RENEW;
+    let register = |host: &mut Host, slot, c| host.register(slot, Ring::Reactor, rights, c, now);
+    let budget = |name: &str, voice: bool| {
+        let mut c = model(name, None);
+        if voice {
+            c.limits.budget.rpm_class = RpmClass::Voice;
+        } else {
+            c.limits.budget.burst = Some(1);
+            c.limits.budget.burst_ttl_ms = Some(5000);
+        }
+        Arc::new(c)
+    };
+    let owner = |h: &Host, voice: bool| {
+        if voice {
+            h.kernel().voice_binding()
+        } else {
+            h.kernel().active_burst().map(|(owner, _, _)| owner)
+        }
+    };
+    let peer = register(&mut host, 2, budget("peer", !voice)).unwrap();
+    let first = register(&mut host, 0, Arc::new(model("first", None))).unwrap();
+    let input = register(&mut host, 1, budget("input", voice)).unwrap();
+    assert_eq!(owner(&host, voice), Some(input));
+    assert_eq!(
+        register(&mut host, 2, Arc::new(model("last", None))),
+        Err(RegisterError::Occupied)
+    );
+    rollback_unstarted(&mut host, &[first, input]);
+    assert_eq!(host.live_handles(), vec![peer]);
+    assert_eq!(owner(&host, !voice), Some(peer));
+
+    // Retry before any step. Delayed cleanup of the old generation must
+    // leave both the new binding and the peer's independent budget intact.
+    let next = register(&mut host, 1, budget("input", voice)).unwrap();
+    assert_ne!(next, input);
+    assert!(!host.kernel_mut().unbind_voice(input));
+    assert!(!host.kernel_mut().withdraw_burst(input));
+    host.step(now);
+    assert_eq!(owner(&host, voice), Some(next));
+    assert_eq!(owner(&host, !voice), Some(peer));
+    assert!(host.rounds().is_empty());
+}
+
+#[test]
+fn rollback_frees_the_voice_lane_before_the_next_step() {
+    retry_after_conflict(true);
+}
+
+#[test]
+fn rollback_frees_the_burst_before_the_next_step() {
+    retry_after_conflict(false);
 }
