@@ -90,6 +90,7 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 | `model.kind` | string | `—` | 模型类型：`http` 或 `script` |
 | `model.provider` | string | `—` | 供应端名：`deepseek-official`、`opendesign-amr`，或带 `base_url` 的自定义名 |
 | `model.base_url` | string|null | `null` | Responses 端点；覆盖预置供应端的端点。必须是 https，回环地址可用 http |
+| `model.wire` | string|null | `null` | 线协议：`responses`（缺省）或 `chat-completions`（有界 OpenAI Chat Completions 子集，见 TRANSPORT.md §11） |
 | `model.send_tools` | bool|null | `null` | 是否发送工具定义与选择策略，未指定时沿用供应端预设 |
 | `model.model` | string | `—` | 请求里的模型名 |
 | `model.key_env` | string|null | `null` | 保存密钥的环境变量名（只写名字）；与 `key_file` 二选一 |
@@ -423,6 +424,8 @@ cargo run --locked --manifest-path kernel/Cargo.toml --bin hr-host -- --config l
 `functions` 是默认协议。启用 Core 或声明 Tail 时，如果 HTTP 端点配置不转发工具，配置校验会在启动设备和扣除轮次额度前拒绝。运行中的编辑仍按最终请求进行检查。
 
 此例假设端点已经验证支持 Responses 函数调用，显式打开 `model.send_tools`。这个字段只控制发送，不授予工具权限，也不证明任何在线端点的能力。AMR 预设仍默认关闭。若端点只支持文本动作，保留关闭并为对应 Trigger 选择 `compact` 或有绑定的 `symbols`，不要给它分配需要发布宏的 Functions 任务。启用前先在可信端点验证工具定义、参数流与回执。
+
+若端点是本地或远程的 OpenAI-compatible `/v1/chat/completions` 服务，可用 `model.wire: "chat-completions"` 选择有界 Chat Completions 线（自定义 provider 同时给 `base_url`；回环地址可用 http）。当前这条线只覆盖**无工具的多模态文本请求**：system/developer/user/assistant 消息、`input_image` → `image_url`（可选 `detail` auto/low/high）、wav/mp3 data URL 的 `input_audio` → `{data, format}`，以及文本流式 SSE 与 usage。它**不发送工具菜单**：`tools` 非空且 `tool_choice` 非 `"none"`、任意非 `none` 的 `tool_choice`、或历史含 `function_call`/`function_call_output`/`reasoning` 等条目，都会在预检被 typed `Unsupported` 拒绝，不会静默丢弃；Chat 流式工具调用是后续 PR。因此 Functions 协议的活跃工具菜单不能配这条线，当前请用 `compact`/`symbols` 或不带工具的触发。默认 `model.wire` 缺省为 `responses`，两个 Responses 预设的字节、预检与编码体缓存行为不变。
 
 <!-- example -->
 ```json
