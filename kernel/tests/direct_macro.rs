@@ -2193,17 +2193,31 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
     rig.host.frames().publish_in_scene(fresh, rig.host.scene().generation);
     assert_eq!(rig.start_delivery("go"), 1, "the tainted Program starts");
     let deadline = captured_us + 1_000 * MS;
-    let at = rig.now;
-    assert!(at < deadline, "the first Macro relay must start before the inherited deadline");
     let wall = Instant::now() + Duration::from_secs(20);
     while log.lock().unwrap().iter().filter(|line| line.as_str() == "wait:enter").count() < 2 {
         assert!(Instant::now() < wall, "both Macro first steps did not reach the holding Program");
-        assert!(at < deadline, "the first Macro relay must start before the inherited deadline");
-        // The parent read, signal fan-out and both Macro worker starts are real
-        // thread work. Retry the same injected instant while they enter; OS
-        // scheduling must not consume the still-live inherited validity window.
-        rig.host.step(at);
-        std::thread::sleep(Duration::from_millis(1));
+        assert!(rig.now < deadline, "the first Macro relay must start before the inherited deadline");
+        let seen = log.lock().unwrap().len();
+        // Host pumps are needed to carry the parent's worker request into the
+        // two Macro starts, so advance the injected clock one normal Rig tick.
+        rig.step();
+        // A tick woke real workers (parent read, signal fan-out, Pool long
+        // threads). Give them bounded real time to append their next log entry
+        // before consuming another millisecond of the inherited validity window.
+        // The grace is part of the original wall budget and stops as soon as a
+        // worker makes progress; OS scheduling alone must not race the deadline.
+        let grace_until = (Instant::now() + Duration::from_millis(10)).min(wall);
+        loop {
+            let seen_now = log.lock().unwrap();
+            if seen_now.iter().filter(|line| line.as_str() == "wait:enter").count() >= 2
+                || seen_now.len() > seen
+                || Instant::now() >= grace_until
+            {
+                break;
+            }
+            drop(seen_now);
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     let before = log.lock().unwrap().clone();
     assert!(before.iter().any(|line| line == "parent:read"), "parent read frame evidence: {before:?}");
