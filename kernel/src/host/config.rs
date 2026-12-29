@@ -353,6 +353,10 @@ pub struct HttpModelConfig {
     pub provider: String,
     /// Responses endpoint. Overrides the endpoint of a preset provider.
     pub base_url: Option<String>,
+    /// Wire protocol name: `responses` (default) or `chat-completions`
+    /// (the bounded OpenAI-compatible Chat Completions wire).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire: Option<String>,
     /// Override only the preset's tool forwarding policy for this endpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_tools: Option<bool>,
@@ -1435,6 +1439,7 @@ pub static FIELDS: &[FieldDoc] = &[
     field("model.kind", Kind::String, "—", "模型类型：`http` 或 `script`"),
     field("model.provider", Kind::String, "—", "供应端名：`deepseek-official`、`opendesign-amr`，或带 `base_url` 的自定义名"),
     field("model.base_url", Kind::NullableString, "null", "Responses 端点；覆盖预置供应端的端点。必须是 https，回环地址可用 http"),
+    field("model.wire", Kind::NullableString, "null", "请求/响应线协议：`responses`（缺省）或 `chat-completions`（有界 OpenAI Chat Completions 线上文本/图像/音频子集）"),
     field("model.send_tools", Kind::NullableBool, "null", "是否发送工具定义与选择策略，未指定时沿用供应端预设"),
     field("model.model", Kind::String, "—", "请求里的模型名"),
     field("model.key_env", Kind::NullableString, "null", "保存密钥的环境变量名（只写名字）；与 `key_file` 二选一"),
@@ -2281,6 +2286,19 @@ impl HostConfig {
                     "opendesign-amr" => Some(ProviderConfig::opendesign_amr()),
                     _ => None,
                 };
+                let requested_wire = match http.wire.as_deref() {
+                    None => None,
+                    Some(name) => match crate::transport::Wire::from_id(name) {
+                        Some(wire) => Some(wire),
+                        None => {
+                            errors.push(ConfigError::new(
+                                "model.wire",
+                                format!("unknown wire `{name}`; known wires are `responses` and `chat-completions`"),
+                            ));
+                            None
+                        }
+                    },
+                };
                 let mut provider = match (preset, &http.base_url) {
                     (Some(preset), _) => Some(preset),
                     (None, Some(_)) => Some(ProviderConfig {
@@ -2290,6 +2308,7 @@ impl HostConfig {
                         send_tools: true,
                         max_output_tokens: None,
                         models: None,
+                        wire: Default::default(),
                         connect_timeout: Duration::from_secs(8),
                         response_timeout: Duration::from_secs(30),
                         stream_timeout: Duration::from_secs(90),
@@ -2309,6 +2328,9 @@ impl HostConfig {
                 };
                 if let (Some(provider), Some(send)) = (&mut provider, http.send_tools) {
                     provider.send_tools = send;
+                }
+                if let (Some(provider), Some(wire)) = (&mut provider, requested_wire) {
+                    provider.wire = wire;
                 }
                 if let Some(base_url) = &http.base_url {
                     match check_endpoint(base_url) {

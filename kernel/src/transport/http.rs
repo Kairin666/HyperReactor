@@ -887,12 +887,15 @@ impl ModelTransport for HttpTransport {
 
     fn supports_shared_dispatch(&self, _provider: &str, _model: &str) -> bool {
         // Built-in HTTP serializes shared URL slots directly into its body.
-        true
+        // A wire adapter that does not know the Responses slot layout must
+        // opt out, so the host hands it complete owned URLs from assembly.
+        self.provider.wire.adapter().accepts_prepared_images()
     }
 
     fn sends_tools(&self, provider: &str, _model: &str) -> Option<bool> {
         // The transport owns the provider config its worker serializes with.
-        (provider == self.provider.name).then_some(self.provider.send_tools)
+        (provider == self.provider.name)
+            .then(|| self.provider.wire.adapter().sends_tools(&self.provider))
     }
 
     fn check_dispatch(&self, req: &mut DispatchRequest) -> Result<(), String> {

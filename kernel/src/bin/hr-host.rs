@@ -764,6 +764,7 @@ fn prepare_models(resolved: &Resolved, base: &Path) -> Result<Option<SharedModel
                 send_tools: true,
                 max_output_tokens: None,
                 models: None,
+                wire: Default::default(),
                 connect_timeout: Duration::ZERO,
                 response_timeout: Duration::ZERO,
                 stream_timeout: Duration::ZERO,

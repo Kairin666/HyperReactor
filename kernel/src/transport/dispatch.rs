@@ -1,7 +1,7 @@
 //! Shared prepared image URLs for one model dispatch. A slot names a precise
 //! content index in the newly assembled user message. Never search a prefix,
 //! compare URL contents or interpret user strings as substitution tokens.
-use super::ModelRequest;
+use super::{ModelRequest, TransportError};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -89,7 +89,7 @@ pub(crate) struct ImageSlots {
 
 pub(super) struct Slot {
     pub(super) part: usize,
-    url: Box<dyn AsRef<str> + Send + Sync>,
+    pub(super) url: Box<dyn AsRef<str> + Send + Sync>,
     origin: Option<OriginToken>,
 }
 
@@ -326,12 +326,56 @@ pub(super) fn append_input_json(out: &mut String, input: &Input<'_>) -> Result<(
 /// for the surviving URLs plus a small envelope. The hint is capped, never a
 /// limit on the request or a reason to skip a budget check. The output is an
 /// owned String built only with safe String/serde_json APIs.
-pub(super) fn encode(body: &super::request::Body<'_>) -> Result<String, ()> {
+fn encode_responses_body(body: &super::request::Body<'_>) -> Result<String, ()> {
     let Some(images) = body.input.images.filter(|slots| !slots.is_empty()) else {
         return serde_json::to_string(body).map_err(|_| ());
     };
     let capacity = images.bytes.saturating_add(8192).min(16 * 1024 * 1024);
     body.encode_shared(capacity)
+}
+
+/// Wire-aware encoder used by the HTTP worker, prewarm and build_body.
+///
+/// The default Responses wire runs the original function above unchanged
+/// (serde_json struct order without slots, typed shared-slot writer with
+/// slots). Any other wire receives the validated borrowed request plus the
+/// prepared-image view only when the adapter explicitly accepts the
+/// Responses slot layout; a slotted dispatch to a wire that does not is
+/// refused, never serialized with empty placeholder URLs.
+pub(super) fn encode(body: &super::request::Body<'_>) -> Result<String, TransportError> {
+    let adapter = body.wire.adapter();
+    if adapter.id() == super::wire::RESPONSES_WIRE_ID {
+        return encode_responses_body(body)
+            .map_err(|_| TransportError::Protocol("cannot encode request".into()));
+    }
+    let request = super::wire::WireRequest {
+        model: body.model,
+        input: body.input.items,
+        instructions: body.instructions,
+        max_output_tokens: body.max_output_tokens,
+        effort: body.reasoning.as_ref().map(|reasoning| reasoning.effort),
+        tools: body.tools,
+        tool_choice: body.tool_choice,
+        stream: body.stream,
+    };
+    let images = body.input.images.filter(|slots| !slots.is_empty());
+    if images.is_some() && !adapter.accepts_prepared_images() {
+        return Err(TransportError::Unsupported(
+            "wire adapter does not accept prepared image slots",
+        ));
+    }
+    adapter.encode(&request, images.map(super::wire::PreparedImages::new))
+}
+
+/// Re-enter the original Responses encoder from an adapter-level request.
+/// Used only by [`super::wire::ResponsesWire::encode`].
+pub(super) fn encode_responses_request(
+    request: &super::wire::WireRequest<'_>,
+    images: Option<super::wire::PreparedImages<'_>>,
+) -> Result<String, TransportError> {
+    let body = super::request::responses_body(request, images.map(|images| images.slots()));
+    encode_responses_body(&body)
+        .map_err(|_| TransportError::Protocol("cannot encode request".into()))
 }
 #[cfg(test)]
 mod tests {

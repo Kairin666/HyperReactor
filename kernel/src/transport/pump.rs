@@ -7,7 +7,7 @@
 //! a bounded number of bytes, so that a transport which reuses connections
 //! only when a body was read to its end can do so.
 
-use super::{CancelToken, ResponseMapper, TransportEvent, events::MapStatus, sse::SseParser};
+use super::{CancelToken, TransportEvent, events::MapStatus, sse::SseParser, wire::StreamMapper};
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 
@@ -71,7 +71,7 @@ pub fn pump<R: Read>(
     mut emit: impl FnMut(TransportEvent) -> bool,
 ) -> PumpReport {
     let mut parser = SseParser::new();
-    let mut mapper = ResponseMapper::new();
+    let mut mapper = StreamMapper::new();
     let mut out = Vec::new();
     let mut buf = vec![0u8; options.read_chunk.max(1)];
     let mut terminal: Option<StreamEnd> = None;
@@ -124,21 +124,35 @@ pub fn pump<R: Read>(
         }
         if read == 0 {
             eof = true;
-            break match &terminal {
-                Some(end) => end.clone(),
-                None => {
-                    let detail = if parser.has_pending() {
-                        "connection closed inside an event"
-                    } else {
-                        "connection closed before completion"
-                    };
-                    let error = format!("incomplete stream: {detail}");
-                    emit(TransportEvent::Failed {
-                        error: error.clone(),
-                    });
-                    StreamEnd::Failed(error)
+            if let Some(end) = &terminal {
+                break end.clone();
+            }
+            // A decoder may still owe a terminal event at EOF (Chat after
+            // finish_reason "stop" when no [DONE] arrived). Responses emits
+            // nothing here and keeps its original incomplete-stream failure.
+            out.clear();
+            if mapper.eof(&mut out) == MapStatus::Terminal {
+                let terminal_end = match out.last() {
+                    Some(TransportEvent::Failed { error }) => StreamEnd::Failed(error.clone()),
+                    _ => StreamEnd::Completed,
+                };
+                for event in out.drain(..) {
+                    if !emit(event) {
+                        break 'stream StreamEnd::Closed;
+                    }
                 }
+                break terminal_end;
+            }
+            let detail = if parser.has_pending() {
+                "connection closed inside an event"
+            } else {
+                "connection closed before completion"
             };
+            let error = format!("incomplete stream: {detail}");
+            emit(TransportEvent::Failed {
+                error: error.clone(),
+            });
+            break StreamEnd::Failed(error);
         }
         bytes += read as u64;
         if let Some(end) = &terminal {
@@ -206,6 +220,6 @@ pub fn pump<R: Read>(
         frames: parser.stats().frames,
         drained,
         truncated_frame: eof && parser.has_pending(),
-        counts: mapper.counts().clone(),
+        counts: mapper.counts(),
     }
 }

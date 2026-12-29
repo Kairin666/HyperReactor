@@ -27,6 +27,7 @@ mod pump;
 mod request;
 pub mod routing;
 mod sse;
+pub mod wire;
 #[cfg(feature = "ureq")]
 mod ureq_backend;
 
@@ -41,6 +42,7 @@ pub use pump::{PumpOptions, PumpReport, StreamEnd, pump};
 pub use request::{ModelRule, ProviderConfig, build_body};
 pub use routing::{InputModality, ModelCapabilities, ModelRoute, ModelRouter};
 pub use sse::{SseError, SseFrame, SseLimits, SseParser, SseStats, parse_all};
+pub use wire::{PreparedImages, Wire, WireAdapter, WireRequest};
 #[cfg(feature = "ureq")]
 pub use ureq_backend::UreqBackend;
 

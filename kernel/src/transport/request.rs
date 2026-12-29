@@ -2,6 +2,7 @@
 //! which fields are sent and which requests are refused.
 
 use super::{ModelRequest, TransportError, dispatch::Input};
+use super::wire::Wire;
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -41,6 +42,10 @@ pub struct ProviderConfig {
     pub max_output_tokens: Option<u32>,
     /// Allowed models and efforts. `None` accepts any model.
     pub models: Option<Vec<ModelRule>>,
+    /// Request/response wire protocol of this endpoint. The two Responses
+    /// presets keep [`Wire::responses`]; [`Wire::chat_completions`] selects
+    /// the bounded OpenAI Chat Completions adapter in [`super::wire`].
+    pub wire: Wire,
     /// DNS, TCP and TLS setup budget.
     pub connect_timeout: Duration,
     /// Budget from the sent request to the complete response headers.
@@ -64,6 +69,7 @@ impl ProviderConfig {
             send_tools: true,
             max_output_tokens: None,
             models: None,
+            wire: Wire::responses(),
             connect_timeout: Duration::from_secs(8),
             response_timeout: Duration::from_secs(30),
             stream_timeout: Duration::from_secs(30),
@@ -87,6 +93,7 @@ impl ProviderConfig {
                 ModelRule::new("minimax-m4", &["low", "medium", "high", "xhigh", "max"]),
                 ModelRule::new("deepseek-v4.1-flash", &["none", "low", "high", "max"]),
             ]),
+            wire: Wire::responses(),
             connect_timeout: Duration::from_secs(8),
             response_timeout: Duration::from_secs(35),
             stream_timeout: Duration::from_secs(90),
@@ -105,7 +112,17 @@ pub fn build_body(
     provider: &ProviderConfig,
     request: &ModelRequest,
 ) -> Result<Value, TransportError> {
-    serde_json::to_value(checked_body(provider, request)?)
+    let body = checked_body(provider, request)?;
+    if body.wire.id() == super::wire::RESPONSES_WIRE_ID {
+        // The Responses path keeps its original typed Serialize -> Value step
+        // (same values, same key order, same error text).
+        return serde_json::to_value(body)
+            .map_err(|_| TransportError::Protocol("cannot encode request".into()));
+    }
+    // Other wires encode their JSON text once; the Value view must agree
+    // with what the HTTP path sends, not with the Responses field layout.
+    let encoded = super::dispatch::encode(&body)?;
+    serde_json::from_str(&encoded)
         .map_err(|_| TransportError::Protocol("cannot encode request".into()))
 }
 
@@ -115,22 +132,26 @@ pub fn build_body(
 pub(super) struct Body<'a> {
     pub(super) input: Input<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    instructions: Option<&'a str>,
+    pub(super) instructions: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    max_output_tokens: Option<u32>,
-    model: &'a str,
+    pub(super) max_output_tokens: Option<u32>,
+    pub(super) model: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<Reasoning<'a>>,
-    stream: bool,
+    pub(super) reasoning: Option<Reasoning<'a>>,
+    pub(super) stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<&'a str>,
+    pub(super) tool_choice: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<&'a [Value]>,
+    pub(super) tools: Option<&'a [Value]>,
+    /// The wire that owns this body; skipped by the Responses-view
+    /// Serialize so its field list and order are exactly as before.
+    #[serde(skip)]
+    pub(super) wire: Wire,
 }
 
 #[derive(Serialize)]
-struct Reasoning<'a> {
-    effort: &'a str,
+pub(super) struct Reasoning<'a> {
+    pub(super) effort: &'a str,
 }
 
 impl Body<'_> {
@@ -235,6 +256,10 @@ pub(super) fn checked_body<'a>(
     {
         return Err(TransportError::OutputLimit { requested, limit });
     }
+    let wire = provider.wire.clone();
+    // Wire-level validation runs during every preflight and again before
+    // encode. A rejected combination never reaches a lane or a backend.
+    wire.adapter().validate(provider, request)?;
     Ok(Body {
         input: Input { items: &request.input, images: None },
         instructions: request.instructions.as_deref(),
@@ -244,5 +269,26 @@ pub(super) fn checked_body<'a>(
         stream: true,
         tool_choice: request.tool_choice.as_deref().filter(|_| provider.send_tools),
         tools: request.tools.as_deref().filter(|_| provider.send_tools),
+        wire,
     })
+}
+
+/// Borrow the original typed Responses body view from an adapter-level
+/// request. Used only by [`super::wire::ResponsesWire::encode`]; the live
+/// HTTP path already holds a `Body` and calls the encoder directly.
+pub(super) fn responses_body<'a>(
+    request: &super::wire::WireRequest<'a>,
+    images: Option<&'a super::dispatch::ImageSlots>,
+) -> Body<'a> {
+    Body {
+        input: Input { items: request.input, images },
+        instructions: request.instructions,
+        max_output_tokens: request.max_output_tokens,
+        model: request.model,
+        reasoning: request.effort.map(|effort| Reasoning { effort }),
+        stream: request.stream,
+        tool_choice: request.tool_choice,
+        tools: request.tools,
+        wire: Wire::responses(),
+    }
 }

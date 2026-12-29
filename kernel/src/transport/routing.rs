@@ -8,10 +8,11 @@
 //! opened and is never sent to another route or to a default account.
 
 use super::{
-    CancelToken, EventSink, ModelRequest, ModelTransport, ProviderConfig, TransportEvent,
+    CancelToken, EventSink, ModelRequest, ModelTransport, ProviderConfig, TransportError, TransportEvent,
     request::dispatch_body,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::sync::Arc;
 
 /// Input modalities a route accepts. The legacy default keeps text, image and
@@ -188,6 +189,13 @@ impl ModelTransport for ModelRouter {
             cancel.acknowledge();
             return;
         }
+        if let Err(error) = declared_modalities(route, req) {
+            let _ = sink.send(TransportEvent::Failed {
+                error: error.to_string(),
+            });
+            cancel.acknowledge();
+            return;
+        }
         route.transport.stream_dispatch(dispatch, cancel, sink);
     }
 
@@ -237,6 +245,46 @@ impl ModelRouter {
                 )
             })?;
         dispatch_body(&route.provider, req).map_err(|error| error.to_string())?;
+        declared_modalities(route, req).map_err(|error| error.to_string())?;
         Ok(route)
     }
+}
+
+/// Content-level backstop for declared route capabilities. The host already
+/// omits or refuses unsupported media feeds before assembly, but a route that
+/// declares no image/audio input must never be handed such content through
+/// history, direct construction or a custom caller. Rejection is typed and
+/// happens in preflight (`check_request`/`check_dispatch`) and again before
+/// the inner transport's `stream_dispatch`; nothing reaches the endpoint.
+fn declared_modalities(route: &ModelRoute, request: &ModelRequest) -> Result<(), TransportError> {
+    let mut images = 0usize;
+    let mut audio = 0usize;
+    for item in &request.input {
+        if let Some(parts) = item.get("content").and_then(Value::as_array) {
+            for part in parts {
+                match part.get("type").and_then(Value::as_str) {
+                    Some("input_image") => images += 1,
+                    Some("input_audio") => audio += 1,
+                    _ => {}
+                }
+            }
+        } else if let Some(kind) = item.get("type").and_then(Value::as_str) {
+            match kind {
+                "input_image" => images += 1,
+                "input_audio" => audio += 1,
+                _ => {}
+            }
+        }
+    }
+    if images > 0 && !route.capabilities.image {
+        return Err(TransportError::Unsupported(
+            "route declares no image input; refusing image content",
+        ));
+    }
+    if audio > 0 && !route.capabilities.audio {
+        return Err(TransportError::Unsupported(
+            "route declares no audio input; refusing audio content",
+        ));
+    }
+    Ok(())
 }

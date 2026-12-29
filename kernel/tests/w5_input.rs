@@ -1126,6 +1126,7 @@ fn provider_rule(
         send_tools: true,
         max_output_tokens,
         models: Some(vec![ModelRule::new(model, efforts)]),
+        wire: Default::default(),
         connect_timeout: Duration::from_secs(1),
         response_timeout: Duration::from_secs(1),
         stream_timeout: Duration::from_secs(1),
