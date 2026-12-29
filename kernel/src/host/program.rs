@@ -1550,17 +1550,18 @@ impl InProcRunner {
 
     /// Settle the host built-ins whose kernel stream reached a terminal state.
     fn settle_host(&mut self, host: &mut Host, now: u64) {
-        let pending = std::mem::take(&mut self.host_running);
-        for running in pending {
-            let status = host.kernel().status(running.stream, 1);
+        let mut idx = 0;
+        while idx < self.host_running.len() {
+            let status = host.kernel().status(self.host_running[idx].stream, 1);
             let terminal = matches!(
                 status,
                 Some(status) if !matches!(status, Status::Waiting | Status::Running)
             );
             if !terminal {
-                self.host_running.push(running);
+                idx += 1;
                 continue;
             }
+            let running = self.host_running.remove(idx);
             let status = status.expect("checked above");
             host.settle_tool_stream(running.stream, status, now);
             // A guard can refuse an any/track or builtin call before
@@ -1831,7 +1832,7 @@ impl InProcRunner {
             // when a panic or queued cancellation prevented this message.
             let _ = ctx.tx.send(WorkerRequest::Program(ProgramRequest::Finish {
                 renew: ctx.renew,
-                reply: ctx.reply.clone(),
+                reply: ctx.reply.take(),
                 error,
             }));
         };

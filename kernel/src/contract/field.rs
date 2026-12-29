@@ -182,6 +182,34 @@ impl FieldPath {
         segments.pop().map(|_| Self(segments))
     }
 
+    /// Registry spelling equality (`[*]` matches any concrete index), without allocating.
+    pub(crate) fn matches_wildcard(&self, canonical: &str) -> bool {
+        let mut rest = canonical;
+        for (i, segment) in self.0.iter().enumerate() {
+            match segment {
+                Segment::Name(name) => {
+                    if i > 0 {
+                        let Some(after_dot) = rest.strip_prefix('.') else {
+                            return false;
+                        };
+                        rest = after_dot;
+                    }
+                    let Some(after_name) = rest.strip_prefix(name.as_str()) else {
+                        return false;
+                    };
+                    rest = after_name;
+                }
+                Segment::Index(_) => {
+                    let Some(after_idx) = rest.strip_prefix("[*]") else {
+                        return false;
+                    };
+                    rest = after_idx;
+                }
+            }
+        }
+        rest.is_empty()
+    }
+
     /// The registry spelling: every concrete index becomes `[*]`.
     pub fn wildcard(&self) -> Self {
         Self(

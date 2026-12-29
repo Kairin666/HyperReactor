@@ -54,11 +54,14 @@ pub struct UrlOrigin {
 }
 
 pub fn default_port(scheme: &str) -> Option<u16> {
-    match scheme.to_ascii_lowercase().as_str() {
-        "https" | "wss" => Some(443),
-        "http" | "ws" => Some(80),
-        "ftp" => Some(21),
-        _ => None,
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
+        Some(443)
+    } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
+        Some(80)
+    } else if scheme.eq_ignore_ascii_case("ftp") {
+        Some(21)
+    } else {
+        None
     }
 }
 
@@ -172,18 +175,19 @@ impl ParsedUrl<'_> {
 
     pub fn origin(&self) -> Option<UrlOrigin> {
         let host = self.normalized_host()?;
+        let port = self.port.or_else(|| default_port(self.scheme)).unwrap_or(0);
         let scheme = self.scheme.to_ascii_lowercase();
-        let port = self.port.or_else(|| default_port(&scheme)).unwrap_or(0);
         Some(UrlOrigin { scheme, host, port })
     }
 
     /// Scheme and authority as written, for rebuilding a resolved URL.
     fn authority_prefix(&self) -> Option<String> {
+        use std::fmt::Write;
         let host = self.host?;
-        let mut out = format!("{}://{}", self.scheme, host);
+        let mut out = String::with_capacity(self.scheme.len() + 3 + host.len() + 6);
+        let _ = write!(out, "{}://{host}", self.scheme);
         if let Some(port) = self.port {
-            out.push(':');
-            out.push_str(&port.to_string());
+            let _ = write!(out, ":{port}");
         }
         Some(out)
     }
@@ -216,8 +220,10 @@ pub fn is_ip_literal(host: &str) -> bool {
 
 /// `localhost` and its subdomains resolve to the loopback interface.
 pub fn is_loopback_name(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == "localhost" || host.ends_with(".localhost")
+    let host = host.trim_end_matches('.').as_bytes();
+    host.eq_ignore_ascii_case(b"localhost")
+        || (host.len() > b".localhost".len()
+            && host[host.len() - b".localhost".len()..].eq_ignore_ascii_case(b".localhost"))
 }
 
 /// Resolve `href` against `base`. Returns `None` when the reference cannot be
@@ -352,5 +358,17 @@ mod tests {
             assert_eq!(resolve(&base, href).as_deref(), Some(expected), "{href}");
         }
         assert_eq!(resolve(&base, ""), None);
+    }
+
+    #[test]
+    fn loopback_and_default_ports_handle_case_and_unicode_safely() {
+        assert!(is_loopback_name("LOCALHOST."));
+        assert!(is_loopback_name("sub.LocalHost"));
+        assert!(!is_loopback_name("notlocalhost"));
+        assert!(!is_loopback_name("测试.localhost.example"));
+        assert_eq!(default_port("HTTPS"), Some(443));
+        assert_eq!(default_port("ws"), Some(80));
+        assert_eq!(default_port("ftp"), Some(21));
+        assert_eq!(default_port("file"), None);
     }
 }
