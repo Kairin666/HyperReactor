@@ -2280,6 +2280,122 @@ fn cancelling_a_parked_edit_keeps_tg_versions_monotonic_through_the_next_dispatc
     host.shutdown();
 }
 
+#[cfg(feature = "sqlite")]
+fn durable_edit_doc(name: &str) -> (Value, std::path::PathBuf) {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("hr-edit-{name}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut worker = external_trigger("go", Value::Null);
+    worker["identity"] = json!({"scope": "shared"});
+    let doc = json!({
+        "model": model_section(), "tools": {"enabled": false},
+        "archive": {"path": dir.join("history.sqlite"), "mode": "durable"},
+        "checkpoint": {"path": dir.join("state.json"), "mode": "durable"},
+        "triggers": [worker, system_manager(external_trigger("admin", Value::Null))]
+    });
+    (doc, dir)
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn recovering_a_parked_edit_cannot_reuse_its_version_for_another_candidate() {
+    let (doc, dir) = durable_edit_doc("restart");
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot(doc.clone(), transport.clone());
+    let (worker, manager) = (handles[0], handles[1]);
+    grant_all_management(&mut host, manager, worker);
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    let label = host.trigger_label(worker);
+    let edit = |host: &mut Host, version: u64, channel: &str, core: bool| {
+        let patch = json!({"v": version, "input": {"tools": {"core": core}},
+            "source": {"external": {"channel": channel}}});
+        run_tg_probe(host, manager, "admin", &format!("set {label} {patch}"), now)
+    };
+    let read = |host: &mut Host| {
+        run_tg_probe(host, manager, "admin", &format!("get {label}"), now).unwrap()
+    };
+    edit(&mut host, 1, "first", false).unwrap();
+    edit(&mut host, 2, "second", false).unwrap();
+    let revision = host.checkpoint_now().unwrap();
+    // Export does not drain the live task or cancel its pending replacement.
+    let active = host.kernel().state(worker).unwrap();
+    assert_eq!(active.status(), Status::Draining);
+    assert_eq!(active.version().get(), 1);
+    let latest = read(&mut host);
+    assert_eq!(latest["version"], 3);
+    assert_eq!(latest["config"]["source"]["external"]["channel"], "second");
+    drop(host);
+
+    let reopen = || {
+        let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+        deps.model = Some(transport.clone());
+        deps.clock = Arc::new(ManualClock::new(now));
+        deps.output = Arc::new(RecordingOutput::new());
+        Host::try_new(parse_doc(doc.clone()), deps).unwrap()
+    };
+    let mut host = reopen();
+    assert_eq!(host.recovery_report().unwrap().revision, revision);
+    assert_eq!(host.kernel().state(worker).unwrap().version().get(), 4);
+    host.checkpoint_now().unwrap();
+    drop(host);
+    let mut host = reopen();
+    host.resume_all_recovered();
+    let restored = read(&mut host);
+    assert_eq!(restored["version"], 4);
+    assert_eq!(restored["config"]["source"]["external"]["channel"], "go");
+    assert!(edit(&mut host, 1, "other", true).is_err());
+    edit(&mut host, 4, "other", true).unwrap();
+    for stale in [2, 3] {
+        assert!(edit(&mut host, stale, "go", true).is_err());
+    }
+    assert_eq!(host.deliver(channel_event("go"), now), 0);
+    assert_eq!(host.deliver(channel_event("other"), now), 1);
+    assert_eq!(host.rounds().iter().next().unwrap().version.get(), 5);
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn recovering_a_parked_edit_checks_the_last_accepted_version_for_overflow() {
+    use hyperreactor_kernel::{checkpoint::export_kernel, triggers::ReplaceError};
+
+    let (doc, dir) = durable_edit_doc("limit");
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot(doc, transport.clone());
+    let worker = handles[0];
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    let mut next = (**host.kernel().config(worker).unwrap()).clone();
+    next.input.tools.core = false;
+    let park = |host: &mut Host, config, version| {
+        host.kernel_mut().replace_config(worker, Arc::new(config), ConfigVersion::new(version).unwrap(), now)
+    };
+    park(&mut host, next.clone(), u64::MAX - 1).unwrap();
+    let saved = export_kernel(host.kernel()).unwrap();
+    assert_eq!(saved.slots.iter().find(|s| s.slot == worker.slot()).unwrap().version, u64::MAX);
+    host.checkpoint_now().unwrap();
+    let path = dir.join("state.json");
+    let good = std::fs::read(&path).unwrap();
+    next.source.external = Some(ExternalSpec { channel: "last".into() });
+    park(&mut host, next.clone(), u64::MAX).unwrap();
+    assert!(export_kernel(host.kernel()).is_err());
+    assert_eq!(host.kernel().state(worker).unwrap().version().get(), 1);
+    assert!(matches!(park(&mut host, next, 2), Err(ReplaceError::Version { current, .. })
+        if current.get() == u64::MAX));
+    assert!(host.checkpoint_now().is_err());
+    assert!(host.checkpoint_failed());
+    assert_eq!(std::fs::read(path).unwrap(), good);
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn voice_owner_trigger(expires_at_us: u64) -> Value {
     let mut trigger = external_trigger("voice", json!({"rpm_class": "voice"}));
     trigger["limits"]["expires_at_us"] = json!(expires_at_us);
