@@ -23,7 +23,7 @@ use hyperreactor_kernel::{
     host::{
         Host, HostDeps, ManualClock,
         config::{ArchiveMode, CheckpointMode, HostConfig},
-        testing::{RecordingDevice, RecordingOutput, scene},
+        testing::{RecordingDevice, RecordingOutput},
     },
     obs::EventKind,
     security::{Mode, Policy, Rule},
@@ -32,11 +32,8 @@ use hyperreactor_kernel::{
 };
 use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    path::Path,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -226,6 +223,23 @@ fn replace_and_drain(
     version: u64,
     mutate: impl FnOnce(&mut TriggerConfig),
 ) {
+    let events_before = config_event_count(host);
+    replace(host, handle, now, version, mutate);
+    host.step(now);
+    assert_eq!(
+        config_event_count(host),
+        events_before + 1,
+        "the effective edit v{version} is drained through the host at {now}"
+    );
+}
+
+fn replace(
+    host: &mut Host,
+    handle: Handle,
+    now: u64,
+    version: u64,
+    mutate: impl FnOnce(&mut TriggerConfig),
+) {
     let mut next = host
         .kernel()
         .config(handle)
@@ -233,7 +247,6 @@ fn replace_and_drain(
         .as_ref()
         .clone();
     mutate(&mut next);
-    let events_before = config_event_count(host);
     let result = host.kernel_mut().replace_config(
         handle,
         Arc::new(next),
@@ -241,12 +254,6 @@ fn replace_and_drain(
         now,
     );
     assert!(result.is_ok(), "the edit v{version} at {now} applies: {result:?}");
-    host.step(now);
-    assert_eq!(
-        config_event_count(host),
-        events_before + 1,
-        "the effective edit v{version} is drained through the host at {now}"
-    );
 }
 
 fn denied_events(host: &Host) -> Vec<hyperreactor_kernel::obs::ObsEvent> {
@@ -283,6 +290,128 @@ fn pump_rounds_empty(host: &mut Host, now: &mut u64) {
         thread::sleep(Duration::from_micros(200));
     }
     panic!("the model round did not drain at {now}");
+}
+
+fn raised_doc() -> Value {
+    config_doc(
+        1,
+        2,
+        4,
+        json!({"rpm_class": "shared", "burst": 1, "burst_ttl_ms": TTL_MS}),
+    )
+}
+
+fn withdraw_raise(config: &mut TriggerConfig) {
+    config.limits.budget.burst = None;
+    config.limits.budget.burst_ttl_ms = None;
+}
+
+#[test]
+fn effective_budget_follows_combined_pause_and_resume_edits() {
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot(raised_doc(), transport.clone());
+    let owner = handles[0];
+    replace(&mut host, owner, NOW + SECOND, 2, |c| {
+        c.lifecycle.enabled = false;
+        withdraw_raise(c);
+    });
+    host.step(NOW + SECOND);
+    assert_eq!(
+        host.kernel().active_burst(),
+        None,
+        "pause also withdrew the raise"
+    );
+    assert_eq!(host.deliver(channel_event(), NOW + SECOND), 0);
+
+    let resumed = NOW + 5 * SECOND;
+    replace(&mut host, owner, resumed, 3, |c| {
+        c.lifecycle.enabled = true;
+        c.limits.budget.burst = Some(1);
+        c.limits.budget.burst_ttl_ms = Some(TTL_MS);
+    });
+    host.step(resumed + SECOND);
+    assert_eq!(
+        host.kernel().active_burst(),
+        Some((owner, 1, resumed + TTL_US))
+    );
+    start_round(&mut host, &transport, resumed + SECOND, 1);
+    start_round(&mut host, &transport, NOW + TTL_US, 2);
+    host.shutdown();
+}
+
+#[test]
+fn effective_budget_restarts_on_withdrawal_and_regrant_in_one_step() {
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot(raised_doc(), transport.clone());
+    let owner = handles[0];
+    replace(&mut host, owner, NOW + SECOND, 2, withdraw_raise);
+    let readded = NOW + 5 * SECOND;
+    replace(&mut host, owner, readded, 3, |c| {
+        c.limits.budget.burst = Some(1);
+        c.limits.budget.burst_ttl_ms = Some(TTL_MS);
+    });
+    host.step(readded + SECOND);
+    assert_eq!(config_event_count(&host), 2);
+    assert_eq!(
+        host.kernel().active_burst(),
+        Some((owner, 1, readded + TTL_US))
+    );
+    start_round(&mut host, &transport, readded + SECOND, 1);
+    start_round(&mut host, &transport, NOW + TTL_US, 2);
+    host.shutdown();
+}
+
+#[test]
+fn effective_budget_withdrawal_precedes_the_next_direct_delivery() {
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot(raised_doc(), transport.clone());
+    let owner = handles[0];
+    start_round(&mut host, &transport, NOW, 1);
+    transport.complete(0);
+    let mut drained = NOW;
+    pump_rounds_empty(&mut host, &mut drained);
+    let at = drained + SECOND;
+    replace(&mut host, owner, at, 2, withdraw_raise);
+    assert_eq!(host.deliver(channel_event(), at), 0, "ordinary RPM is full");
+    assert_eq!(host.kernel().active_burst(), None);
+    assert_eq!(transport.streams(), 1);
+    assert_eq!(host.kernel().admission_charges(), (1, 1));
+    let ledger = host.kernel().event_ledger(owner).unwrap();
+    assert_eq!((ledger.admitted, ledger.pending), (1, 1));
+    assert_eq!(wait_events(&host).len(), 1);
+    host.step(NOW + 60 * SECOND);
+    wait_for_streams(&mut host, &transport, 2, NOW + 60 * SECOND);
+    let ledger = host.kernel().event_ledger(owner).unwrap();
+    assert_eq!((ledger.admitted, ledger.pending), (2, 0));
+    host.shutdown();
+}
+
+#[test]
+fn effective_budget_withdrawal_precedes_a_due_timer() {
+    let transport = Arc::new(ManualTransport::default());
+    let mut doc = raised_doc();
+    doc["triggers"][0]["source"] = json!({"kind": "once", "at_ms": (NOW + 2 * SECOND) / 1000});
+    doc["triggers"][0]["limits"]["max_fires"] = json!(1);
+    doc["triggers"]
+        .as_array_mut()
+        .unwrap()
+        .push(external_trigger_json("go", json!({"rpm_class":"shared"})));
+    let (mut host, handles) = boot(doc, transport.clone());
+    let timer = handles[0];
+    let due = host.kernel().next_due_us(timer).unwrap();
+    assert!(due > NOW && due < NOW + TTL_US);
+    start_round(&mut host, &transport, NOW, 1);
+    replace(&mut host, timer, due - 1, 2, withdraw_raise);
+    assert_eq!(host.step(due), 0);
+    assert_eq!(host.kernel().active_burst(), None);
+    assert_eq!(transport.streams(), 1);
+    let waits = wait_events(&host);
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].trigger, Some(timer));
+    assert_eq!(waits[0].at_us, due);
+    host.step(NOW + 60 * SECOND);
+    wait_for_streams(&mut host, &transport, 2, NOW + 60 * SECOND);
+    host.shutdown();
 }
 
 #[test]
@@ -990,6 +1119,58 @@ fn tg_rig(transport: Arc<ManualTransport>) -> (Host, Handle, Handle) {
 }
 
 #[test]
+fn effective_budget_uses_install_time_when_the_managed_receipt_is_still_queued() {
+    let transport = Arc::new(ManualTransport::default());
+    let mut doc = tg_doc();
+    doc["triggers"][0]["limits"]["budget"] = json!({"rpm_class":"shared"});
+    let (mut host, handles) = boot(doc, transport);
+    let (owner, manager) = (handles[0], handles[1]);
+    grant_all_management(&mut host, manager, owner);
+    let old = host
+        .kernel_mut()
+        .trigger(owner, channel_event(), NOW, || true)
+        .unwrap();
+    let label = host.trigger_label(owner);
+    let patch = json!({"limits":{"budget":{"burst":1,"burst_ttl_ms":TTL_MS}}});
+    run_tg_probe(
+        &mut host,
+        manager,
+        "admin",
+        &format!("set {label} {patch}"),
+        NOW + SECOND,
+    )
+    .unwrap();
+    assert_eq!(
+        host.kernel().config(owner).unwrap().limits.budget.burst,
+        None
+    );
+
+    // Advance the kernel clock with another command. No Host step separates
+    // the acceptance from the return of the old permit.
+    let installed = NOW + 6 * SECOND;
+    run_tg_probe(
+        &mut host,
+        manager,
+        "admin",
+        &format!("get {label}"),
+        installed,
+    )
+    .unwrap();
+    host.kernel_mut().fail(old);
+    assert_eq!(
+        host.kernel().config(owner).unwrap().limits.budget.burst,
+        Some(1)
+    );
+    host.step(installed + SECOND);
+    assert_eq!(config_event_count(&host), 2, "both receipts remain visible");
+    assert_eq!(
+        host.kernel().active_burst(),
+        Some((owner, 1, installed + TTL_US))
+    );
+    host.shutdown();
+}
+
+#[test]
 fn managed_tg_park_early_event_does_not_rearm_and_drain_installs_with_the_original_deadline() {
     let transport = Arc::new(ManualTransport::default());
     let (mut host, owner, manager) = tg_rig(transport.clone());
@@ -1101,9 +1282,10 @@ fn managed_tg_parked_budget_rollback_cancels_without_rearming_on_its_early_event
     host.shutdown();
 }
 
-static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
-
-fn temp_dir(label: &str) -> PathBuf {
+#[cfg(feature = "sqlite")]
+fn temp_dir(label: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
     let dir = std::env::temp_dir().join(format!(
         "hr-boost-{}-{}-{}",
         std::process::id(),
@@ -1136,7 +1318,21 @@ fn recovery_config(dir: &Path) -> HostConfig {
     config
 }
 
+#[cfg(not(feature = "sqlite"))]
+#[test]
+fn durable_budget_recovery_is_refused_without_archive_support() {
+    let config = recovery_config(Path::new("unused"));
+    let errors = config.resolve(NOW).expect_err("a durable restore needs SQLite");
+    assert!(
+        errors.iter().any(|error| error.path == "archive"
+            && error.message.contains("no SQL archive support")),
+        "{errors:?}"
+    );
+}
+
+#[cfg(feature = "sqlite")]
 fn recovery_host(config: HostConfig, transport: Arc<dyn ModelTransport + Send + Sync>) -> Host {
+    use hyperreactor_kernel::host::testing::scene;
     let device = Arc::new(RecordingDevice::new(scene("https://example.com/boost-recovery", 1, 1)));
     let clock = Arc::new(ManualClock::new(NOW));
     let mut deps = HostDeps::new(device);
@@ -1146,6 +1342,7 @@ fn recovery_host(config: HostConfig, transport: Arc<dyn ModelTransport + Send + 
     Host::try_new(config, deps).expect("the durable host starts")
 }
 
+#[cfg(feature = "sqlite")]
 fn recovered_host(dir: &Path) -> (Host, Handle, Handle) {
     let config = recovery_config(dir);
     let planned = config.resolve(NOW).expect("the recovery fixture resolves").triggers;
@@ -1187,6 +1384,7 @@ fn recovered_host(dir: &Path) -> (Host, Handle, Handle) {
     (restarted, voice, burst)
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn recovery_first_explicit_ttl_edit_grants_immediately_and_a_later_unrelated_edit_does_not_extend() {
     let dir = temp_dir("recovery-explicit");
@@ -1227,6 +1425,7 @@ fn recovery_first_explicit_ttl_edit_grants_immediately_and_a_later_unrelated_edi
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn recovery_first_unrelated_edit_grants_no_raise_and_a_later_explicit_edit_grants_from_its_instant() {
     let dir = temp_dir("recovery-unrelated");

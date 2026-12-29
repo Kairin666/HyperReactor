@@ -4124,7 +4124,7 @@ impl Host {
         }
         // A trusted local Stop in the cross-thread mailbox preempts every new
         // delivery/turn before any model or program work starts here.
-        self.voice_tick(now);
+        self.prepare_admission(now);
         if self.estopped.is_some() {
             return 0;
         }
@@ -4370,6 +4370,8 @@ impl Host {
             return None;
         }
         let front = self.voice_state.front_pending().cloned()?;
+        // A direct voice indication can arrive between host steps.
+        self.apply_queued_config();
         let owner = match self.voice_owner_check() {
             Ok(owner) => owner,
             Err(code) => return self.voice_reject_pending_all(now, code),
@@ -4631,11 +4633,12 @@ impl Host {
         }
     }
 
-    /// Let the pending Query queue retry at the start of a step or drive. A
-    /// voice Stop latch is consumed first and clears the queue through estop.
-    fn voice_tick(&mut self, now: u64) {
+    /// Stop retains priority. A queued edit must affect the very next
+    /// admission, even when the caller delivers without an intervening step.
+    fn prepare_admission(&mut self, now: u64) {
         if self.voice_consume_control(now) { return; }
         if self.estopped.is_some() { return; }
+        self.apply_queued_config();
         self.voice_prune_rounds();
         self.voice_service_pending(now);
     }
@@ -4840,7 +4843,7 @@ impl Host {
         // Voice Stop and the trusted local mailbox are consumed before any new
         // scheduler/model/program/device work. A pending Query can be retried
         // here only after the Stop latch was checked and was not set.
-        self.voice_tick(now);
+        self.prepare_admission(now);
         if self.estopped.is_some() {
             // Still drain already-in-flight device receipts so a Stop that
             // interrupted a draining round settles it once; never start new
@@ -4929,7 +4932,7 @@ impl Host {
             let mut pass = 0;
             // Voice Stop can arrive from another thread during the previous
             // drive. Consume it before the scheduler offers any new turn.
-            self.voice_tick(now);
+            self.prepare_admission(now);
             if self.estopped.is_some() {
                 self.poll_device(now);
                 self.drive(now);
@@ -5477,7 +5480,7 @@ impl Host {
         // any device, model or program work in this pass. A latched Stop calls
         // the existing estop here, so a wake that skipped step still cannot
         // dispatch work.
-        self.voice_tick(now);
+        self.prepare_admission(now);
         let mut settle_only = self.estopped.is_some();
         let mut stopped_now = false;
         // The production candidate feed runs on the host thread: it only
@@ -7296,9 +7299,18 @@ impl Host {
     }
 
     /// Turn the kernel's configuration events into observation events.
+    fn apply_queued_config(&mut self) {
+        // Avoid a slot scan on the common no-edit path. The normal drive
+        // still settles terminal statuses even when no edits were queued.
+        if !self.harness.kernel().events.is_empty() {
+            self.drain_config_events();
+        }
+    }
+
     fn drain_config_events(&mut self) {
         let kernel_id = self.harness.kernel().id;
-        for event in self.harness.kernel_mut().drain_events() {
+        let events: Vec<_> = self.harness.kernel_mut().drain_config_queue().collect();
+        for crate::QueuedConfigEvent { event, parked } in events {
             let label = event
                 .after
                 .as_ref()
@@ -7322,6 +7334,23 @@ impl Host {
                     })
                 })
                 .collect();
+            // Replay each installation with its own timestamp and snapshot.
+            // The current kernel config may already be several edits ahead.
+            // A single replacement can change both lifecycle and budget.
+            if !parked
+                && matches!(
+                    event.kind,
+                    ConfigEventKind::Edited
+                        | ConfigEventKind::Retargeted
+                        | ConfigEventKind::Paused
+                        | ConfigEventKind::Resumed
+                )
+                && let (Some(handle), Some(config)) = (handle, event.after.as_ref())
+                && self.harness.kernel().config(handle).is_some()
+            {
+                let now = self.now.max(event.at_us);
+                self.sync_effective_budget(handle, config, event.at_us, now);
+            }
             match event.kind {
                 ConfigEventKind::Created => {
                     let source = event
@@ -7414,24 +7443,6 @@ impl Host {
                         None,
                         json!({"version": event.version.get(), "actor": actor, "changes": changes}),
                     );
-                    // The replacement is effective now (immediately, or once
-                    // the in-flight rounds drained). Read the kernel's effective
-                    // configuration here, never the event's parked target: a
-                    // managed `tg set` queues its Edited event before a Drain
-                    // replacement is installed. The tracked last-applied budget
-                    // decides whether voice (always refreshed) or the raise
-                    // (only on a real burst/TTL change) is reconciled.
-                    if let Some(handle) = handle
-                        && let Some(config) = self.harness.kernel().config(handle).cloned()
-                    {
-                        // `event.at_us` is the effective instant (when the
-                        // replacement became the kernel configuration), which
-                        // is the grant/TTL anchor. `self.now` is only the later
-                        // host step that processes the observation: a deadline
-                        // already elapsed by then must not be left live.
-                        let now = self.now.max(event.at_us);
-                        self.sync_effective_budget(handle, &config, event.at_us, now);
-                    }
                 }
                 kind => {
                     // Only a capability list is non-terminal. A fire-only

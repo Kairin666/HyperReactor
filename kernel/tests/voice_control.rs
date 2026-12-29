@@ -293,6 +293,51 @@ fn disabled_voice_has_no_events_no_requests_and_stop_does_not_estop() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn direct_voice_query_observes_the_latest_lane_binding_before_a_host_step() {
+    use hyperreactor_kernel::contract::{ConfigVersion, config::RpmClass};
+    let mut booted = boot_doc(doc(
+        Some(voice_on()),
+        admission(1, 6, 1, 2),
+        vec![voice_trigger(
+            json!({"rpm_class": "voice"}),
+            ALL_RIGHTS,
+            "reactor",
+        )],
+    ));
+    let owner = booted.handles[0];
+    let voice = booted.host.kernel().config(owner).unwrap().clone();
+    let mut shared = (*voice).clone();
+    shared.limits.budget.rpm_class = RpmClass::Shared;
+    let gate = VoiceGate::local();
+    booted
+        .host
+        .kernel_mut()
+        .replace_config(
+            owner,
+            Arc::new(shared),
+            ConfigVersion::new(2).unwrap(),
+            NOW + 1,
+        )
+        .unwrap();
+    let query = gate.query(1, 10, "first", None, NOW + 1).unwrap();
+    let ack = booted.host.voice_indication(query, NOW + 1);
+    assert_eq!(ack.kind, VoiceAckKind::Rejected);
+    assert_eq!(ack.reason.as_deref(), Some("no_voice_owner"));
+    assert_eq!(booted.transport.len(), 0);
+
+    booted
+        .host
+        .kernel_mut()
+        .replace_config(owner, voice, ConfigVersion::new(3).unwrap(), NOW + 2)
+        .unwrap();
+    let query = gate.query(2, 11, "second", None, NOW + 2).unwrap();
+    let ack = booted.host.voice_indication(query, NOW + 2);
+    assert_eq!(ack.kind, VoiceAckKind::Accepted, "{ack:?}");
+    assert_eq!(booted.transport.len(), 1);
+    booted.host.shutdown();
+}
+
+#[test]
 fn a_successful_voice_query_preserves_an_unrelated_direct_denial() {
     let mut booted = boot_doc(doc(
         Some(voice_on()), admission(1, 6, 1, 2),

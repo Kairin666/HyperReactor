@@ -453,6 +453,14 @@ pub enum Outcome {
     Stale,
 }
 
+/// The command receipt for a parked edit is observable immediately. Only
+/// the later installation can change admission. Keep this distinction in
+/// the queue, outside the public event and checkpoint formats.
+struct QueuedConfigEvent {
+    event: ConfigEvent,
+    parked: bool,
+}
+
 pub struct Kernel {
     // Immutable pixels may be shared by independently authorized deployers
     // of this kernel. No worker handles or permissions live in this cache.
@@ -470,7 +478,7 @@ pub struct Kernel {
     /// trigger of their own.
     clock: u64,
     /// Configuration and lifecycle events of contract-configured instances.
-    events: VecDeque<ConfigEvent>,
+    events: VecDeque<QueuedConfigEvent>,
     /// Additive periodic-tick ledger observations, drained by the host.
     tick_events: VecDeque<crate::triggers::TickEvent>,
     /// Additive broadcast-event merge/drop receipts, drained by the host.

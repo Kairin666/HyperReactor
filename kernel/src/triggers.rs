@@ -1255,7 +1255,7 @@ impl Kernel {
             .config
             .clone()
             .expect("the instance was just bound");
-        self.events.push_back(ConfigEvent::created(&Snapshot {
+        self.record_config_event(ConfigEvent::created(&Snapshot {
             version: ConfigVersion::FIRST,
             at_us: now,
             by: Actor::Host,
@@ -1736,16 +1736,19 @@ impl Kernel {
         }
     }
 
-    /// Put events a caller produced into the kernel queue.
-    pub(crate) fn push_events(&mut self, events: impl IntoIterator<Item = ConfigEvent>) {
-        self.events.extend(events);
+    fn record_config_event(&mut self, event: ConfigEvent) {
+        self.events.push_back(crate::QueuedConfigEvent { event, parked: false });
     }
 
     /// Take every event that is due, in order. Terminal events are produced
     /// here, so a caller sees them after any call that ended an instance.
     pub fn drain_events(&mut self) -> Vec<ConfigEvent> {
+        self.drain_config_queue().map(|queued| queued.event).collect()
+    }
+
+    pub(super) fn drain_config_queue(&mut self) -> impl Iterator<Item = crate::QueuedConfigEvent> {
         self.settle();
-        self.events.drain(..).collect()
+        self.events.drain(..)
     }
 
     /// Turn every terminal status that has not been reported yet into an event.
@@ -1779,7 +1782,7 @@ impl Kernel {
                 Status::Exhausted => ConfigEvent::exhausted(&snapshot, at),
                 _ => ConfigEvent::revoked(&snapshot, at, snapshot.by.clone(), None),
             };
-            self.events.push_back(event);
+            self.record_config_event(event);
             self.slots[slot].terminal_reported = true;
         }
     }
@@ -3015,7 +3018,7 @@ impl Kernel {
         s.version = version;
         s.updated_at_us = now;
         if emit {
-            self.events.push_back(event);
+            self.record_config_event(event);
         }
         if missing_run {
             // A model slot whose parked program replacement needs RUN cannot
