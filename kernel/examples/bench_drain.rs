@@ -18,6 +18,9 @@
 //!
 //! Run: `cargo run --offline --release --all-features --example bench_drain`
 
+#[path = "support/bench_machine.rs"]
+mod bench_machine;
+
 use hyperreactor_kernel::{
     host::parser::{Event as ParseEvent, Parser},
     inference::Protocol,
@@ -245,16 +248,6 @@ fn one_event_per_call(label: &str, fragments: usize) -> Row {
     row
 }
 
-fn machine() -> String {
-    let cpu = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unknown cpu".to_owned());
-    let cores = std::env::var("NUMBER_OF_PROCESSORS").unwrap_or_else(|_| "?".to_owned());
-    format!(
-        "{cpu}; {cores} logical processors; {}-{}",
-        std::env::consts::ARCH,
-        std::env::consts::OS
-    )
-}
-
 fn main() {
     let profile = if cfg!(debug_assertions) {
         "dev (unoptimized)"
@@ -262,7 +255,7 @@ fn main() {
         "release"
     };
     println!("bench_drain: synthetic streams, no model, no network, no device");
-    println!("machine: {}", machine());
+    println!("machine: {}", bench_machine::machine());
     println!(
         "profile {profile}; {SAMPLES} samples per row after {WARMUP} warmup rounds; \
          nearest-rank percentiles"

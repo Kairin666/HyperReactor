@@ -22,6 +22,9 @@
 //!
 //! Run: `cargo run --offline --release --all-features --example bench_assembly`
 
+#[path = "support/bench_machine.rs"]
+mod bench_machine;
+
 use hyperreactor_kernel::{
     budget::ModelLimits,
     host::assembly::core_tools,
@@ -164,16 +167,6 @@ impl Row {
     }
 }
 
-fn machine() -> String {
-    let cpu = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unknown cpu".to_owned());
-    let cores = std::env::var("NUMBER_OF_PROCESSORS").unwrap_or_else(|_| "?".to_owned());
-    format!(
-        "{cpu}; {cores} logical processors; {}-{}",
-        std::env::consts::ARCH,
-        std::env::consts::OS
-    )
-}
-
 /// The immutable content of the scenario: one system prefix, `DELTAS`
 /// checkpoint deltas and the real core tool catalog.
 struct Content {
@@ -273,7 +266,7 @@ fn main() {
     let prefix_tokens: u64 = items.iter().map(|s| s.estimate().tokens).sum();
     let prefix_bytes: usize = items.iter().map(|s| s.byte_len()).sum::<usize>() + tools.byte_len();
     println!("bench_assembly: synthetic rounds, no model, no network, no device");
-    println!("machine: {}", machine());
+    println!("machine: {}", bench_machine::machine());
     println!(
         "profile {profile}; {SAMPLES} samples per row after {WARMUP} warmup rounds; \
          nearest-rank percentiles"
