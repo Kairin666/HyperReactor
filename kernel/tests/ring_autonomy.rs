@@ -677,6 +677,132 @@ fn ring2_pure_macro_trial_runs_only_the_ring1_published_character_in_one_round()
     assert!(rig.events("macro.invoked").len() == 1, "no second invocation started");
 }
 
+/// Pure-macro worker: the grant is withdrawn while work is queued. Ring 2
+/// emits the bound character and the macro submits two independent clicks;
+/// the first is held at the device before it starts and the second waits in
+/// the kernel action queue, so it has not reached the device yet. Revoking the
+/// use grant withdraws both: the queued click never reaches the device, the
+/// held one is cancelled without applying, and the next round no longer
+/// advertises the character.
+#[test]
+fn ring2_pure_macro_grant_revoked_while_work_is_queued_sends_no_new_effect() {
+    let scripts = vec![
+        // 1. Before publication: a silent Symbols round with no tools at all.
+        vec![done()],
+        // 2. Ring 1 publishes and binds a macro with two independent clicks.
+        vec![
+            answer(
+                "d1",
+                "define",
+                &json!({
+                    "target": "T2",
+                    "code": "A",
+                    "steps": [
+                        {"click": {"x": 30, "y": 40}},
+                        {"click": {"x": 50, "y": 60}}
+                    ]
+                })
+                .to_string(),
+            ),
+            done(),
+        ],
+        // 3. Ring 2 emits the bound character; both macro clicks are submitted.
+        vec![delta("A"), done()],
+        // 4. After revocation: a silent round advertises no action character.
+        vec![done()],
+        // 5. The revoked character in output is refused and reaches no effect.
+        vec![delta("A"), done()],
+    ];
+    let mut rig = Rig::start(&pure_macro_case(), scripts);
+    let t2 = rig.handle("T2");
+    rig.deliver("r2");
+    let requests = rig.transport.requests();
+    assert_eq!(requests.len(), 1, "one silent round before publication");
+    assert!(!suffix_text(&requests[0]).contains("A=T2.A"), "no character is advertised before Ring 1 publishes");
+    assert!(rig.acts().is_empty(), "nothing ran before a macro existed");
+
+    rig.deliver("r1");
+    assert_eq!(rig.events("macro.published").len(), 1, "macro published: {:?}", rig.refused());
+    assert!(rig.acts().is_empty(), "publishing binds, it does not act");
+
+    // Hold the first click at the device before it starts; the second click
+    // stays queued behind it in the kernel action scheduler.
+    rig.device.hold_acts(true);
+    let started = rig.host.deliver(Event::ExternalChannel { channel: "r2".to_owned() }, rig.now);
+    assert_eq!(started, 1, "Ring 2 round started");
+    rig.now += 1_000;
+    assert!(
+        rig.until(|rig| {
+            rig.events("macro.invoked").len() == 1
+                && rig.events("effect.queued").len() == 2
+                && rig.device.held_tickets().len() == 1
+        }),
+        "the macro submitted both clicks and the first reached the device: queued={} dispatched={} acts={} held={} finished={}",
+        rig.events("effect.queued").len(),
+        rig.events("effect.dispatched").len(),
+        rig.acts().len(),
+        rig.device.held_tickets().len(),
+        rig.events("macro.finished").len()
+    );
+    let acts_before_revoke = rig.acts().len();
+    assert_eq!(acts_before_revoke, 1, "only the first click reached the device; the second is still queued: {:?}", rig.acts());
+    assert_eq!(rig.events("effect.queued").len(), 2, "both macro clicks were accepted by the kernel");
+    assert_eq!(rig.events("effect.dispatched").len(), 1, "only the first click was dispatched before revocation");
+    assert!(rig.events("effect.applied").is_empty(), "the held click has not applied");
+    assert!(rig.events("macro.finished").is_empty(), "the macro is still running");
+
+    let grant = rig
+        .host
+        .macro_runner()
+        .grants()
+        .list(Principal::Trigger(t2), "T2.A", 1)
+        .into_iter()
+        .find(|grant| grant.level == Level::Use)
+        .expect("T2 holds the version-pinned use grant")
+        .id;
+    rig.host.macro_runner_mut().revoke(None, grant).expect("host revokes use");
+    assert!(
+        rig.until(|rig| rig.events("macro.finished").len() == 1),
+        "revocation cancels the macro with queued work: {:?}",
+        rig.refused()
+    );
+    let finished = rig.events("macro.finished");
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].data["kind"], "cancelled", "{}", finished[0].data);
+    assert!(
+        finished[0].data["outcome"].as_str().unwrap_or_default().contains("GrantRevoked"),
+        "{}",
+        finished[0].data
+    );
+    let steps = finished[0].data["steps"].to_string();
+    assert!(!steps.contains("Done"), "no macro step succeeded after the revocation: {steps}");
+    assert_eq!(rig.acts().len(), acts_before_revoke, "the queued click never reached the device: {:?}", rig.acts());
+    assert!(rig.device.held_tickets().is_empty(), "the held device act was withdrawn");
+    assert!(!rig.device.cancels().is_empty(), "the host sent a cancel for the queued work");
+    assert!(
+        rig.until(|rig| rig.host.rounds().is_empty() && rig.host.llm_rounds().is_empty()),
+        "the Ring 2 round settles after cancellation: {:?}",
+        rig.refused()
+    );
+    assert_eq!(rig.events("effect.applied").len(), 0, "neither click applied: {:?}", rig.events("effect.applied"));
+    assert_eq!(rig.events("macro.invoked").len(), 1, "no second invocation started");
+
+    // The next round no longer advertises the revoked character, and a forged
+    // or late character reaches no device effect.
+    rig.deliver("r2");
+    let requests = rig.transport.requests();
+    let menu = suffix_text(&requests[3]);
+    assert!(!menu.contains("A=T2.A"), "a revoked grant is not advertised: {menu}");
+    rig.deliver("r2");
+    assert_eq!(rig.transport.requests().len(), 5, "the revoked-character round was one request");
+    assert_eq!(rig.acts().len(), acts_before_revoke, "the revoked character reached no new device effect");
+    assert_eq!(rig.events("macro.invoked").len(), 1, "no second invocation started");
+    assert_eq!(rig.events("macro.finished").len(), 1);
+    let refused = rig.refused();
+    assert_eq!(refused.len(), 1, "the cancelled macro reported one refused intent: {refused:?}");
+    assert_eq!(refused[0].data["reason"], "the macro was cancelled: GrantRevoked");
+}
+
 /// A click macro whose coordinates come from typed parameters.
 fn click_macro_def(id: &str, required: bool) -> Value {
     let params = if required {
