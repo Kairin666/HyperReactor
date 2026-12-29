@@ -356,3 +356,5 @@ mod combined_recovery_edges;
 mod combined_program_pending;
 #[path = "recovery_process/combined_program_applied.rs"]
 mod combined_program_applied;
+#[path = "recovery_process/combined_macro_pending.rs"]
+mod combined_macro_pending;
