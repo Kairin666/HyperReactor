@@ -27,7 +27,7 @@ use hyperreactor_kernel::{
         config::HostConfig,
         testing::{RecordingOutput, scene},
     },
-    obs::EventKind,
+    obs::{EventKind, Subscription},
     security::{Mode as SecurityMode, Policy as SecurityPolicy, Rule},
     transport::{
         TransportEvent,
@@ -465,7 +465,126 @@ fn invalid_wall_clock_plans_fail_before_any_round() {
     }
 }
 
-fn main() {
+// The host retains only a bounded suffix of its events. Drain a cursor as
+// the run progresses. Retain only the fields used in the report.
+#[derive(Default)]
+struct Measurements {
+    started: usize,
+    committed: usize,
+    aborted: usize,
+    assembled: Vec<RoundSample>,
+    capture_latencies: Vec<u64>,
+    lead_vals: Vec<u64>,
+    selected_complete: usize,
+    missing: BTreeMap<String, usize>,
+    dropped: BTreeMap<String, usize>,
+}
+
+struct RoundSample {
+    at_us: u64,
+    complete: bool,
+    planned: u64,
+    filled: u64,
+    unique: u64,
+    missing: u64,
+    ready_hits: u64,
+    post_encodes: u64,
+}
+
+impl Measurements {
+    fn collect(&mut self, cursor: &mut Subscription) -> Result<(), String> {
+        let events = cursor.poll();
+        if cursor.lagged() != 0 {
+            return Err(format!("wall-clock diagnostic lost {} events before collection", cursor.lagged()));
+        }
+        for event in events {
+            match event.kind {
+                EventKind::RoundStarted => self.started += 1,
+                EventKind::RoundCommitted => self.committed += 1,
+                EventKind::RoundAborted => self.aborted += 1,
+                EventKind::RoundAssembled => {
+                    let media = &event.data["media"][0];
+                    let number = |key: &str| media[key].as_u64().unwrap_or(0);
+                    self.assembled.push(RoundSample {
+                        at_us: event.at_us,
+                        complete: media["complete"].as_bool().unwrap_or(false),
+                        planned: number("planned"),
+                        filled: number("filled"),
+                        unique: number("unique"),
+                        missing: number("missing"),
+                        ready_hits: number("ready_hits"),
+                        post_encodes: number("post_trigger_encodes"),
+                    });
+                }
+                EventKind::FrameCaptured => {
+                    let captured = event.data["captured_us"].as_u64().unwrap_or(event.at_us);
+                    self.capture_latencies.push(event.at_us.saturating_sub(captured));
+                }
+                EventKind::FrameSelected => {
+                    if let Some(deadline) = event.data["deadline_us"].as_u64() {
+                        self.lead_vals.push(deadline.saturating_sub(event.at_us));
+                        if event.data["complete"].as_bool() == Some(true) {
+                            self.selected_complete += 1;
+                        }
+                    }
+                }
+                EventKind::FrameMissing | EventKind::FrameDropped => {
+                    let reasons = if event.kind == EventKind::FrameMissing { &mut self.missing } else { &mut self.dropped };
+                    let reason = event.data["reason"].as_str().unwrap_or("(no reason field)");
+                    *reasons.entry(reason.to_owned()).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn wall_clock_counts_span_ring_wraps_without_double_counting() {
+    use hyperreactor_kernel::obs::EventBus;
+    use serde_json::json;
+    let bus = EventBus::new(3);
+    let mut cursor = bus.subscribe();
+    let mut samples = Measurements::default();
+    for i in 1..=5 {
+        bus.emit(i, EventKind::RoundStarted, None, None, json!(null));
+        bus.emit(i, EventKind::RoundAssembled, None, None, json!({"media": [{"complete": true, "filled": i}]}));
+        bus.emit(i, EventKind::RoundCommitted, None, None, json!(null));
+        samples.collect(&mut cursor).unwrap();
+        samples.collect(&mut cursor).unwrap();
+    }
+    bus.emit(12, EventKind::FrameCaptured, None, None, json!({"captured_us": 8}));
+    bus.emit(15, EventKind::FrameSelected, None, None, json!({"deadline_us": 20, "complete": true}));
+    bus.emit(16, EventKind::FrameSelected, None, None, json!({"complete": true}));
+    samples.collect(&mut cursor).unwrap();
+    bus.emit(17, EventKind::RoundAborted, None, None, json!(null));
+    bus.emit(18, EventKind::FrameDropped, None, None, json!({"reason": "capacity"}));
+    bus.emit(19, EventKind::FrameMissing, None, None, json!({}));
+    samples.collect(&mut cursor).unwrap();
+    assert!(bus.dropped() > 0);
+    assert_eq!((samples.started, samples.committed, samples.aborted), (5, 5, 1));
+    assert_eq!(samples.assembled.iter().map(|s| s.filled).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+    assert_eq!(samples.capture_latencies, [4]);
+    assert_eq!(samples.lead_vals, [5]);
+    assert_eq!(samples.selected_complete, 1);
+    assert_eq!(samples.dropped["capacity"], 1);
+    assert_eq!(samples.missing["(no reason field)"], 1);
+}
+
+#[test]
+fn a_lagging_wall_clock_reader_cannot_publish_a_partial_summary() {
+    let bus = hyperreactor_kernel::obs::EventBus::new(1);
+    let mut cursor = bus.subscribe();
+    let mut samples = Measurements::default();
+    for i in 1..=2 {
+        bus.emit(i, EventKind::RoundStarted, None, None, serde_json::Value::Null);
+    }
+    assert!(samples.collect(&mut cursor).is_err());
+    assert_eq!(samples.started, 0);
+}
+
+fn main() -> Result<(), String> {
     let (options, run_for) = parse_options(std::env::args().skip(1)).unwrap_or_else(|error| {
         eprintln!("w45_wall_clock: {error}");
         std::process::exit(2);
@@ -497,6 +616,8 @@ fn main() {
             deps.clock = clock.clone();
             deps.output = Arc::new(RecordingOutput::new());
             let mut host = Host::new(config, deps);
+            let mut cursor = host.bus().subscribe();
+            let mut samples = Measurements::default();
             let trigger = trigger_config(&options, fps, formats);
             host.register(0, Ring::Reactor, Rights::ALL, Arc::new(trigger), clock.now_us())
                 .expect("the periodic wall-clock Trigger registers");
@@ -517,27 +638,25 @@ fn main() {
                 for block in host.preroll().prepared() {
                     prepared_seen.entry(block.deadline_us).or_insert((now, block.prepared_us, block.complete, block.missing.len()));
                 }
+                samples.collect(&mut cursor)?;
                 thread::sleep(Duration::from_micros(200));
             }
             let wall_ms = started_wall.elapsed().as_millis();
-            let events = host.bus().snapshot(0);
-            let count = |kind: EventKind| events.iter().filter(|event| event.kind == kind).count();
-            let started = count(EventKind::RoundStarted);
-            let committed = count(EventKind::RoundCommitted);
-            let aborted = count(EventKind::RoundAborted);
-            let assembled: Vec<_> = events.iter().filter(|event| event.kind == EventKind::RoundAssembled).collect();
+            samples.collect(&mut cursor)?;
+            let Measurements {
+                started, committed, aborted, assembled, capture_latencies, lead_vals, selected_complete,
+                missing: missing_reasons, dropped: dropped_reasons,
+            } = samples;
             let (mut planned, mut filled, mut unique, mut missing, mut ready_hits, mut post_encodes) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
             let mut complete_rounds = 0u32;
-            for (index, event) in assembled.iter().enumerate() {
-                let media = event.data["media"].as_array().and_then(|items| items.first()).cloned().unwrap_or(serde_json::Value::Null);
-                let number = |key: &str| media[key].as_u64().unwrap_or(0);
-                let complete = media["complete"].as_bool().unwrap_or(false);
-                planned += number("planned");
-                filled += number("filled");
-                unique += number("unique");
-                missing += number("missing");
-                ready_hits += number("ready_hits");
-                post_encodes += number("post_trigger_encodes");
+            for (index, sample) in assembled.iter().enumerate() {
+                let complete = sample.complete;
+                planned += sample.planned;
+                filled += sample.filled;
+                unique += sample.unique;
+                missing += sample.missing;
+                ready_hits += sample.ready_hits;
+                post_encodes += sample.post_encodes;
                 if complete {
                     complete_rounds += 1;
                 }
@@ -545,26 +664,18 @@ fn main() {
                     "W45ROUND mode={mode} fps={fps} lead_us={} delay_us={} round={index} at_us={} complete={complete} planned={} filled={} unique={} missing={} ready_hits={} post_trigger_encodes={}",
                     options.lead_us,
                     options.delay_us,
-                    event.at_us,
-                    number("planned"),
-                    number("filled"),
-                    number("unique"),
-                    number("missing"),
-                    number("ready_hits"),
-                    number("post_trigger_encodes"),
+                    sample.at_us,
+                    sample.planned,
+                    sample.filled,
+                    sample.unique,
+                    sample.missing,
+                    sample.ready_hits,
+                    sample.post_encodes,
                 );
             }
             let ready = host.preroll().ready_stats();
-            let captured: Vec<_> = events.iter().filter(|event| event.kind == EventKind::FrameCaptured).collect();
-            let capture_latency = |event: &&hyperreactor_kernel::obs::ObsEvent| {
-                event.at_us.saturating_sub(event.data["captured_us"].as_u64().unwrap_or(event.at_us))
-            };
-            let capture_latencies: Vec<u64> = captured.iter().map(capture_latency).collect();
             let capture_avg = if capture_latencies.is_empty() { 0 } else { capture_latencies.iter().sum::<u64>() / capture_latencies.len() as u64 };
-            let selected: Vec<_> = events.iter().filter(|event| event.kind == EventKind::FrameSelected && event.data["deadline_us"].is_u64()).collect();
-            let lead_vals: Vec<u64> = selected.iter().filter_map(|event| event.data["deadline_us"].as_u64().map(|deadline| deadline.saturating_sub(event.at_us))).collect();
             let lead_avg = if lead_vals.is_empty() { 0 } else { lead_vals.iter().sum::<u64>() / lead_vals.len() as u64 };
-            let selected_complete = selected.iter().filter(|event| event.data["complete"].as_bool().unwrap_or(false)).count();
             let prepared_blocks: Vec<&(u64, u64, bool, usize)> = prepared_seen.values().collect();
             let encode_obs: Vec<u64> = prepared_blocks.iter().map(|(observed, submitted, _, _)| observed.saturating_sub(*submitted)).collect();
             let encode_avg = if encode_obs.is_empty() { 0 } else { encode_obs.iter().sum::<u64>() / encode_obs.len() as u64 };
@@ -575,11 +686,11 @@ fn main() {
             let observed_complete = prepared_blocks.iter().filter(|(_, _, complete, _)| *complete).count();
             println!(
                 "W45STAGES mode={mode} fps={fps} captured={} capture_latency_us_avg={capture_avg} capture_latency_us_min={} capture_latency_us_max={} gen_avg_us={} selected={} selected_complete={} submit_lead_us_avg={lead_avg} submit_lead_us_min={} submit_lead_us_max={} prepared_blocks={} prepared_complete={observed_complete} observed_before_deadline={ready_in_time} observed_late={ready_late} submit_to_observed_us_avg={encode_avg} submit_to_observed_us_min={} submit_to_observed_us_max={} deadline_margin_us_avg={margin_avg} deadline_margin_us_min={} deadline_margin_us_max={} missing_prepared={}",
-                captured.len(),
+                capture_latencies.len(),
                 capture_latencies.iter().min().copied().unwrap_or(0),
                 capture_latencies.iter().max().copied().unwrap_or(0),
                 device.generation_us_avg(),
-                selected.len(),
+                lead_vals.len(),
                 selected_complete,
                 lead_vals.iter().min().copied().unwrap_or(0),
                 lead_vals.iter().max().copied().unwrap_or(0),
@@ -602,15 +713,10 @@ fn main() {
                 ready.hits,
                 ready.misses,
                 ready.rejected,
-                count(EventKind::FrameMissing),
-                count(EventKind::FrameDropped),
+                missing_reasons.values().sum::<usize>(),
+                dropped_reasons.values().sum::<usize>(),
             );
-            for (kind, label) in [(EventKind::FrameMissing, "missing"), (EventKind::FrameDropped, "dropped")] {
-                let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
-                for event in events.iter().filter(|event| event.kind == kind) {
-                    let reason = event.data["reason"].as_str().unwrap_or("(no reason field)").to_owned();
-                    *reasons.entry(reason).or_default() += 1;
-                }
+            for (reasons, label) in [(missing_reasons, "missing"), (dropped_reasons, "dropped")] {
                 if !reasons.is_empty() {
                     let text: Vec<String> = reasons.iter().map(|(reason, count)| format!("{count}x {reason}")).collect();
                     println!("W45REASONS mode={mode} fps={fps} kind={label} {}", text.join(" | "));
@@ -619,4 +725,5 @@ fn main() {
             drop(host);
         }
     }
+    Ok(())
 }
