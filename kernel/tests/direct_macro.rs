@@ -2417,7 +2417,8 @@ fn validity_only_macro_without_evidence_still_calls_and_signals_after_expiry() {
     q_signal_cfg.lifecycle.renew_mode = RenewMode::Auto;
     rig.register_manual("QSig", 4, Ring::Reactor, Rights::ALL, q_signal_cfg);
     let q_signal = rig.handle("QSig");
-    assert!(rig.host.kernel_mut().set_call_grant(macro_handle, q_signal, true), "the no-evidence Macro is authorized to send its named positive-control signal");
+    let q_signal_target = rig.host.kernel().target(q_signal).expect("QSig has a callable Program target");
+    assert!(rig.host.kernel_mut().set_call_grant(macro_handle, q_signal_target, true), "the no-evidence Macro is authorized to send its named positive-control signal");
 
     let started_at = rig.now;
     assert_eq!(rig.start_delivery("go"), 1, "the evidence-free root Program starts");
