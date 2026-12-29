@@ -213,6 +213,10 @@
 
 ## 5. 配方绑定
 
+`Host` 中以程序为目标注册的 Trigger，可以通过已授权的 `tg set` 或宿主的 `replace_config` 切换到模型。首次切换生效后，若尚无配方且 `context.anchor` 为 `base`，宿主在下一次调度前按当前配置和权限绑定空前缀。停放的修改需等旧轮结束。切换不会授予归档编辑权。已有配方的 Trigger 经过程序轮再切回模型时保留原历史。
+
+未解析的锚点不会退回空前缀。若首次绑定失败，同一代 Trigger 在后续编辑生效时可以重试，例如将锚点明确改回 `base`。重试资格仅在当前宿主内存中保留，不写入检查点。重启后需核对恢复的配方，单独使用 `Kernel` 的应用仍需自行提供前缀。可运行 `cargo test --offline --locked --manifest-path kernel/Cargo.toml --test trigger_wiring first_model_after_program` 复验。
+
 `Kernel::bind_config_prompt(h, prefix)` 只接收宿主给的不可变前缀，后缀全部来自配置；注册与每次配置替换（hot 立即、drain 排空后）都会 `rebind`。`Kernel::check_config_binding(config, prefix)` 回答“能不能绑、为什么”，创建实例之前先问它：
 
 | 配置 | 内核 |

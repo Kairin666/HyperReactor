@@ -867,6 +867,9 @@ pub struct Host {
     /// live handle, with the original grant anchor of any active raise. Host
     /// state only: admission is the authority for whether the grant is live.
     budget_applied: HashMap<Handle, AppliedBudget>,
+    /// Failed first program-to-model bindings only. The full handle prevents
+    /// a later unbound model in the same slot from inheriting a retry.
+    pending_model_bindings: HashMap<usize, Handle>,
     /// Shared context archive (SQL text, Keep/Delete/Edit, commit history).
     #[cfg(feature = "sqlite")]
     archive: crate::archive_host::ArchiveHost,
@@ -1325,6 +1328,7 @@ impl Host {
             config,
             harness,
             budget_applied: HashMap::new(),
+            pending_model_bindings: HashMap::new(),
             #[cfg(feature = "sqlite")]
             archive,
             #[cfg(feature = "sqlite")]
@@ -2041,21 +2045,15 @@ impl Host {
         self.runners.iter().any(|runner| runner.busy())
     }
 
-    /// Bind a configuration to a vacant slot. The kernel validates it; the
-    /// host reports the creation on the bus.
-    pub fn register(
-        &mut self,
-        slot: usize,
-        ring: Ring,
+    fn check_symbol_offers(
+        &self,
+        config: &TriggerConfig,
         rights: crate::Rights,
-        config: Arc<TriggerConfig>,
-        now: u64,
-    ) -> Result<Handle, RegisterError> {
-        // A Symbols Trigger must bind something it may execute before it is
-        // registered: no request is sent for an inert table.
+    ) -> Result<(), RegisterError> {
+        // A Symbols Trigger must bind something it may execute.
         let symbol_offers = self
             .kernel()
-            .config_symbol_offers(&config)
+            .config_symbol_offers(config)
             .map_err(RegisterError::Binding)?;
         // A static symbol whose action has no host effect mapping would be
         // advertised and then refused only after a model round was paid for.
@@ -2073,8 +2071,24 @@ impl Host {
                 .iter()
                 .any(|(_, offer)| rights.contains(crate::prompt::offer_rights(offer)))
         {
-            return Err(RegisterError::Binding(crate::prompt::BindError::NoUsableSymbol));
+            return Err(RegisterError::Binding(
+                crate::prompt::BindError::NoUsableSymbol,
+            ));
         }
+        Ok(())
+    }
+
+    /// Bind a configuration to a vacant slot. The kernel validates it; the
+    /// host reports the creation on the bus.
+    pub fn register(
+        &mut self,
+        slot: usize,
+        ring: Ring,
+        rights: crate::Rights,
+        config: Arc<TriggerConfig>,
+        now: u64,
+    ) -> Result<Handle, RegisterError> {
+        self.check_symbol_offers(&config, rights)?;
         // Voice and temporary-raise budgets are binding effects of the host.
         // Refuse a value the configured admission cannot honour before any
         // slot is taken, instead of accepting a field that can never apply.
@@ -7447,6 +7461,43 @@ impl Host {
         }
     }
 
+    // A Trigger registered as a program has no model recipe. Bind it on the
+    // first effective switch, before admission snapshots the next turn. Read
+    // the live config because a second edit may already have superseded it.
+    fn bind_first_model_after_program(&mut self, handle: Handle) {
+        self.pending_model_bindings.remove(&handle.slot);
+        let Some(slot) = self.kernel().lookup(handle) else {
+            return;
+        };
+        let Some(config) = slot.config.as_ref() else {
+            return;
+        };
+        if slot.recipe.is_some() || config.target.kind != TargetKind::Llm {
+            return;
+        }
+        // Only a fresh base needs no source authority. Keep existing history
+        // and archive ownership untouched, including any revoked grants.
+        if slot.active == 0
+            && config.context.anchor == "base"
+            && self.check_symbol_offers(config, slot.rights).is_ok()
+        {
+            let protocol = assembly::protocol_of(config);
+            let names = assembly::core_tool_names_for(self, slot.ring, protocol);
+            if let Some(point) = assembly::prefix_for_names(config, &names) {
+                let allowed = assembly::allowed_core_names(self, handle, slot.ring, protocol);
+                if self
+                    .kernel_mut()
+                    .bind_config_prompt_with_core(handle, point, Arc::new(allowed))
+                {
+                    return;
+                }
+            }
+        }
+        // Retry only on a subsequent effective edit. Never poll or infer
+        // eligibility from an empty recipe alone.
+        self.pending_model_bindings.insert(handle.slot, handle);
+    }
+
     fn drain_config_events(&mut self) {
         let kernel_id = self.harness.kernel().id;
         let events: Vec<_> = self.harness.kernel_mut().drain_config_queue().collect();
@@ -7490,9 +7541,20 @@ impl Host {
             {
                 let now = self.now.max(event.at_us);
                 self.sync_effective_budget(handle, config, event.at_us, now);
+                let switched = config.target.kind == TargetKind::Llm
+                    && event
+                        .before
+                        .as_ref()
+                        .is_some_and(|c| c.target.kind == TargetKind::Program);
+                if switched || self.pending_model_bindings.get(&handle.slot) == Some(&handle) {
+                    self.bind_first_model_after_program(handle);
+                }
             }
             match event.kind {
                 ConfigEventKind::Created => {
+                    if let Some(handle) = handle {
+                        self.pending_model_bindings.remove(&handle.slot);
+                    }
                     let source = event
                         .after
                         .as_ref()
@@ -7625,6 +7687,9 @@ impl Host {
                             self.harness.kernel_mut().unbind_voice(handle);
                             self.harness.kernel_mut().withdraw_burst(handle);
                             self.budget_applied.remove(&handle);
+                            if self.pending_model_bindings.get(&handle.slot) == Some(&handle) {
+                                self.pending_model_bindings.remove(&handle.slot);
+                            }
                         }
                         self.bus.emit(
                             event.at_us,
