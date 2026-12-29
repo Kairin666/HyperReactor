@@ -2902,6 +2902,10 @@ fn durable_edit_doc(name: &str) -> (Value, std::path::PathBuf) {
 }
 
 #[cfg(feature = "sqlite")]
+#[path = "trigger_wiring/rewind.rs"]
+mod rewind;
+
+#[cfg(feature = "sqlite")]
 #[test]
 fn recovering_a_parked_edit_cannot_reuse_its_version_for_another_candidate() {
     let (doc, dir) = durable_edit_doc("restart");

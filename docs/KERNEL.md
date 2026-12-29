@@ -84,6 +84,10 @@
 
 当 `context.rewind_after` 将下一轮的前缀回退到本周期的归档锚点时，宿主保留该前缀的来源，发送请求前重新检查读取权限。若随后应用的 `context.edit` 成功，新节点成为来源。若编辑被拒绝，回退后的前缀和来源保持不变。回退不会改写已提交的历史。
 
+持久检查点用可选的 `recipe.rewind_depth` 记录当前回绕周期已经完成的提交次数。恢复时，宿主沿已保存前缀的父链找回周期起点，不沿编辑审计链接返回旧分支。深度只允许 1 到 99，并且不能超过实际父链长度。周期结束或编辑换掉当前前缀后，检查点省略该字段。旧快照缺少该字段时，从已保存的前缀开始新周期。旧读取器会拒绝包含该字段的文件，回退时需使用升级前配套保存的检查点和归档。
+
+运行 `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test trigger_wiring -- rewind_after_restart_` 可复验连续重启、模型编辑、配置编辑及旧快照。
+
 **诊断事件**（`Harness::drain_anchor_events`，不在契约事件队列里）：`Bound { trigger, anchor, node, prefix, trimmed }` 与 `Refused { trigger, anchor, reason }`。`new` / `copy` / `reincarnate` 的回执形状不变（仍是 id 字符串），裁剪了多少、哪一段、为什么在 `Bound` 事件的 `trimmed` 里。继承来的节点派生前缀不重绑，不发 `Bound`；授权失败发 `Refused { reason: Denied }`。
 
 ### 2.2 Ring 暴露

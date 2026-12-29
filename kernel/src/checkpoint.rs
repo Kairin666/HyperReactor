@@ -104,6 +104,10 @@ pub struct RecipeCheckpoint {
     /// Omitting it preserves the serialized bytes of earlier checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_node: Option<i64>,
+    /// Commits since the current rewind cycle began. Missing at a cycle
+    /// boundary and in older snapshots, which start from the saved prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind_depth: Option<u64>,
     pub routes: Vec<(String, HandleCheckpoint)>,
     pub advanced_tg: bool,
     pub macro_only: bool,
