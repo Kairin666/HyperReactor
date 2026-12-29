@@ -1,7 +1,7 @@
 //! End-to-end tests of the `hr-host` process.
 //!
 //! Every test starts the real binary. The device tests drive the Playwright
-//! adapter headless against the local fixture page; no test opens a network
+//! adapter headless on a local fixture or a blank viewport. No test opens a network
 //! connection to anything but the host's own loopback panel, and no test
 //! calls a model: the model section is either absent, a scripted model, or
 //! an HTTP provider whose Triggers never fire.
@@ -19,7 +19,7 @@
 //! * `a_model_key_is_not_in_the_adapter_environment` — the adapter child does
 //!   not inherit the variable that holds the key.
 //! * `assembly_failures_leave_nothing_behind` — a refused root grant, an
-//!   unusable managed root and a Trigger the kernel refuses at registration:
+//!   unavailable managed deployment and a Trigger the kernel refuses at registration:
 //!   each exits 2 with no node / chrome process left and the panel port free.
 //! * `configuration_errors_are_listed_one_by_one`,
 //!   `a_missing_key_source_is_a_configuration_error`,
@@ -37,6 +37,9 @@
 //! A test that fails kills the host and everything it started, so a failure
 //! leaves no process behind. The waits are long because the machine may be
 //! running other builds.
+#[path = "fixtures/capture_browser.rs"]
+mod capture_browser;
+
 use hyperreactor_kernel::host::config::{FIELDS, HostConfig};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -149,6 +152,10 @@ fn base_config(dir: &TempDir) -> Value {
         "security": {"policy": {"rules": {"url_scheme": "off", "scene_not_foreground": "off"}}},
         "triggers": [capture_trigger()]
     })
+}
+
+fn viewport_config(dir: &TempDir) -> Value {
+    capture_browser::for_viewport(base_config(dir))
 }
 
 fn config_path(dir: &TempDir, config: &Value) -> PathBuf {
@@ -652,7 +659,7 @@ fn assert_managed_receipts(events: &[Value], kind: &str, expected: usize) {
 #[test]
 fn registered_model_routes_dispatch_to_independent_scripts_and_reject_unknown_pairs() {
     let dir = TempDir::new("model-routes");
-    let mut config = base_config(&dir);
+    let mut config = viewport_config(&dir);
     let endpoint = |name: &str, tokens: u64| {
         let script = json!({"scripts":[[{"type":"completed","usage":{"output_tokens":tokens}}]]});
         let path = dir.write(&format!("{name}.json"), &script.to_string());
@@ -731,7 +738,7 @@ fn standalone_operator_commands_refuse_storage_without_echoing_arguments() {
 #[test]
 fn a_pure_program_configuration_runs_and_stops_gracefully() {
     let dir = TempDir::new("pure");
-    let mut config = base_config(&dir);
+    let mut config = viewport_config(&dir);
     // Admission is configured and the model is absent: zero model rounds.
     config["kernel"] = json!({"slots": 8, "admission": {"base_rpm": 60, "hard_rpm": 90, "concurrency": 4}});
     let path = config_path(&dir, &config);
@@ -814,7 +821,7 @@ fn a_pure_program_configuration_runs_and_stops_gracefully() {
 #[test]
 fn summary_reports_retained_aborted_rounds_and_keeps_exit_zero() {
     let dir = TempDir::new("summary-aborted");
-    let mut config = base_config(&dir);
+    let mut config = viewport_config(&dir);
     // A direct macro target with no published macro id is refused at start,
     // deterministically producing one aborted round without any device click.
     config["triggers"] = json!([{
@@ -849,7 +856,7 @@ fn summary_reports_retained_aborted_rounds_and_keeps_exit_zero() {
 #[test]
 fn the_panel_serves_the_default_view_and_stops_the_host() {
     let dir = TempDir::new("panel");
-    let path = config_path(&dir, &base_config(&dir));
+    let path = config_path(&dir, &viewport_config(&dir));
     let host = Running::start(&path, &["--self-test", "--panel-port", "0"], &[]);
     let url = host.panel_url();
 
@@ -1046,10 +1053,10 @@ fn assembly_failures_leave_nothing_behind() {
     assert!(!finished.stdout.contains("hr-host: panel"), "nothing was started: {}", finished.stdout);
     assert_no_leftovers(&dir);
 
-    // 2. A managed deployment root that is a file: the device is already
-    //    running when the deployer refuses.
+    // 2. Windows rejects the file used as a deployment root. Other platforms
+    //    reject managed programs. Both must release the device and the panel.
     let dir = TempDir::new("root");
-    let mut config = base_config(&dir);
+    let mut config = viewport_config(&dir);
     let blocker = dir.write("not-a-directory", "x");
     config["programs"] = json!({
         "managed": {
@@ -1068,14 +1075,21 @@ fn assembly_failures_leave_nothing_behind() {
     let url = host.panel_url();
     let finished = host.wait();
     assert_eq!(finished.code, EXIT_CONFIG, "stderr: {}", finished.stderr);
+    #[cfg(windows)]
     assert!(finished.stderr.contains("programs.managed.root"), "{}", finished.stderr);
+    #[cfg(not(windows))]
+    assert!(
+        finished.stderr.contains("programs.managed: managed programs need Windows"),
+        "{}",
+        finished.stderr
+    );
     assert_no_leftovers(&dir);
     assert_port_free(&url);
 
     // 3. A Trigger the kernel refuses at registration: the model quota does
     //    not admit a 10 Hz model Trigger.
     let dir = TempDir::new("quota");
-    let mut config = base_config(&dir);
+    let mut config = viewport_config(&dir);
     config["kernel"] = json!({"admission": {"base_rpm": 60, "hard_rpm": 90, "concurrency": 4}});
     config["model"] = json!({"kind": "script", "path": text(&dir.write("model.json", r#"{"scripts":[[{"type":"completed"}]]}"#))});
     config["triggers"] = json!([{
@@ -1310,7 +1324,7 @@ fn configuration_errors_are_listed_one_by_one() {
     assert!(finished.stdout.is_empty(), "a refused configuration starts nothing");
 
     // A valid configuration passes the same gate.
-    let path = config_path(&dir, &base_config(&dir));
+    let path = config_path(&dir, &viewport_config(&dir));
     let finished = Running::start(&path, &["--self-test"], &[]).wait();
     assert_eq!(finished.code, EXIT_OK, "stderr: {}", finished.stderr);
     assert_no_leftovers(&dir);
