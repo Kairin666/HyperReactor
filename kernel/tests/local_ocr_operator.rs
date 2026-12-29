@@ -90,6 +90,53 @@ fn fake_config(mode: &str, delay_ms: u64, refuse_code: &str) -> OcrConfig {
         ])
 }
 
+/// Append test-only flags to the fake worker command line.
+fn fake_extra(mut config: OcrConfig, args: &[&str]) -> OcrConfig {
+    config.extra_args.extend(args.iter().map(|arg| (*arg).to_owned()));
+    config
+}
+
+fn unique_temp_path(tag: &str, ext: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("{tag}-{}-{nanos}.{ext}", std::process::id()))
+}
+
+/// OS-level liveness check used only by the cancellation test. None means the
+/// check itself is unavailable on this platform, not that the process is gone.
+fn process_is_alive(pid: u32) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        Some(text.contains(&format!("\"{pid}\"")))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(Path::new(&format!("/proc/{pid}")).exists())
+    }
+}
+
+fn wait_process_gone(pid: u32) -> Option<bool> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match process_is_alive(pid) {
+            Some(false) => return Some(false),
+            None => return None,
+            Some(true) if Instant::now() >= deadline => return Some(true),
+            Some(true) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 fn open_policy() -> SecurityPolicy {
     let mut policy = SecurityPolicy::default();
     for rule in [Rule::TargetIdentity, Rule::HitTestMissing, Rule::HitTestFailed, Rule::UnidentifiedTarget] {
@@ -159,9 +206,14 @@ struct Trace {
     refusals: Vec<(String, u64)>,
     worker_ready: Option<Value>,
     cancelled: bool,
+    /// Which bridge phase returned OcrError::Cancelled: spawn or recognize.
+    cancel_phase: Option<String>,
 }
 
 fn local_failure_payload(code: &str, message: &str, generation: u64, expires_at_ms: u64) -> Value {
+    // Diagnostic text can come from worker stderr. Keep the explicit fallback
+    // prompt bounded and single-line; it never includes frame bytes.
+    let message: String = message.chars().filter(|ch| !ch.is_control()).take(240).collect();
     json!({
         "kind": "ocr.failed",
         "operator": "local_ocr.easyocr",
@@ -197,7 +249,9 @@ fn ocr_body(cfg: OcrConfig, ttl_ms: u64, stage: Arc<AtomicUsize>, trace: Arc<Mut
             Ok(worker) => worker,
             Err(error) => {
                 if error == OcrError::Cancelled {
-                    trace.lock().unwrap().cancelled = true;
+                    let mut trace = trace.lock().unwrap();
+                    trace.cancelled = true;
+                    trace.cancel_phase = Some("spawn".to_owned());
                     stage.store(3, Ordering::SeqCst);
                     return Ok(());
                 }
@@ -238,7 +292,9 @@ fn ocr_body(cfg: OcrConfig, ttl_ms: u64, stage: Arc<AtomicUsize>, trace: Arc<Mut
                 emit_signal(ctx, &trace, "ocr.failed", failure);
             }
             Err(OcrError::Cancelled) => {
-                trace.lock().unwrap().cancelled = true;
+                let mut trace = trace.lock().unwrap();
+                trace.cancelled = true;
+                trace.cancel_phase = Some("recognize".to_owned());
             }
             Err(error) => {
                 trace.lock().unwrap().refusals.push((error.code().to_owned(), frame.sequence));
@@ -597,7 +653,9 @@ fn local_ocr_result_reaches_signal_listener_with_structured_scope() {
     let ready = trace.worker_ready.as_ref().expect("ready line captured");
     assert_eq!(ready["protocol"], 1);
     assert_eq!(ready["device"], "cuda:0");
-    assert_eq!(ready["engine"], "fake-easyocr");
+    assert_eq!(ready["engine"], "easyocr");
+    assert_eq!(ready["engine_version"], "fixture-fake");
+    assert_eq!(ready["network"], "offline_downloads_disabled");
     assert_eq!(ready["vram"]["budget_mib"], 1024);
 
     let received = listener.lock().unwrap();
@@ -752,8 +810,17 @@ fn high_priority_management_cancels_the_slow_ocr_worker_while_an_ordered_peer_co
     let listener: SignalSink = Arc::new(Mutex::new(Vec::new()));
     let peer_trace = Arc::new(Mutex::new(Vec::<(i32, Status)>::new()));
     let mut registry = ProgramRegistry::new();
-    // The fake worker would sleep five seconds; cancellation must kill it well before that.
-    install(&mut registry, OCR_PROGRAM, "ocr", ocr_body(fake_config("ok", 5_000, "cuda_oom"), DEFAULT_TTL_MS, stage.clone(), trace.clone()));
+    let marker_path = unique_temp_path("hr-local-ocr-cancel-marker", "json");
+    let _ = std::fs::remove_file(&marker_path);
+    // The fake worker writes the marker (including its PID) only after it has
+    // read and validated the recognize request, immediately before sleeping
+    // five seconds. The test waits for this marker, so cancellation genuinely
+    // hits a ready worker that is already inside recognize/inference sleep.
+    let cancel_cfg = fake_extra(
+        fake_config("ok", 5_000, "cuda_oom"),
+        &["--start-marker", marker_path.to_str().unwrap()],
+    );
+    install(&mut registry, OCR_PROGRAM, "ocr", ocr_body(cancel_cfg, DEFAULT_TTL_MS, stage.clone(), trace.clone()));
     install(&mut registry, LISTENER_PROGRAM, "listen", listener_body(listener.clone()));
     install(&mut registry, PEER_PROGRAM, "peer", peer_body(peer_trace.clone()));
     let transport = management_scripts(vec!["revoke T1 run".to_owned()]);
@@ -779,6 +846,28 @@ fn high_priority_management_cancels_the_slow_ocr_worker_while_an_ordered_peer_co
     advance_to_change(&mut world, 1);
     world.wait_at_now(|_| stage.load(Ordering::SeqCst) == 1);
     let first = world.host.rounds().iter().find(|round| round.source == source).expect("OCR round is active").id.get();
+    world.wait_at_now_for(Duration::from_secs(15), |_| {
+        marker_path.exists() && trace.lock().unwrap().worker_ready.is_some()
+    });
+    let marker: Value = serde_json::from_slice(&std::fs::read(&marker_path).expect("fake worker start marker readable"))
+        .expect("fake worker start marker is JSON");
+    let marker_pid = u32::try_from(marker["pid"].as_u64().expect("marker has numeric pid")).expect("pid fits u32");
+    let frame_seq = trace.lock().unwrap().frames[0].0;
+    assert_eq!(marker["request_id"].as_str(), Some(format!("ocr-{frame_seq}").as_str()));
+    assert_eq!(marker["generation"].as_u64(), Some(frame_seq));
+    assert_eq!(marker["delay_ms"].as_u64(), Some(5_000));
+    assert_eq!(marker["mode"].as_str(), Some("ok"));
+    let marker_ms = marker["started_at_ms"].as_u64().expect("marker has started_at_ms");
+    assert!(wall_clock_ms() < marker_ms + 5_000, "cancel decision happens while the 5 s sleep is still pending");
+    assert_eq!(stage.load(Ordering::SeqCst), 1, "program is still inside recognize waiting for the sleeping worker");
+    assert_eq!(trace.lock().unwrap().cancel_phase, None, "no cancellation was consumed during spawn/handshake");
+    {
+        let ready = trace.lock().unwrap().worker_ready.clone().expect("worker ready line captured before recognize");
+        assert_eq!(ready["engine"], "easyocr");
+        assert_eq!(ready["device"], "cuda:0");
+        assert_eq!(ready["vram"]["budget_mib"], 1024);
+    }
+    assert_eq!(process_is_alive(marker_pid), Some(true), "the fake worker PID {marker_pid} is alive and sleeping before cancellation");
     assert!(world.device.acts().is_empty());
     let cursor = world.host.bus().snapshot(0).last().unwrap().seq;
     let started = Instant::now();
@@ -799,12 +888,19 @@ fn high_priority_management_cancels_the_slow_ocr_worker_while_an_ordered_peer_co
     let cancel_elapsed = started.elapsed();
     assert!(
         cancel_elapsed < Duration::from_secs(2),
-        "cancellation must kill the 5 s sleeping OCR worker promptly, took {cancel_elapsed:?}"
+        "cancellation must kill the sleeping in-flight OCR worker far sooner than its 5 s sleep, took {cancel_elapsed:?}"
     );
     world.wait_at_now(|w| w.host.rounds().is_empty() && !w.host.programs_busy());
+    let pid_gone = wait_process_gone(marker_pid);
+    assert_eq!(pid_gone, Some(false), "worker PID {marker_pid} must have exited after cancellation");
+    eprintln!(
+        "high_priority_cancel: worker pid {marker_pid} was ready and sleeping; manager revoke settled in {cancel_elapsed:?}; pid_alive_after={pid_gone:?}"
+    );
 
     let trace = trace.lock().unwrap();
+    assert!(trace.worker_ready.is_some(), "the child completed its ready handshake before the control event");
     assert!(trace.cancelled, "ProgramCtx cancellation reached the bridge while OCR was in flight");
+    assert_eq!(trace.cancel_phase.as_deref(), Some("recognize"), "cancellation came from the in-flight recognize, not spawn/handshake");
     assert!(trace.results.is_empty(), "no late OCR result exists");
     assert!(trace.signals.is_empty(), "no OCR result signal was attempted after cancellation");
     assert!(listener.lock().unwrap().is_empty());
@@ -819,6 +915,7 @@ fn high_priority_management_cancels_the_slow_ocr_worker_while_an_ordered_peer_co
         .collect();
     assert_eq!(cancelled, vec![Some(first)], "the slow OCR round reports ProgramCancelled");
     assert!(events.iter().any(|event| event.kind == EventKind::RoundAborted && event.round == Some(first)));
+    let _ = std::fs::remove_file(&marker_path);
 }
 
 #[test]
@@ -883,7 +980,7 @@ fn local_ocr_failure_escalates_explicitly_to_a_cloud_fallback_only_when_configur
 }
 
 #[test]
-fn bridge_maps_explicit_startup_refusals_without_silent_cpu_retry() {
+fn bridge_maps_explicit_startup_refusals_to_typed_errors() {
     for (code, resource_refusal) in [
         ("cuda_unavailable", true),
         ("vram_insufficient", true),

@@ -17,10 +17,11 @@
 //! Trigger) or fail closed.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,6 +32,56 @@ const MAX_DIM: u32 = 4096;
 const MAX_REGIONS: usize = 256;
 const MAX_TEXT_CHARS: usize = 2048;
 const STDERR_TAIL_LINES: usize = 20;
+
+/// Parent environment names the worker child is allowed to inherit.
+/// Everything else (API keys, tokens, proxies, credentials) is dropped by
+/// Command::env_clear before these pairs are applied. Python import hooks
+/// (PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, PYTHONUSERBASE) are deliberately
+/// absent; PYTHONIOENCODING/PYTHONUTF8 are appended explicitly by the bridge.
+const ALLOWED_ENV: &[&str] = &[
+    // Windows / Unix runtime basics (python and CUDA DLL discovery).
+    "SYSTEMROOT", "SystemRoot", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP",
+    "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME", "APPDATA", "LOCALAPPDATA",
+    "PROGRAMDATA", "COMSPEC", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    "LD_LIBRARY_PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "XDG_CACHE_HOME",
+    // GPU / torch selection knobs. These cannot authenticate to a provider.
+    "CUDA_VISIBLE_DEVICES", "CUDA_HOME", "CUDA_PATH", "CUDA_MODULE_LOADING",
+    "CUDNN_HOME", "CUDNN_PATH", "NVIDIA_VISIBLE_DEVICES", "TORCH_HOME",
+    "TORCH_EXTENSIONS_DIR", "PYTORCH_CUDA_ALLOC_CONF", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE",
+];
+
+/// Build the exact child environment from parent pairs: allowlisted runtime
+/// names (and CUDA_PATH_V* variants) plus fixed UTF-8 Python settings.
+fn child_environment_pairs<I>(parent: I) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut out = Vec::new();
+    for (key, value) in parent {
+        // Windows preserves the spelling of names such as Path and SystemRoot;
+        // match ASCII case-insensitively so those essentials are retained.
+        let allowed = key.to_str().is_some_and(|name| {
+            ALLOWED_ENV.iter().any(|allowed| name.eq_ignore_ascii_case(allowed))
+                || name
+                    .get(..11)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CUDA_PATH_V"))
+        });
+        if allowed {
+            out.push((key, value));
+        }
+    }
+    out.push((OsString::from("PYTHONIOENCODING"), OsString::from("utf-8")));
+    out.push((OsString::from("PYTHONUTF8"), OsString::from("1")));
+    out
+}
+
+/// cuda or cuda:<digits>; a prefix such as cudafake:0 is not a CUDA device.
+fn is_cuda_device(device: &str) -> bool {
+    device == "cuda"
+        || device
+            .strip_prefix("cuda:")
+            .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// Wall-clock epoch milliseconds. expires_at_ms is interpreted on this clock
 /// by the worker and again by OcrWorker::recognize.
@@ -287,10 +338,23 @@ fn map_worker_error(value: &Value, config: &OcrConfig) -> OcrError {
 /// A running Python OCR worker. Killing or dropping it terminates the child;
 /// a cancelled/timed-out request always kills the child so a late answer can
 /// never be consumed and a GPU context cannot leak.
+enum ReadEvent {
+    Line(String),
+    /// The bounded line reader stopped before allocating more than
+    /// max_response_bytes; the caller rejects and kills the worker.
+    TooLong { bytes: usize },
+}
+
+struct WriteJob {
+    bytes: Vec<u8>,
+    done: Sender<std::io::Result<()>>,
+}
+
 pub struct OcrWorker {
     child: Child,
-    stdin: Option<ChildStdin>,
-    rx: Receiver<String>,
+    writer: Option<Sender<WriteJob>>,
+    writer_thread: Option<JoinHandle<()>>,
+    rx: Receiver<ReadEvent>,
     reader: Option<JoinHandle<()>>,
     stderr_tail: Arc<Mutex<Vec<String>>>,
     stderr_thread: Option<JoinHandle<()>>,
@@ -317,9 +381,15 @@ impl OcrWorker {
         if let Some(dir) = &config.model_dir {
             command.arg("--model-dir").arg(dir);
         }
+        // Never hand the Host environment to a Python child. env_clear drops
+        // every API key/token/proxy and Python import hook (PYTHONPATH,
+        // PYTHONSTARTUP, PYTHONHOME, ...); only runtime essentials and GPU
+        // selection knobs are copied, then the two UTF-8 settings are set.
+        command.env_clear();
+        for (key, value) in child_environment_pairs(std::env::vars_os()) {
+            command.env(key, value);
+        }
         command
-            .env("PYTHONIOENCODING", "utf-8")
-            .env("PYTHONUTF8", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -350,28 +420,71 @@ impl OcrWorker {
             let _ = child.wait();
             return Err(OcrError::SpawnFailed("worker stderr was not piped".to_owned()));
         };
-        let (tx, rx) = mpsc::channel::<String>();
+        // A dedicated writer thread means recognize() can poll cancellation
+        // and the request deadline even if a stalled worker never reads
+        // stdin and the pipe fills. Killing the child unblocks the pipe write.
+        let (write_tx, write_rx) = mpsc::channel::<WriteJob>();
+        let writer_thread = std::thread::spawn(move || {
+            let mut stdin = stdin;
+            for job in write_rx {
+                let result = stdin.write_all(&job.bytes).and_then(|()| stdin.flush());
+                let failed = result.is_err();
+                let _ = job.done.send(result);
+                if failed {
+                    break;
+                }
+            }
+        });
+        let max_response_bytes = config.max_response_bytes.max(1);
+        let (tx, rx) = mpsc::channel::<ReadEvent>();
         let reader = std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim_end_matches(['\r', '\n']);
-                        if !trimmed.is_empty() && tx.send(trimmed.to_owned()).is_err() {
-                            break;
+                // Bounded line read: fill_buf gives borrowed bytes only, and
+                // we never grow the line past max_response_bytes. An oversized
+                // unterminated line is reported immediately instead of being
+                // accumulated until the response timeout.
+                let mut line: Vec<u8> = Vec::new();
+                loop {
+                    let available = match reader.fill_buf() {
+                        Ok(bytes) => bytes,
+                        Err(_) => return,
+                    };
+                    if available.is_empty() {
+                        if !line.is_empty() {
+                            let text = String::from_utf8_lossy(&line);
+                            let trimmed = text.trim_end_matches(['\r', '\n']);
+                            if !trimmed.is_empty() {
+                                let _ = tx.send(ReadEvent::Line(trimmed.to_owned()));
+                            }
                         }
+                        return;
                     }
-                    Err(_) => break,
+                    let newline = available.iter().position(|&byte| byte == b'\n');
+                    let chunk = newline.unwrap_or(available.len());
+                    if line.len().saturating_add(chunk) > max_response_bytes {
+                        let _ = tx.send(ReadEvent::TooLong { bytes: line.len().saturating_add(chunk) });
+                        return;
+                    }
+                    line.extend_from_slice(&available[..chunk]);
+                    reader.consume(chunk + usize::from(newline.is_some()));
+                    if newline.is_some() {
+                        let text = String::from_utf8_lossy(&line);
+                        let trimmed = text.trim_end_matches('\r');
+                        if !trimmed.is_empty() && tx.send(ReadEvent::Line(trimmed.to_owned())).is_err() {
+                            return;
+                        }
+                        break;
+                    }
                 }
             }
         });
         let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
         let tail_sink = stderr_tail.clone();
         let stderr_thread = std::thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
+            // Diagnostics only: bound the whole stderr stream to 64 KiB so a
+            // noisy or hostile child cannot grow memory with an unterminated line.
+            let mut reader = BufReader::new(stderr).take(64 * 1024);
             let mut line = String::new();
             loop {
                 line.clear();
@@ -394,7 +507,8 @@ impl OcrWorker {
         });
         let mut worker = Self {
             child,
-            stdin: Some(stdin),
+            writer: Some(write_tx),
+            writer_thread: Some(writer_thread),
             rx,
             reader: Some(reader),
             stderr_tail,
@@ -423,6 +537,7 @@ impl OcrWorker {
 
     fn handshake(&mut self, cancel: Option<&dyn Fn() -> bool>) -> Result<(), OcrError> {
         let deadline = Instant::now() + Duration::from_millis(self.config.startup_timeout_ms);
+        let timeout_ms = self.config.startup_timeout_ms;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -431,7 +546,7 @@ impl OcrWorker {
                     timeout_ms: self.config.startup_timeout_ms,
                 });
             }
-            let line = self.recv_line(remaining, "startup", cancel)?;
+            let line = self.recv_line(deadline, timeout_ms, "startup", cancel)?;
             let value: Value = serde_json::from_str(&line)
                 .map_err(|error| OcrError::InvalidResponse(format!("startup line is not JSON: {error}")))?;
             match value["type"].as_str() {
@@ -443,16 +558,33 @@ impl OcrWorker {
                         )));
                     }
                     let device = value["device"].as_str().unwrap_or("");
-                    if !device.starts_with("cuda") {
-                        // The fake worker advertises cuda:0 too. A real worker
-                        // that landed on CPU never gets past its own check;
-                        // this is the bridge-side belt and braces.
+                    if !is_cuda_device(device) {
+                        // A real worker that landed on CPU never gets past its
+                        // own check; this is the bridge-side belt and braces.
                         return Err(OcrError::CpuRefused {
                             message: format!("worker reported device {device:?} instead of a CUDA device"),
                         });
                     }
-                    if value["engine"].as_str().is_none() {
-                        return Err(OcrError::InvalidResponse("ready line has no engine".to_owned()));
+                    let engine = value["engine"].as_str().unwrap_or("");
+                    if engine != "easyocr" {
+                        return Err(OcrError::InvalidResponse(format!(
+                            "worker engine {engine:?} is not the allowed local OCR engine (easyocr)"
+                        )));
+                    }
+                    let network = value["network"].as_str().unwrap_or("");
+                    if network != "offline_downloads_disabled" {
+                        return Err(OcrError::InvalidResponse(format!(
+                            "worker network policy {network:?} is not offline_downloads_disabled"
+                        )));
+                    }
+                    let budget = value["vram"]["budget_mib"].as_u64().ok_or_else(|| {
+                        OcrError::InvalidResponse("ready line has no numeric vram.budget_mib".to_owned())
+                    })?;
+                    if budget != self.config.vram_budget_mib {
+                        return Err(OcrError::InvalidResponse(format!(
+                            "worker vram.budget_mib {budget} does not match configured budget {}",
+                            self.config.vram_budget_mib
+                        )));
                     }
                     self.ready = value;
                     return Ok(());
@@ -469,11 +601,11 @@ impl OcrWorker {
 
     fn recv_line(
         &mut self,
-        timeout: Duration,
+        deadline: Instant,
+        timeout_ms: u64,
         phase: &'static str,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<String, OcrError> {
-        let deadline = Instant::now() + timeout;
         loop {
             if cancel.is_some_and(|probe| probe()) {
                 return Err(OcrError::Cancelled);
@@ -482,20 +614,17 @@ impl OcrWorker {
             if now >= deadline {
                 return Err(OcrError::Timeout {
                     phase,
-                    timeout_ms: timeout.as_millis() as u64,
+                    timeout_ms,
                 });
             }
             let slice = (deadline - now).min(Duration::from_millis(20));
             match self.rx.recv_timeout(slice) {
-                Ok(line) => {
-                    if line.len() > self.config.max_response_bytes {
-                        return Err(OcrError::InvalidResponse(format!(
-                            "worker response of {} bytes exceeds {}",
-                            line.len(),
-                            self.config.max_response_bytes
-                        )));
-                    }
-                    return Ok(line);
+                Ok(ReadEvent::Line(line)) => return Ok(line),
+                Ok(ReadEvent::TooLong { bytes }) => {
+                    return Err(OcrError::InvalidResponse(format!(
+                        "worker response of at least {bytes} bytes exceeds max_response_bytes {}",
+                        self.config.max_response_bytes
+                    )));
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
@@ -512,21 +641,33 @@ impl OcrWorker {
                             Err(_) => break,
                         }
                     }
-                    let tail = self
-                        .stderr_tail
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .join(" | ");
-                    return Err(OcrError::WorkerExited { code, stderr_tail: tail });
+                    // Let the stderr reader drain the final lines of a worker
+                    // that wrote a diagnostic just before exiting.
+                    for _ in 0..20 {
+                        if !self.stderr_tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return Err(OcrError::WorkerExited { code, stderr_tail: self.stderr_tail_string() });
                 }
             }
         }
     }
 
+    fn stderr_tail_string(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .join(" | ")
+    }
+
     /// Kill and reap the child immediately. Idempotent.
     fn abort(&mut self) {
         self.alive = false;
-        self.stdin.take();
+        // Dropping the sender ends the writer thread once its current pipe
+        // write fails; killing the child closes the read end of that pipe.
+        self.writer.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -615,21 +756,15 @@ impl OcrWorker {
         let mut line = serde_json::to_string(&payload)
             .map_err(|error| OcrError::InvalidRequest(format!("cannot encode request: {error}")))?;
         line.push('\n');
-        let write = match self.stdin.as_mut() {
-            Some(stdin) => stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()),
-            None => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "worker stdin is closed")),
-        };
-        if let Err(error) = write {
-            let tail = self
-                .stderr_tail
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .join(" | ");
-            self.abort();
-            return Err(OcrError::WorkerExited { code: None, stderr_tail: format!("{error}; {tail}") });
-        }
-        let timeout = Duration::from_millis(self.config.request_timeout_ms);
-        match self.wait_for_response(request, timeout, cancel) {
+        // One request deadline covers both writing the (possibly 32 MiB)
+        // request line through a dedicated writer thread and waiting for the
+        // response. Cancellation is polled during both phases.
+        let deadline = Instant::now() + Duration::from_millis(self.config.request_timeout_ms);
+        let attempt = (|| -> Result<OcrOutcome, OcrError> {
+            self.write_request(line.into_bytes(), deadline, cancel)?;
+            self.wait_for_response(request, deadline, cancel)
+        })();
+        match attempt {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
                 // A cancelled/timed-out request must not leave a late answer
@@ -641,13 +776,58 @@ impl OcrWorker {
         }
     }
 
+    /// Hand the encoded request line to the writer thread and wait, polling
+    /// cancel and the shared request deadline, until it is fully written.
+    /// A worker that stops reading stdin cannot block the Host indefinitely.
+    fn write_request(
+        &mut self,
+        bytes: Vec<u8>,
+        deadline: Instant,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), OcrError> {
+        let Some(writer) = self.writer.as_ref() else {
+            return Err(OcrError::WorkerExited { code: None, stderr_tail: "worker stdin is closed".to_owned() });
+        };
+        let (done_tx, done_rx) = mpsc::channel::<std::io::Result<()>>();
+        if writer.send(WriteJob { bytes, done: done_tx }).is_err() {
+            return Err(OcrError::WorkerExited { code: None, stderr_tail: "worker writer thread is not running".to_owned() });
+        }
+        loop {
+            if cancel.is_some_and(|probe| probe()) {
+                return Err(OcrError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(OcrError::Timeout { phase: "request_write", timeout_ms: self.config.request_timeout_ms });
+            }
+            let slice = (deadline - now).min(Duration::from_millis(20));
+            match done_rx.recv_timeout(slice) {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(error)) => {
+                    return Err(OcrError::WorkerExited {
+                        code: None,
+                        stderr_tail: format!("write failed: {error}; {}", self.stderr_tail_string()),
+                    });
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(OcrError::WorkerExited {
+                        code: None,
+                        stderr_tail: format!("worker writer thread ended; {}", self.stderr_tail_string()),
+                    });
+                }
+            }
+        }
+    }
+
     fn wait_for_response(
         &mut self,
         request: &OcrRequest<'_>,
-        timeout: Duration,
+        deadline: Instant,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<OcrOutcome, OcrError> {
-        let line = self.recv_line(timeout, "recognize", cancel)?;
+        let timeout_ms = self.config.request_timeout_ms;
+        let line = self.recv_line(deadline, timeout_ms, "recognize", cancel)?;
         let value: Value = serde_json::from_str(&line)
             .map_err(|error| OcrError::InvalidResponse(format!("result line is not JSON: {error}")))?;
         match value["type"].as_str() {
@@ -665,9 +845,12 @@ impl Drop for OcrWorker {
         if self.alive {
             self.alive = false;
             let mut sent = false;
-            if let Some(mut stdin) = self.stdin.take() {
-                sent = stdin.write_all(b"{\"type\":\"shutdown\"}\n").and_then(|()| stdin.flush()).is_ok();
-                drop(stdin);
+            if let Some(writer) = self.writer.take() {
+                let (done_tx, done_rx) = mpsc::channel::<std::io::Result<()>>();
+                if writer.send(WriteJob { bytes: b"{\"type\":\"shutdown\"}\n".to_vec(), done: done_tx }).is_ok() {
+                    sent = matches!(done_rx.recv_timeout(Duration::from_millis(200)), Ok(Ok(())));
+                }
+                drop(writer);
             }
             if sent {
                 let deadline = Instant::now() + Duration::from_millis(200);
@@ -685,7 +868,12 @@ impl Drop for OcrWorker {
             }
             let _ = self.child.wait();
         } else {
-            self.stdin.take();
+            self.writer.take();
+        }
+        if let Some(writer) = self.writer_thread.take() {
+            // The child is already reaped or asked to exit, so a blocked pipe
+            // write now fails and this join is bounded by the pipe teardown.
+            let _ = writer.join();
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -872,5 +1060,58 @@ mod tests {
     #[test]
     fn wall_clock_is_plausible_epoch_ms() {
         assert!(wall_clock_ms() > 1_700_000_000_000);
+    }
+
+    #[test]
+    fn child_environment_drops_secrets_and_python_import_hooks() {
+        let parent: Vec<(OsString, OsString)> = [
+            ("PATH", "C:\\runtime"),
+            ("SYSTEMROOT", "C:\\Windows"),
+            ("CUDA_VISIBLE_DEVICES", "0"),
+            ("CUDA_PATH_V12_6", "C:\\CUDA"),
+            ("TORCH_HOME", "D:\\torch-cache"),
+            ("DEEPSEEK_API_KEY", "sk-secret"),
+            ("OPENAI_API_KEY", "sk-secret"),
+            ("HF_TOKEN", "hf-secret"),
+            ("HTTP_PROXY", "http://user:pass@proxy"),
+            ("PYTHONPATH", "C:\\attacker"),
+            ("PYTHONSTARTUP", "C:\\attacker.py"),
+            ("PYTHONHOME", "C:\\other-python"),
+            ("PYTHONUSERBASE", "C:\\other-site"),
+            ("PYTHONIOENCODING", "evil-encoding"),
+            ("PYTHONUTF8", "0"),
+            ("CARGO_MANIFEST_DIR", "C:\\repo"),
+            ("RUSTUP_HOME", "C:\\rust"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+        .collect();
+        let child = child_environment_pairs(parent);
+        let get = |name: &str| child.iter().filter(|(key, _)| key == name).map(|(_, value)| value.to_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(get("PATH"), vec!["C:\\runtime"]);
+        assert_eq!(get("SYSTEMROOT"), vec!["C:\\Windows"]);
+        assert_eq!(get("CUDA_VISIBLE_DEVICES"), vec!["0"]);
+        assert_eq!(get("CUDA_PATH_V12_6"), vec!["C:\\CUDA"]);
+        assert_eq!(get("TORCH_HOME"), vec!["D:\\torch-cache"]);
+        assert_eq!(get("PYTHONIOENCODING"), vec!["utf-8"], "bridge setting wins");
+        assert_eq!(get("PYTHONUTF8"), vec!["1"], "bridge setting wins");
+        for secret in [
+            "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "HF_TOKEN", "HTTP_PROXY", "PYTHONPATH",
+            "PYTHONSTARTUP", "PYTHONHOME", "PYTHONUSERBASE", "CARGO_MANIFEST_DIR", "RUSTUP_HOME",
+        ] {
+            assert!(get(secret).is_empty(), "{secret} must not reach the worker child");
+        }
+    }
+
+    #[test]
+    fn cuda_device_requires_cuda_or_numeric_index() {
+        assert!(is_cuda_device("cuda"));
+        assert!(is_cuda_device("cuda:0"));
+        assert!(is_cuda_device("cuda:12"));
+        assert!(!is_cuda_device("cudafake:0"));
+        assert!(!is_cuda_device("cuda:"));
+        assert!(!is_cuda_device("cuda:abc"));
+        assert!(!is_cuda_device("cpu"));
+        assert!(!is_cuda_device(""));
     }
 }

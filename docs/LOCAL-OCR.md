@@ -2,6 +2,8 @@
 
 **Status: additive prototype, verified through the public Host/ProgramCtx API and an independent bridge. No Host scheduling, Trigger contract or authorization code was changed.**
 
+**Post-review revision (2026-12-30):** the worker child now starts with a scrubbed allowlist environment (not the Host environment); the high-priority cancellation test waits for the ready line plus a fake-worker start marker written immediately before its 5 s sleep and checks the PID before/after; response lines are read with a real bounded reader; stdin writes are bounded by the request deadline and cancellation; and ready-field validation is stricter. Details and new deterministic bridge tests are below.
+
 A change-driven watcher can hand one changed-region frame to a local EasyOCR
 worker on CUDA and publish only the permitted structured result. This is the
 roadmap item "local OCR or object detector to a real downstream Trigger": the
@@ -23,6 +25,7 @@ only the sanitized schema below.
 | [make_fixture.py](../tools/local_ocr/make_fixture.py) | Draws the deterministic 960x540 synthetic UI screenshot (5 known lines, one Chinese) with Pillow. Not a user capture. |
 | [local_ocr.rs](../kernel/src/local_ocr.rs) | Independent Rust bridge: spawn, handshake, strict schema validation, expiry checks, child kill on cancel/timeout, typed errors. Additive `pub mod local_ocr;` in lib.rs only. |
 | [local_ocr_operator.rs](../kernel/tests/local_ocr_operator.rs) | Real Host + in-process Program tests for the shared semantics; two ignored real-GPU tests. |
+| [local_ocr_bridge.rs](../kernel/tests/local_ocr_bridge.rs) | Deterministic bridge boundary tests: env scrub in a real child, bad-ready/bad-result rejection, worker crash EOF, oversized line, stalled-stdin timeout and cancel. |
 | [gpu-easyocr-2026-12-29.json](../tools/local_ocr/evidence/gpu-easyocr-2026-12-29.json) | Raw six-run real-GPU self-test evidence. |
 | [gpu-refusals-2026-12-29.json](../tools/local_ocr/evidence/gpu-refusals-2026-12-29.json) | Raw real-worker refusals for tiny budgets, oversized budget and hidden CUDA. |
 
@@ -117,12 +120,65 @@ Exit codes: 0 normal; 1 bad args; 2 cuda_unavailable; 3 vram_insufficient;
 
 Bridge-side bounds: request_id 1..64 ASCII [A-Za-z0-9-_.:], dimensions
 1..=4096, RGBA length exactly w*h*4 and <= max_frame_bytes (default 24 MiB),
-response <= 4 MiB, <= 256 regions, <= 2048 chars per region; unknown or
-non-finite numbers, mismatched echoes and memory above the configured budget
-are invalid_worker_response. Default timeouts: 45 s startup, 30 s request.
-A timeout, cancellation or protocol failure kills and reaps the child; no
-automatic retry happens on any path. A worker call is sequential: one
-in-flight request per OcrWorker.
+at most max_response_bytes (default 4 MiB) of each response line, <= 256
+regions, <= 2048 chars per region; unknown or non-finite numbers, mismatched
+echoes and memory above the configured budget are invalid_worker_response.
+The reader uses BufReader::fill_buf and grows a line Vec only up to
+max_response_bytes; an unterminated over-limit line sends TooLong immediately,
+is rejected as invalid_worker_response (message names the cap) and kills the
+worker without waiting for the request timeout. This is now a real allocation
+bound, not a post-read length check. Worker stderr is diagnostic only and is
+capped at 64 KiB total, 20 tail lines of at most 240 characters each.
+
+Handshake checks protocol == 1, engine == "easyocr", device == "cuda" or
+"cuda:<digits>" ("cudafake:0" is not CUDA and yields cpu_fallback_refused),
+network == "offline_downloads_disabled" and numeric vram.budget_mib equal to
+the configured budget; anything else is invalid_worker_response. The bridge
+still treats the worker as trusted code, not as an untrusted sandbox.
+
+Timeouts: default 45 s startup (ready line) and 30 s request. One request
+deadline covers both writing the encoded request line (through a dedicated
+writer thread, so a worker that stops reading stdin cannot block the caller)
+and waiting for the response. Cancellation is polled during both phases. If
+the pipe stays full, timeout is Timeout { phase: "request_write" } and cancel
+is Cancelled; both kill and reap the child. A timeout, cancellation or
+protocol failure kills and reaps the child; no automatic retry happens on any
+path. A worker call is sequential: one in-flight request per OcrWorker.
+
+## Child process environment (scrubbed allowlist)
+
+OcrWorker::spawn calls Command::env_clear() and then copies only an allowlist
+from the parent environment (ASCII case-insensitive matching so Windows
+names such as Path and SystemRoot are retained):
+
+* Runtime essentials: SYSTEMROOT/SystemRoot, WINDIR, PATH, PATHEXT, TEMP, TMP,
+  USERPROFILE, HOMEDRIVE, HOMEPATH, HOME, APPDATA, LOCALAPPDATA, PROGRAMDATA,
+  COMSPEC, OS, NUMBER_OF_PROCESSORS, PROCESSOR_ARCHITECTURE, LD_LIBRARY_PATH,
+  LANG, LC_ALL, LC_CTYPE, TZ, XDG_CACHE_HOME.
+* GPU/torch selection knobs: CUDA_VISIBLE_DEVICES, CUDA_HOME, CUDA_PATH,
+  CUDA_PATH_V* variants, CUDA_MODULE_LOADING, CUDNN_HOME, CUDNN_PATH,
+  NVIDIA_VISIBLE_DEVICES, TORCH_HOME, TORCH_EXTENSIONS_DIR,
+  PYTORCH_CUDA_ALLOC_CONF, HF_HUB_OFFLINE, TRANSFORMERS_OFFLINE.
+* The bridge always appends PYTHONIOENCODING=utf-8 and PYTHONUTF8=1 itself.
+
+Everything else is absent from the child, including provider API keys/tokens,
+proxies with credentials, CARGO_*/RUSTUP_* variables, and Python import hooks:
+PYTHONPATH, PYTHONSTARTUP, PYTHONHOME and PYTHONUSERBASE are neither copied nor
+overridable by the parent. PYTHONNOUSERSITE is deliberately not set because
+EasyOCR is installed in the user's site-packages on the measured machine;
+user-site code is still loaded from the trusted local machine. This is not a
+sandbox: the child has the same filesystem and OS network access as the user
+and a sitecustomize/package in the user's Python environment can still run.
+
+HR_LOCAL_OCR_PYTHON is read by the parent in OcrConfig::new before env_clear
+to choose the interpreter executable (default "python"); it is not passed to
+the child. Setting it to an attacker-controlled executable would run that
+program with the user's privileges, so it is trusted configuration, not a
+untrusted input. The real subprocess test sets process-level canary names
+(HR_LOCAL_OCR_TEST_SECRET_CANARY, PYTHONPATH, PYTHONSTARTUP), starts the fake
+worker with --dump-env, and observes only the allowlist plus the two Python
+UTF-8 settings; PATH/SYSTEMROOT/TEMP/TMP are retained and no canary/secret
+name appears.
 
 ## CUDA-only and VRAM budget (fail closed)
 
@@ -196,11 +252,19 @@ are out of scope (no paid API was called).
 Run (deterministic, no GPU):
 
     cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_operator -- --test-threads=1
+    cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_bridge -- --test-threads=1
+    cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --lib local_ocr
 
-Observed: 8 passed, 0 failed, 2 ignored (the ignored ones are the real-GPU
-tests below). All deterministic tests drive the real Host, RecordingDevice
-synthetic changed frames, ProgramCtx change_frame/signal and a real child
-process (the fake worker) over the same JSON protocol.
+Observed after the review revision: local_ocr_operator 8 passed, 0 failed, 2
+ignored (the ignored ones are the real-GPU tests below); local_ocr_bridge 6
+passed, 0 failed; local_ocr lib unit tests 4 passed. The operator tests drive
+the real Host, RecordingDevice synthetic changed frames, ProgramCtx
+change_frame/signal and a real child process (the fake worker) over the same
+JSON protocol; the bridge tests drive OcrWorker directly with the fake
+worker's test-only hooks (start marker, env dump, anomalies, oversize line,
+no-read mode). The fake advertises engine "easyocr" with engine_version
+"fixture-fake" so the bridge's engine/strict ready checks are exercised; it
+never loads torch or a GPU.
 
 | Scenario | What is exercised | Test | Observed |
 | --- | --- | --- | --- |
@@ -208,15 +272,23 @@ process (the fake worker) over the same JSON protocol.
 | Slow reply / evidence expiry | worker takes 250 ms real time; host clock moves 350 ms past a 300 ms frame validity while still in flight | slow_ocr_reply_is_refused_when_change_evidence_expires | worker returned text; ctx.signal delivered 0; intent.refused op=signal reason=stale_frame_evidence; listener fires 0; no retry |
 | Generation expiry | OCR in flight; device pushes a new Scene event (epoch+1, generation+) | ocr_result_from_a_superseded_scene_generation_is_refused | old result computed; Host generation gate refuses commit (delivered 0, stale_frame_evidence); listener fires 0 |
 | Mid-flight revoke | revoke Rights::SIGNAL after change_frame read, before OCR returns | revoking_signal_mid_flight_blocks_the_ocr_result_at_commit | RUN still permitted; result signal delivered 0; listener fires 0 |
-| High-priority cancel | manager LLM Trigger at priority 250 on System ring runs scripted "revoke T1 run" while a slow OCR Program and an ordered peer Program are emitted from the same control event | high_priority_management_cancels_the_slow_ocr_worker_while_an_ordered_peer_commits | TriggerFired order [manager, peer]; peer click 41 committed Success; OCR round gets ProgramCancelled and RoundAborted; 5 s sleeping fake worker killed by bridge and program settled in <2 s; no OCR signal/result; listener 0 |
+| High-priority cancel (real in-flight sleep) | the fake worker sleeps 5 s only after ready + reading the recognize request; it writes a start marker containing its PID immediately before the sleep. The test waits for stage 1, worker_ready and that marker, checks the PID is alive and the 5 s sleep still pending, then emits the control event (manager LLM priority 250 System ring runs scripted "revoke T1 run"; ordered peer also fired) | high_priority_management_cancels_the_slow_ocr_worker_while_an_ordered_peer_commits | marker request_id/generation matched the emitted frame, delay_ms=5000, stage still 1 (inside recognize), worker_ready.device=cuda:0, cancel_phase was None before delivery and Some("recognize") after; worker PID alive before cancel, absent after; control-to-settle observed 28.5 ms (<2 s assertion vs 5 s sleep); peer click 41 Success; OCR round ProgramCancelled + RoundAborted; no OCR signal/result; listener 0 |
 | Explicit cloud fallback | local worker refuses with cuda_oom; explicit ocr.failed subscribed by LLM Trigger using ScriptedTransport; then repeat without fallback | local_ocr_failure_escalates_explicitly_to_a_cloud_fallback_only_when_configured | with fallback: delivered 1, exactly 1 recorded request containing cuda_oom/cpu_fallback:false/explicit_cloud_only, no image bytes; without fallback: delivered 0, 0 requests, no result |
 | Expiry before dispatch | bridge receives expires_at_ms already in the past | bridge_pre_rejects_expired_requests_before_touching_the_worker | Expired(expired_before_dispatch); no inference |
-| Startup refusals | fake worker emits cuda_unavailable, vram_insufficient, vram_budget_exceeded, cuda_oom, model_missing | bridge_maps_explicit_startup_refusals_without_silent_cpu_retry | each mapped to its typed code; resource classification true for the four resource codes; no CPU retry |
+| Startup refusals | fake worker emits cuda_unavailable, vram_insufficient, vram_budget_exceeded, cuda_oom, model_missing | bridge_maps_explicit_startup_refusals_to_typed_errors | each mapped to its typed code; resource classification true for the four resource codes. The test asserts mapping, not an observable retry count; the no-retry property here is from code review: spawn invokes the interpreter once and recognize has no retry branch. |
+| Child env scrubbed | parent test process sets a secret canary plus PYTHONPATH and PYTHONSTARTUP; fake worker dumps the actual child env names before ready | worker_child_environment_is_scrubbed_in_the_real_subprocess | canary, PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, PYTHONUSERBASE, known API-key/proxy names, CARGO_MANIFEST_DIR absent; PATH, Windows SYSTEMROOT/TEMP/TMP and bridge's PYTHONIOENCODING/PYTHONUTF8 present |
+| Bad ready lines | fake worker tampers only the ready line (--bad-ready) | bridge_rejects_inconsistent_or_non_cuda_ready_lines_and_reaps_the_child | budget / engine / network / protocol / missing-vram -> invalid_worker_response; device "cudafake:0" -> cpu_fallback_refused; child reaped |
+| Bad result lines | fake worker tampers only the ok result (--anomaly) | bridge_rejects_malformed_or_inconsistent_results_and_poisons_the_worker | invalid_json, unknown_status, wrong_generation, wrong_request_id, wrong_expires, confidence 1.5, three-point bbox, peak memory over budget all -> invalid_worker_response; next recognize on same instance -> worker_exited |
+| Mid-request crash | fake worker writes a stderr marker and exits 7 after reading the request | bridge_reports_nonzero_worker_exit_and_bounded_stderr_tail | WorkerExited { code: Some(7), stderr_tail contains the marker and is bounded }; next call worker_exited |
+| Oversized response line | max_response_bytes=1024, fake emits a 5000-byte unterminated line and stops reading | bridge_rejects_an_oversized_unterminated_response_line_while_reading | rejected as invalid_worker_response naming max_response_bytes 1024 in <2 s (15 s request timeout untouched); next call worker_exited |
+| Stalled stdin write | fake worker --mode no-read; 1024x1024 RGBA8 request (~5.6 MiB line) blocks the pipe; first request_timeout 250 ms, then a 10 s timeout with cancel set at 150 ms | bridge_bounds_a_stalled_worker_stdin_write_by_timeout_and_cancel | timeout is Timeout { phase: "request_write", timeout_ms: 250 } and cancel returns Cancelled before the 10 s deadline; both <2 s; next call worker_exited |
 | Real GPU happy path | real EasyOCR CUDA child over real ProgramCtx on synthetic 960x540 changed frame | real_gpu_ocr_delivers_structured_result_for_synthetic_change_frame (ignored) | passed; 5/5 expected lines exactly; payload 7 fields; generation/expiry echo; budget 1024; 0 cloud calls |
 | Real GPU refusal | real worker with 64 MiB budget and 1,000,000 MiB budget through the Rust bridge | real_gpu_worker_refuses_oom_and_insufficient_vram_explicitly_without_cpu_fallback (ignored) | cuda_oom (contains "out of memory") and vram_insufficient; both resource refusals; process reaped |
 
-The ignored real-GPU tests passed twice consecutively after the healthy-path
-fixture validity was set to 60 s (see cold-start note below):
+The ignored real-GPU tests passed twice consecutively on 2026-12-29 after the
+healthy-path fixture validity was set to 60 s (see cold-start note below), and
+passed again on 2026-12-30 after the scrubbed-child-environment revision (2
+passed, 0 failed, 37.87 s):
 
     cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_operator -- --ignored --test-threads=1
 
@@ -275,6 +347,13 @@ Evidence file gpu-easyocr-2026-12-29.json (generated 2026-12-29T15:43:28Z):
   runs with the user's privileges and is started by trusted program code. The
   Managed/sandbox path was inspected but not used; do not run unreviewed
   workers. The worker is a reviewed local component, not a security boundary.
+  The child environment is scrubbed to the allowlist described above (no
+  provider API keys/tokens/proxies or PYTHONPATH/PYTHONSTARTUP/PYTHONHOME),
+  which narrows secret and import-hook exposure but does not isolate the
+  filesystem, network or same-user Python site-packages. HR_LOCAL_OCR_PYTHON
+  can select an arbitrary interpreter executable and is trusted config.
+  OS-level network blocking was not implemented; offline behavior relies on
+  the reviewed worker code (EasyOCR download disabled) and the fake worker.
 * No Host scheduling, triggers.rs, contract or authorization code was changed.
   The shared semantics are checked by the real Host tests above; no automatic
   installation into an existing product config, no new public Trigger config
@@ -289,7 +368,10 @@ Evidence file gpu-easyocr-2026-12-29.json (generated 2026-12-29T15:43:28Z):
   check. Peak/reserved figures include torch allocator memory, while
   mem_get_info baseline also reflects the desktop/other GPU users.
 * The result's "generation" is the frame sequence token echoed from dispatch.
-  The Host separately enforces its own scene generation and absolute evidence
+  Worker/bridge expiry uses wall-clock epoch milliseconds; a system clock
+  rollback could extend that window, so the Host's separate evidence deadline
+  remains the authority for whether a signal may commit. The Host separately
+  enforces its own scene generation and absolute evidence
   deadline; the tests prove those Host refusals. Within one unchanged scene,
   a newer changed frame is not automatically a stale condition at the Host
   signal gate: change_watch's per-trigger scheduling (max_inflight=1 ordered
@@ -299,7 +381,13 @@ Evidence file gpu-easyocr-2026-12-29.json (generated 2026-12-29T15:43:28Z):
 * Cloud fallback is an explicitly registered Signal-triggered LLM path with a
   ScriptedTransport and text-only structured failure. No live provider was
   called; no image fallback to a cloud vision route was built; token usage
-  and provider compatibility were not measured.
+  and provider compatibility were not measured. The ocr.failed message is
+  worker diagnostic text, not a sanitized model result: it may include a
+  provider/library error string or stderr excerpt (no pixels or base64 are
+  added by the program). OcrError::message() can include the bounded stderr
+  tail; the test program removes control characters and truncates message to
+  240 chars before the explicit fallback prompt. Consumers should treat it
+  as untrusted diagnostic text and never echo credentials into it.
 * Tested only on this Windows 11 x86_64 machine with the exact Python/torch/
   EasyOCR build above and cached ch_sim/en models. Linux/macOS, other model
   sets, quantized/ONNX alternatives, real UI fonts/DPI, small text, dark mode,
@@ -313,6 +401,6 @@ Evidence file gpu-easyocr-2026-12-29.json (generated 2026-12-29T15:43:28Z):
 
 The change is additive: revert the commit removes tools/local_ocr,
 kernel/src/local_ocr.rs, the local_ocr module declaration in lib.rs, the new
-integration test and these docs. Existing Host tests (for example
+integration tests and these docs. Existing Host tests (for example
 change_watch's priority_management_edits_and_interrupts_a_watcher_while_an_ordered_peer_commits)
 were re-run unaffected.
