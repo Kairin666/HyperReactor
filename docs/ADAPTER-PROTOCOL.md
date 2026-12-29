@@ -13,6 +13,8 @@
 - 帧数据用 base64（标准字母表，带填充）。后续可换二进制侧信道。
 - 未知字段一律忽略。未知消息类型记日志，不崩溃。无法解析的行记日志后跳过。
 
+随附浏览器适配器的默认倍率仅适用于固定视口。`--viewport native` 使用浏览器报告的实际尺寸和倍率，与 `--device-scale-factor` 同时指定时会在启动浏览器前报错退出。
+
 浏览器适配器的启动参数：`--url <url>`（必填）、`--headless`、`--user-data-dir <dir>`（持久化 profile）、`--viewport <WxH|native>`（默认 1280x720）、`--device-scale-factor <n>`（默认 1）、`--channel <name>`（默认 `chrome`；`msedge` 使用已安装的 Microsoft Edge）。实际启动的引擎见 `hello` 的 `caps.engine`。
 
 ## 2 消息表

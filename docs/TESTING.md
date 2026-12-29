@@ -22,7 +22,9 @@ HRT_TEST_CHANNEL=msedge npm run test:browser
 
 The adapter's `hello.caps.engine` reports the requested channel and the product and version of the engine that actually launched. The Node adapter suite is not part of `npm test`; run it directly when changing `browser/adapter.mjs`.
 
-Set `HRT_TEST_VIEWPORT=1024x768` (or `native`) and `HRT_TEST_DEVICE_SCALE_FACTOR=1.5` to pass `device.viewport` and `device.device_scale_factor` to the same fixtures when checking display scaling. Without them the fixtures keep the adapter's 1280x720 viewport and factor 1. The saved `config.json` evidence shows the requested values; for example on PowerShell: `$env:HRT_TEST_DEVICE_SCALE_FACTOR='1.5'; npm run test:browser -- receipt_and_next_frame_agree`.
+Set `HRT_TEST_VIEWPORT=1024x768` and `HRT_TEST_DEVICE_SCALE_FACTOR=1.5` to request a fixed viewport and display scale. The defaults are 1280x720 and factor 1. The saved `config.json` records the requested values. In PowerShell, try `$env:HRT_TEST_DEVICE_SCALE_FACTOR='1.5'; npm run test:browser -- receipt_and_next_frame_agree`.
+
+For `HRT_TEST_VIEWPORT=native`, leave `HRT_TEST_DEVICE_SCALE_FACTOR` unset. The browser reports its own viewport and scale. Run `node --test browser/adapter-viewport.test.mjs` to exercise both profile modes on an isolated blank page and check that an explicit scale conflicts with native mode.
 
 Run `npm run test:browser -- wave2_active_vision` to check the 1,500 ms evidence window. A fresh, ephemeral ROI permits one click and the next view shows the new page. A committed image from the previous 2,500 ms tick or a click delayed by 2,700 ms produces one stale rejection and no adapter action. Set `HRT_TEST_SLOW_VISION_CLICK=1` to hold the successful click round open for 2,700 ms after navigation and verify that the next dependent round waits for completion.
 
