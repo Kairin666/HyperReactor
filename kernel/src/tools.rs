@@ -1330,21 +1330,32 @@ impl Kernel {
                 r.invalid = true;
                 return Err(Error::Limit);
             }
-            r.fragment.push_str(body);
             if !chunk.ends_with(';') {
+                r.fragment.push_str(body);
                 continue;
             }
-            if r.fragment.trim() == "R" {
+            let direct_body = r.fragment.is_empty();
+            let trimmed = if direct_body {
+                body.trim()
+            } else {
+                r.fragment.push_str(body);
+                r.fragment.trim()
+            };
+            if trimmed == "R" {
                 r.turn.renew_requested = true;
-                r.fragment.clear();
+                if !direct_body {
+                    r.fragment.clear();
+                }
                 continue;
             }
             if r.calls.len() >= MAX_CALLS {
                 r.invalid = true;
                 return Err(Error::Limit);
             }
-            let mut parse = || -> Option<Action> {
-                let (op, args) = r.fragment.trim().split_once(' ')?;
+            let is_macro = trimmed.starts_with("A ");
+            let recipe = r.turn.recipe.as_deref();
+            let parsed = (|| -> Option<Action> {
+                let (op, args) = trimmed.split_once(' ')?;
                 match op {
                     "C" => {
                         let mut parts = args.split_ascii_whitespace();
@@ -1361,30 +1372,21 @@ impl Kernel {
                     "A" => {
                         let id = args.parse().ok()?;
                         let action = resolve(id)?;
-                        if r.turn
-                            .recipe
-                            .as_ref()
-                            .is_some_and(|p| !p.allows_macro(id, action.builtin()))
-                        {
+                        if recipe.is_some_and(|p| !p.allows_macro(id, action.builtin())) {
                             return None;
                         }
                         Some(action)
                     }
                     _ => None,
                 }
-            };
+            })();
             r.invalid = true;
 
-            let action = parse().ok_or(Error::Invalid)?;
-            let id = r.calls.len() as u32 + 1;
-            if !r.fragment.trim().starts_with("A ")
-                && r.turn
-                    .recipe
-                    .as_ref()
-                    .is_some_and(|p| !p.allows_direct(action.builtin()))
-            {
+            let action = parsed.ok_or(Error::Invalid)?;
+            if !is_macro && recipe.is_some_and(|p| !p.allows_direct(action.builtin())) {
                 return Err(Error::Invalid);
             }
+            let id = r.calls.len() as u32 + 1;
             Self::enqueue(
                 r,
                 id,
@@ -1394,7 +1396,9 @@ impl Kernel {
                     extra_resources: Vec::new(),
                 },
             )?;
-            r.fragment.clear();
+            if !direct_body {
+                r.fragment.clear();
+            }
             r.invalid = false;
         }
         Ok(r.calls.len() - before)
@@ -1499,7 +1503,8 @@ impl Kernel {
                 continue;
             }
             let source = r.turn.source;
-            let rights = self.slots[source.slot].rights;
+            let slot = &self.slots[source.slot];
+            let rights = slot.rights;
             // Simulate the old forward scan's deps cascade without committing
             // transitions the selected grant would never have reached.
             let mut failed = r.failed;
@@ -1513,14 +1518,12 @@ impl Kernel {
                     || c.fenced
                     || r.turn.cancelled()
                     || !rights.contains(c.rights)
-                    || self.slots[source.slot].blocked & c.method.bit() != 0
+                    || slot.blocked & c.method.bit() != 0
                 {
                     Some(Status::Denied)
                 } else if c.scene_expired
                     || r.deadline.is_some_and(|d| now >= d)
-                    || self.slots[source.slot]
-                        .completed
-                        .newer(c.resources, r.origin)
+                    || slot.completed.newer(c.resources, r.origin)
                 {
                     Some(Status::Stale)
                 } else {
@@ -1540,11 +1543,8 @@ impl Kernel {
                     && (r.any.is_some()
                         || r.track.is_some()
                         || r.visual.is_some()
-                        || self.slots[source.slot].guards.has(c.method)
-                        || self.slots[source.slot]
-                            .guard_specs
-                            .iter()
-                            .any(|(m, _)| *m == c.method))
+                        || slot.guards.has(c.method)
+                        || slot.guard_specs.iter().any(|(m, _)| *m == c.method))
                 {
                     continue;
                 }
@@ -1634,27 +1634,26 @@ impl Kernel {
         };
         let selected = &ready[index];
         let (gr, gc, grank) = (selected.round, selected.call, selected.rank);
-        let (ticket, held, action, source, claim, extras, priority) = {
+        let (ticket, action, source, claim, priority) = {
             let r = &mut rounds[gr];
             let c = &mut r.calls[gc];
             let ticket = Ticket(r.stream, c.id);
             let claim = c.resources;
-            let extras = c.extra_resources.clone();
             let priority = r.priority;
-            let held = Held {
+            busy.push(Held {
                 claim,
                 ticket,
                 priority,
-                extra_resources: extras.clone(),
-            };
+                extra_resources: c.extra_resources.clone(),
+            });
             let action = c.action.take().expect("waiting call has an action");
             c.state = Status::Running;
             if !inline {
                 r.action.get_or_insert(now);
             }
-            (ticket, held, action, r.turn.source, claim, extras, priority)
+            (ticket, action, r.turn.source, claim, priority)
         };
-        busy.push(held);
+        let extras = &busy.last().expect("held claim just pushed").extra_resources;
         // Charge only the ready waiting calls this grant truly passed over:
         // they must conflict with the granted reservation, be strictly lower
         // in static priority, and still be waiting candidates (terminal,
@@ -1671,7 +1670,7 @@ impl Kernel {
             let l = &mut rounds[other.round].calls[other.call];
             if !reservation_conflicts(
                 claim,
-                &extras,
+                extras,
                 priority,
                 l.resources,
                 &l.extra_resources,
@@ -1695,15 +1694,17 @@ impl Kernel {
 
     /// Recheck immediately before submitting effects. A stale reply cannot release a newer claim.
     pub fn valid_job(&self, t: Ticket) -> bool {
-        self.live_job(t)
-            && self.tools.busy.iter().any(|held| {
-                held.ticket == t
-                    && !self
-                        .tools
-                        .busy
-                        .iter()
-                        .any(|other| other.claim == held.claim && other.priority < held.priority)
-            })
+        if !self.live_job(t) {
+            return false;
+        }
+        let Some(held) = self.tools.busy.iter().find(|held| held.ticket == t) else {
+            return false;
+        };
+        !self
+            .tools
+            .busy
+            .iter()
+            .any(|other| other.claim == held.claim && other.priority < held.priority)
     }
 
     /// Total calls refused Stale before a device dispatch.
