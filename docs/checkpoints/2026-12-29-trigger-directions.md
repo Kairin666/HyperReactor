@@ -47,6 +47,27 @@
 | Harness 侧 RSI | 将 Trigger 编辑、程序版本和模型选择作为可回滚候选。固定预算并保留独立留出任务，多轮检验改进过程。一次成功或缓存命中不足以证明持续改进。 |
 | 具身接口 | 从模拟传感器和执行器开始。明确时间基准、坐标系、单位、观测时效、停止方式及回执含义。分开记录命令送达、设备确认和传感器观测到的结果。 |
 
+### 对比持续追加、整段摘要和局部编辑
+
+在仓库根目录运行[离线对照](../../kernel/examples/compare_context_policies.rs)。它使用同一组脚本、宿主时钟和临时 SQLite 归档。每种策略独立运行四轮，不需要模型账号或浏览器。
+
+```sh
+cargo run --offline --locked --manifest-path kernel/Cargo.toml --no-default-features --features sqlite --example compare_context_policies
+cargo test --offline --locked --manifest-path kernel/Cargo.toml --no-default-features --features sqlite --example compare_context_policies
+```
+
+前两轮记录订单的长期搬运要求和临时提货计划。第三轮流式输出更正，三组在更正前收到相同的输入。第一组只追加。第二组通过 `edit` 将四条历史换成一条手写摘要。第三组保留前两条，只替换临时计划。宿主提交后，示例重读第二轮原节点，核对第四轮实际请求和工具回执。
+
+| 输出 | 读法 |
+| --- | --- |
+| `notes` | 临时计划额外包含的扫描记录数，分别取 0 和 32 |
+| `input_json_bytes` | 第四次请求的 `ModelRequest.input` 序列化字节数，包含实际传入的编辑调用和回执，未计入工具定义、外层请求或网络开销 |
+| `unchanged_history_items` | 从头逐项比较，第三轮原有四条历史中连续相同的条数 |
+| `detail`、`obsolete` | 用户或助手正文是否还带有搬运要求和已过期的计划。三组正文都必须带有订单号和新计划，工具参数或回执中出现相同文字不计入 |
+| `cached_tokens` | 脚本没有供应商用量回执，显示 `unknown`。单凭前缀相同无法确定缓存命中量 |
+
+短历史下，调用和回执会使局部编辑比追加多用字节。加长过期段后，局部编辑保留原搬运要求，输入不再随这段内容增长。本例的整段摘要刻意省去搬运细节，换摘要就应重新核对信息保留情况。这些结果只适用于该样本和序列化口径。
+
 ### 试用一个程序候选，核对采纳与回滚
 
 从仓库根目录运行[程序选择示例](../../kernel/examples/evaluate_program_routes.rs)。
