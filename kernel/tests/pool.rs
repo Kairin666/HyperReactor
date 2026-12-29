@@ -1277,7 +1277,7 @@ fn idle_long_reservations_cover_a_burst_and_keep_the_cap_bounded() {
         let barrier = barrier.clone();
         submitters.push(thread::spawn(move || {
             barrier.wait();
-            match submitter.spawn_long(|| (), CancelToken::new()) {
+            match submitter.spawn_long(|_| (), CancelToken::new()) {
                 Err(SubmitError::PoolFull {
                     lane: Lane::Long,
                     workers: 2,
