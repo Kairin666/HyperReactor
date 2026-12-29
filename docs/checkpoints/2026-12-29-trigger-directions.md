@@ -61,6 +61,8 @@ cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.
 
 两个候选与数据均预先固定。这个例子验证 Harness 的评估和撤回流程，持续改进仍需独立任务、候选生成与多轮复验。
 
+运行 `cargo test --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example evaluate_program_routes` 复验失败路径。候选在评分或确认时失败，评分器会在调用结算后按试用版本撤销候选，并另发一次调用核对原程序。失败的试用不出分。若原程序的确认也失败，示例报告恢复未确认。超时或程序线程尚未退出时，示例结束这次试用，不继续切换路由。
+
 ### 离线复验长任务与可选实时层
 
 在仓库根目录运行 `cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness`。[示例](../../kernel/examples/composable_harness.rs)让 Ring0 的脚本模型保持输出流打开。独立的低权限入口通过 `VoiceGate` 接收两条合成文本，核对重复输入、回复提交和第二轮读到的第一轮回复。基础和叠加模式的并发上限分别是 2 和 3，都为语音保留 1 个名额。
