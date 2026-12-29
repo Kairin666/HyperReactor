@@ -1339,6 +1339,11 @@ impl TargetSet {
             .map_or(0, |d| d.held_any(task))
     }
 
+    /// Whether `member` is already consumed, quarantined or reserved for `task`.
+    pub(crate) fn is_blocked(&self, task: TaskKey, member: Identity) -> bool {
+        self.ledger().is_some_and(|d| d.blocked(task, member))
+    }
+
     pub fn ledger_stats(&self, task: TaskKey) -> LedgerStats {
         let Some(d) = self.ledger() else {
             return LedgerStats::default();
@@ -1659,7 +1664,7 @@ impl AnyMatching {
             check: Box::new(check),
         })
     }
-    fn scoped(&self, task: TaskKey) -> Option<Self> {
+    pub(crate) fn scoped(&self, task: TaskKey) -> Option<Self> {
         let binding = self.dynamic.as_ref()?;
         Some(Self {
             owner: self.owner,
@@ -1673,7 +1678,7 @@ impl AnyMatching {
             filter: self.filter.clone(),
         })
     }
-    fn bind(&self, stream: Stream) {
+    pub(crate) fn bind(&self, stream: Stream) {
         if let Some(cell) = self.dynamic.as_ref().and_then(|b| b.stream.as_ref()) {
             *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(stream);
         }

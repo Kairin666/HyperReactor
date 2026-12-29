@@ -276,6 +276,7 @@ pub trait StepHost {
 
 - 每个请求带 `invocation`、`ticket`、`step`、该步骤的有效权限位、取消令牌（效果、程序、模型请求还带 `data_scope`）。
 - `resolve_target` 的 `query` 是代入 `$param` / `$step` 之后的模板，`{"$set": ...}` 节点原样保留，由宿主解析成动态集合。
+- 正式宿主 `MacroStepHost` 在解析 `{"$set": ...}` 时要求调用方持有 `view` 与 `hid` 权限且帧证据仍有效：支持从当前有效 `CandidateSnapshot` 按 `kind` / `label` / `ids` / `where` / `all`（并可选 `task` / `scope` 走 `TargetSet` 去重、租约与隔离账本）解析为对象目标，或按 `track` / `algorithm` / `version` 从实时跟踪绑定解析为物理坐标点；无匹配或观测过期时返回 `Ok(None)`（`Skipped(NoTarget)`）。
 - `Submission::Done(value)` 表示当场完成；`Submission::Accepted` 表示宿主接手，之后用 `settle` 报告结果。
 - `StepError`：`Unsupported`、`ModelUnavailable`、`Rejected`、`Failed`、`Uncertain`。不确定的步骤不重放（不变量 I7）。
 

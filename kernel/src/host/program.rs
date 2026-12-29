@@ -2298,6 +2298,7 @@ impl ProgramRunner for InProcRunner {
         self.settle_host(host, now);
         // Effects the device bridge collected.
         for (stream, status) in host.bridge_mut().take_settled() {
+            host.settle_tool_stream(stream, status, now);
             for running in &mut self.running {
                 if let Some(at) = running.effects.iter().position(|(_, s)| *s == stream) {
                     let (call, _) = running.effects.remove(at);
