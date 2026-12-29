@@ -66,13 +66,20 @@ fn parse_doc(mut doc: Value) -> HostConfig {
 /// The formal JSON document entry: parse, resolve, construct and register
 /// every planned Trigger.
 fn boot(doc: Value, transport: Arc<dyn ModelTransport + Send + Sync>) -> (Host, Vec<Handle>) {
+    boot_with_device(doc, transport, Arc::new(RecordingDevice::default()))
+}
+
+fn boot_with_device(
+    doc: Value,
+    transport: Arc<dyn ModelTransport + Send + Sync>,
+    device: Arc<RecordingDevice>,
+) -> (Host, Vec<Handle>) {
     let mut config = parse_doc(doc);
     config.security.policy = open_policy();
     let planned = config
         .resolve(NOW)
         .expect("the configuration resolves")
         .triggers;
-    let device = Arc::new(RecordingDevice::default());
     let clock = Arc::new(ManualClock::new(NOW));
     let mut deps = HostDeps::new(device);
     deps.model = Some(transport);
@@ -520,6 +527,95 @@ fn two_voice_or_burst_owners_are_refused_by_config_while_normal_plus_voice_resol
         ]
     });
     assert_eq!(parse_doc(one_burst).resolve(NOW).expect("one burst is allowed").triggers.len(), 2);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_failed_live_mount_cannot_receive_input_or_take_the_reserved_lane() {
+    use hyperreactor_kernel::triggers::RegisterError;
+
+    let transport = Arc::new(ManualTransport::default());
+    let doc = json!({
+        "model": model_section(),
+        "kernel": {"slots": 8, "admission": {"base_rpm": 6, "hard_rpm": 7, "voice_rpm": 1, "concurrency": 2, "voice_slots": 1}},
+        "triggers": [system_manager(external_trigger("task", Value::Null))]
+    });
+    let (mut host, handles) = boot(doc, transport.clone());
+    let task = handles[0];
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("task"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    assert!(transport.sinks.lock().unwrap()[0].send(TransportEvent::TextDelta("working".into())));
+    pump(&mut host, &mut now, |host| {
+        host.bus().snapshot(0).iter().any(|event| {
+            event.trigger == Some(task) && event.kind == EventKind::RoundFirstToken
+        })
+    });
+
+    // Mount a second listener while the first task is still streaming.
+    let mut listener = host.kernel().config(task).unwrap().as_ref().clone();
+    listener.source.external = Some(ExternalSpec { channel: "input".into() });
+    listener.limits.budget.rpm_class = RpmClass::Voice;
+    let listener = Arc::new(listener);
+    let slot = (task.slot() + 1) % 8;
+    let task_head = host.archive().head(Some(task)).unwrap();
+    let db = rusqlite::Connection::open(host.archive().location().unwrap()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_mount BEFORE INSERT ON checkpoints BEGIN
+         SELECT RAISE(ABORT, 'injected prefix failure'); END;",
+    )
+    .unwrap();
+    host.kernel_mut().drain_events();
+    assert_eq!(
+        host.register(task.slot(), Ring::Reactor, Rights::FIRE, listener.clone(), now),
+        Err(RegisterError::Occupied),
+    );
+    assert!(matches!(
+        host.register(slot, Ring::Reactor, Rights::FIRE, listener.clone(), now),
+        Err(RegisterError::Archive(_))
+    ));
+    db.execute_batch("DROP TRIGGER reject_mount").unwrap();
+    drop(db);
+    assert_eq!(host.archive().head(Some(task)), Some(task_head));
+    let created = host.kernel_mut().drain_events().len();
+    let started = host.deliver(channel_event("input"), now);
+    assert_eq!(
+        (created, started, host.kernel().voice_binding()),
+        (0, 0, None)
+    );
+    assert_eq!(host.kernel().admission_charges(), (1, 0));
+
+    let owner = host
+        .register(slot, Ring::Reactor, Rights::FIRE, listener, now)
+        .unwrap();
+    assert_eq!(host.kernel().voice_binding(), Some(owner));
+    let owner_head = host.archive().head(Some(owner)).unwrap();
+    assert_ne!(owner_head, task_head);
+    assert_eq!(host.deliver(channel_event("input"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 2);
+    transport.complete(1);
+    let finished = |host: &Host| {
+        host.bus()
+            .snapshot(0)
+            .into_iter()
+            .filter(|event| event.kind == EventKind::RoundFinished)
+            .map(|event| event.trigger.unwrap())
+            .collect::<Vec<_>>()
+    };
+    pump(&mut host, &mut now, |host| !finished(host).is_empty());
+    assert_eq!(finished(&host), [owner]);
+    assert_eq!(host.llm_rounds().len(), 1);
+    transport.complete(0);
+    pump(&mut host, &mut now, |host| {
+        host.rounds().is_empty() && host.llm_rounds().is_empty()
+    });
+    assert_eq!(finished(&host), [owner, task]);
+    assert!(host.archive().await_writes(Duration::from_secs(2)));
+    for (handle, root) in [(owner, owner_head), (task, task_head)] {
+        let head = host.archive().head(Some(handle)).unwrap();
+        assert_eq!(host.archive().branch_root(head).unwrap(), root);
+    }
+    host.shutdown();
 }
 
 #[test]
@@ -1549,6 +1645,165 @@ fn system_manager(mut admin: Value) -> Value {
 }
 
 #[test]
+fn unloading_a_fire_only_stream_requires_explicit_full_revocation_even_after_expiry() {
+    for stop_all in [false, true] {
+        let transport = Arc::new(ManualTransport::default());
+        let mut worker = external_trigger("go", Value::Null);
+        worker["rights"] = json!(["fire"]);
+        let expiry = NOW + 10_000_000;
+        worker["limits"]["expires_at_us"] = json!(expiry);
+        let doc = json!({"model": model_section(), "triggers": [worker]});
+        let (mut host, handles) = boot(doc, transport.clone());
+        let worker = handles[0];
+        let mut now = NOW;
+        assert_eq!(host.deliver(channel_event("go"), now), 1);
+        pump(&mut host, &mut now, |_| transport.streams() == 1);
+        let token = host.llm_rounds()[0].cancel.clone();
+        let revoke = |host: &mut Host, bits| {
+            assert!(host.kernel_mut().revoke(None, worker, bits, |_, _, _| true));
+        };
+        revoke(&mut host, Rights::RUN);
+        revoke(&mut host, Rights::RUN);
+        now = expiry + 1;
+        host.step(now);
+        host.step(now + 1);
+        assert!(!token.is_cancelled(), "expiry alone must let the round finish");
+        assert_eq!(host.kernel().rights(worker), Some(Rights::default()));
+        if stop_all {
+            revoke(&mut host, Rights::ALL);
+            revoke(&mut host, Rights::RUN);
+        } else {
+            transport.complete(0);
+        }
+        now += 2;
+        pump(&mut host, &mut now, |h| h.rounds().is_empty());
+        assert_eq!(token.is_cancelled(), stop_all);
+        assert_eq!(host.kernel().state(worker).unwrap().status(), Status::Expired);
+        host.shutdown();
+    }
+}
+
+#[test]
+fn unloading_a_stream_releases_its_inputs_without_waiting_for_the_model() {
+    for command in ["stop {} all", "delete {}"] {
+        check_stream_unload(command, HoldState::Applied);
+    }
+}
+
+#[test]
+fn unloading_a_stream_withdraws_an_unstarted_device_action() {
+    check_stream_unload("stop {} all", HoldState::Queued);
+}
+
+#[test]
+fn unloading_a_stream_still_settles_a_started_device_action() {
+    check_stream_unload("delete {}", HoldState::Started);
+}
+
+#[derive(PartialEq)]
+enum HoldState {
+    Queued,
+    Started,
+    Applied,
+}
+
+fn check_stream_unload(command: &str, hold: HoldState) {
+    let transport = Arc::new(ManualTransport::default());
+    let device = Arc::new(RecordingDevice::default());
+    device.hold_acts(hold != HoldState::Applied);
+    let mut worker = external_trigger("go", Value::Null);
+    worker["identity"] = json!({"scope": "shared"});
+    worker["rights"] = json!(["fire", "renew", "commit", "hid"]);
+    worker["input"]["tools"]["tail"] = json!(["hold_key"]);
+    let doc = json!({
+        "model": model_section(),
+        "triggers": [worker, system_manager(external_trigger("admin", Value::Null))]
+    });
+    let (mut host, handles) = boot_with_device(doc, transport.clone(), device.clone());
+    let (worker, manager) = (handles[0], handles[1]);
+    let config = host.kernel().config(worker).unwrap().clone();
+    let rights = host.kernel().rights(worker).unwrap();
+    grant_all_management(&mut host, manager, worker);
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    let id = host.llm_rounds()[0].id;
+    let token = host.llm_rounds()[0].cancel.clone();
+    let sink = transport.sinks.lock().unwrap()[0].clone();
+    assert!(sink.send(TransportEvent::FunctionArgsDone {
+        call_id: "held".into(),
+        name: "hold_key".into(),
+        arguments: json!({"text": "Shift"}).to_string(),
+    }));
+    let count = |host: &Host, kind: EventKind| {
+        host.bus()
+            .snapshot(0)
+            .iter()
+            .filter(|e| e.round == Some(id.get()) && e.kind == kind)
+            .count()
+    };
+    if hold == HoldState::Applied {
+        pump(&mut host, &mut now, |h| count(h, EventKind::EffectApplied) == 1);
+    } else {
+        pump(&mut host, &mut now, |_| device.held() == 1);
+        if hold == HoldState::Started {
+            assert!(device.start_held(device.held_tickets()[0]));
+        }
+    }
+
+    // A separate open task must survive removal of this listener.
+    assert_eq!(host.deliver(channel_event("admin"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 2);
+    let line = command.replace("{}", &host.trigger_label(worker));
+    run_tg_probe(&mut host, manager, "admin", &line, now).unwrap();
+    assert!(host.next_wake_us().is_some_and(|at| at <= now + 1));
+    host.step(now);
+    assert!(token.is_cancelled(), "{line}");
+    if hold == HoldState::Started {
+        let old = host.llm_rounds().iter().find(|r| r.id == id).unwrap();
+        assert!(!old.can_advance(host.kernel()), "wait for the real receipt");
+        assert_eq!(count(&host, EventKind::RoundAborted), 0);
+        device.start_acts();
+    }
+    pump(&mut host, &mut now, |h| {
+        h.round(id).is_none() && count(h, EventKind::Other("input.released".into())) > 0
+    });
+    assert_eq!(device.held(), 0);
+    assert_eq!(count(&host, EventKind::EffectApplied), usize::from(hold != HoldState::Queued));
+    assert_eq!(count(&host, EventKind::EffectRejected), usize::from(hold == HoldState::Queued));
+    assert_eq!(count(&host, EventKind::RoundAborted), 1);
+    assert!(host.bus().snapshot(0).iter().any(|e| {
+        e.round == Some(id.get())
+            && e.kind.as_str() == "input.released"
+            && e.data["requested"]["keys"] == json!(["Shift"])
+    }));
+    assert_eq!(host.llm_rounds().len(), 1);
+    assert_eq!(host.llm_rounds()[0].source, manager);
+    assert!(!host.llm_rounds()[0].cancel.is_cancelled());
+
+    let next = host
+        .register(worker.slot(), Ring::Reactor, rights, config, now)
+        .unwrap();
+    assert_ne!(next, worker);
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 3);
+    transport.complete(0); // late response from the removed generation
+    host.step(now);
+    assert_eq!(host.llm_rounds().len(), 2);
+    assert_eq!(count(&host, EventKind::RoundFinished), 0);
+    transport.complete(1);
+    transport.complete(2);
+    pump(&mut host, &mut now, |h| h.rounds().is_empty());
+    for source in [manager, next] {
+        assert!(host.bus().snapshot(0).iter().any(|e| {
+            e.trigger == Some(source) && e.kind == EventKind::RoundFinished
+        }));
+    }
+    assert_eq!(device.acts().len(), 1);
+    host.shutdown();
+}
+
+#[test]
 fn refreshing_a_live_definition_preserves_withdrawn_self_permissions() {
     let transport = Arc::new(ManualTransport::default());
     let doc = json!({
@@ -1766,6 +2021,39 @@ fn pending_confirmation() -> (Host, Arc<ManualTransport>, Handle, Handle, String
         Status::PendingGrace
     );
     (host, transport, worker, manager, label)
+}
+
+#[test]
+fn unloading_a_grace_stream_distinguishes_stop_fire_from_stop_all() {
+    for scope in ["fire", "all"] {
+        let (mut host, transport, worker, manager, label) = pending_confirmation();
+        let mut now = NOW;
+        pump(&mut host, &mut now, |_| transport.streams() == 1);
+        assert_eq!(host.kernel().state(worker).unwrap().status(), Status::InGrace);
+        let token = host.llm_rounds()[0].cancel.clone();
+        // Withdrawing RUN alone does not revoke a model Trigger.
+        assert!(host.kernel_mut().revoke(None, worker, Rights::RUN, |_, _, _| true));
+        host.step(now);
+        assert!(!token.is_cancelled());
+        run_tg_probe(
+            &mut host,
+            manager,
+            "admin",
+            &format!("stop {label} {scope}"),
+            now,
+        )
+        .unwrap();
+        host.step(now);
+        assert_eq!(token.is_cancelled(), scope == "all");
+        if scope == "fire" {
+            assert_eq!(host.llm_rounds().len(), 1);
+            transport.complete(0);
+        }
+        pump(&mut host, &mut now, |h| h.rounds().is_empty());
+        assert_eq!(host.deliver(channel_event("go"), now), 0);
+        assert_eq!(transport.streams(), 1);
+        host.shutdown();
+    }
 }
 
 #[test]

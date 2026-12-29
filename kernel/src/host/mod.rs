@@ -635,6 +635,12 @@ impl DevicePump {
                 return 0;
             }
         }
+        self.poll_ready()
+    }
+
+    /// A stop can leave the pump idle with a receipt already available.
+    /// Use the same serialization as the worker, without awaiting a reply.
+    fn poll_ready(&self) -> usize {
         let Some(device) = &self.device else { return 0; };
         poll_device_into_queue(device.as_ref(), &self.poll_lock, &self.queue)
     }
@@ -1052,6 +1058,8 @@ pub struct Host {
     views: view::ViewStore,
     /// Bounded local voice Query queue, partial merge and utterance dedupe.
     voice_state: crate::voice::VoiceState,
+    /// All pending transcripts belong to one generation of the voice owner.
+    voice_queue_owner: Option<Handle>,
     /// Cross-thread trusted local sidecar mailbox and atomic Stop latch.
     voice_shared: Arc<VoiceControlShared>,
     /// Voice-origin rounds that an authenticated Redirect may still cancel.
@@ -1404,6 +1412,7 @@ impl Host {
             rewind: HashMap::new(),
             views: view::ViewStore::default(),
             voice_state: crate::voice::VoiceState::new(voice_max_pending, voice_max_utterance_bytes),
+            voice_queue_owner: None,
             voice_shared: Arc::new(VoiceControlShared::new(voice_wake)),
             voice_rounds: HashMap::new(),
             voice_retry: None,
@@ -2070,36 +2079,46 @@ impl Host {
         if let Some(reason) = self.harness.kernel().budget_refusal(&config, None, now) {
             return Err(RegisterError::Budget(reason));
         }
-        let handle = self
-            .harness
-            .kernel_mut()
-            .register_config(slot, ring, rights, config.clone(), now)?;
-        self.apply_budget(handle, &config, now, now);
-        // A model instance needs an immutable prefix before its first round.
-        if assembly::is_model(&config) {
-            // Only tools this Trigger may actually use under its Ring and
-            // protocol enter its prefix; the live core_allowed filter then
-            // removes `macro` until the Trigger holds a usable use grant.
-            let protocol = assembly::protocol_of(&config);
+        let protocol = assembly::protocol_of(&config);
+        let prefix = if assembly::is_model(&config) {
             let names = assembly::core_tool_names_for(self, ring, protocol);
-            let allowed = assembly::allowed_core_names(self, handle, ring, protocol);
-            if let Some(point) = assembly::prefix_for_names(&config, &names) {
-                // The archive stamps this exact Arc's `storage` with (key, node id).
-                // Binding a different equal-valued Arc would make the first commit
-                // re-save the whole initial prefix as a second root.
+            assembly::prefix_for_names(&config, &names)
+        } else {
+            None
+        };
+        let handle = self.harness.kernel_mut().register_config_with(
+            slot,
+            ring,
+            rights,
+            config.clone(),
+            now,
+            |_next| {
+                // Persist the exact Arc we will bind. A failed save must leave
+                // neither a live subscription nor a budget owner behind.
                 #[cfg(feature = "sqlite")]
-                if self.archive.is_wired() {
+                if let Some(point) = &prefix
+                    && self.archive.is_wired()
+                {
                     self.archive
-                        .save(Some(handle), &point)
+                        .save(Some(_next), point)
                         .map_err(|error| RegisterError::Archive(error.to_string()))?;
-                    self.archive_owned.insert(handle);
                 }
-                self.harness
-                    .kernel_mut()
-                    .bind_config_prompt_with_core(handle, point, Arc::new(allowed));
-                #[cfg(feature = "sqlite")]
-                self.ensure_archive_grants();
+                Ok(())
+            },
+        )?;
+        self.apply_budget(handle, &config, now, now);
+        if let Some(point) = prefix {
+            #[cfg(feature = "sqlite")]
+            if self.archive.is_wired() {
+                self.archive_owned.insert(handle);
             }
+            // The live filter needs the installed Trigger's actual grants.
+            let allowed = assembly::allowed_core_names(self, handle, ring, protocol);
+            self.harness
+                .kernel_mut()
+                .bind_config_prompt_with_core(handle, point, Arc::new(allowed));
+            #[cfg(feature = "sqlite")]
+            self.ensure_archive_grants();
         }
         // Bind the effective declarative guards before returning the handle.
         // Missing/unusable program entries are installed as fail-closed checks
@@ -4007,9 +4026,13 @@ impl Host {
     /// The messages come from the device pump, which wakes the loop when they
     /// arrive; the host thread itself never blocks on the device.
     pub fn poll_device(&mut self, now: u64) -> Vec<BridgeEvent> {
-        // Drain an already available reply before waiting for the pump
-        // thread's wake_poll interval. Inactive hosts keep the old idle bound.
-        self.pump.poll_now(now);
+        // Cleanup does not keep the pump active. Collect ready receipts even
+        // at an advancing instant, including the last step before a stop.
+        if self.bridge.pending_releases() != 0 {
+            self.pump.poll_ready();
+        } else {
+            self.pump.poll_now(now);
+        }
         let messages = self.pump.take();
         let mut ctx = BridgeContext {
             scene: &self.scene,
@@ -4023,26 +4046,10 @@ impl Host {
         for event in &events {
             match event {
                 BridgeEvent::Scene(info) => {
-                    let initial = !self.scene.observed;
-                    let previous_epoch = self.scene.epoch;
-                    let previous_revision = self.scene.revision;
-                    if self.scene.observe(info, now) {
-                        let epoch_changed = !initial && previous_epoch != self.scene.epoch;
-                        self.on_scene_changed(now, initial, epoch_changed);
-                    } else if previous_revision != self.scene.revision {
-                        self.reset_tool_observations(now, "scene or revision changed");
-                    }
+                    self.observe_device_scene(now, |scene| scene.observe(info, now));
                 }
                 BridgeEvent::Event(adapter_event) => {
-                    let initial = !self.scene.observed;
-                    let previous_epoch = self.scene.epoch;
-                    let previous_revision = self.scene.revision;
-                    if self.scene.observe_event(adapter_event, now) {
-                        let epoch_changed = !initial && previous_epoch != self.scene.epoch;
-                        self.on_scene_changed(now, initial, epoch_changed);
-                    } else if previous_revision != self.scene.revision {
-                        self.reset_tool_observations(now, "scene or revision changed");
-                    }
+                    self.observe_device_scene(now, |scene| scene.observe_event(adapter_event, now));
                     // Real user input from the trusted device link feeds the
                     // glyph overlay of later captures. Recorded after the
                     // scene fold, under the generation the event belongs to.
@@ -4297,6 +4304,7 @@ impl Host {
 
     fn voice_clear_state(&mut self) {
         self.voice_state.clear_pending();
+        self.voice_queue_owner = None;
         self.voice_rounds.clear();
         self.voice_retry = None;
         self.pending_voice_payload = None;
@@ -4394,6 +4402,20 @@ impl Host {
         Some(VoiceAttempt::Rejected { reason: code.to_owned() })
     }
 
+    /// Apply edits before a direct Query, a revision or a queued retry. A new
+    /// owner may receive fresh speech on the same channel, but cannot inherit
+    /// transcripts accepted for the old one. Preserve dedupe and finality.
+    fn voice_sync_recipient(&mut self, now: u64) {
+        self.apply_queued_config();
+        let owner = self.kernel().voice_binding();
+        if self.voice_queue_owner != owner {
+            if self.voice_state.pending_len() != 0 {
+                self.voice_reject_pending_all(now, "voice_owner_changed");
+            }
+            self.voice_queue_owner = owner;
+        }
+    }
+
     /// Validate the unique reserved voice owner and try to start its oldest
     /// pending Query through the existing voice admission. Nothing is removed
     /// from the pending queue until an actual turn is emitted.
@@ -4404,8 +4426,6 @@ impl Host {
             return None;
         }
         let front = self.voice_state.front_pending().cloned()?;
-        // A direct voice indication can arrive between host steps.
-        self.apply_queued_config();
         let owner = match self.voice_owner_check() {
             Ok(owner) => owner,
             Err(code) => return self.voice_reject_pending_all(now, code),
@@ -4482,8 +4502,9 @@ impl Host {
             self.voice_retry = None;
             return;
         }
-        if self.voice_commit_in_flight() { return; }
-        while self.voice_retry_allowed(now) {
+        loop {
+            self.voice_sync_recipient(now);
+            if self.voice_commit_in_flight() || !self.voice_retry_allowed(now) { return; }
             match self.voice_service_front(now) {
                 Some(VoiceAttempt::Started { .. }) if self.voice_state.pending_len() > 0 => continue,
                 _ => return,
@@ -4496,6 +4517,7 @@ impl Host {
         if self.estopped.is_some() {
             return self.voice_reject_ack(ind, now, "estopped");
         }
+        self.voice_sync_recipient(now);
         let utid = ind.utterance_id();
         let acceptance = if ind.is_final() {
             self.voice_state.submit_query_final(ind.seq(), utid, ind.text(), ind.confidence(), ind.at_us())
@@ -5932,6 +5954,8 @@ impl Host {
             // that stopped the host.
             self.step(now);
             if self.estopped.is_some() {
+                // Stop may have been raised after this step's device poll.
+                self.poll_stop_releases(now);
                 break;
             }
             if self.stop.is_stopped() {
@@ -5988,13 +6012,32 @@ impl Host {
         }
     }
 
-    /// Stop every runner and release what it holds.
+    fn poll_stop_releases(&mut self, now: u64) {
+        // A late hold receipt in the first batch can itself send a cleanup
+        // request. Give its immediate reply one pass without waiting or
+        // looping on a device that has stopped answering.
+        for _ in 0..2 {
+            if self.bridge.pending_releases() == 0 {
+                break;
+            }
+            self.poll_device(now);
+        }
+    }
+
+    /// Stop every runner, collect ready releases, then report unconfirmed
+    /// cleanup once. Callers wanting to await a delayed device can keep
+    /// stepping the stopped host before calling this terminal method.
     pub fn shutdown(&mut self) {
         let mut runners = std::mem::take(&mut self.runners);
         for runner in &mut runners {
             runner.shutdown(self);
         }
         self.runners = runners;
+        if self.bridge.pending_releases() != 0 {
+            let now = self.now.max(self.clock.now_us());
+            self.poll_stop_releases(now);
+            self.bridge.abandon_releases(now, &self.bus, "host shut down before release confirmation");
+        }
     }
 
     // poll_device can be followed directly by dispatch_effects. Withdraw
@@ -6007,6 +6050,27 @@ impl Host {
         self.candidate_feed.last_scene_key = None;
         self.candidate_feed.next_due_us = now;
         self.reset_vision_scene(now, reason);
+    }
+
+    /// A scene reply and an unsolicited event carry the same transitions.
+    /// Handle each one in order, including loss and regain in a single batch.
+    fn observe_device_scene(&mut self, now: u64, observe: impl FnOnce(&mut SceneState) -> bool) {
+        let initial = !self.scene.observed;
+        let epoch = self.scene.epoch;
+        let revision = self.scene.revision;
+        let foreground = self.scene.foreground;
+        let visible = self.scene.visible;
+        if observe(&mut self.scene) {
+            let epoch_changed = !initial && epoch != self.scene.epoch;
+            // Navigation can advance the epoch within the same focused
+            // window. A macro may still have its own explicit lift to send.
+            if (foreground && !self.scene.foreground) || (visible && !self.scene.visible) {
+                self.bridge.release_scene_holds(now);
+            }
+            self.on_scene_changed(now, initial, epoch_changed);
+        } else if revision != self.scene.revision {
+            self.reset_tool_observations(now, "scene or revision changed");
+        }
     }
 
     fn on_scene_changed(&mut self, now: u64, initial_observation: bool, epoch_changed: bool) {

@@ -39,11 +39,11 @@ mod voice_query_cli;
 
 use hyperreactor_kernel::{
     Handle, Rights,
-    adapter::{DeviceRequest, ReleaseRequest, StdioAdapter, StdioOptions, local_file_url},
+    adapter::{StdioAdapter, StdioOptions, local_file_url},
     host::{
         Clock, Host, HostDeps, StopHandle,
-        config::{ConfigError, HostConfig, KeySource, PlannedTrigger, Resolved, ResolvedModel},
-        device_bridge::{BridgeEvent, NullOutput},
+        config::{ConfigError, DeviceKind, HostConfig, KeySource, PlannedTrigger, Resolved, ResolvedModel},
+        device_bridge::NullOutput,
         program::{ProgramRegistry, ProgramRunner},
     },
     obs::{
@@ -65,7 +65,7 @@ use std::fmt;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, atomic::Ordering};
 use std::time::{Duration, Instant};
 
@@ -362,8 +362,8 @@ enum Outcome {
 enum Drain {
     /// Nothing was in flight, or everything finished.
     Drained,
-    /// The drain budget ran out; what was left is cancelled by the shutdown.
-    TimedOut,
+    /// Work remains or the device did not confirm the final release.
+    Incomplete,
     /// An emergency stop arrived while draining.
     Estopped(String),
     /// The device went away while draining.
@@ -594,8 +594,7 @@ impl ScriptFile {
 
 /// Everything the process must read or resolve before it starts anything.
 struct Prepared {
-    node: String,
-    adapter_args: Vec<String>,
+    device: Command,
     model: Option<Arc<dyn ModelTransport + Send + Sync>>,
     jsonl: Option<PathBuf>,
     managed: Vec<(String, String)>,
@@ -773,9 +772,7 @@ fn prepare_models(resolved: &Resolved, base: &Path) -> Result<Option<SharedModel
     Ok(Some(Arc::new(ModelRouter::new(routes))))
 }
 
-fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prepared, Vec<ConfigError>> {
-    let mut errors = Vec::new();
-
+fn browser_command(config: &HostConfig, base: &Path, errors: &mut Vec<ConfigError>) -> Command {
     let adapter = resolve(base, &config.device.adapter);
     if !adapter.is_file() {
         errors.push(ConfigError::new(
@@ -806,13 +803,87 @@ fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prep
         adapter_args.push("--channel".to_owned());
         adapter_args.push(channel.clone());
     }
+    if let Some(viewport) = &config.device.viewport {
+        adapter_args.push("--viewport".to_owned());
+        adapter_args.push(viewport.clone());
+    }
+    if let Some(scale) = config.device.device_scale_factor {
+        adapter_args.push("--device-scale-factor".to_owned());
+        adapter_args.push(scale.to_string());
+    }
 
+    let mut command = Command::new(&config.device.node);
+    command.args(adapter_args);
+    command
+}
+
+/// A local operator selects a trusted device at startup. Model and Trigger
+/// inputs never participate in command construction.
+fn stdio_command(argv: &[String], base: &Path) -> Result<Command, ConfigError> {
+    let invalid = || ConfigError::new("device.command", "expected an executable file relative to the config or an absolute file path");
+    let (program, args) = argv.split_first().ok_or_else(invalid)?;
+    let path = resolve(base, program);
+    #[cfg(windows)]
+    if !local_device_path(&path) { return Err(invalid()); }
+    let program = path.canonicalize().map_err(|_| invalid())?;
+    if !program.is_file() { return Err(invalid()); }
+    #[cfg(windows)]
+    if !local_device_path(&program) || !program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+        return Err(ConfigError::new("device.command", "a Windows device must be an executable (.exe) file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if program.metadata().map_err(|_| invalid())?.permissions().mode() & 0o111 == 0 {
+            return Err(invalid());
+        }
+    }
+    let mut command = Command::new(program);
+    command.args(args).current_dir(base).env_clear();
+    // Pass runtime directories, locale and display selection only. Read
+    // these after prepare_models has removed configured provider keys.
+    for name in [
+        "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+        "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+        #[cfg(windows)] "SystemRoot",
+        #[cfg(windows)] "WINDIR",
+        // Browser adapters use these directories to locate installed channels.
+        #[cfg(windows)] "ProgramFiles",
+        #[cfg(windows)] "ProgramFiles(x86)",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    Ok(command)
+}
+
+#[cfg(windows)]
+fn local_device_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute() && matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prepared, Vec<ConfigError>> {
+    let mut errors = Vec::new();
     let model = match prepare_models(resolved, base) {
         Ok(model) => model,
         Err(error) => {
             errors.push(error);
             None
         }
+    };
+
+    let device = match config.device.kind {
+        DeviceKind::Browser => Some(browser_command(config, base, &mut errors)),
+        DeviceKind::Stdio => match stdio_command(&config.device.command, base) {
+            Ok(command) => Some(command),
+            Err(error) => {
+                errors.push(error);
+                None
+            }
+        },
     };
 
     let jsonl = match (&config.observability.jsonl, &config.observability.dir) {
@@ -835,10 +906,9 @@ fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prep
         }
     }
 
-    if errors.is_empty() {
+    if let Some(device) = device && errors.is_empty() {
         Ok(Prepared {
-            node: config.device.node.clone(),
-            adapter_args,
+            device,
             model,
             jsonl,
             managed,
@@ -1759,105 +1829,47 @@ mod managed_host {
             assert_eq!(pending_open_round(rounds, 7), Some(1));
             assert_eq!(pending_open_round([(7, true)], 7), None);
         }
-    }
-}
 
-/// The device process tree in a job object that is killed when the host
-/// closes it.
-///
-/// The adapter closes its browser itself. A loaded machine can keep it from
-/// doing so in time, and a killed host cannot do it at all; the job makes
-/// "nothing the device started outlives the host" true in both cases.
-#[cfg(windows)]
-mod device_job {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, SetInformationJobObject,
-    };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
-
-    const TH32CS_SNAPPROCESS: u32 = 2;
-
-    /// `PROCESSENTRY32W` of the Tool Help API.
-    #[repr(C)]
-    struct ProcessEntry32W {
-        dw_size: u32,
-        cnt_usage: u32,
-        th32_process_id: u32,
-        th32_default_heap_id: usize,
-        th32_module_id: u32,
-        cnt_threads: u32,
-        th32_parent_process_id: u32,
-        pc_pri_class_base: i32,
-        dw_flags: u32,
-        sz_exe_file: [u16; 260],
-    }
-
-    unsafe extern "system" {
-        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
-        fn Process32FirstW(h_snapshot: HANDLE, entry: *mut ProcessEntry32W) -> i32;
-        fn Process32NextW(h_snapshot: HANDLE, entry: *mut ProcessEntry32W) -> i32;
-        fn GetCurrentProcessId() -> u32;
-    }
-
-    /// Put the host's child processes whose executable is `name` into one
-    /// job that dies with its handle. Everything they start afterwards
-    /// inherits it. Returns the handle, or `None` when the system refused.
-    pub fn adopt(name: &str) -> Option<isize> {
-        let wanted = name.to_ascii_lowercase();
-        let wanted_exe = format!("{wanted}.exe");
-        // SAFETY: plain calls into kernel32. Every handle is checked, and
-        // each one this function opens is closed before it returns.
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return None;
-            }
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let configured = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                std::mem::size_of_val(&limits) as u32,
+        #[test]
+        fn prepare_passes_viewport_and_device_scale_factor_to_the_adapter() {
+            use crate::prepare;
+            use hyperreactor_kernel::host::config::HostConfig;
+            use serde_json::{Value, json};
+            let adapter = concat!(env!("CARGO_MANIFEST_DIR"), "/../browser/adapter.mjs");
+            let prepared = |extra: Value| {
+                let mut device = json!({"adapter": adapter, "url": adapter});
+                for (key, value) in extra.as_object().unwrap() {
+                    device[key] = value.clone();
+                }
+                let config = HostConfig::from_json_str(&json!({"device": device}).to_string()).unwrap();
+                let resolved = config.resolve(0).unwrap();
+                prepare(&config, &resolved, std::path::Path::new("."))
+                    .unwrap()
+                    .device
+                    .get_args()
+                    .map(|arg| arg.to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let args = prepared(json!({}));
+            assert!(!args.iter().any(|arg| arg == "--viewport" || arg == "--device-scale-factor"), "{args:?}");
+            let args = prepared(json!({"viewport": "1024x768", "device_scale_factor": 1.5}));
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--viewport" && pair[1] == "1024x768"),
+                "{args:?}"
             );
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if configured == 0 || snapshot.is_null() || snapshot as isize == -1 {
-                if snapshot as isize != -1 && !snapshot.is_null() {
-                    CloseHandle(snapshot);
-                }
-                CloseHandle(job);
-                return None;
-            }
-            let me = GetCurrentProcessId();
-            let mut entry: ProcessEntry32W = std::mem::zeroed();
-            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-            let mut more = Process32FirstW(snapshot, &mut entry);
-            while more != 0 {
-                if entry.th32_parent_process_id == me {
-                    let file = String::from_utf16_lossy(&entry.sz_exe_file);
-                    let file = file.trim_end_matches('\0').to_ascii_lowercase();
-                    if file == wanted || file == wanted_exe {
-                        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, entry.th32_process_id);
-                        if !process.is_null() {
-                            AssignProcessToJobObject(job, process);
-                            CloseHandle(process);
-                        }
-                    }
-                }
-                more = Process32NextW(snapshot, &mut entry);
-            }
-            CloseHandle(snapshot);
-            Some(job as isize)
-        }
-    }
-
-    /// Kill whatever is still in the job and close it.
-    pub fn close(job: isize) {
-        // SAFETY: the handle came from `adopt` and is closed exactly once.
-        unsafe {
-            CloseHandle(job as HANDLE);
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--device-scale-factor" && pair[1] == "1.5"),
+                "{args:?}"
+            );
+            let args = prepared(json!({"viewport": "native", "device_scale_factor": 2}));
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--viewport" && pair[1] == "native"),
+                "{args:?}"
+            );
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--device-scale-factor" && pair[1] == "2"),
+                "{args:?}"
+            );
         }
     }
 }
@@ -1872,19 +1884,12 @@ struct Started {
     panel: Option<PanelServer>,
     pump: Option<SinkPump>,
     sink: Option<Arc<JsonlSink>>,
-    /// Job object holding the device process tree, if the system gave one.
-    device_job: Option<isize>,
 }
 
 impl Started {
     fn close(&mut self) {
         if let Some(device) = self.device.take() {
             device.shutdown();
-        }
-        #[cfg(windows)]
-        if let Some(job) = self.device_job.take() {
-            // Whatever the adapter did not manage to close goes with it.
-            device_job::close(job);
         }
         if let Some(mut panel) = self.panel.take() {
             panel.shutdown();
@@ -1944,25 +1949,35 @@ fn drain_and_release(
         }
         std::thread::sleep(Duration::from_millis(2));
     };
-    let ticket = host
-        .bridge()
-        .device()
-        .send(DeviceRequest::Release(ReleaseRequest::all()), clock.now_us());
+    let failures = host.bridge().stats().release_failed;
+    host.bridge_mut().release_all_for_shutdown(clock.now_us());
     let deadline = Instant::now() + RELEASE_TIMEOUT;
     loop {
-        let events = host.poll_device(clock.now_us());
-        if events
-            .iter()
-            .any(|event| matches!(event, BridgeEvent::Unmatched { ticket: seen } if *seen == ticket))
-        {
+        host.poll_device(clock.now_us());
+        let stop = signals.lock().estop.take();
+        if let Some(reason) = stop {
+            host.estop(&reason);
+            return Drain::Estopped(reason);
+        }
+        if host.is_estopped() {
+            return Drain::Estopped(host.estop_reason().unwrap_or("estop").to_owned());
+        }
+        if host.bridge().is_closed() {
+            return Drain::DeviceLost;
+        }
+        if host.bridge().pending_releases() == 0 {
             break;
         }
         if Instant::now() >= deadline {
-            break;
+            return Drain::Incomplete;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    if drained { Drain::Drained } else { Drain::TimedOut }
+    if drained && host.bridge().stats().release_failed == failures {
+        Drain::Drained
+    } else {
+        Drain::Incomplete
+    }
 }
 
 /// Let the device answer an emergency stop before the adapter is closed,
@@ -1977,7 +1992,11 @@ fn settle_estop(host: &mut Host, clock: &ProcessClock) {
     let deadline = Instant::now() + ESTOP_SETTLE;
     loop {
         host.step(clock.now_us());
-        if host.rounds().is_empty() && host.llm_rounds().is_empty() && host.bridge().pending() == 0 {
+        if host.rounds().is_empty()
+            && host.llm_rounds().is_empty()
+            && host.bridge().pending() == 0
+            && host.bridge().pending_releases() == 0
+        {
             break;
         }
         if Instant::now() >= deadline {
@@ -2001,6 +2020,96 @@ fn settle_estop(host: &mut Host, clock: &ProcessClock) {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod stop_receipts {
+    use super::{Arc, Drain, Host, HostConfig, HostDeps, ProcessClock, Signals, drain_and_release};
+    use hyperreactor_kernel::{
+        adapter::{Caps, Device, DeviceMessage, DeviceRequest, Failure, ResponseBody, Ticket},
+        host::{device_bridge::BridgeEvent, testing::RecordingDevice},
+        obs::EventKind,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct DeviceStub {
+        inner: RecordingDevice,
+        paused: AtomicBool,
+        refuse: bool,
+    }
+
+    impl Device for DeviceStub {
+        fn send(&self, request: DeviceRequest, now: u64) -> Ticket {
+            self.inner.send(request, now)
+        }
+        fn poll(&self) -> Vec<DeviceMessage> {
+            if self.paused.load(Ordering::SeqCst) {
+                return Vec::new();
+            }
+            let mut replies = self.inner.poll();
+            if self.refuse {
+                for message in &mut replies {
+                    if let DeviceMessage::Response(reply) = message
+                        && matches!(reply.body, ResponseBody::Release(_))
+                    {
+                        reply.body = ResponseBody::Failed(Failure {
+                            code: "busy".into(),
+                            message: "release declined".into(),
+                        });
+                    }
+                }
+            }
+            replies
+        }
+        fn cancel(&self, tickets: &[Ticket]) { self.inner.cancel(tickets); }
+        fn estop(&self, reason: &str) { self.inner.estop(reason); }
+        fn caps(&self) -> Caps { self.inner.caps() }
+    }
+
+    #[test]
+    fn refused_release_does_not_count_as_drained() {
+        let device = Arc::new(DeviceStub { refuse: true, ..DeviceStub::default() });
+        let mut host = Host::new(HostConfig::default(), HostDeps::new(device));
+        let result = drain_and_release(&mut host, &ProcessClock::new(0), &Signals::new(), &[]);
+        assert!(matches!(result, Drain::Incomplete));
+        assert_eq!(host.bridge().pending_releases(), 0);
+        assert_eq!(host.bridge().stats().release_failed, 1);
+    }
+
+    #[test]
+    fn a_late_confirmation_cannot_reverse_a_terminal_release_failure() {
+        let device = Arc::new(DeviceStub::default());
+        device.paused.store(true, Ordering::SeqCst);
+        let mut host = Host::new(HostConfig::default(), HostDeps::new(device.clone()));
+        host.estop("stop");
+        host.step(1);
+        assert_eq!(host.bridge().pending_releases(), 1);
+        assert_eq!(host.bridge().stats().release_failed, 0);
+        host.shutdown();
+        host.shutdown();
+        assert_eq!(host.bridge().pending_releases(), 0);
+        let events = host.bus().snapshot(0);
+        let failures: Vec<_> = events.iter().filter(|event| {
+            event.kind == EventKind::Other("input.release_failed".into())
+        }).collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].data["purpose"], "estop");
+        let ticket = failures[0].data["ticket"].as_u64().unwrap();
+        device.paused.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !host.poll_device(2).iter().any(|e| {
+            matches!(e, BridgeEvent::Unmatched { ticket: late } if late.get() == ticket)
+        }) {
+            assert!(Instant::now() < deadline, "missing late receipt");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host.bridge().stats().release_failed, 1);
+        assert!(!host.bus().snapshot(0).iter().any(|event| {
+            event.kind == EventKind::Other("input.released".into())
+        }));
     }
 }
 
@@ -2650,6 +2759,11 @@ fn run(args: Args) -> i32 {
         Err(errors) => return config_failure(&errors),
     };
     if let Some(headless) = args.headless {
+        if config.device.kind != DeviceKind::Browser {
+            return config_failure(&[ConfigError::new(
+                "device.headless", "--headless and --headed require device.kind browser",
+            )]);
+        }
         config.device.headless = headless;
     }
     if let Some(port) = args.panel_port {
@@ -2696,7 +2810,7 @@ fn run(args: Args) -> i32 {
     };
     let base = config_path.parent().map(Path::to_path_buf).unwrap_or_default();
     // Still single-threaded: this is where a key leaves the environment.
-    let prepared = match prepare(&config, &resolved, &base) {
+    let mut prepared = match prepare(&config, &resolved, &base) {
         Ok(prepared) => prepared,
         Err(errors) => return config_failure(&errors),
     };
@@ -2780,6 +2894,7 @@ fn run(args: Args) -> i32 {
         }
     }
 
+    let mut device_engine = Value::Null;
     let device: Arc<dyn hyperreactor_kernel::adapter::Device> = if args.recovery_check || args.operator_harness {
         // Diagnostic probes/harness: deterministic in-process recording device;
         // no browser/adapter process is started. The real Host, config, static
@@ -2790,9 +2905,8 @@ fn run(args: Args) -> i32 {
             "https://example.com/recovery-check"
         };
         Arc::new(hyperreactor_kernel::host::testing::RecordingDevice::new(hyperreactor_kernel::host::testing::scene(url, 1, 1)))
-    } else { match StdioAdapter::spawn_with(
-        &prepared.node,
-        &prepared.adapter_args,
+    } else { match StdioAdapter::spawn_command(
+        &mut prepared.device,
         StdioOptions {
             max_pending: config.device.max_pending.max(1),
             // A browser needs a few seconds to start; a loaded machine needs
@@ -2804,13 +2918,25 @@ fn run(args: Args) -> i32 {
         clock.now_us(),
     ) {
         Ok(device) => {
+            let engine = hyperreactor_kernel::adapter::Device::caps(&device)
+                .raw
+                .get("engine")
+                .cloned()
+                .unwrap_or(Value::Null);
             let device = Arc::new(device);
             started.device = Some(device.clone());
-            #[cfg(windows)]
-            if let Some(name) = Path::new(&prepared.node).file_name().and_then(|name| name.to_str()) {
-                started.device_job = device_job::adopt(name);
-            }
+            device_engine = engine;
             device
+        }
+        Err(error) if config.device.kind == DeviceKind::Stdio => {
+            use hyperreactor_kernel::adapter::SpawnError;
+            // An arbitrary adapter may echo its arguments in a diagnostic.
+            return runtime_failure(match error {
+                SpawnError::Io(_) => "cannot start the configured stdio device",
+                SpawnError::Closed(_) => "the stdio device closed during hello",
+                SpawnError::HelloTimeout(_) => "the stdio device did not answer hello in time",
+                SpawnError::Protocol(_) => "the stdio device returned an invalid handshake",
+            });
         }
         Err(error) => {
             // A device that was killed from outside exits without writing
@@ -3069,7 +3195,7 @@ fn run(args: Args) -> i32 {
     let (mut code, label, drained) = match outcome {
         Outcome::Stopped => match drain_and_release(&mut host, &clock, &signals, &managed_state) {
             Drain::Drained => (EXIT_OK, "stopped", true),
-            Drain::TimedOut => (EXIT_OK, "stopped", false),
+            Drain::Incomplete => (EXIT_OK, "stopped", false),
             Drain::Estopped(reason) => {
                 settle_estop(&mut host, &clock);
                 eprintln!("hr-host: emergency stop: {reason}");
@@ -3175,6 +3301,9 @@ fn run(args: Args) -> i32 {
         "rounds_aborted": rounds_aborted,
         "model_rounds": model_rounds,
         "model_requests": model_requests,
+        "device": {
+            "engine": device_engine,
+        },
         "model": {
             "rounds": model_rounds,
             "requests": model_requests,

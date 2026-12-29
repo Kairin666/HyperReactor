@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { adapter, SyntheticWindow } from "./adapter.mjs";
+
+const protocol = "hyperreactor-adapter/1";
+
+function session(options) {
+  const target = new SyntheticWindow();
+  const messages = [];
+  const { receive, focus } = adapter(target, msg => messages.push(msg), options);
+  let id = 0;
+  function send(type, fields = {}) {
+    const start = messages.length;
+    receive({ type, id: ++id, ...fields });
+    const replies = messages.slice(start).filter(m => m.id === id);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].type, type);
+    return replies[0];
+  }
+  function act(op, fields) {
+    const reply = send("act", { epoch: 1, revision: 1, op, ...fields });
+    assert.ok(reply.started_ns <= reply.finished_ns);
+    if (reply.status === "rejected") assert.equal(reply.started_ns, reply.finished_ns);
+    return reply;
+  }
+  const hello = send("hello", { protocol });
+  return { target, messages, receive, focus, send, act, hello };
+}
+
+test("only this window, epoch and viewport can receive a move", () => {
+  const { target, send, act, hello } = session();
+  assert.deepEqual(send("hello", { protocol }).caps, hello.caps);
+  assert.equal(hello.caps.ops.includes("click"), false);
+  assert.equal(send("scene").viewport.dpr, 1.5);
+  const at = { x: 2 / 3, y: 4 };
+  assert.equal(act("move", { window: 1, at }).status, "applied");
+  assert.deepEqual(target.pointer, { x: -1023, y: 86 });
+  assert.equal(act("move", { at: { x: 639.99, y: 399.9 }, restore: true }).detail, "pointer=-65,679");
+  for (const [fields, code] of [
+    [{ window: 2 }, "wrong_window"], [{ epoch: 2 }, "epoch_mismatch"],
+    [{ revision: 2 }, "revision_mismatch"], [{ ttl_ms: 0 }, "expired"],
+    [{ object_id: 3 }, "invalid_request"], [{ at: null }, "invalid_request"],
+    [{ at: { x: -1, y: 10 } }, "out_of_viewport"], [{ at: { x: 640, y: 0 } }, "out_of_viewport"],
+  ]) {
+    const reply = act("move", { at: { x: 0, y: 0 }, ...fields });
+    assert.equal(reply.status, "rejected");
+    assert.equal(reply.code, code);
+  }
+  assert.equal(act("click", { at }).code, "unsupported_op");
+  assert.deepEqual(target.pointer, { x: -1023, y: 86 });
+});
+
+test("selective releases report only actual transitions, malformed requests change nothing", () => {
+  const { send, act } = session();
+  assert.equal(act("hold_key", { text: "Shift" }).status, "applied");
+  assert.equal(act("key_down", { text: "A" }).status, "applied");
+  assert.equal(act("hold_button", { text: "left" }).status, "applied");
+  assert.equal(act("hold_key", { text: "Shift" }).code, "already_pressed");
+  assert.equal(act("hold_key", { text: "code:255" }).code, "invalid_request");
+  assert.equal(act("key_up", { text: "A" }).status, "applied");
+  assert.equal(act("key_up", { text: "A" }).code, "not_pressed");
+  assert.equal(send("release", { keys: null, buttons: "left" }).error.code, "invalid_request");
+  assert.deepEqual(send("release", { keys: [], buttons: ["left", "left"] }).released, ["button:left"]);
+  assert.deepEqual(send("release").released, ["key:Shift"]);
+  assert.deepEqual(send("release").released, []);
+});
+
+test("losing focus during a held move releases the owner before any fresh scene", () => {
+  const { messages, send, focus, act, target } = session({ blurOnDrag: true });
+  act("hold_key", { text: "Shift" });
+  act("hold_button", { text: "left" });
+  assert.equal(act("move", { at: { x: 12, y: 16 } }).status, "applied");
+  assert.equal(target.keys.size + target.buttons.size, 0);
+  assert.deepEqual(send("release").released, []);
+  assert.equal(act("hold_key", { epoch: 2, revision: 2, text: "A" }).code, "not_foreground");
+  focus(true);
+  const events = messages.filter(m => m.type === "event");
+  assert.deepEqual(events.map(e => [e.kind, e.epoch, e.foreground]), [["scene", 2, false], ["scene", 3, true]]);
+  assert.equal(act("hold_key", { text: "A" }).code, "epoch_mismatch");
+  assert.equal(act("hold_key", { epoch: 3, revision: 3, text: "B" }).status, "applied");
+  assert.deepEqual(send("release").released, ["key:B"]);
+});
+
+test("estop is one-way, releases held inputs, stays latched across hello and focus changes", () => {
+  const { messages, receive, send, act, focus, target } = session();
+  act("hold_key", { text: "Control" });
+  act("hold_button", { text: "right" });
+  const before = messages.length;
+  receive({ type: "estop", reason: "stop" });
+  assert.deepEqual(messages.slice(before).map(m => m.type), ["log"]);
+  assert.equal(target.keys.size + target.buttons.size, 0);
+  focus(false);
+  focus(true);
+  send("hello", { protocol });
+  assert.equal(act("hold_key", { epoch: 3, revision: 3, text: "A" }).code, "estop");
+  assert.deepEqual(send("release").released, []);
+  assert.equal(send("scene").foreground, true);
+});
+
+test("stdio fences input by handshake, emits blur before the reply, and stops at bye", () => {
+  const hold = { type: "act", op: "hold_button", epoch: 1, text: "left" };
+  const input = [
+    { ...hold, id: 1 },
+    { type: "hello", id: 2, protocol },
+    { ...hold, id: 3 },
+    { type: "act", id: 4, op: "move", epoch: 1, at: { x: 2, y: 3 } },
+    { type: "release", id: 5 },
+    { type: "bye", id: 6 },
+    { type: "scene", id: 7 },
+  ].map(m => JSON.stringify(m)).join("\n") + "\n";
+  const script = fileURLToPath(new URL("adapter.mjs", import.meta.url));
+  const child = spawnSync(process.execPath, [script, "--blur-on-drag"], {
+    input, encoding: "utf8", timeout: 10000, windowsHide: true,
+  });
+  assert.equal(child.status, 0, child.stderr);
+  const replies = child.stdout.trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(replies.map(m => m.id), [1, 2, 3, undefined, 4, 5, 6]);
+  assert.equal(replies[0].code, "protocol");
+  assert.equal(replies[2].status, "applied");
+  assert.equal(replies[3].foreground, false);
+  assert.equal(replies[4].status, "applied");
+  assert.deepEqual(replies[5].released, []);
+});
