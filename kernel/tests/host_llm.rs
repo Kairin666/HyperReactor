@@ -3695,121 +3695,6 @@ fn cancel_all_manual_rounds(fixture: &mut Fixture) {
     fixture.settle();
 }
 
-/// W5-1 v15 bounded, read-only cleanup probe used only by the new inherited
-/// LLM-stream case. It invokes the same public cancel_round at fixture.now and
-/// runs the same bounded 4000-pass settle progression, but reports each state
-/// to stderr before cancellation, after each cancellation and on the first 16
-/// / final settle passes. It never changes Host behavior, assertions or bounds.
-fn probe_cleanup_state(fixture: &Fixture, printed_events: &mut usize, tag: &str) {
-    let host_total = fixture.host.rounds().iter().count();
-    let model_total = fixture.host.llm_rounds().len();
-    eprintln!(
-        "[w51-v15-cleanup {tag}] fixture_now={} host_now={} host_rounds={} (detail_limit=8) llm_rounds={} (detail_limit=8) acts={} held_requests={}",
-        fixture.now,
-        fixture.host.now(),
-        host_total,
-        model_total,
-        fixture.acts().len(),
-        fixture.device.held(),
-    );
-    for state in fixture.host.rounds().iter().take(8) {
-        eprintln!(
-            "[w51-v15-cleanup {tag} host] id={:?} source={:?} phase={:?} target={:?} stream={:?} evidence_us={:?} evidence_deadline_us={:?} action_deadline_us={:?} ledger={:?} turn_present={}",
-            state.id,
-            state.source,
-            state.phase,
-            state.target,
-            state.stream,
-            state.evidence_us,
-            state.evidence_deadline_us,
-            state.action_deadline_us(),
-            state.ledger,
-            state.turn.is_some(),
-        );
-    }
-    for round in fixture.host.llm_rounds().iter().take(8) {
-        let calls = round.calls.iter().map(|call| {
-            format!(
-                "id={} effect_id={} seq={} op={} status={:?}",
-                call.id,
-                call.effect_id,
-                call.seq,
-                call.op,
-                fixture.host.kernel().status(round.stream, call.id),
-            )
-        }).collect::<Vec<_>>();
-        eprintln!(
-            "[w51-v15-cleanup {tag} model] id={:?} source={:?} state={:?} stream={:?} calls={:?} aborted={:?} turn_present={} turn_grace={:?} held={} deferred={} after_deferred={} barrier={:?} pending_calls={} pending_macros={} dispatched={:?} settled={:?}",
-            round.id,
-            round.source,
-            round.state,
-            round.stream,
-            calls,
-            round.aborted,
-            round.turn.is_some(),
-            round.turn.as_ref().map(|turn| turn.is_grace()),
-            round.held.len(),
-            round.deferred.len(),
-            round.after_deferred.len(),
-            round.barrier,
-            round.pending_calls.len(),
-            round.pending_macros.len(),
-            round.dispatched_effects,
-            round.settled_effects,
-        );
-    }
-    let events = fixture.host.bus().snapshot(0);
-    let start = *printed_events;
-    if events.len() > start {
-        let cap = 80usize;
-        let shown = start.min(cap);
-        let room = cap.saturating_sub(shown);
-        eprintln!(
-            "[w51-v15-cleanup {tag} events_new] count={} printed_total_cap={}",
-            events.len() - start,
-            cap,
-        );
-        for event in events.iter().skip(start).take(room) {
-            eprintln!(
-                "[w51-v15-cleanup {tag} event] seq={} at_us={} kind={:?} trigger={:?} round={:?} data={}",
-                event.seq,
-                event.at_us,
-                event.kind,
-                event.trigger,
-                event.round,
-                event.data,
-            );
-        }
-    }
-    *printed_events = events.len();
-}
-
-fn cancel_all_manual_rounds_probed(fixture: &mut Fixture) {
-    let mut printed_events = fixture.host.bus().snapshot(0).len();
-    probe_cleanup_state(fixture, &mut printed_events, "before_cancel");
-    let ids: Vec<_> = fixture.host.llm_rounds().iter().map(|round| round.id).collect();
-    for id in ids {
-        eprintln!("[w51-v15-cleanup] calling public cancel_round id={:?} at fixture.now={}", id, fixture.now);
-        llm::cancel_round(&mut fixture.host, id, "done", fixture.now);
-        probe_cleanup_state(fixture, &mut printed_events, &format!("after_cancel_{id:?}"));
-    }
-    for pass in 0..4_000 {
-        fixture.step();
-        let done = fixture.host.rounds().is_empty() && fixture.host.llm_rounds().is_empty();
-        if pass < 16 || pass == 3_999 || done {
-            probe_cleanup_state(fixture, &mut printed_events, &format!("settle_pass_{pass}"));
-        }
-        if done {
-            return;
-        }
-        std::thread::sleep(Duration::from_micros(200));
-    }
-    assert!(
-        fixture.host.rounds().is_empty() && fixture.host.llm_rounds().is_empty(),
-        "the round did not end"
-    );
-}
-
 #[test]
 fn a_wait_refused_by_both_limits_needs_the_slot_and_the_refund() {
     // W1.3: base 1, concurrency 1; a Periodic and an Once Trigger due
@@ -8459,7 +8344,10 @@ fn inherited_generation_llm_stream_queued_raw_click_expires_on_scene_move() {
     assert_eq!((grace_state.ledger.queued, grace_state.ledger.dispatched, grace_state.ledger.applied,
         grace_state.ledger.rejected, grace_state.ledger.uncertain), (0, 0, 0, 0, 0),
         "the Grace confirmation has queued, dispatched and settled no effects of its own");
-    cancel_all_manual_rounds_probed(&mut fixture);
+    // The bounded waits above advance the local clock directly, not fixture.now.
+    // Hand cleanup the same next monotonic instant so cancel/settle never rewind.
+    fixture.now = clock;
+    cancel_all_manual_rounds(&mut fixture);
 }
 
 #[test]
