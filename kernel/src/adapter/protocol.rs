@@ -550,9 +550,16 @@ pub struct Caps {
 }
 
 impl Caps {
-    /// An empty `ops` list means the device did not enumerate its operations.
+    /// Missing and empty lists preserve the legacy unenumerated contract.
+    /// An invalid declaration must not become a wildcard when decoded.
     pub fn supports_op(&self, op: ActOp) -> bool {
-        self.ops.is_empty() || self.ops.iter().any(|known| known == op.as_str())
+        if self.ops.is_empty() {
+            return self
+                .raw
+                .get("ops")
+                .is_none_or(|ops| ops.as_array().is_some_and(Vec::is_empty));
+        }
+        self.ops.iter().any(|known| known == op.as_str())
     }
 }
 
@@ -1563,6 +1570,27 @@ mod tests {
         };
         assert_eq!(reply.status, ActStatus::Uncertain);
         assert_eq!(reply.code.as_deref(), Some("invalid_request"));
+    }
+
+    #[test]
+    fn hello_ops_distinguish_legacy_devices_from_unusable_declarations() {
+        for (declared, click, drag) in [
+            (json!({}), true, true),
+            (json!({"ops":[]}), true, true),
+            (json!({"ops":["click", "future_op"]}), true, false),
+            (json!({"ops":["future_op"]}), false, false),
+            (json!({"ops":[false, 1]}), false, false),
+            (json!({"ops":"click"}), false, false),
+        ] {
+            let Decoded::Hello { caps, .. } = decode(
+                &encoded(json!({"id":1, "type":"hello", "clock_ns":42, "caps":declared})),
+                ClockSync::IDENTITY,
+            ) else {
+                panic!("expected hello");
+            };
+            assert_eq!(caps.supports_op(ActOp::Click), click, "{declared}");
+            assert_eq!(caps.supports_op(ActOp::Drag), drag, "{declared}");
+        }
     }
 
     #[test]

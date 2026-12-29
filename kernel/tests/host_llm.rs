@@ -1395,6 +1395,48 @@ fn direct_function_receipts_pair_final_items_and_do_not_repeat_refusals() {
 }
 
 #[test]
+fn declared_device_ops_reach_the_next_request_as_one_receipt_per_call() {
+    let device = RecordingDevice::default().with_ops(&["press"]);
+    let mut fixture = Fixture::with_config(
+        vec![
+            vec![
+                call("pointer", "click", r#"{"x":1,"y":2}"#),
+                call("keyboard", "press", r#"{"text":"A"}"#),
+                completed(),
+            ],
+            vec![completed()],
+        ],
+        HostConfig::default(),
+        device,
+    );
+    let mut config = model(Protocol::Functions);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    config.context.follow = true;
+    fixture.register(0, Ring::Reactor, config);
+    for _ in 0..2 {
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        fixture.settle();
+    }
+    let acts = fixture.acts();
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0].op, ActOp::Press);
+    let rejected = fixture.events(&EventKind::EffectRejected);
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].data["op"], "click");
+    assert!(rejected[0].data.get("ticket").is_none());
+    let requests = fixture.transport.requests();
+    let input = &requests[1].input;
+    assert_eq!(
+        direct_function_result(input, "pointer"),
+        json!({"status":"rejected"})
+    );
+    assert_eq!(
+        direct_function_result(input, "keyboard"),
+        json!({"status":"applied"})
+    );
+}
+
+#[test]
 fn direct_function_receipts_distinguish_device_and_dependency_outcomes() {
     let mut fixture = Fixture::new(vec![
         vec![

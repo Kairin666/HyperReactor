@@ -285,6 +285,9 @@ enum CandidateConsumer {
 /// The device bridge of one host.
 pub struct DeviceBridge {
     device: Arc<dyn Device>,
+    /// Known act operations offered by this device session. Compile the
+    /// handshake once so a dispatch never needs to clone or parse its payload.
+    supported_ops: Vec<ActOp>,
     config: DeviceConfig,
     policy: security::Policy,
     approval: Option<Arc<dyn ApprovalHook>>,
@@ -405,8 +408,14 @@ impl DeviceBridge {
         policy: security::Policy,
         output: Arc<dyn OutputSink>,
     ) -> Self {
+        let caps = device.caps();
+        let supported_ops = ActOp::ALL
+            .into_iter()
+            .filter(|&op| caps.supports_op(op))
+            .collect();
         Self {
             device,
+            supported_ops,
             config,
             policy,
             approval: None,
@@ -871,6 +880,7 @@ impl DeviceBridge {
         loop {
             let Self {
                 device,
+                supported_ops,
                 config,
                 policy,
                 approval,
@@ -892,6 +902,7 @@ impl DeviceBridge {
             let state = SubmitState {
                 stop,
                 device,
+                supported_ops,
                 config,
                 policy,
                 approval: approval.as_ref(),
@@ -1570,6 +1581,7 @@ impl DeviceBridge {
 struct SubmitState<'a> {
     stop: Option<&'a std::sync::atomic::AtomicBool>,
     device: &'a Arc<dyn Device>,
+    supported_ops: &'a [ActOp],
     config: &'a DeviceConfig,
     policy: &'a security::Policy,
     approval: Option<&'a Arc<dyn ApprovalHook>>,
@@ -1739,8 +1751,15 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
             },
         );
     }
-    // A request the adapter protocol cannot express is never sent half-formed.
-    if let Some(reason) = translated.refused.clone() {
+    // Check the translated wire operation before hit testing or asking for
+    // approval. Host outputs and separate release requests have no act op.
+    let refusal = translated.refused.take().or_else(|| match &translated.request {
+        Some(DeviceRequest::Act(act)) if !state.supported_ops.contains(&act.op) => {
+            Some(format!("unsupported device operation `{}`", act.op.as_str()))
+        }
+        _ => None,
+    });
+    if let Some(reason) = refusal {
         state.stats.refused += 1;
         return refuse(
             &mut state,

@@ -416,6 +416,71 @@ fn a_drag_approval_binds_to_the_whole_action() {
 }
 
 #[test]
+fn declared_device_ops_refuse_drag_before_send_and_keep_click_available() {
+    let device = RecordingDevice::new(super_scene()).with_ops(&["click"]);
+    let mut fixture = Fixture::with_device(open_policy(), device);
+    let drag = Action::Drag {
+        from_x: 1,
+        from_y: 2,
+        to_x: 3,
+        to_y: 4,
+    };
+    let (id, stream) = fixture.begin_round(NOW, &[drag]);
+    let sent = fixture.dispatch(NOW);
+    assert!(
+        fixture.device.acts().is_empty(),
+        "unsupported drag reached the device"
+    );
+    assert_eq!(sent, 0);
+    assert_eq!(fixture.kernel.status(stream, 1), Some(Status::Failed));
+    let ledger = &fixture.rounds.get(id).unwrap().ledger;
+    assert_eq!(ledger.rejected, 1);
+    assert!(ledger.drained());
+    let rejected = fixture.events(EventKind::EffectRejected);
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].round, Some(id.get()));
+    assert_eq!(rejected[0].data["effect_id"], 1);
+    assert_eq!(rejected[0].data["op"], "drag");
+    assert!(
+        rejected[0].data["reason"].as_str().unwrap().contains("unsupported")
+    );
+    assert!(fixture.events(EventKind::EffectDispatched).is_empty());
+    assert!(fixture.events(EventKind::EffectApplied).is_empty());
+
+    let click = fixture.stream(&[Action::Click { x: 9, y: 10 }]);
+    assert_eq!(fixture.dispatch(NOW), 1);
+    fixture.poll(NOW);
+    assert_eq!(fixture.kernel.status(click, 1), Some(Status::Success));
+    let acts = fixture.device.acts();
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0].op, ActOp::Click);
+    assert_eq!(fixture.events(EventKind::EffectRejected).len(), 1);
+    assert_eq!(fixture.events(EventKind::EffectDispatched).len(), 1);
+    assert_eq!(fixture.events(EventKind::EffectApplied).len(), 1);
+}
+
+#[test]
+fn declared_device_ops_do_not_block_release_or_local_output() {
+    let device = RecordingDevice::new(super_scene()).with_ops(&["hold_key"]);
+    let mut fixture = Fixture::with_device(open_policy(), device);
+    let (id, stream) = fixture.begin_round(NOW, &[Action::HoldKey { code: 0x10 }]);
+    assert_eq!(fixture.dispatch(NOW), 1);
+    fixture.poll(NOW);
+    assert_eq!(fixture.kernel.status(stream, 1), Some(Status::Success));
+    assert_eq!(fixture.bridge.release_for(Some(id), NOW + 1), 1);
+    fixture.poll(NOW + 1);
+    assert!(fixture.device.requests().iter().any(|(_, request, _)| {
+        matches!(request, DeviceRequest::Release(release)
+            if release == &hyperreactor_kernel::adapter::ReleaseRequest::keys(&["Shift"]))
+    }));
+    let (_, speech) = fixture.begin_round(NOW + 2, &[Action::Speak { text: "ready".into() }]);
+    assert_eq!(fixture.dispatch(NOW + 2), 1);
+    assert_eq!(fixture.kernel.status(speech, 1), Some(Status::Success));
+    assert_eq!(fixture.device.acts().len(), 1);
+    assert!(fixture.events(EventKind::EffectRejected).is_empty());
+}
+
+#[test]
 fn every_adapter_operation_is_translated_and_acknowledged() {
     let mut fixture = Fixture::new(open_policy());
     let actions = device_actions();
