@@ -1,5 +1,5 @@
 {
- "captured_at_local": "2026-12-30T00:41:53+08:00",
+ "captured_at_local": "2026-12-30T01:57:27+08:00",
  "os": "Windows-11-10.0.26200-SP0",
  "os_system": "Windows",
  "os_release": "11",
@@ -8,7 +8,7 @@
  "cpu_model": "AMD Ryzen 9 7940HX with Radeon Graphics",
  "ram_total_bytes": 16412348416,
  "python": "3.14.4",
- "python_executable": "C:\\Python314\\python.exe",
+ "python_executable_name": "python.exe",
  "packages": {
   "easyocr": "1.7.2",
   "torch": "2.12.0+cu126",
@@ -19,9 +19,9 @@
  },
  "rustc": "rustc 1.96.0 (ac68faa20 2026-05-25)",
  "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)",
- "git_head": "3ec81e0da23f1aa3dcde5cafa7da24ded7cc26be",
+ "git_head": "3d70f6f637f599b2edb78311f89f8dcf2c3c2c7e",
  "git_branch": "dsh/dynamic-encoding-bench",
- "git_status_short": "?? docs/checkpoints/2026-12-29-dsh-dynamic-media.md\n?? docs/figures/dynamic-media/\n?? kernel/benchmarks/dynamic-media/\n?? kernel/examples/bench_dynamic_media.rs\n?? kernel/examples/bench_dynamic_media_request.rs",
+ "git_status_short": "M docs/checkpoints/2026-12-29-dsh-dynamic-media.md\n M docs/figures/dynamic-media/latency-components-n8.png\n M kernel/benchmarks/dynamic-media/README.md\n M kernel/benchmarks/dynamic-media/analyze.py\n M kernel/benchmarks/dynamic-media/results/environment.json\n M kernel/benchmarks/dynamic-media/results/report_tables.md\n M kernel/benchmarks/dynamic-media/results/summary_pooled.csv\n M kernel/benchmarks/dynamic-media/run_dynamic_media.py\n M kernel/benchmarks/dynamic-media/synth_ui.py",
  "cpu_physical_cores": 16,
  "cpu_logical_processors": 32,
  "gpus_nvidia_smi": [
@@ -32,7 +32,6 @@
    "compute_capability": "8.9"
   }
  ],
- "disk_free_bytes_D": 164667797504,
  "bench_meta_selected": {
   "schema": 1,
   "profile": "release",

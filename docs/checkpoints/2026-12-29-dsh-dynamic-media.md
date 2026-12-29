@@ -10,14 +10,14 @@
 
 [`synth_ui.py`](../../kernel/benchmarks/dynamic-media/synth_ui.py) 用 Pillow（本机 Segoe UI / Segoe UI Bold）以固定种子渲染 1280×720 的六类界面，每场景 16 帧、相邻 62.5 ms（16 Hz，与 `slit.sample_rate_hz` 默认值一致）。这六类是合成界面而非真实用户截图；最终帧的 ground-truth token 在渲染前写入手工登记表，OCR 不能反改标注。
 
-| 场景 | 动态内容 | 最终帧 OCR 计分 token（6–7 个） |
-|---|---|---|
-| `text_change`（文字变化） | 文档编辑器：状态徽标 IDLE→EDITING→SAVING→SAVED，句子逐帧键入，Revision 递增，最后 3 帧弹出 Draft saved | Design review notes; STATUS: SAVED; Owner: Maya Chen; Due: Friday 14:00; Revision 7 approved; Final review is complete; Draft saved |
-| `progress`（进度） | 导出对话框：百分比 12→100、进度条、旋转指示器、按钮/文案切换 | EXPORT COMPLETE; All 128 files uploaded; PROGRESS 100%; ZIP archive 248 MB |
-| `pointer`（移动指针） | 通知设置：指针移动、悬停行高亮、两次点击（Email alerts 的 OFF→ON、Apply）、toast；附 20 个本地交互事件供 glyph 读取 | Notification settings; Email alerts: ON; Desktop alerts: ON; Weekly digest: OFF; Settings applied |
-| `scroll`（滚动） | 收件箱列表每帧下滚 12 px（总 180 px）、滚动条滑块移动；末帧完整可见 5 行主题 | INBOX 24 messages; Design review notes; Budget forecast; New team members; Release 3.2 status; Customer feedback |
-| `multi_region`（多区域） | 四张卡片 CPU/MEMORY/BUILD/ALERTS 每帧各自变数值与 sparkline 柱 | SYSTEM DASHBOARD; CPU LOAD 64%; MEMORY 48%; BUILD PROGRESS 87%; ALERTS 12 |
-| `noise`（噪声） | 网络监视器：左卡干净文字逐帧变化；右侧约 44% 面积是每帧全新 32×30 随机噪声块 + 扫描线 | NETWORK MONITOR; SIGNAL STATUS; SIGNAL UNSTABLE; PACKET LOSS 12%; Probe: edge-gateway-03 |
+| 场景 | 动态内容 | token 数 | 最终帧 OCR 计分 token（4–7 个，共 32 个） |
+|---|---|---:|---|
+| `text_change`（文字变化） | 文档编辑器：状态徽标 IDLE→EDITING→SAVING→SAVED，句子逐帧键入，Revision 递增，最后 3 帧弹出 Draft saved | Design review notes; STATUS: SAVED; Owner: Maya Chen; Due: Friday 14:00; Revision 7 approved; Final review is complete; Draft saved | 7 |
+| `progress`（进度） | 导出对话框：百分比 12→100、进度条、旋转指示器、按钮/文案切换 | EXPORT COMPLETE; All 128 files uploaded; PROGRESS 100%; ZIP archive 248 MB | 4 |
+| `pointer`（移动指针） | 通知设置：指针移动、悬停行高亮、两次点击（Email alerts 的 OFF→ON、Apply）、toast；附 20 个本地交互事件供 glyph 读取 | Notification settings; Email alerts: ON; Desktop alerts: ON; Weekly digest: OFF; Settings applied | 5 |
+| `scroll`（滚动） | 收件箱列表每帧下滚 12 px（总 180 px）、滚动条滑块移动；末帧完整可见 5 行主题 | INBOX 24 messages; Design review notes; Budget forecast; New team members; Release 3.2 status; Customer feedback | 6 |
+| `multi_region`（多区域） | 四张卡片 CPU/MEMORY/BUILD/ALERTS 每帧各自变数值与 sparkline 柱 | SYSTEM DASHBOARD; CPU LOAD 64%; MEMORY 48%; BUILD PROGRESS 87%; ALERTS 12 | 5 |
+| `noise`（噪声） | 网络监视器：左卡干净文字逐帧变化；右侧约 44% 面积是每帧全新 32×30 随机噪声块 + 扫描线 | NETWORK MONITOR; SIGNAL STATUS; SIGNAL UNSTABLE; PACKET LOSS 12%; Probe: edge-gateway-03 | 5 |
 
 输入时间戳为首帧 10,000,000 µs、每帧 +62,500 µs。对帧数 N，取该场景**最后 N 帧**送入一次 `media::encode::encode`（N=2/4/8/16 → 窗口 62.5/187.5/437.5/937.5 ms）。所有编码使用 `EncodeParams::default()`；`pointer` 的 20 个事件（16 move、2 click、1 hover、1 key）按 manifest 的时间戳传给 `EncodeRequest.events`，只有 glyph 读取。N 指**同一张编码图的采样帧数**，不是一次请求并列 N 张图片（§2.6 的请求级补充里 K 才是并列张数；两者不要混淆）。
 
@@ -28,25 +28,25 @@
 [`bench_dynamic_media.rs`](../../kernel/examples/bench_dynamic_media.rs) 每个条件先 warmup 1 次（丢弃），再测 5 次；每次重复按同一顺序执行四段并分别计时：
 
 1. `encode_ns`：`media::encode::encode(&EncodeRequest)` 的完整调用（RGBA→`EncodedImage`＋annotations），纯编码函数。
-2. `jpeg_ns`：`media::codec::encode_jpeg(pixels, width, height, quality=90)`——与 [`host::image_url`](../../kernel/src/host/mod.rs) 对编码图做 JPEG 时同一入口；quality 90 是 [`device.capture_quality` 默认值](../../kernel/src/host/config.rs:326)。默认 4:2:0 采样。
+2. `jpeg_ns`：`media::codec::encode_jpeg(pixels, width, height, quality=90)`——与 [`host::image_url`](../../kernel/src/host/mod.rs) 对编码图做 JPEG 时同一入口；quality 90 是 [`device.capture_quality` 默认值](../../kernel/src/host/config.rs#L326)。默认 4:2:0 采样。
 3. `base64_data_url_ns`：`adapter::base64_encode` + `"data:image/jpeg;base64,"` 前缀（即 `host::image_url` 返回的 URL）。
 4. `json_ns`：构造一个 `input_image` 内容部件并 `serde_json::to_vec` 成 UTF-8 JSON：`{"type":"input_image","image_url":"data:image/jpeg;base64,..."}`。
 
-**`total_ns` = 四段之和，边界是“这一张编码图的 `input_image` 部件已可发送”**。**不包含**：采集/调度、prompt 文本、annotations 的文本序列化、整个请求信封（role/messages）、HTTP/TLS、模型推理。annotations 只做字节记账：用与 [`host::assembly::annotation_text`](../../kernel/src/host/assembly.rs:2416) 同格式的复刻函数（示例代码内注释），字节数记在 `annotation_note_bytes` / `annotation_note_json_bytes`，不计时。以上四段是**单图部件级**主基准：每次条件只产出并序列化一张图，不覆盖完整请求信封、annotations 文本序列化或 `capture.budget.max_images` 的裁剪。**请求级补充见 §2.6**：走真实 Host 组装 + 离线 `HttpBackend` Recorder 读取完整 `req.body`，对 raw/grid 的 2/4/8 张候选图与 Trigger/Host `max_images`=2/4/8（以及两级 min 对照）实测；其边界与数据与本节分开，不混用计时口径。
+**`total_ns` = 四段之和，边界是“这一张编码图的 `input_image` 部件已可发送”**。**不包含**：采集/调度、prompt 文本、annotations 的文本序列化、整个请求信封（role/messages）、HTTP/TLS、模型推理。annotations 只做字节记账：用与 [`host::assembly::annotation_text`](../../kernel/src/host/assembly.rs#L2416) 同格式的复刻函数（示例代码内注释），字节数记在 `annotation_note_bytes` / `annotation_note_json_bytes`，不计时。以上四段是**单图部件级**主基准：每次条件只产出并序列化一张图，不覆盖完整请求信封、annotations 文本序列化或 `capture.budget.max_images` 的裁剪。**请求级补充见 §2.6**：走真实 Host 组装 + 离线 `HttpBackend` Recorder 读取完整 `req.body`，对 raw/grid 的 2/4/8 张候选图与 Trigger/Host `max_images`=2/4/8（以及两级 min 对照）实测；其边界与数据与本节分开，不混用计时口径。
 
 **载荷列**（`summary_conditions.csv` 每行都有）：`encoded_width/height`、`encoded_rgba_bytes`（JPEG 前像素）、`jpeg_bytes`、`base64_chars`、`data_url_bytes`（host 字节预算按 URL 长度计的口径）、`image_part_json_bytes`（**表中默认的“载荷”**：on-wire JSON 部件 UTF-8 字节）、`annotation_count`、`annotation_note_bytes`、`annotation_note_json_bytes`、`image_plus_annotation_json_bytes`。
 
 **帧龄**（相对最终帧与“就绪”时刻）：`frame_offsets_from_final_us` 是所选 N 帧相对最后帧的采集偏移（负值，最老在前），窗口跨度 `window_span_us` = 首帧到末帧。设该次重复的总耗时为 T：`newest_age_us = T`（末帧采集→请求部件就绪）、`oldest_age_us = window_span_us + T`、`mean_age_us = T + window_span_us/2`。**不包含**采集调度、队列等待、网络或模型时间，也不把采集后的 warmup 算进去；这里的“请求时刻”是**部件就绪**时刻。
 
-每次重复（尤其是首次）还做自检：JPEG 必须能被 `zune-jpeg decode_jpeg` 解码回声明的宽高 RGBA 长度；JSON 必须能解析、type 为 `input_image`、URL 长度等于 data URL、前缀正确。自检失败即整次 benchmark 退出非零——本次 990 次运行全部通过。
+**仅每个 ok 条件的第 1 次实测重复（`repeat == 0`）**做自检（warmup 与 repeat 2–5 不验）：JPEG 必须能被 `zune-jpeg decode_jpeg` 解码回声明的宽高 RGBA 长度；JSON 必须能解析、type 为 `input_image`、URL 长度等于 data URL、前缀正确。自检失败即整次 benchmark 退出非零——198 个 ok 条件 × 1 次 = **198 次首测自检全部通过**；990 条是计时实测总数（含这 198 条首测和未自检的 792 条），**不是 990 次自检**。
 
 ### 1.3 识别准确率怎么算
 
 [`ocr_eval.py`](../../kernel/benchmarks/dynamic-media/ocr_eval.py) 对每个成功条件在 `--emit` 目录写出的 PPM（`encode` 输出、JPEG q90 之前）做本机 OCR：`easyocr.Reader(["ch_sim","en"], gpu=True, download_enabled=False)`，`readtext(detail=1, paragraph=False, text_threshold=0.5, low_text=0.3)`，缓存模型仅 `craft_mlt_25k.pth`（83,152,330 B）和 `zh_sim_g2.pth`（21,951,421 B）；198 张全部成功、无异常，合计 100.8 s，reader 加载约 2.0 s，CUDA 可用（**未静默回退 CPU**）。这是文字/状态**可见性探针**，不是 VLM、不是任务成功率、不涉及任何远程模型或付费 API。
 
 - 阅读顺序：按 OCR 框中心 y 排序，中心差在 max(12 px, 0.45×框高) 内归为同一行，行内按左 x 排序；原始框顺序与框坐标在 `raw_ocr.json` 保留。归一化只留大写 ASCII 字母和数字（标点/空格差异不扣分，例如 `Owner: Maya Chen` 被 OCR 拆成 Owner:/Maya/Chen 三个框仍可拼回）。
-- **严格 token 召回**（主指标）= 最终帧登记的 token（归一化后）是阅读顺序 OCR 文本的子串的比例；6 个 token 场景每命中 1 个 = 1/7 或 1/6 等。
-- **宽松召回**（辅指标，阈值 0.85）= 严格未命中的 token 与单个 OCR 框或最多 4 个相邻框拼接串的 Levenshtein 相似度 ≥ 0.85 时算命中，用来区分“OCR 单字错”与“完全读错”。
+- **严格 token 召回**（主指标）= 最终帧登记的 token（归一化后）是阅读顺序 OCR 文本的子串的比例。各场景 token 数不等：text_change 7、progress 4、pointer 5、scroll 6、multi_region 5、noise 5（共 32 个）；单 token 命中贡献分别是 1/7、1/4、1/5、1/6、1/5、1/5。汇总的“6 场景均值”是**场景等权平均**（每个场景先算自己的 recall，再平均），不是按 32 个 token 总数加权。
+- **宽松召回**（辅指标，阈值 0.85；只表示近似可见性，**不代表状态数值正确，也不保守**）= 严格未命中的 token 与单个 OCR 框或最多 4 个相邻框拼接串的 Levenshtein 相似度 ≥ 0.85 时算命中。198 例中 strict 未命中被 fuzzy“救回”共 31 次，其中 **16 次**改变或丢失了数字序列：如 `CPU LOAD 64%`→`CPULOAD66%`（64→66）、`BUILD PROGRESS 87%`→`BUILDPROGRESS82%`（87→82）、`ALERTS 12`→`ALERTS2`（12→2）、`PACKET LOSS 12%`→`PACKETLOSS10%`（12→10）、`Revision 7 approved`→`REVISIONAPPROVED`（丢 7）。对状态/数值来说，改一位或少一位就是读错。**strict 是唯一主指标；fuzzy 不加分、不作状态正确背书，不得用 0.842 等 fuzzy 值替 rgb 的数值正确性辩护。**
 - 注意两个反例边界：**grid** 的 OCR 是四格整图，命中可能来自较早的格子而不证明最终格读对；**rgb / trail** 的命中也可能来自旧时刻的残留文字。OCR 只测“可见文字能否被读出”，不测箭头/切片/框的语义是否被理解，也不测操作正确性。
 
 ### 1.4 环境
@@ -152,7 +152,7 @@
 
 [图 5：N=8 严格 token 召回热力图](../figures/dynamic-media/recall-heatmap-n8.png)
 
-**N=8（437.5 ms 窗口）严格 token 召回（6–7 个 token 的命中比例；原始 OCR 文本在 `raw_ocr.json`，逐 token 命中/漏记在 `summary_tokens_n8.csv`）**
+**N=8（437.5 ms 窗口）严格 token 召回（各场景 4–7 个 token 的命中比例，共 32 个；下表“6 场景等权均值”是每个场景 recall 的等权平均，不是按 token 总数加权；原始 OCR 文本在 `raw_ocr.json`，逐 token 命中/漏记在 `summary_tokens_n8.csv`）**
 
 | 场景 | raw | flow | rgb | rank | slit | boxes | glyph | trail | grid |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -162,9 +162,9 @@
 | scroll | 1.000 | 0.833 | 1.000 | 0.000 | 1.000 | 1.000 | 1.000 | 0.667 | 1.000 |
 | multi_region | 1.000 | 1.000 | 0.200 | 0.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
 | noise | 1.000 | 1.000 | 0.800 | 0.000 | 1.000 | 1.000 | 1.000 | 1.000 | 0.800 |
-| **6 场景均值** | **1.000** | **0.972** | **0.685** | **0.057** | **1.000** | **0.877** | **1.000** | **0.861** | **0.901** |
+| **6 场景等权均值** | **1.000** | **0.972** | **0.685** | **0.057** | **1.000** | **0.877** | **1.000** | **0.861** | **0.901** |
 
-**严格 / 宽松(≥0.85) 均值随窗口 N（括号内为有效场景数；rejected 表示该 N 下无有效条件）**
+**严格 / 宽松(≥0.85) 均值随窗口 N（各场景等权平均；括号内为有效场景数；rejected 表示该 N 下无有效条件）**
 
 | 编码 | N=2 | N=4 | N=8 | N=16 |
 |---|---:|---:|---:|---:|
@@ -178,13 +178,15 @@
 | trail | rejected | 0.861 / 0.889 (6) | 0.861 / 0.889 (6) | 0.861 / 0.889 (6) |
 | grid | rejected | 0.901 / 0.925 (6) | 0.901 / 0.925 (6) | 0.901 / 0.925 (6) |
 
+**fuzzy 列不是准确率备份、也不保守。** 全部 198 例中 strict 未命中→fuzzy 命中 31 次，其中 **16 次**改变或丢失数字序列：`CPU LOAD 64%`→`CPULOAD66%`、`BUILD PROGRESS 87%`→`BUILDPROGRESS82%`、`ALERTS 12`→`ALERTS2`、`PACKET LOSS 12%`→`PACKETLOSS10%`、`Revision 7 approved`→`REVISIONAPPROVED`（丢 7）等。它只说明字符串近似，**不表示可见状态/数值正确**；主结论只用严格 strict，不得用 0.842 等 fuzzy 值为 rgb 数值正确性背书。
+
 [图 6：均值随 N 的召回曲线](../figures/dynamic-media/recall-by-frames.png) · [图 7：N=8、progress 场景九种 encode 输出对照（JPEG 前）](../figures/dynamic-media/contact-sheet-progress-n8.png)
 
 **怎么读：**
 
 - **raw / glyph / slit：1.000 贯穿所有可用 N。** raw 与 glyph 都以最新帧为底；glyph 画的事件图元没有遮住这些场景的关键文字。slit 的背景是新帧原图，右侧切带不压文字，所以 OCR 能 100% 读末帧——但这**不等价于** slit 的带被理解（见 1.3 边界）。
 - **flow：0.972 严格、1.000 宽松。** 唯一严格漏项是 scroll 场景的 `Customer feedback` 被读成 `Customen feedback`（单字 OCR 误读；宽松阈值算命中）。在 noise 这种全屏随机变化下它仍然 0.972，但成本明显升高（2.3）。
-- **rgb：0.685 严格 / 0.842 宽松，并且随 N 变大而变差（0.758→0.542）。** 原因是 R/G/B 三个通道各来自首/中/末帧的灰度；OCR 会把旧时刻的字当成当前状态。例（N=8）：progress 读出 `Exporting project archive / PROGRESS 86%`（未读最终的 EXPORT COMPLETE / 100%）；multi_region 读出 CPULOAD 66%、MEMORY 5%、BUILD 82%、ALERTS 2 等旧值（最终是 64/48/87/12）；noise 读 PACKET LOSS 10%（最终 12%）；text_change 把 `Revision 7 approved` 读成 `Revision | approved`。**不要用 rgb 读最终状态**。
+- **rgb：0.685 严格 / 0.842 宽松，并且随 N 变大而变差（0.758→0.542）。** 原因是 R/G/B 三个通道各来自首/中/末帧的灰度；OCR 会把旧时刻的字当成当前状态。例（N=8）：progress 读出 `Exporting project archive / PROGRESS 86%`（未读最终的 EXPORT COMPLETE / 100%）；multi_region 读出 CPULOAD 66%、MEMORY 5%、BUILD 82%、ALERTS 2 等旧值（最终是 64/48/87/12）；noise 读 PACKET LOSS 10%（最终 12%）；text_change 把 `Revision 7 approved` 读成 `Revision | approved`。它的 0.842 宽松值把上述 `CPULOAD66%`、`BUILDPROGRESS82%`、`ALERTS2`、`PACKETLOSS10%` 等旧/错数字当作近似命中，不能据此认为 rgb 的数值部分正确。**不要用 rgb 读最终状态**。
 - **trail：0.861 / 0.889，和 N 无关（只用最后 3 帧）。** progress 只 0.50（残影把新旧百分比混在一起，未读出 All 128 files uploaded / PROGRESS 100%），scroll 0.667（New team members、Release 3.2 status 被残影/重叠干扰）。text_change、pointer、multi_region、noise 保持 1.0。**适合短时、小幅运动；进度/滚动等大幅或留影文本不能单靠它**。
 - **boxes：0.877 / 0.935；随 N 增大先升后略降（N=4 的 0.958 最好）。** 默认 overlay 的边框/编号标签盖到变化区文字：text_change 0.714（Revision 7 approved、Final review is complete 被读坏），progress 0.750（PROGRESS 100% 读成 PROGRESSIIOO% 等），pointer 0.800（Email alerts: ON 读成 OW:）；对应的 multi_region/noise/scroll 保持 1.0。**用于“哪里变了/因果次序”定位可以，关键文字请用 raw/glyph 另发**。ribbon 版式未测。
 - **grid：0.901 / 0.925，N=4/8/16 几乎一样。** 漏项都是小字：progress 的 `ZIP archive 248 MB`（248 读成 245）、noise 的 `Probe: edge-gateway-03`（读成 Frooe...）、text_change 的 `Draft saved`（读成 Dratt saved 等）。2×2 半分辨率让 30 px 小字到 15 px 后 OCR 更容易错；另外整图 OCR 混合四格，**token 命中可能来自旧格而非最终格**，不能据此断言最终状态全对。
@@ -215,7 +217,7 @@
 | grid | 4 | 4/8 | 4 | 1,178,602 | 1.115 / 1.486 | 0.520 / 0.811 | 1.964 | 189.464 | 376.964 |
 | grid | 8 | 8/8 | 0 | 2,342,664 | 1.710 / 1.741 | 1.024 / 1.180 | 2.341 | 439.841 | 627.341 |
 
-**降级事件与裁剪顺序（逐条核对过 160 条实测）**：发生裁剪的 **60 条**实测（12 个裁剪条件 × 5 次）的 `RoundAssembled.data.degraded` 都恰有一条 `the capture budget dropped 2/4/6 oldest unpinned image(s)`，数字等于 `requested−delivered`；其余 **100 条** `degraded=[]`。全部 `missing_feeds=[]`、无 aborted，全部 `image_count+ dropped_count = requested`。交付 URL 按顺序恰为**最后 delivered 张候选**：例如 K=8、`max_images=2` 交付候选下标 6、7（结束帧 14、15），4 张时交付 4..7（结束帧 12..15）——与 [`host/assembly.rs` 的 `trim_images`](../../kernel/src/host/assembly.rs:2598) 每次移除最前一个未 pinned 的 `SuffixPart::Image` 一致，即**丢最老未 pinned 图，保留最新图**。两条两级对照（Trigger=8+Host=2、Trigger=2+Host=8）都只交付 2/8（raw 349,212 B、grid 593,154 B）并报同样 `dropped 6`，表明有效上限取两级非空值的 **min**。
+**降级事件与裁剪顺序（逐条核对过 160 条实测）**：发生裁剪的 **60 条**实测（12 个裁剪条件 × 5 次）的 `RoundAssembled.data.degraded` 都恰有一条 `the capture budget dropped 2/4/6 oldest unpinned image(s)`，数字等于 `requested−delivered`；其余 **100 条** `degraded=[]`。全部 `missing_feeds=[]`、无 aborted，全部 `image_count+ dropped_count = requested`。交付 URL 按顺序恰为**最后 delivered 张候选**：例如 K=8、`max_images=2` 交付候选下标 6、7（结束帧 14、15），4 张时交付 4..7（结束帧 12..15）——与 [`host/assembly.rs` 的 `trim_images`](../../kernel/src/host/assembly.rs#L2598) 每次移除最前一个未 pinned 的 `SuffixPart::Image` 一致，即**丢最老未 pinned 图，保留最新图**。两条两级对照（Trigger=8+Host=2、Trigger=2+Host=8）都只交付 2/8（raw 349,212 B、grid 593,154 B）并报同样 `dropped 6`，表明有效上限取两级非空值的 **min**。
 
 **2/4/8 张 × `max_images` 不限/2/4/8 全矩阵（每格：实际请求体 B；交付/候选）**
 
@@ -228,7 +230,7 @@
 | grid | 4 | 1,178,602 (4/4) | 593,154 (2/4) | 1,178,602 (4/4) | 1,178,602 (4/4) |
 | grid | 8 | 2,342,664 (8/8) | 593,154 (2/8) | 1,178,602 (4/8) | 2,342,664 (8/8) |
 
-只有 `max_images < K` 的格发生裁剪（raw/grid：K=4 且 M=2；K=8 且 M=2、4），`max_images ≥ K` 或不设时没有降级、字节与同 K 不限相同。Host 级单独设置（`HostConfig.budget.max_images`）在 K=8 复现同样边界：Host=2 → raw 2/8、349,212 B，grid 2/8、593,154 B；Host=8 → raw 8/8、1,368,117 B，grid 8/8、2,342,664 B。裁剪把请求体降到约 1/4（raw 8→2 −74.5%，grid −74.7%）或约 1/2（4 图：raw −49.5%、grid −49.7%）；Host 自己的 token 估算亦降（`RoundAssembled`：raw K=8 `input_tokens` 6,339→2,362，grid 8,530→2,910；完整值在 raw JSON 与汇总 CSV）。**body 字节约有一处 ±1 B 噪声**：同一交付集在 K=4 与 K=8 的 M=2 下见 349,211 vs 349,212（raw）、691,373 vs 691,374（M=4）；重跑一遍部分条件也会±1 B（如 raw K=8 不限曾见 1,368,116/1,368,117）。本表引用本次 `raw_request_budget.json` 的实测值；做字节预算请留 1–2 B 余量并直接读原始逐次数据，不要用此表反推公式。计时受共享机器负载影响明显（grid K=8 不限的 dispatch 单次 1.37–1.93 ms），只看量级：裁剪缩小请求体后 dispatch/assembly+序列化确实下降，但这不是精确常数。
+只有 `max_images < K` 的格发生裁剪（raw/grid：K=4 且 M=2；K=8 且 M=2、4），`max_images ≥ K` 或不设时没有降级、字节与同 K 不限相同。Host 级单独设置（`HostConfig.budget.max_images`）在 K=8 复现同样边界：Host=2 → raw 2/8、349,212 B，grid 2/8、593,154 B；Host=8 → raw 8/8、1,368,117 B，grid 8/8、2,342,664 B。裁剪把请求体降到约 1/4（raw 8→2 −74.5%，grid −74.7%）或约 1/2（4 图：raw −49.5%、grid −49.7%）；Host 自己的 token 估算亦降（`RoundAssembled`：raw K=8 `input_tokens` 6,339→2,362，grid 8,530→2,910；完整值在 raw JSON 与汇总 CSV）。**`body_bytes` 在本次提交的 `raw_request_budget.json` 里每个 condition 的 5 次实测完全相同（min=max）；唯一的 1 B 差出现在不同 raw 配置之间，是系统性的，不是 run-to-run 噪声**：2 图交付（结束帧 14,15）时 K=2 的 4 个预算条件及 K=4/M=2 为 349,211 B，而 K=8/M=2、K=8 Host=2、K=8 两级两种顺序为 349,212 B；4 图交付时 K=4 不限/4/8 为 691,373 B，K=8/M=4 为 691,374 B；grid 同样交付集分别稳定 593,154 / 1,178,602 / 2,342,664 B，raw/grid 8 图分别稳定 1,368,117 / 2,342,664 B。1 B 差的根因未定位/未隔离，不应把它当噪声或据此反推公式；预算以 raw JSON 逐次值为准并留 1–2 B 余量。计时受共享机器负载影响明显（grid K=8 不限的 dispatch 单次 1.37–1.93 ms），只看量级：本次 P50 点估计在裁剪后较小，但 5 次重复、顺序未随机化，且同交付像素的 max_images=8 与不限之间也有差异（raw dispatch 0.880 vs 0.794 ms、grid 1.710 vs 1.413 ms），因此只能当方向/量级线索，不是因果常数或已验证优化。
 
 **帧龄：裁剪保住最新图，并不让保留下来的图更“新”；它丢掉旧证据。**
 
@@ -248,6 +250,8 @@
 
 以下都是**建议**，没有改任何生产默认、配置或协议；`capture.budget.max_images`、`Encoding` 默认、`EncodeParams` 默认保持原样（`max_images` 的实测边界见 §2.6）。
 
+**证据等级：** 策略 A/C 的新鲜度、字节、耗时与 OCR 文字可见性有本次数据支持；**策略 B 的“过程 / 因果分析”收益是从编码设计推出的待验证假设**——本次只测 OCR 文字可见性/字节/耗时，没有测箭头、切带、变化框、轨迹的语义理解或任务成功率，也未验证 B 的推荐默认。
+
 ### 策略 A：保真锚点（建议作为默认起步）
 
 - **默认主图 = `glyph` 当宿主有可靠交互事件，否则 `raw`。** 两者只读最新帧（N=1 的输入就够；本基准也测了 N=2..16，结果相同），都保留 1:1 坐标与可点击 `base`。本次 N=8：raw 130.5 KiB / encode P50 0.67 ms / total P50 8.06 ms / OCR 1.000；glyph 131.0 KiB / 0.72 ms / 7.98 ms / 1.000。glyph 用真实事件才能画出指针轨迹、点击环、文本角标；没有事件时与 raw 等效，不要凭空造事件。
@@ -255,9 +259,9 @@
 - **边界**：最终状态必须能在最新帧看到（raw/glyph 1.000 的前提）。glyph 依赖事件源的坐标/时间质量；raw/glyph 不回答“之前发生了什么”。slit 的时带只能反映一条线（默认 active_center），且默认 `band_px=64` 对 937.5 ms@16 Hz 只填前 16 列，其余是洋红空列（建议宿主把 band_px 设为采样帧数；本次未调参、未评带语义）。若任务要“因果/轨迹”而非仅最新状态，转策略 B 并仍保留锚点。
 - **多图预算的硬边界（§2.6 实测）**：Trigger/Host 的 `capture.budget.max_images` 小于候选张数时，Host 在组装阶段从最老未 pinned 图开始丢并记 `degraded`。K=8 同编码序列、`max_images=2` 只保留最后 2 张：raw 请求体 1,368,117→349,212 B、最老锚龄 438.90→63.62 ms；grid 2,342,664→593,154 B、端点锚 64.26 ms，但窗口最老实际采样帧 251.76 ms。若一次请求有多张图，raw/glyph 锚点要放**最新/最后**或 pin（pin 未测）；不要把锚点放最老。
 
-### 策略 B：过程 / 因果分析（多重证据，不是单图）
+### 策略 B：过程 / 因果分析（多重证据；待验证假设）
 
-- **短窗口优先，4–8 帧就够，多数任务不要 16 帧。** 多时刻总览：`grid` N=4（11.54 ms P50、214.5 KiB、0.901；N 增大不提高 OCR 也不降耗时，却让最老帧从 199→949 ms）；只把它当四格概览，最终状态用 raw/glyph 核实（grid 四格 OCR 限制见 1.3）。多区域因果/变化定位：`boxes` overlay N=4（13.11 ms、0.958；N=8 18.47 ms/0.877，N=16 28.58 ms/0.887）——**要精确文字别靠它**，给了 raw 还不行就不要用 boxes 作文字证据。短时拖动/回弹/滑入：`trail` N=4（13.89 ms、0.861；只用最后 3 帧，N 增大只增加最老帧，不提高准确率），避免在进度/滚动等残影处读字。
+- **短窗口优先，4–8 帧就够，多数任务不要 16 帧。** 多时刻总览：`grid` N=4（11.54 ms P50、214.5 KiB、0.901；N 增大不提高 OCR，耗时也基本不变（pooled P50 N=4 11.541→N=16 11.480 ms，差 0.061 ms 在噪声内，不是有意义的改善），却让最老帧从 199→949 ms）；只把它当四格概览，最终状态用 raw/glyph 核实（grid 四格 OCR 限制见 1.3）。多区域因果/变化定位：`boxes` overlay N=4（13.11 ms、0.958；N=8 18.47 ms/0.877，N=16 28.58 ms/0.887）——**要精确文字别靠它**，给了 raw 还不行就不要用 boxes 作文字证据。短时拖动/回弹/滑入：`trail` N=4（13.89 ms、0.861；只用最后 3 帧，N 增大只增加最老帧，不提高准确率），避免在进度/滚动等残影处读字。
 - **`rank` 只做辅助运动/热区信号；`rgb` 不作为状态读出。** 如果非用 rgb 不可：用短窗 N=4（0.758）而不是 N=16（0.542），并且永远配 raw；本数据没有显示 rgb 的严格召回能超过同窗的 raw。rank 的 0.057 召回意味着它不能独立承担“告诉模型现在是什么状态”的职责。
 - **边界**：B 的所有图都可能引入旧状态、残影、框或标签；boundary 是必须配一张 raw/glyph 最新帧作为“当前状态”证据，并在 prompt 里区分“当前帧”与“历史/动态图”。若请求预算只允许 1 张图，不要用 B；走策略 A 的 raw/glyph。16 帧只用于允许约 1 s 旧证据的长过程（slit 32.6 ms / boxes 28.6 ms / rank 36.1 ms 的 P50，最老帧约 0.95–0.97 s）。
 - **多图预算会削掉过程覆盖（§2.6）**：grid 4 帧窗 × K=8 的最老实际采样帧龄，不限时 627.0 ms（max_images=8 为 627.3 ms）、max_images=4 时 377.0 ms、max_images=2 时只剩 251.8 ms。要保留超过约 0.25/0.38 s 的过程证据，`max_images` 不能是 2/4；预算紧时少采并拉开窗或 pin（未测），且仍配最新 raw/glyph 锚点。
@@ -267,7 +271,7 @@
 
 - **只用 raw（或有事件时 glyph），不加 rgb/rank/slit/boxes/grid。** 总 P50 约 **8.0 ms**（1280×720、q90、含 base64+JSON 部件），其中 encode 仅 ~0.7 ms；不要把“<1 ms 的编码”当“<1 ms 的请求就绪”——本机 q90 JPEG 约 7 ms 是固定大头。字节约 130–134 KiB/图（N=8 均值），raw 的字节与 N 无关。
 - **不要用“更小字节”的 rank 或“更少帧”的 grid/boxes 去换带宽**：rank 76.8 KiB 但 OCR 几乎为 0；grid 212.5 KiB 反而最大；boxes 157.1 KiB 且 N=8 0.877。若带宽/延迟预算确实必须低于 raw+JPEG，本次**未测** JPEG 质量/分辨率/预编码缓存/服务器端复用等方案，不能据本数据推荐下调 q90——只能把“先测量 q90 固定成本”作为下一步。
-- **裁剪不回收编码成本（§2.6）**：`max_images` 只削最终请求体与 Host 组装量级（raw K=8→2 图 P50：dispatch 0.794→0.676 ms、assembly+serial. 0.321→0.142 ms；grid 1.413→0.947 ms、0.856→0.206 ms），而本补充在 staging 前已编码全部 K 张，丢掉的图不省 encode/JPEG/base64。本地延迟仍由编码/JPEG 主导，`max_images` 主要省模型输入 token/带宽。
+- **裁剪不回收编码成本（§2.6）**：`max_images` 的确定收益是最终请求体更小；本次 5 次 P50 点估计也同向（raw K=8→2 图：dispatch 0.794→0.676 ms、assembly+serial. 0.321→0.142 ms；grid 1.413→0.947 ms、0.856→0.206 ms），但共享机、顺序未随机化，且同交付像素的 max_images=8 与不限也有差异（见 §2.6），只作量级、不是因果常数。本补充在 staging 前已编码全部 K 张，丢掉的图不省 encode/JPEG/base64。本地延迟仍由编码/JPEG 主导，`max_images` 主要省模型输入 token/带宽。
 - **边界**：只有“最新帧就够回答”的任务适用。需要区分静止/移动或定位变化时，至少加策略 A 的 flow/slit 之一，否则模型看不到动态。窗口 ≤4 帧（最老 196–211 ms）比 8 帧（最老 446–466 ms）更适合动作类/有时效性的默认。
 
 ## 4. 分编码一句话结论
@@ -288,7 +292,7 @@
 
 - **合成数据、单一环境**：6 个 1280×720 合成界面、英文 UI、唯一主题/字体/尺度（1440/1080p/缩放/深色模式/中文文本/复杂图标未测）；不是实拍或真实用户会话，不能直接外推到任意 UI。
 - **不是 VLM**：没有调用任何模型、没有 token 级费用或任务成功率；EasyOCR 对 `ch_sim+en` 的识别只是可见文字能否读出的代理。OCR 对箭头、切片带、变化框的语义理解没有测量；对 `rank` 的“无字可读”及 `rgb/trail` 的旧状态误读是确定证据，但不代表 VLM 不能利用这些图形。
-- **OCR 口径**：严格子串召回会低估单字 OCR 错（已附 0.85 宽松值）；阅读顺序是启发式（y 中心聚类）；`grid` 四格整图命中不证明最终格，`rgb/trail` 的命中也可能来自旧/残影字。这是对“准确率”的保守可见性指标，不是“模型相信了这个状态”的度量。
+- **OCR 口径**：**strict 是唯一主指标**（归一化后的子串命中）；strict 对单字 OCR 误读是严格/保守的，但 fuzzy 不是。0.85 宽松值只是近似可见性：198 例中 31 次 strict→fuzzy 救回有 **16 次**改变或丢失数字序列（64→66、87→82、12→2、12→10、7→丢等）；**不能把 fuzzy 当作数值正确或“部分可读”的证据，它也不保守**。阅读顺序是启发式（y 中心聚类）；`grid` 四格整图命中不证明最终格，`rgb/trail` 的命中也可能来自旧/残影字。OCR 只是可见文字探针，不是“模型相信了这个状态”的度量。
 - **计时/边界**：主基准只到单张 on-wire JSON 部件；§2.6 的请求级补充才走真实 Host 组装、预算裁剪、annotations/prompt 文本和完整请求体序列化，但两者都不含 HTTP/TLS、模型首 token、排队或模型时间。请求级补充是 5 次重复的黑盒墙钟（含 Host 调度和 worker 交接），只对 1 个场景、raw/grid、未 pinned 候选；时间只作量级。JPEG 只测 q90 4:2:0、1280×720；没有降质/缓存/多线程/批处理/GPU 编码。CPU 未隔离，未做多轮稳定运行、10,000 观测或内存/CPU 利用率剖析；P95/max 只基于 5 次重复。**不要拿本表与不同机器/不同负载的绝对值直接比较**。
 - **采样/参数**：只测了 16 Hz、最后 N 帧、N∈{2,4,8,16}、`EncodeParams::default()`。没有测其他帧率、非均匀采样、动态区域 ROI、`slit` 的 band_px/sample_rate_hz 调参、`boxes` ribbon 版式、`slit` XT 方向、`flow` 参数、`grid` cell_scale/label_scale、`rank` custom weights、`trail` 参数；`capture.budget.max_images` 的请求级交互仅见 §2.6（只测该预算，只测 raw/grid 同编码多图且全 unpinned；未测 mixed 编码、pinned、`max_bytes`/`max_tokens`、历史前缀复用或 K>8）。任何这些都可能改变字节/时延/OCR，结论只在默认参数下成立。
 - **反例保留**：`flow` 的 scroll 单字错（0.833 严格）；`rgb` 在 more frames（N=16）更差（0.542）并在 progress/multi 读旧值；`boxes` 在 text_change/progress 压字（0.714/0.750）；`trail` progress 0.500；`grid` 小字与四格限制；`rank` 17/24 全零；`slit`/`boxes`/`rank` 成本随 N 增大；`flow` 在 noise 变慢近 2 倍。**策略推荐已把这些反例作为边界，而不是只看均值。**
@@ -317,4 +321,4 @@ python kernel/benchmarks/dynamic-media/run_request_budget.py
 - [`kernel/benchmarks/dynamic-media/results/`](../../kernel/benchmarks/dynamic-media/results)：`raw_measurements.json`、`raw_ocr.json`、`summary_conditions.csv`、`summary_pooled.csv`、`summary_tokens_n8.csv`、`report_tables.md`、`environment.json`；请求级补充 `raw_request_budget.json`、`summary_request_budget.csv`、`summary_request_budget_runs.csv`、`report_tables_request.md`。
 - [`docs/figures/dynamic-media/`](../figures/dynamic-media)：6 张 PNG 图（载荷、耗时、阶段耗时、召回热图、召回曲线、progress 九编码对照）。
 
-验证口径：`raw_measurements.json` 的每次 repeat 1 都跑了 JPEG 解码 + JSON 往返自检；216 条件 = 198 ok×5 + 18 rejected；`raw_ocr.json` 198 例零错误。请求级补充 32 条件 × 5 = 160 条实测（每次新 Host）；60 条裁剪的实测都有与 `requested−delivered` 数值一致的 `degraded` 文本、100 条未裁剪 `degraded=[]`、`missing_feeds=[]`、无 aborted，且交付 URL 全部精确匹配并按最后 delivered 张顺序。复算时可只重跑 `analyze.py`/`analyze_request.py`（读 raw JSON）得到本报告的数值表与图，不依赖 OCR 或 Host 再推理。基线 `main 3ec81e0d`，工作分支 `dsh/dynamic-encoding-bench`；未 push、未建 PR。
+验证口径：`raw_measurements.json` 的 198 个 ok 条件只在第 1 次实测 repeat 1 各做一次 JPEG 解码 + JSON 往返自检（198 次通过）；warmup 与 repeat 2–5（另 792 条实测）未做自检。216 条件 = 198 ok×5 + 18 rejected；`raw_ocr.json` 198 例零错误。请求级补充 32 条件 × 5 = 160 条实测（每次新 Host）；60 条裁剪的实测都有与 `requested−delivered` 数值一致的 `degraded` 文本、100 条未裁剪 `degraded=[]`、`missing_feeds=[]`、无 aborted，且交付 URL 全部精确匹配并按最后 delivered 张顺序。复算时：请求级 `analyze_request.py` 的 2 个 CSV + `report_tables_request.md` 和主 `analyze.py` 的 3 个 CSV + `report_tables.md` 只依赖提交的 raw JSON；主 6 张图中 5 张只依赖 raw JSON，第 6 张 `contact-sheet-progress-n8.png` 还需同次 `bench_dynamic_media --emit` 的 PPM 目录（运行时产物，未提交）。不需要 OCR 或 Host 再推理。基线 `main 3ec81e0d`，工作分支 `dsh/dynamic-encoding-bench`；未 push、未建 PR。

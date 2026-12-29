@@ -57,7 +57,7 @@ is 2.6.
 |---|---|
 | `synth_ui.py` | Six 1280x720 scenes x 16 frames at 16 Hz (62.5 ms): `text_change`, `progress`, `pointer`, `scroll`, `multi_region`, `noise`.  Writes raw RGBA8 frames + `manifest.json` (timestamps, ground-truth tokens, events). |
 | `ocr_eval.py` | Runs locally cached EasyOCR `Reader(['ch_sim','en'], gpu=True, download_enabled=False)` over the 198 emitted PPMs; stores raw boxes, confidence, bounding boxes, reading-order text.  OCR probe, not a VLM. |
-| `analyze.py` | Recomputes all summary CSVs and figures from the two raw JSON files; writes `report_tables.md`. |
+| `analyze.py` | Recomputes summary CSVs, `report_tables.md` and 5 of the 6 figures from the two raw JSON files. The contact sheet also needs the same-run PPM directory passed via `--images` (runtime product, not committed). |
 | `run_dynamic_media.py` | Orchestrator for the main run + shared `environment.json` collector. |
 | `analyze_request.py` | Aggregates `raw_request_budget.json` into the two request CSVs and `report_tables_request.md`. |
 | `run_request_budget.py` | One-command orchestrator for the request-level `max_images` follow-up (no OCR). |
@@ -65,10 +65,10 @@ is 2.6.
 | `results/summary_request_budget.csv` | One row per (encoding, K, budget) condition: delivered/dropped, exact body byte range, degradation, latency and frame-age P50/P95/max. |
 | `results/summary_request_budget_runs.csv` | One flat row per measured run (160), including delivered candidates, per-image ages, timings and degraded text. |
 | `results/report_tables_request.md` | Generated request-level tables quoted in report section 2.6. |
-| `results/raw_measurements.json` | Unmodified output of `bench_dynamic_media`: meta, 6 scene summaries, 216 conditions (198 ok, 18 rejected `TooFewFrames`), 990 timed runs (5 per valid condition), 198 OCR cases with tokens. |
+| `results/raw_measurements.json` | Unmodified output of `bench_dynamic_media`: meta, 6 scene summaries, 216 conditions (198 ok, 18 rejected `TooFewFrames`), 990 timed runs (5 per valid condition), 198 OCR cases with tokens. Only the first measured repeat (repeat 1) of each of the 198 ok conditions performs the JPEG-decode + JSON round-trip self-check (198 checks). Warmup and repeats 2–5 (792 measured runs) are timed without re-running that check. |
 | `results/raw_ocr.json` | Unmodified EasyOCR output for the 198 encoded images (0 case errors): per-image reading-order text, boxes, confidence, elapsed seconds, and model/runtime metadata. |
 | `results/summary_conditions.csv` | One row per condition: payload bytes, P50/P95/max for every stage and age field, strict/fuzzy token recall or rejection detail. |
-| `results/summary_pooled.csv` | Scene-pooled (mixed, not per-scene) stats per encoding x frame count. |
+| `results/summary_pooled.csv` | Scene-pooled (mixed, not per-scene) stats per encoding x frame count: P50/P95/max, plus true arithmetic `*_mean_ms` for total, encode, jpeg, base64+url and json. |
 | `results/summary_tokens_n8.csv` | N=8 token hit/miss detail and reading-order OCR text. |
 | `results/report_tables.md` | Numeric tables generated from the raw JSON (the report quotes them). |
 | `results/environment.json` | OS/CPU/GPU/RAM/tool versions/GPU driver + selected measurement metadata. |
@@ -96,8 +96,15 @@ is 2.6.
   `mean_age_us = newest_age_us + window_span_us / 2`.  Raw relative offsets are in
   `conditions[].frame_offsets_from_final_us` (negative, oldest first).
 * **OCR score**: normalize via uppercase ASCII letters/digits only; strict token recall
-  = expected final-frame token is a substring of reading-order OCR text.  Fuzzy >=0.85
-  also accepts a single OCR box or <=4 consecutive boxes at Levenshtein similarity 0.85.
+  = expected final-frame token is a substring of reading-order OCR text. Token counts per
+  scene are 7/4/5/6/5/5 (total 32), so one hit contributes 1/7, 1/4, 1/5, 1/6, 1/5, 1/5
+  respectively; the reported 6-scene mean is the equal-weighted mean of the six scene
+  recalls, not a token-weighted mean. Fuzzy >=0.85 also accepts a single OCR box or <=4
+  consecutive boxes at Levenshtein similarity 0.85. Fuzzy is only approximate string
+  visibility, NOT numeric/state correctness and not conservative: across 198 cases 31
+  strict misses were rescued, and 16 of those rescues changed or dropped digits
+  (64->66, 87->82, 12->2, 12->10, 7 dropped, ...). Strict is the sole primary metric; do
+  not use fuzzy to argue numeric correctness. Scene means are always equal-weighted.
 * **Rejected conditions**: when N < `Encoding::min_frames()` the row is `status=rejected`
   with `error_kind=TooFewFrames`, never padded with duplicate frames.
 
@@ -136,8 +143,15 @@ is 2.6.
   `trim_images` removes the first/oldest unpinned `SuffixPart::Image`; degraded text is
   e.g. `the capture budget dropped 6 oldest unpinned image(s)`. K=8 -> 2/4 drops 6/4 oldest
   candidates and keeps the last 2/4. Same delivered set yields identical image URLs.
-  One-byte body size variation is visible across some settings/invocations (host text or
-  metadata not isolated); raw JSON is authoritative and summaries carry min/max.
+  Body bytes are identical for all 5 repeats within each condition (min=max in every
+  condition of the submitted JSON). A systematic 1-byte cross-configuration difference
+  exists only for raw: 2 images delivered (ending frames 14,15) are 349,211 B for K=2 and
+  K=4/M=2, but 349,212 B for K=8/M=2, K=8 Host=2 and both K=8 two-level orders; 4 images
+  are 691,373 B for K=4 vs 691,374 B for K=8/M=4. Grid is stable at 593,154 /
+  1,178,602 / 2,342,664 B for those delivered counts, and 8 images are stable at
+  1,368,117 B raw / 2,342,664 B grid. The root cause of the 1-byte difference is not
+  isolated; raw JSON is authoritative and summaries carry min/max. Do not treat it as
+  run-to-run noise or derive a byte formula from it.
 
 
 ## Measured machine (2026-12-29, Asia/Shanghai)
@@ -160,6 +174,8 @@ See `results/environment.json` for exact fields.
 * For `grid`, OCR sees all four cells, so a token hit does not prove the final cell
   (bottom-right) was read; see the report limitations.
 * The request-level follow-up was run once (5 repeats per condition) on the shared machine;
-  dispatch/assembly wall times are noisy, while body bytes, image counts and degraded
-  events are deterministic apart from occasional 1-byte body size shifts. It covers only
-  `max_images` (not `max_bytes`/`max_tokens`), un-pinned images and raw/grid.
+  dispatch/assembly wall times are noisy (5 repeats; order not randomized). Body bytes
+  are deterministic within each condition; the only 1-byte difference is the systematic
+  cross-configuration raw gap described above. It covers only `max_images` (not
+  `max_bytes`/`max_tokens`), un-pinned images and raw/grid; a systematic P50 reduction
+  was not established at 0.1 ms scale.

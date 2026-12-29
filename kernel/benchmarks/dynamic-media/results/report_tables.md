@@ -2,7 +2,7 @@
 
 ## Table 1. N=8 (437.5 ms window), pooled over 6 scenes x 5 repeats: payload and latency
 
-| encoding | image_part_json KiB | jpeg KiB | encode P50 ms | jpeg P50 ms | base64+url P50 ms | json P50 ms | total P50 ms | total P95 ms | total max ms | newest age P50 ms | oldest age P50 ms | OCR strict recall mean (min) |
+| encoding | image_part_json KiB | jpeg KiB | encode P50 ms | jpeg P50 ms | base64+url P50 ms | json P50 ms | total P50 ms | total P95 ms | total max ms | newest age P50 ms | oldest age P50 ms | OCR strict recall, scene-equal mean (min) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | raw | 130.5 | 97.8 | 0.670 | 7.194 | 0.080 | 0.091 | 8.056 | 8.683 | 8.748 | 8.055 | 445.555 | 1.000 (1.000) |
 | flow | 132.3 | 99.2 | 3.722 | 7.155 | 0.089 | 0.085 | 10.958 | 19.176 | 19.436 | 10.957 | 448.457 | 0.972 (0.833) |
@@ -75,16 +75,18 @@
 | trail | rejected: TooFewFrames | ok | ok | ok |
 | grid | rejected: TooFewFrames | ok | ok | ok |
 
-## Table 7. Mean per-stage ms at N=8 (6 scenes x 5 repeats; sums equal total mean)
+## Table 7. True arithmetic mean per-stage ms at N=8 (6 scenes x 5 repeats; components sum to total before rounding)
 
 | encoding | encode | jpeg | base64+url | json | total mean |
 |---|---:|---:|---:|---:|---:|
-| raw | 0.611 | 7.284 | 0.080 | 0.091 | 8.072 |
-| flow | 4.915 | 7.224 | 0.089 | 0.085 | 12.315 |
-| rgb | 4.029 | 7.193 | 0.100 | 0.096 | 11.420 |
-| rank | 21.579 | 7.092 | 0.043 | 0.049 | 28.771 |
-| slit | 13.217 | 7.477 | 0.098 | 0.087 | 20.887 |
-| boxes | 11.088 | 7.226 | 0.116 | 0.122 | 18.557 |
-| glyph | 0.761 | 7.032 | 0.071 | 0.080 | 7.961 |
-| trail | 6.552 | 7.080 | 0.089 | 0.087 | 13.821 |
-| grid | 3.498 | 7.928 | 0.137 | 0.157 | 11.739 |
+| raw | 0.611 | 7.284 | 0.086 | 0.091 | 8.072 |
+| flow | 4.915 | 7.224 | 0.088 | 0.088 | 12.315 |
+| rgb | 4.029 | 7.193 | 0.097 | 0.101 | 11.420 |
+| rank | 21.579 | 7.092 | 0.047 | 0.054 | 28.771 |
+| slit | 13.217 | 7.477 | 0.096 | 0.096 | 20.887 |
+| boxes | 11.088 | 7.226 | 0.118 | 0.125 | 18.557 |
+| glyph | 0.761 | 7.032 | 0.084 | 0.085 | 7.961 |
+| trail | 6.552 | 7.080 | 0.089 | 0.100 | 13.821 |
+| grid | 3.498 | 7.928 | 0.146 | 0.167 | 11.739 |
+
+Each cell in Table 7 is the true arithmetic mean over the 30 N=8 runs (6 scenes x 5 repeats), not a P50.  Values are rounded to 0.001 ms, so the displayed components can differ from the displayed total by +/-0.001 ms from rounding only.  P50/P95/max remain in Tables 1-2 and summary_pooled.csv.

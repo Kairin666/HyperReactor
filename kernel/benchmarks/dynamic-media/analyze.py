@@ -153,8 +153,8 @@ POOLED_FIELDS = [
     "total_p50_ms", "total_p95_ms", "total_max_ms", "total_mean_ms",
     "encode_p50_ms", "encode_p95_ms", "encode_max_ms", "encode_mean_ms",
     "jpeg_p50_ms", "jpeg_p95_ms", "jpeg_max_ms", "jpeg_mean_ms",
-    "base64_data_url_p50_ms", "base64_data_url_p95_ms", "base64_data_url_max_ms",
-    "json_p50_ms", "json_p95_ms", "json_max_ms",
+    "base64_data_url_p50_ms", "base64_data_url_p95_ms", "base64_data_url_max_ms", "base64_data_url_mean_ms",
+    "json_p50_ms", "json_p95_ms", "json_max_ms", "json_mean_ms",
     "newest_age_p50_ms", "newest_age_p95_ms", "newest_age_max_ms",
     "oldest_age_p50_ms", "oldest_age_p95_ms", "oldest_age_max_ms",
     "mean_age_p50_ms", "mean_age_p95_ms", "mean_age_max_ms",
@@ -260,8 +260,7 @@ def main() -> None:
                 entry[short + "_p50_ms"] = fmt(p50)
                 entry[short + "_p95_ms"] = fmt(p95)
                 entry[short + "_max_ms"] = fmt(maximum)
-                if field in ("total_ns", "encode_ns", "jpeg_ns"):
-                    entry[short + "_mean_ms"] = fmt(mean)
+                entry[short + "_mean_ms"] = fmt(mean)
             for field in AGE_FIELDS:
                 p50, p95, maximum, _ = stats_age_ms([run[field] for run in ok_runs])
                 short = field[:-3]
@@ -304,7 +303,7 @@ def main() -> None:
     tables = []
     tables.append("# Generated tables (from raw JSON; do not edit by hand)\n")
     tables.append("## Table 1. N=8 (437.5 ms window), pooled over 6 scenes x 5 repeats: payload and latency\n")
-    tables.append("| encoding | image_part_json KiB | jpeg KiB | encode P50 ms | jpeg P50 ms | base64+url P50 ms | json P50 ms | total P50 ms | total P95 ms | total max ms | newest age P50 ms | oldest age P50 ms | OCR strict recall mean (min) |")
+    tables.append("| encoding | image_part_json KiB | jpeg KiB | encode P50 ms | jpeg P50 ms | base64+url P50 ms | json P50 ms | total P50 ms | total P95 ms | total max ms | newest age P50 ms | oldest age P50 ms | OCR strict recall, scene-equal mean (min) |")
     tables.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for encoding in ENCODINGS:
         entry = pooled.get((encoding, 8))
@@ -375,7 +374,7 @@ def main() -> None:
             cells.append("ok" if entry and entry.get("status") == "ok" else ("rejected: TooFewFrames" if entry else "-"))
         tables.append(f"| {encoding} | " + " | ".join(cells) + " |")
 
-    tables.append("\n## Table 7. Mean per-stage ms at N=8 (6 scenes x 5 repeats; sums equal total mean)\n")
+    tables.append("\n## Table 7. True arithmetic mean per-stage ms at N=8 (6 scenes x 5 repeats; components sum to total before rounding)\n")
     tables.append("| encoding | encode | jpeg | base64+url | json | total mean |")
     tables.append("|---|---:|---:|---:|---:|---:|")
     for encoding in ENCODINGS:
@@ -384,9 +383,10 @@ def main() -> None:
             continue
         tables.append("| {} | {} | {} | {} | {} | {} |".format(
             encoding, entry.get("encode_mean_ms", ""), entry.get("jpeg_mean_ms", ""),
-            entry.get("base64_data_url_p50_ms", ""), entry.get("json_p50_ms", ""), entry.get("total_mean_ms", "")))
+            entry.get("base64_data_url_mean_ms", ""), entry.get("json_mean_ms", ""), entry.get("total_mean_ms", "")))
 
-    (out_dir / "report_tables.md").write_text("\n".join(tables) + "\n", encoding="utf-8")
+    tables.append("\nEach cell in Table 7 is the true arithmetic mean over the 30 N=8 runs (6 scenes x 5 repeats), not a P50.  Values are rounded to 0.001 ms, so the displayed components can differ from the displayed total by +/-0.001 ms from rounding only.  P50/P95/max remain in Tables 1-2 and summary_pooled.csv.\n")
+    (out_dir / "report_tables.md").write_text("\n".join(tables).rstrip("\n") + "\n", encoding="utf-8")
     print("wrote summary_conditions.csv, summary_pooled.csv, summary_tokens_n8.csv, report_tables.md to", out_dir)
 
     # ------------------------------------------------------------ figures ---
@@ -459,7 +459,7 @@ def make_figures(pooled, condition_by_id, figures: Path, images_dir):
     rows.sort(key=lambda item: float(item[1]["total_mean_ms"]), reverse=True)
     y = list(range(len(rows)))
     stage_values = []
-    for key in ["encode_mean_ms", "jpeg_mean_ms", "base64_data_url_p50_ms", "json_p50_ms"]:
+    for key in ["encode_mean_ms", "jpeg_mean_ms", "base64_data_url_mean_ms", "json_mean_ms"]:
         stage_values.append([float(entry.get(key, 0) or 0) for _, entry in rows])
     names = ["media::encode::encode", "encode_jpeg q90", "base64 + data URL", "input_image JSON"]
     stage_colors = ["#2563eb", "#f59e0b", "#10b981", "#6b7280"]

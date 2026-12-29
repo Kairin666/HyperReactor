@@ -97,7 +97,7 @@ def collect_environment(results: Path, work: Path) -> None:
         "cpu_model": platform.processor(),
         "ram_total_bytes": total_ram_bytes(),
         "python": sys.version.split()[0],
-        "python_executable": sys.executable,
+        "python_executable_name": Path(sys.executable).name,
         "packages": {name: package_version(name) for name in ["easyocr", "torch", "torchvision", "numpy", "pillow", "matplotlib"]},
         "rustc": capture(["rustc", "--version"]),
         "cargo": capture(["cargo", "--version"]),
@@ -122,11 +122,6 @@ def collect_environment(results: Path, work: Path) -> None:
             if len(parts) >= 4:
                 gpus.append({"name": parts[0], "memory_total_mib": parts[1], "driver_version": parts[2], "compute_capability": parts[3]})
         environment["gpus_nvidia_smi"] = gpus
-    environment["disk_free_bytes_D"] = None
-    try:
-        environment["disk_free_bytes_D"] = __import__("shutil").disk_usage(work.anchor or REPO.anchor).free
-    except Exception:
-        pass
     raw_meta = results / "raw_measurements.json"
     if raw_meta.exists():
         try:

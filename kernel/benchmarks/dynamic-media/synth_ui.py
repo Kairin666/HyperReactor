@@ -23,6 +23,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -546,7 +547,7 @@ def main() -> None:
     os.makedirs(frames_dir, exist_ok=True)
     manifest = {
         "width": W, "height": H, "base_us": BASE_US, "cadence_us": CADENCE_US,
-        "frames": args.frames, "font_files": dict(_resolved),
+        "frames": args.frames, "font_files": {},
         "scenes": [],
     }
     for scene in SCENES:
@@ -570,6 +571,19 @@ def main() -> None:
             "events": scene["events"](args.frames) if "events" in scene else [],
         }
         manifest["scenes"].append(entry)
+    # font() resolves lazily while drawing, so record the actual fonts after all scenes rendered.
+    manifest["font_files"] = dict(_resolved)
+    font_sha256 = {}
+    for kind, path in manifest["font_files"].items():
+        if os.path.isfile(path):
+            digest = hashlib.sha256()
+            with open(path, "rb") as font_handle:
+                for chunk in iter(lambda: font_handle.read(1 << 20), b""):
+                    digest.update(chunk)
+            font_sha256[kind] = digest.hexdigest()
+        else:
+            font_sha256[kind] = None
+    manifest["font_sha256"] = font_sha256
     with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8", newline="\n") as handle:
         json.dump(manifest, handle, ensure_ascii=True, indent=1)
         handle.write("\n")
