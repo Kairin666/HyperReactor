@@ -2572,6 +2572,24 @@ impl PreRoll {
             );
             return;
         }
+        // In-process devices can bypass the wire parser. Compare image
+        // dimensions here, before any CSS-to-device scaling or publication.
+        if reply.geometry.as_ref().is_some_and(|g| {
+            (g.width(), g.height()) != (reply.frame.w, reply.frame.h)
+        }) {
+            self.capture_failed(ticket, "capture image size disagrees with geometry", now, bus);
+            return;
+        }
+        // StoredFrame keeps the bytes and an encoded bit. Check the PNG
+        // label before that distinction is lost. Raw pixels can start with
+        // arbitrary bytes and never participate in format detection.
+        let format = reply.frame.format.as_str();
+        if format != "raw"
+            && (format == "png") != media::codec::has_png_signature(&reply.frame.bytes)
+        {
+            self.capture_failed(ticket, "capture format disagrees with PNG signature", now, bus);
+            return;
+        }
         self.last_ingest_us = Some(now);
         self.slots[index].ticket = None;
         let captured = if reply.started_us == 0 {
