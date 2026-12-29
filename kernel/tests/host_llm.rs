@@ -8257,6 +8257,17 @@ fn inherited_generation_llm_stream_queued_raw_click_expires_on_scene_move() {
     assert_eq!(fixture.acts().len(), 1, "the raw LLM click is queued behind the held hid lane, not dispatched");
     assert_eq!(fixture.device.held(), 1);
     assert!(fixture.host.llm_rounds().iter().any(|round| round.source == llm), "the LLM stream is still open while its raw effect waits");
+    // Pin the original stream now. This fixture has renew_mode=explicit and
+    // completes silently, so finishing the original round legitimately schedules
+    // an independent Grace confirmation as a fresh round. Waiting for every LLM
+    // round to vanish would wait on that new, deliberately unfed stream. The
+    // original round's stale rejection and removal are the correct boundary;
+    // the Grace round is checked separately below to carry no inherited work or
+    // evidence.
+    let original = fixture.host.llm_rounds().iter().find(|round| round.source == llm)
+        .expect("the original inherited-evidence LLM round is active while its raw effect waits");
+    let original_round = original.id;
+    let original_stream = original.stream;
 
     fixture.device.push(DeviceMessage::Event(adapter::Event {
         kind: adapter::EventKind::Scene, epoch: Some(old_epoch + 1), revision: Some(2),
@@ -8276,109 +8287,63 @@ fn inherited_generation_llm_stream_queued_raw_click_expires_on_scene_move() {
     assert!(fixture.host.llm_rounds().iter().any(|round| round.source == llm), "scene expiry marks the waiting call, not by rewriting the open LLM stream deadline");
     fixture.device.start_acts();
     let wall = Instant::now() + Duration::from_secs(20);
-    // W5-1 v13 bounded, read-only failure probe. The first ~16 waiting passes
-    // and the timeout pass report public Host/Kernel/device state plus each bus
-    // event once. It never steps, queues, releases, sleeps differently or
-    // changes the original wall bound, condition, clock progression or pass
-    // count; diagnostics go only to stderr.
-    let mut probe = 0u32;
-    let mut printed_events = 0usize;
-    while !fixture.events(&EventKind::EffectRejected).iter().any(|event| event.trigger == Some(llm))
-        || !fixture.host.llm_rounds().is_empty()
+    while !fixture.events(&EventKind::EffectRejected).iter().any(|event|
+        event.trigger == Some(llm) && event.round == Some(original_round.get()))
+        || fixture.host.llm_rounds().iter().any(|round| round.id == original_round)
     {
-        let timed_out = Instant::now() >= wall;
-        if probe < 16 || timed_out {
-            let events = fixture.host.bus().snapshot(0);
-            eprintln!(
-                "[w51-v13-probe] probe={} timed_out={} clock={} host_now={} old_gen={} current_gen={} acts={} held_requests={} llm_rounds={} program_log={:?}",
-                probe,
-                timed_out,
-                clock,
-                fixture.host.now(),
-                old_gen,
-                fixture.host.scene().generation,
-                fixture.acts().len(),
-                fixture.device.held(),
-                fixture.host.llm_rounds().len(),
-                log.lock().unwrap().clone(),
-            );
-            for round in fixture.host.llm_rounds() {
-                let calls = round.calls.iter().map(|call| {
-                    format!(
-                        "id={} effect_id={} seq={} op={} status={:?}",
-                        call.id,
-                        call.effect_id,
-                        call.seq,
-                        call.op,
-                        fixture.host.kernel().status(round.stream, call.id),
-                    )
-                }).collect::<Vec<_>>();
-                eprintln!(
-                    "[w51-v13-probe  llm] id={:?} source={:?} state={:?} stream={:?} calls={:?} next_effect_id={} dispatched={:?} settled={:?} held_len={} deferred_len={} after_deferred_len={} barrier={:?} pending_calls={} pending_macros={}",
-                    round.id,
-                    round.source,
-                    round.state,
-                    round.stream,
-                    calls,
-                    round.next_effect_id,
-                    round.dispatched_effects,
-                    round.settled_effects,
-                    round.held.len(),
-                    round.deferred.len(),
-                    round.after_deferred.len(),
-                    round.barrier,
-                    round.pending_calls.len(),
-                    round.pending_macros.len(),
-                );
-            }
-            for state in fixture.host.rounds().iter() {
-                // RoundState derives Debug; its generation field is pub(super),
-                // so surface that already-public rendering without adding any
-                // production accessor or reading it directly from this test.
-                let debug = format!("{:?}", state);
-                let inherited_generation = debug
-                    .split("evidence_generation: ")
-                    .nth(1)
-                    .and_then(|tail| tail.split(',').next())
-                    .unwrap_or("<not found in Debug>");
-                eprintln!(
-                    "[w51-v13-probe  round] id={:?} source={:?} phase={:?} target={:?} stream={:?} evidence_us={:?} evidence_deadline_us={:?} evidence_generation={} ledger={:?}",
-                    state.id,
-                    state.source,
-                    state.phase,
-                    state.target,
-                    state.stream,
-                    state.evidence_us,
-                    state.evidence_deadline_us,
-                    inherited_generation,
-                    state.ledger,
-                );
-            }
-            for event in events.iter().skip(printed_events) {
-                eprintln!(
-                    "[w51-v13-probe  event] seq={} at_us={} kind={:?} trigger={:?} round={:?} data={}",
-                    event.seq,
-                    event.at_us,
-                    event.kind,
-                    event.trigger,
-                    event.round,
-                    event.data,
-                );
-            }
-            printed_events = printed_events.max(events.len());
-        }
-        probe = probe.saturating_add(1);
-        assert!(Instant::now() < wall, "the stale LLM click did not reject and let its stream finish normally");
+        assert!(Instant::now() < wall, "the stale LLM click did not reject and let its original stream finish normally");
         fixture.host.step(clock);
         clock += 1_000;
         std::thread::sleep(Duration::from_millis(1));
     }
     let rejected = fixture.events(&EventKind::EffectRejected);
-    let raw = rejected.iter().find(|event| event.trigger == Some(llm)).expect("LLM raw effect rejection");
+    let raw = rejected.iter()
+        .find(|event| event.trigger == Some(llm) && event.round == Some(original_round.get()))
+        .expect("the original LLM round's raw effect rejection");
     assert!(raw.data.to_string().to_ascii_lowercase().contains("stale"), "the raw LLM click rejects as stale: {}", raw.data);
     assert_eq!(fixture.acts().len(), 1, "only the independent no-evidence holder click ever reached the device");
     assert_eq!(fixture.device.held(), 0, "the expired inherited-generation LLM click never reached the device lane");
     assert!(fixture.events(&EventKind::Other("intent.refused".to_owned())).is_empty());
+    assert!(fixture.events(&EventKind::EffectDispatched).iter().all(|event| event.round != Some(original_round.get())),
+        "the stale original raw effect was never dispatched");
+    assert!(fixture.events(&EventKind::EffectApplied).iter().all(|event| event.round != Some(original_round.get())),
+        "the stale original raw effect was never applied");
+    let original_finished = fixture.events(&EventKind::RoundFinished).into_iter()
+        .find(|event| event.trigger == Some(llm) && event.round == Some(original_round.get()))
+        .expect("the original LLM round finished normally instead of timing out");
+    assert_eq!(original_finished.data["outcome"], json!("ScheduleGrace"), "a silent explicit-renew model completion schedules the separate Grace confirmation");
+    assert_eq!(original_finished.data["effect_ledger"],
+        json!({"queued": 1, "dispatched": 0, "applied": 0, "rejected": 1, "uncertain": 0}),
+        "the original round counted its queued raw click exactly once as rejected without dispatch");
+
+    // The only allowed successor is the fresh confirmation round. It is not a
+    // continuation or retry of the stale stream: it inherits no evidence anchor,
+    // deadline or work, has queued no calls and holds no dispatch/receipt state.
+    // The manual transport deliberately sends it nothing; cleanup cancels it.
+    let successors = fixture.host.llm_rounds();
+    assert_eq!(successors.len(), 1, "after the stale original finishes, only its independent Grace confirmation remains");
+    let grace = &successors[0];
+    assert_eq!(grace.source, llm, "the successor belongs to the same model Trigger");
+    assert_ne!(grace.id, original_round, "the successor is a new independent round, not the original stale round");
+    assert_ne!(grace.stream, original_stream, "the successor is a new transport stream");
+    assert!(matches!(grace.state, llm::ModelState::Streaming), "the unfed confirmation waits on its own fresh stream");
+    assert!(grace.calls.is_empty(), "the Grace round inherited no calls from the stale original");
+    assert_eq!(grace.next_effect_id, 0, "the Grace round has allocated no effects");
+    assert!(grace.dispatched_effects.is_empty() && grace.settled_effects.is_empty(),
+        "the Grace round holds no dispatch or receipt bookkeeping from the original");
+    assert!(grace.held.is_empty() && grace.deferred.is_empty() && grace.after_deferred.is_empty()
+        && grace.barrier.is_none() && grace.pending_calls.is_empty() && grace.pending_macros.is_empty(),
+        "the Grace round carries no held, deferred or pending work from the original");
+    let grace_state = fixture.host.rounds().iter().find(|round| round.id == grace.id)
+        .expect("the independent Grace round is tracked by the Host");
+    assert_eq!(grace_state.source, llm);
+    assert_eq!(grace_state.stream, Some(grace.stream));
+    assert_eq!(grace_state.evidence_us, None, "the Grace confirmation inherits no capture anchor");
+    assert_eq!(grace_state.evidence_deadline_us, None, "the Grace confirmation inherits no evidence deadline");
+    assert_eq!(grace_state.action_deadline_us(), None, "the Grace confirmation inherits no action deadline or validity-bound evidence gate");
+    assert_eq!((grace_state.ledger.queued, grace_state.ledger.dispatched, grace_state.ledger.applied,
+        grace_state.ledger.rejected, grace_state.ledger.uncertain), (0, 0, 0, 0, 0),
+        "the Grace confirmation has queued, dispatched and settled no effects of its own");
     cancel_all_manual_rounds(&mut fixture);
 }
 
