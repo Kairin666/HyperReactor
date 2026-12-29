@@ -1171,3 +1171,82 @@ fn invalid_or_duplicate_device_receipt_identity_checkpoint_fails_closed() {
     drop(host);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn legacy_v1_checkpoint_without_device_records_restores_and_records_new_receipts() {
+    use hyperreactor_kernel::checkpoint::{CheckpointEnvelope, DeviceOutcome};
+    use hyperreactor_kernel::host::testing::ActScript;
+    let dir = temp_dir("receipts-legacy-v1");
+    let done_base = Arc::new(AtomicU64::new(0));
+    {
+        let device = Arc::new(RecordingDevice::new(scene("https://example.com/receipts", 1, 1)));
+        let mut host = open_receipt_host(&dir, device, receipt_registry(&[("one", 1, done_base.clone())]));
+        host.register(0, Ring::Reactor, Rights::ALL, Arc::new(receipt_trigger("go", "one", 5)), NOW).unwrap();
+        host.checkpoint_now().unwrap();
+    }
+    let base: CheckpointEnvelope = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    let handle = receipt_handle(&base);
+    let old = synthetic_receipt(&handle, 1);
+    let mut modern = base.clone();
+    modern.payload.pending.device_records = vec![old.clone()];
+    modern.checksum = hyperreactor_kernel::checkpoint::payload_checksum(&modern.payload).unwrap();
+    let modern_text = serde_json::to_string(&modern).unwrap();
+    assert!(modern_text.contains("\"device_records\""), "non-empty history writes the additive receipt field");
+    let mut legacy = base.clone();
+    legacy.payload.pending.device_records.clear();
+    legacy.checksum = hyperreactor_kernel::checkpoint::payload_checksum(&legacy.payload).unwrap();
+    let legacy_text = serde_json::to_string(&legacy).unwrap();
+    assert!(
+        !legacy_text.contains("\"device_records\""),
+        "empty history omits the additive field so existing v1 checksums stay valid: {legacy_text}"
+    );
+    write_checkpoint_text(&dir, &legacy_text);
+
+    let device = Arc::new(RecordingDevice::new(scene("https://example.com/receipts", 1, 1)));
+    let done = Arc::new(AtomicU64::new(0));
+    let mut host = open_receipt_host(&dir, device.clone(), receipt_registry(&[("one", 1, done.clone())]));
+    let report = host.recovery_report().expect("legacy v1 checkpoint without receipts opens").clone();
+    assert!(report.recovered, "{report:?}");
+    assert_eq!(report.restored_triggers.len(), 1, "restored Trigger list: {:?}", report.restored_triggers);
+    assert!(
+        host.device_receipts().collect::<Vec<_>>().is_empty(),
+        "legacy v1 checkpoint restores with an empty receipt history and never revives omitted records"
+    );
+    let restored = host.contract_trigger_at(0).expect("restored slot 0").0;
+    assert_eq!(host.kernel().state(restored).unwrap().status(), hyperreactor_kernel::contract::Status::Paused);
+    let mut now = NOW;
+    host.deliver(Event::ExternalChannel { channel: "go".into() }, now + 1);
+    for _ in 0..5 { now += 10; host.step(now); }
+    assert!(device.acts().is_empty() && host.device_receipts().count() == 0, "paused legacy restore issues no device action and invents no receipt");
+    host.resume_recovered(restored).unwrap();
+    device.hold_acts(true);
+    host.deliver(Event::ExternalChannel { channel: "go".into() }, now + 100);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        now += 1000;
+        host.step(now);
+        if device.held_tickets().len() == 1 && host.device_receipts().count() == 1 { break; }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timeout waiting new legacy receipt: held={} receipts={} pending={}",
+            device.held_tickets().len(),
+            host.device_receipts().count(),
+            host.pending_device_effects()
+        );
+        std::thread::yield_now();
+    }
+    let ticket = device.held_tickets()[0];
+    assert!(device.answer_held(ticket, ActScript::applied()));
+    pump_receipt_done(&mut host, &mut now, &done, "legacy receipt new action");
+    let records: Vec<_> = host.device_receipts().collect();
+    assert_eq!(records.len(), 1, "exactly one new receipt after the legacy restore: {records:?}");
+    assert_eq!(records[0].outcome, DeviceOutcome::Applied);
+    assert_eq!(records[0].trigger, handle);
+    assert_ne!(records[0].id, old.id, "new action allocates a fresh action id rather than reviving the omitted legacy record");
+    assert!(records[0].id.session > old.id.session, "new session exceeds the omitted legacy session");
+    host.checkpoint_now().unwrap();
+    let raw: CheckpointEnvelope = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(raw.payload.pending.device_records, records, "new checkpoint records the new receipt without reviving the legacy record");
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
+}
