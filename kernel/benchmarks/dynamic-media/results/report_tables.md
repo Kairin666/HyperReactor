@@ -89,4 +89,4 @@
 | trail | 6.552 | 7.080 | 0.089 | 0.100 | 13.821 |
 | grid | 3.498 | 7.928 | 0.146 | 0.167 | 11.739 |
 
-Each cell in Table 7 is the true arithmetic mean over the 30 N=8 runs (6 scenes x 5 repeats), not a P50.  Values are rounded to 0.001 ms, so the displayed components can differ from the displayed total by +/-0.001 ms from rounding only.  P50/P95/max remain in Tables 1-2 and summary_pooled.csv.
+Each cell in Table 7 is the true arithmetic mean over the 30 N=8 runs (6 scenes x 5 repeats), not a P50.  All timing means are computed from the exact integer-nanosecond sum (no float accumulation) and rounded half up (ROUND_HALF_UP) to 0.001 ms; payload byte means also use integer sums and round half up to 0.1 B.  Displayed components can still differ from the displayed total by +/-0.001 ms from rounding only.  P50/P95/max remain in Tables 1-2 and summary_pooled.csv.

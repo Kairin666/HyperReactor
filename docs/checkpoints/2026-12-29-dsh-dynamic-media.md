@@ -10,8 +10,8 @@
 
 [`synth_ui.py`](../../kernel/benchmarks/dynamic-media/synth_ui.py) 用 Pillow（本机 Segoe UI / Segoe UI Bold）以固定种子渲染 1280×720 的六类界面，每场景 16 帧、相邻 62.5 ms（16 Hz，与 `slit.sample_rate_hz` 默认值一致）。这六类是合成界面而非真实用户截图；最终帧的 ground-truth token 在渲染前写入手工登记表，OCR 不能反改标注。
 
-| 场景 | 动态内容 | token 数 | 最终帧 OCR 计分 token（4–7 个，共 32 个） |
-|---|---|---:|---|
+| 场景 | 动态内容 | 最终帧 OCR 计分 token（4–7 个，共 32 个） | token 数 |
+|---|---|---|---:|
 | `text_change`（文字变化） | 文档编辑器：状态徽标 IDLE→EDITING→SAVING→SAVED，句子逐帧键入，Revision 递增，最后 3 帧弹出 Draft saved | Design review notes; STATUS: SAVED; Owner: Maya Chen; Due: Friday 14:00; Revision 7 approved; Final review is complete; Draft saved | 7 |
 | `progress`（进度） | 导出对话框：百分比 12→100、进度条、旋转指示器、按钮/文案切换 | EXPORT COMPLETE; All 128 files uploaded; PROGRESS 100%; ZIP archive 248 MB | 4 |
 | `pointer`（移动指针） | 通知设置：指针移动、悬停行高亮、两次点击（Email alerts 的 OFF→ON、Apply）、toast；附 20 个本地交互事件供 glyph 读取 | Notification settings; Email alerts: ON; Desktop alerts: ON; Weekly digest: OFF; Settings applied | 5 |
@@ -115,7 +115,7 @@
 | trail | 6.491 | 7.022 | 0.089 | 0.087 | **13.848 / 15.095 / 15.473** | 13.848 | 451.347 |
 | grid | 3.526 | 7.800 | 0.137 | 0.157 | **11.633 / 13.540 / 14.293** | 11.633 | 449.132 |
 
-- 单看 `encode`：raw 0.67 ms、glyph 0.72 ms、grid 3.53 ms、flow 3.72 ms、rgb 4.05 ms、trail 6.49 ms、boxes 10.92 ms、slit 12.97 ms、rank 21.55 ms。**但到请求就绪时**，raw/glyph 约 8 ms，JPEG q90 分别占其平均总耗时（8.07/7.96 ms）的 **90% / 88%**；rank 的 encode 占其总均值 28.77 ms 的 75%；slit 63%；boxes 60%。**要降低默认路径延迟，先解决每张图 ~7 ms 的 JPEG q90 + 约 0.15 ms 的 base64/JSON，而不是只挑 encode 更快的编码**。本基准没有改变 q90，也没有测降质/降分辨率/预编码缓存等替代方案。
+- 单看 `encode`：raw 0.67 ms、glyph 0.72 ms、grid 3.53 ms、flow 3.72 ms、rgb 4.05 ms、trail 6.49 ms、boxes 10.92 ms、slit 12.97 ms、rank 21.55 ms。**但到请求就绪时**，raw/glyph 约 8 ms，JPEG q90 分别占其平均总耗时（8.07/7.96 ms）的 **90% / 88%**；rank 的 encode 占其总均值 28.77 ms 的 75%；slit 63%；boxes 60%。**要降低默认路径延迟，先解决每张图 ~7 ms 的 JPEG q90 + 约 0.15 ms 的 base64/JSON，而不是只挑 encode 更快的编码**。所有 `*_mean_ms` 均值都由整数 ns 总和除以次数后按 `ROUND_HALF_UP` 四舍五入到 0.001 ms（payload 字节均值同样整数求和后 half-up 到 0.1 B），避免浮点累加把 0.0995 写成 0.099 的偏差。本基准没有改变 q90，也没有测降质/降分辨率/预编码缓存等替代方案。
 - 耗时强依赖场景：flow 在 pointer（小范围移动）P50 9.706 ms、在 noise（大面积随机变化）19.128 ms、scroll 11.583 ms；rank 在 multi_region P50 32.451 ms（P95 39.218），text_change 29.555；boxes 在 scroll 21.718、pointer 16.950。**只用 pooled P50/P95 会掩盖这些差异**——table 2 给了全部 6×9 的 P50（括号 P95）。
 
 随 N 的池化总耗时 P50 如下（逐场景×编码的 P50/P95 见 [`report_tables.md` 表 2](../../kernel/benchmarks/dynamic-media/results/report_tables.md)）:

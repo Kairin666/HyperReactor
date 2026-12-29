@@ -26,6 +26,7 @@ import csv
 import json
 import math
 import re
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 ENCODINGS = ["raw", "flow", "rgb", "rank", "slit", "boxes", "glyph", "trail", "grid"]
@@ -51,6 +52,17 @@ def percentile(values, q):
 def stats_ms(ns_values):
     ms = [value / 1e6 for value in ns_values]
     return percentile(ms, 50), percentile(ms, 95), max(ms), sum(ms) / len(ms)
+
+
+def rounded_ratio(total: int, count: int, divisor: int, digits: int) -> str:
+    """Exact integer ratio -> decimal string, rounded half up (the one rule for all means)."""
+    value = Decimal(total) / Decimal(count) / Decimal(divisor)
+    return str(value.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP))
+
+
+def mean_ms_text(ns_values, digits: int = 3) -> str:
+    """Timing mean from the exact integer-nanosecond sum, rounded half up to 0.001 ms."""
+    return rounded_ratio(sum(ns_values), len(ns_values), 1_000_000, digits)
 
 
 def stats_age_ms(us_values):
@@ -197,13 +209,13 @@ def main() -> None:
             repeats = runs_by_condition.get(cid, [])
             row["repeats_ok"] = len(repeats)
             for field in STAGE_FIELDS:
-                p50, p95, maximum, mean = stats_ms([run[field] for run in repeats])
+                p50, p95, maximum, _ = stats_ms([run[field] for run in repeats])
                 short = field[:-3]
                 row[short + "_p50_ms"] = fmt(p50)
                 row[short + "_p95_ms"] = fmt(p95)
                 row[short + "_max_ms"] = fmt(maximum)
                 if field == "total_ns":
-                    row["total_mean_ms"] = fmt(mean)
+                    row["total_mean_ms"] = mean_ms_text([run[field] for run in repeats])
             for field in AGE_FIELDS:
                 p50, p95, maximum, _ = stats_age_ms([run[field] for run in repeats])
                 short = field[:-3]
@@ -253,14 +265,14 @@ def main() -> None:
             entry["runs"] = len(ok_runs)
             for payload_field in ["image_part_json_bytes", "jpeg_bytes", "data_url_bytes", "encoded_rgba_bytes"]:
                 values = [row[payload_field] for row in ok]
-                entry["mean_" + payload_field] = fmt(sum(values) / len(values), 1)
+                entry["mean_" + payload_field] = rounded_ratio(sum(values), len(values), 1, 1)
             for field in STAGE_FIELDS:
-                p50, p95, maximum, mean = stats_ms([run[field] for run in ok_runs])
+                p50, p95, maximum, _ = stats_ms([run[field] for run in ok_runs])
                 short = field[:-3]
                 entry[short + "_p50_ms"] = fmt(p50)
                 entry[short + "_p95_ms"] = fmt(p95)
                 entry[short + "_max_ms"] = fmt(maximum)
-                entry[short + "_mean_ms"] = fmt(mean)
+                entry[short + "_mean_ms"] = mean_ms_text([run[field] for run in ok_runs])
             for field in AGE_FIELDS:
                 p50, p95, maximum, _ = stats_age_ms([run[field] for run in ok_runs])
                 short = field[:-3]
@@ -385,7 +397,7 @@ def main() -> None:
             encoding, entry.get("encode_mean_ms", ""), entry.get("jpeg_mean_ms", ""),
             entry.get("base64_data_url_mean_ms", ""), entry.get("json_mean_ms", ""), entry.get("total_mean_ms", "")))
 
-    tables.append("\nEach cell in Table 7 is the true arithmetic mean over the 30 N=8 runs (6 scenes x 5 repeats), not a P50.  Values are rounded to 0.001 ms, so the displayed components can differ from the displayed total by +/-0.001 ms from rounding only.  P50/P95/max remain in Tables 1-2 and summary_pooled.csv.\n")
+    tables.append("\nEach cell in Table 7 is the true arithmetic mean over the 30 N=8 runs (6 scenes x 5 repeats), not a P50.  All timing means are computed from the exact integer-nanosecond sum (no float accumulation) and rounded half up (ROUND_HALF_UP) to 0.001 ms; payload byte means also use integer sums and round half up to 0.1 B.  Displayed components can still differ from the displayed total by +/-0.001 ms from rounding only.  P50/P95/max remain in Tables 1-2 and summary_pooled.csv.\n")
     (out_dir / "report_tables.md").write_text("\n".join(tables).rstrip("\n") + "\n", encoding="utf-8")
     print("wrote summary_conditions.csv, summary_pooled.csv, summary_tokens_n8.csv, report_tables.md to", out_dir)
 

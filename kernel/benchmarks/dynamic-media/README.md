@@ -68,7 +68,7 @@ is 2.6.
 | `results/raw_measurements.json` | Unmodified output of `bench_dynamic_media`: meta, 6 scene summaries, 216 conditions (198 ok, 18 rejected `TooFewFrames`), 990 timed runs (5 per valid condition), 198 OCR cases with tokens. Only the first measured repeat (repeat 1) of each of the 198 ok conditions performs the JPEG-decode + JSON round-trip self-check (198 checks). Warmup and repeats 2–5 (792 measured runs) are timed without re-running that check. |
 | `results/raw_ocr.json` | Unmodified EasyOCR output for the 198 encoded images (0 case errors): per-image reading-order text, boxes, confidence, elapsed seconds, and model/runtime metadata. |
 | `results/summary_conditions.csv` | One row per condition: payload bytes, P50/P95/max for every stage and age field, strict/fuzzy token recall or rejection detail. |
-| `results/summary_pooled.csv` | Scene-pooled (mixed, not per-scene) stats per encoding x frame count: P50/P95/max, plus true arithmetic `*_mean_ms` for total, encode, jpeg, base64+url and json. |
+| `results/summary_pooled.csv` | Scene-pooled (mixed, not per-scene) stats per encoding x frame count: P50/P95/max, plus true arithmetic `*_mean_ms` for total, encode, jpeg, base64+url and json (exact integer-ns sums, ROUND_HALF_UP to 0.001 ms; payload byte means likewise integer sums half-up to 0.1 B). |
 | `results/summary_tokens_n8.csv` | N=8 token hit/miss detail and reading-order OCR text. |
 | `results/report_tables.md` | Numeric tables generated from the raw JSON (the report quotes them). |
 | `results/environment.json` | OS/CPU/GPU/RAM/tool versions/GPU driver + selected measurement metadata. |
