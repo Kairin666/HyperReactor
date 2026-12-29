@@ -292,6 +292,120 @@ fn dpr_change_republishes_physical_members_and_scales_by_the_reported_ratio() {
 }
 
 #[test]
+fn candidate_subunit_dpr_scales_css_boxes_and_their_click_centres() {
+    for (dpr, bounds, centre) in [
+        (0.75, (76, 40, 26, 14), (89, 47)),
+        (0.5, (51, 27, 17, 9), (59, 31)),
+        (0.25, (26, 14, 8, 4), (30, 16)),
+    ] {
+        let device = RecordingDevice::new(scene_at(1, 1, dpr));
+        device.set_candidate_items(vec![item(1, "Go", 101, 53, 34, 18, 1)]);
+        let mut world = World::with_device(device, feed(true));
+        assert!(world.pump_until(|w| w.host.candidate_stats().answers > 0));
+        let snapshot = world.host.tools().candidates().expect("valid CSS listing");
+        assert_eq!(snapshot.dpr, dpr);
+        let member = &snapshot.members[0];
+        let (x, y, w, h) = bounds;
+        assert_eq!(member.bounds, Roi::new(x, y, w, h).unwrap());
+        let hit = hyperreactor_kernel::targets::Candidate { id: member.id, bounds: member.bounds };
+        assert_eq!(hit.center(), centre);
+        assert_eq!(world.any(json!({"task":"small-dpr","count":1,"selector":{"ids":[1]}})), 1);
+        let point = world.device.acts()[0].at.unwrap();
+        assert_eq!((point.x, point.y), (f64::from(centre.0) / dpr, f64::from(centre.1) / dpr));
+        assert!((101.0..135.0).contains(&point.x) && (53.0..71.0).contains(&point.y));
+        assert_eq!(world.stats_for("small-dpr").consumed, 1);
+    }
+}
+
+#[test]
+fn candidate_edges_use_pixels_that_project_inside_the_css_box() {
+    // The wire divides the integer point by DPR. At 1.1, 33 / 1.1 is
+    // slightly less than 30 even though 30 * 1.1 rounds to exactly 33.
+    for (dpr, width, x, w, first, count) in [
+        (0.25, 800, 100, 1, 25, 1),
+        (0.5, 800, 793, 7, 397, 3),
+        (0.75, 643, 641, 2, 481, 1),
+        (1.1, 800, 30, 1, 34, 1),
+        (1.5, 800, 1, 1, 2, 1),
+        (1.5, 800, 793, 7, 1190, 10),
+        (2.0, 800, 799, 1, 1598, 2),
+    ] {
+        let mut info = scene_at(1, 1, dpr);
+        info.viewport.w = width;
+        let device = RecordingDevice::new(info);
+        device.set_candidate_items(vec![item(1, "Edge", x, 100, w, 20, 1)]);
+        let mut world = World::with_device(device, feed(true));
+        assert!(world.pump_until(|w| w.host.candidate_stats().answers > 0));
+        let snapshot = world.host.tools().candidates().unwrap_or_else(|| panic!("DPR {dpr}, x={x}"));
+        let bounds = snapshot.members[0].bounds;
+        assert_eq!((bounds.desktop(0, 0).unwrap().0, bounds.dimensions().0), (first, count));
+        assert_eq!(world.any(json!({"task":"edge","count":1,"selector":{"ids":[1]}})), 1);
+        let point = world.device.acts()[0].at.unwrap();
+        assert!((f64::from(x)..f64::from(x) + f64::from(w)).contains(&point.x));
+        assert!((100.0..120.0).contains(&point.y));
+        assert_eq!(world.stats_for("edge").consumed, 1);
+    }
+}
+
+#[test]
+fn candidate_columns_match_every_addressable_pixel_on_a_small_viewport() {
+    use hyperreactor_kernel::host::program::tools::{CandidateObservation, CandidateOrigin, CandidateReject};
+
+    for dpr in [0.25_f64, 0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0] {
+        let mut tools = ToolState::default();
+        let mut observation = CandidateObservation {
+            items: Vec::new(), namespace: 1, epoch: 1, revision: 1, captured_us: NOW,
+            dpr, viewport: Viewport { w: 43, h: 40, dpr }, roi: None, request: 0,
+            generation: 1, issuer: None, required: Rights::VIEW | Rights::HID,
+            origin: CandidateOrigin::AdapterDom,
+        };
+        let physical_width = (43.0 * dpr).round() as i32;
+        for x in 0..43 {
+            for w in 1..=8.min(43 - x) {
+                observation.request += 1;
+                observation.items = vec![item(1, "column", x, 0, w as u32, 40, 1)];
+                let expected: Vec<_> = (0..physical_width)
+                    .filter(|&p| (f64::from(x)..f64::from(x + w)).contains(&(f64::from(p) / dpr)))
+                    .collect();
+                let before = tools.candidates().map(|s| s.version);
+                let result = tools.publish_candidates(&observation);
+                if expected.is_empty() {
+                    assert!(matches!(result, Err(CandidateReject::BadGeometry(_))));
+                    assert_eq!(tools.candidates().map(|s| s.version), before);
+                } else {
+                    result.unwrap();
+                    let bounds = tools.candidates().unwrap().members[0].bounds;
+                    let actual: Vec<_> = (0..bounds.dimensions().0)
+                        .map(|p| bounds.desktop(p, 0).unwrap().0)
+                        .collect();
+                    assert_eq!(actual, expected, "DPR {dpr}, x={x}, w={w}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn candidate_subunit_dpr_rejects_unrepresentable_geometry_as_one_listing() {
+    for (dpr, invalid) in [
+        (0.25, item(2, "no column", 101, 100, 1, 12, 1)),
+        (0.25, item(2, "no row", 100, 101, 12, 1, 1)),
+        // The rounded physical centre maps to CSS x=2, outside [1, 2).
+        (0.5, item(2, "miss", 1, 10, 1, 10, 1)),
+        (0.75, item(2, "outside", 799, 100, 2, 10, 1)),
+        (1e12, item(2, "overflow", 100, 100, 80, 80, 1)),
+    ] {
+        let device = RecordingDevice::new(scene_at(1, 1, dpr));
+        device.set_candidate_items(vec![item(1, "Go", 100, 100, 40, 20, 1), invalid]);
+        let mut world = World::with_device(device, feed(true));
+        assert!(world.pump_until(|w| w.host.candidate_stats().answers > 0));
+        assert_eq!(world.host.candidate_stats().last_reject_code, Some("bad_geometry"), "DPR {dpr}");
+        assert!(world.host.tools().candidates().is_none());
+        assert!(world.device.acts().is_empty());
+    }
+}
+
+#[test]
 fn roi_shrinks_the_request_and_a_reply_outside_the_authorized_roi_is_refused() {
     let mut cfg = feed(true);
     let roi = CandidateRoi { x: 0, y: 0, width: 200, height: 150 };
