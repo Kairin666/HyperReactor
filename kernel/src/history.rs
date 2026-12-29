@@ -13,7 +13,6 @@ use std::{
         Arc, Condvar, Mutex, OnceLock, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 #[derive(Debug)]
@@ -3464,26 +3463,6 @@ impl Writer {
         }
         Ok(g.version)
     }
-    /// Wait for a previously sampled enqueue ticket. A later enqueue
-    /// cannot extend the target or restart the caller's budget.
-    pub(crate) fn wait_for_ticket(&self, target: u64, start: Instant, budget: Duration) -> bool {
-        let mut g = self.lock();
-        while g.done < target && !g.stopped {
-            let left = budget.saturating_sub(start.elapsed());
-            if left.is_zero() {
-                return false;
-            }
-            // Bound each OS timeout even for a budget beyond Instant's range.
-            g = self
-                .progress
-                .1
-                .wait_timeout(g, left.min(Duration::from_secs(3600)))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        g.done >= target
-    }
-
     pub fn finish(mut self) -> Result<usize> {
         drop(self.sender.take());
         let Some(thread) = self.thread.take() else {

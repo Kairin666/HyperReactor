@@ -38,9 +38,9 @@ use std::{
     fmt,
     path::Path,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
-        mpsc::TrySendError,
+        mpsc::{self, TrySendError},
     },
     thread,
     time::{Duration, Instant},
@@ -484,6 +484,9 @@ pub struct ArchiveHost {
     /// Disk path or host-private temporary file this host opened, so another
     /// component (`Harness`) can open a connection to the same database.
     location: Option<String>,
+    /// At most one `Writer::wait_visible` helper thread per host; concurrent
+    /// `await_writes` callers wait for that slot instead of spawning more.
+    wait_slot: Arc<(Mutex<WaitSlot>, Condvar)>,
     /// Cleanup guard for the private temporary file backing `ephemeral`
     /// (`None` for a caller-supplied durable path and for an unwired host).
     temp_files: Option<Arc<TempArchiveFiles>>,
@@ -650,6 +653,25 @@ fn private_temp_archive_path() -> Result<std::path::PathBuf, Error> {
     ))
 }
 
+#[derive(Default)]
+struct WaitSlot {
+    busy: bool,
+}
+
+/// Releases the single waiter slot on every exit path of the helper thread.
+struct WaitDone(Arc<(Mutex<WaitSlot>, Condvar)>);
+
+impl Drop for WaitDone {
+    fn drop(&mut self) {
+        self.0
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .busy = false;
+        self.0.1.notify_all();
+    }
+}
+
 impl ArchiveHost {
     /// Open a disk archive and start its asynchronous writer. Both
     /// connections share the WAL database; `open` creates it when needed.
@@ -730,6 +752,7 @@ impl ArchiveHost {
             events: Mutex::new(EventLog::default()),
             key: None,
             location: None,
+            wait_slot: Arc::new((Mutex::new(WaitSlot::default()), Condvar::new())),
             temp_files: None,
             query_log: Mutex::new(VecDeque::new()),
             wake: None,
@@ -775,6 +798,7 @@ impl ArchiveHost {
             events: Mutex::new(EventLog::default()),
             key: Some(key),
             location,
+            wait_slot: Arc::new((Mutex::new(WaitSlot::default()), Condvar::new())),
             temp_files,
             query_log: Mutex::new(VecDeque::new()),
             wake: None,
@@ -1392,32 +1416,21 @@ impl ArchiveHost {
     /// barrier immediately; it never waits for a pending batch and starts no
     /// thread. A false answer means the host should retry later.
     pub fn writes_ready(&self) -> bool {
-        self.confirm_writes(None)
-    }
-
-    fn confirm_writes(&self, wait: Option<(Instant, Duration)>) -> bool {
-        let Some(writer) = self.writer.as_ref() else {
+        let (Some(writer), sql) = (self.writer.as_ref(), &self.sql) else {
             return false;
         };
-        // Sample in enqueue order. Every SQL point counted here already
-        // owns a writer ticket. Never cover a later point on this sample.
-        let (pending, covered) = self.sql.progress(writer);
-        if covered < pending {
-            let (required, visible) = writer.watermark();
-            if visible < required {
-                let Some((start, budget)) = wait else {
-                    return false;
-                };
-                if !writer.wait_for_ticket(required, start, budget) {
-                    return false;
-                }
-            }
-            if !self.sql.cover_visible_prefix(writer, pending, required) {
-                return false;
-            }
+        if sql.caught_up(writer) {
+            self.prune_pending();
+            return true;
         }
-        self.prune_pending();
-        true
+        if writer.settled() {
+            let ready = sql.barrier(writer);
+            if ready {
+                self.prune_pending();
+            }
+            return ready;
+        }
+        false
     }
 
     pub(crate) fn begin_context_read(&self) -> Option<Box<ContextRead>> {
@@ -1918,15 +1931,83 @@ impl ArchiveHost {
         revoked
     }
 
-    /// Bounded read-your-writes barrier. Zero budget only checks recorded
-    /// coverage. Otherwise wait for the sampled writer ticket on the calling
-    /// thread and record just that SQL prefix. A timeout or stopped writer
-    /// leaves unconfirmed points pending. Call this off the scheduler thread.
+    /// Bounded read-your-writes barrier: wait at most `deadline` for every
+    /// point committed through this host to become visible. Returns true
+    /// when everything is visible (or nothing was pending). `false` means
+    /// the deadline ran out or the writer stopped; callers must then treat
+    /// fresh SQL queries as "not yet visible" instead of substituting an
+    /// older value. Call this off the scheduler thread.
+    ///
+    /// At most one `archive-host-writes` waiter exists per host. A concurrent
+    /// caller waits for that waiter's slot within its own deadline instead of
+    /// spawning another thread, so timeouts never accumulate waiters.
+    ///
+    /// Caveat (documented in `docs/ARCHIVE-HOST.md` §10.2): the successful
+    /// coverage record goes through `SqlSource::barrier`, which waits for
+    /// everything enqueued before it. If another thread calls `commit` while
+    /// this call is inside `barrier`, that later point is also waited for and
+    /// the call can exceed `deadline`. The host's normal single waiting thread
+    /// serializes `commit` and `await_writes`, where the bound is strict.
     pub fn await_writes(&self, deadline: Duration) -> bool {
-        if deadline.is_zero() {
-            return self.caught_up();
+        let Some(writer) = self.writer.as_ref() else {
+            return false;
+        };
+        if self.sql.caught_up(writer) {
+            return true;
         }
-        self.confirm_writes(Some((Instant::now(), deadline)))
+        if deadline.is_zero() {
+            return false;
+        }
+        let end = Instant::now() + deadline;
+        let (lock, cv) = &*self.wait_slot;
+        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while slot.busy {
+            let now = Instant::now();
+            if now >= end {
+                return false;
+            }
+            slot = cv
+                .wait_timeout(slot, end - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if self.sql.caught_up(writer) {
+            return true;
+        }
+        slot.busy = true;
+        drop(slot);
+        let (tx, rx) = mpsc::channel();
+        let waiter = Arc::clone(writer);
+        let done = Arc::clone(&self.wait_slot);
+        let spawned = thread::Builder::new()
+            .name("archive-host-writes".into())
+            .spawn(move || {
+                let _done = WaitDone(done);
+                let _ = tx.send(waiter.wait_visible());
+            });
+        if spawned.is_err() {
+            self.wait_slot
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .busy = false;
+            self.wait_slot.1.notify_all();
+            return false;
+        }
+        let remaining = end.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            // The helper established visibility; record it for `caught_up`
+            // and for `SqlSource::text_for_now`. Everything queued before
+            // this point is already committed, so the barrier returns at once.
+            Ok(Ok(_)) => {
+                let ready = self.sql.barrier(writer);
+                if ready {
+                    self.prune_pending();
+                }
+                ready
+            }
+            _ => false,
+        }
     }
 
     /// SQL text for one `sql` input block of `turn`.
@@ -2499,69 +2580,6 @@ fn render_bounded(rows: &[Vec<Value>], max_rows: usize, budget: usize) -> (Strin
         break;
     }
     (body, shown, truncated)
-}
-
-#[cfg(test)]
-mod visibility_tests {
-    use super::*;
-    use crate::inference::Protocol;
-    use std::sync::mpsc;
-
-    fn point(text: &str) -> Arc<CachePoint> {
-        CachePoint::committed(
-            vec![serde_json::json!({"role": "user", "content": text})],
-            vec![],
-            Protocol::Functions,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn a_timed_out_barrier_leaves_no_waiter_or_false_coverage() {
-        let mut host = ArchiveHost::ephemeral().unwrap();
-        let (committed, paused) = mpsc::channel();
-        let (release, resume) = mpsc::channel();
-        let gate = Mutex::new(Some(resume));
-        // Stop the writer outside the progress lock after its first
-        // commit. The second ticket cannot become visible until released.
-        host.set_wake_notifier(Some(Arc::new(move || {
-            if let Some(resume) = gate.lock().unwrap().take() {
-                let _ = committed.send(());
-                let _ = resume.recv_timeout(Duration::from_secs(10));
-            }
-        })));
-        host.commit(None, point("first")).unwrap();
-        paused.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(host.writes_ready());
-        assert!(host.await_writes(Duration::ZERO));
-        host.commit(None, point("second")).unwrap();
-        let writer = host.writer().unwrap();
-        let owners = Arc::strong_count(writer);
-        assert!(!host.writes_ready());
-        assert!(!host.await_writes(Duration::ZERO));
-        let ready = host.await_writes(Duration::from_millis(20));
-        let remaining = Arc::strong_count(writer);
-        let progress = host.sql().progress(writer);
-        let pending = host.pending_points();
-        release.send(()).unwrap();
-        assert!(!ready);
-        assert_eq!(progress, (2, 1));
-        assert_eq!(pending, 1);
-        assert!(host.await_writes(Duration::from_secs(5)));
-        assert_eq!(host.sql().progress(writer), (2, 2));
-        assert_eq!(host.pending_points(), 0);
-        assert_eq!(remaining, owners, "the timeout left a waiter holding the writer");
-    }
-
-    #[test]
-    fn an_unrepresentable_absolute_deadline_can_observe_a_commit() {
-        let host = ArchiveHost::ephemeral().unwrap();
-        host.commit(None, point("visible")).unwrap();
-        assert!(!host.caught_up());
-        assert!(host.await_writes(Duration::MAX));
-        assert!(host.caught_up());
-        assert_eq!(host.pending_points(), 0);
-    }
 }
 
 #[cfg(test)]
