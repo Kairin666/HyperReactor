@@ -352,3 +352,5 @@ mod combined_late_applied;
 mod combined_conflict_commit;
 #[path = "recovery_process/combined_recovery_edges.rs"]
 mod combined_recovery_edges;
+#[path = "recovery_process/combined_program_pending.rs"]
+mod combined_program_pending;
