@@ -52,14 +52,18 @@ cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.
 
 ## See a click before the stream ends
 
-Install Node.js 24 with npm and a local Google Chrome. From the same directory, run:
+Install Node.js 24 with npm and a local copy of Google Chrome (default) or Microsoft Edge. From the same directory, run `npm ci` and choose one command.
 
 ```sh
-npm ci
-npm run test:ring2
+npm run test:ring2                            # Chrome
+HRT_TEST_CHANNEL=msedge npm run test:ring2    # Edge
 ```
 
-The test opens a local page in headless Chrome. A loopback model sends `X` and withholds the end of its stream. The host resolves `X` to a bounded action. The test checks the blue pixels sent to the model and verifies the click before allowing the stream to finish. A missing or late frame can fail this test. This is an ordering check, not a latency guarantee.
+In PowerShell, set `$env:HRT_TEST_CHANNEL='msedge'` before running `npm run test:ring2` for Edge. Clear it with `$env:HRT_TEST_CHANNEL=$null` to restore the default. For normal Host runs, set [`device.channel`](docs/CONFIG.md) in the configuration instead. Both choices use Chromium.
+
+Check the `BROWSER` line. The host summary's `device.engine.channel` records the request. The adapter reports `product` and `version` from the running browser. The existing `CHROME` timing label stays the same for both channels.
+
+The test opens a local page in the selected headless browser. A loopback model sends `X` and withholds the end of its stream. The host resolves `X` to a bounded action. The test checks the blue pixels sent to the model and verifies the click before allowing the stream to finish. A missing or late frame can fail this test. This is an ordering check, not a latency guarantee.
 
 The test substitutes a local endpoint for the [fixture configuration](browser/check-reaction.json). Running that configuration directly selects an external provider. Its local-file and coordinate exceptions belong only to the fixture. Read [security and operator guidance](SECURITY.md) before connecting other devices or providers.
 

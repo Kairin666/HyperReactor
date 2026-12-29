@@ -48,14 +48,18 @@ cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.
 
 ## 观察模型流结束前的真实点击
 
-安装 Node.js 24、npm 和 Google Chrome，然后运行以下命令。
+安装 Node.js 24、npm 和本机浏览器 Google Chrome（默认）或 Microsoft Edge。运行 `npm ci` 后，任选一条命令。
 
 ```sh
-npm ci
-npm run test:ring2
+npm run test:ring2                            # Chrome
+HRT_TEST_CHANNEL=msedge npm run test:ring2    # Edge
 ```
 
-测试用无头 Chrome 打开本地按钮页。本机模拟模型发出 `X` 后暂不结束响应。宿主解析已绑定的动作，测试核对模型请求中的蓝色像素，并确认点击已生效，才允许模型结束这一轮。这个实验验证先后顺序，不承诺特定延迟。
+在 PowerShell 中使用 Edge 时，先设置 `$env:HRT_TEST_CHANNEL='msedge'`，再运行 `npm run test:ring2`。用 `$env:HRT_TEST_CHANNEL=$null` 恢复默认值。正常启动宿主时，在配置文件中设置 [`device.channel`](docs/CONFIG.md)。这两个浏览器都基于 Chromium。
+
+查看输出中的 `BROWSER` 行。宿主摘要中的 `device.engine.channel` 记录请求的通道，`product` 和 `version` 由适配器从实际启动的浏览器读取。两种通道都沿用原有的 `CHROME` 计时标签。
+
+测试以无头模式在所选浏览器中打开本地按钮页。本机模拟模型发出 `X` 后暂不结束响应。宿主解析已绑定的动作，测试核对模型请求中的蓝色像素，并确认点击已生效，才允许模型结束这一轮。这个实验验证先后顺序，不承诺特定延迟。
 
 测试会替换[示例配置](browser/check-reaction.json)中的供应商地址。直接启动该配置会选择外部服务。针对本地页面和固定坐标的例外仅供此测试使用。接入真实环境前请阅读[安全说明](SECURITY.md)。
 
