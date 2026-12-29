@@ -707,6 +707,19 @@ fn matches_unnamed(subscribed: &str) -> bool {
 }
 
 impl Slot {
+    /// A model changing to a program or macro gains RUN at installation,
+    /// unless it has already been revoked for this generation. No other
+    /// right is added. Cutover preflight and normal edits use the same rule.
+    pub(crate) fn replacement_rights(&self, kind: TargetKind) -> Result<Rights, TargetError> {
+        if kind == TargetKind::Llm {
+            return Ok(self.rights);
+        }
+        if self.run_revoked && !self.rights.contains(Rights::RUN) {
+            return Err(TargetError::Rights);
+        }
+        Ok(self.rights | Rights::RUN)
+    }
+
     /// Source matching only. Program lookup and delivery must agree on
     /// which subscriptions can receive a handle-addressed call.
     pub(crate) fn accepts_signal(&self, named: Option<&str>) -> bool {
@@ -1640,7 +1653,6 @@ impl Kernel {
             Arc::new(fixed)
         };
         let changes = diff(current, &next);
-        let rights = s.rights;
         let active = s.active;
         let parked = s.pending.is_some();
         let armed = due_of(h.slot, s, &next);
@@ -1676,17 +1688,7 @@ impl Kernel {
             }
             re_admit |= spec.budget == BudgetImpact::ReAdmit;
         }
-        // A replacement that turns the instance into a program entry needs
-        // RUN. A model instance never held it, so a switch from a model to a
-        // program grants the executable right the new target requires; every
-        // other bit is still the slot's own, with its revocations intact.
-        let mut target_rights = rights;
-        if next.target.kind != TargetKind::Llm {
-            if s.run_revoked && !rights.contains(Rights::RUN) {
-                return Err(ReplaceError::Target(TargetError::Rights));
-            }
-            target_rights = target_rights | Rights::RUN;
-        }
+        let target_rights = s.replacement_rights(next.target.kind).map_err(ReplaceError::Target)?;
         self.check_target(&next, target_rights).map_err(ReplaceError::Target)?;
         // Voice binding and the temporary raise are host-side effects of these
         // budget fields. A replacement that asks for something the configured

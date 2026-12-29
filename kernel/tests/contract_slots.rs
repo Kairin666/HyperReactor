@@ -74,17 +74,17 @@ fn to_function(mut c: TriggerConfig, id: u64, function: &str) -> TriggerConfig {
 fn to_kernel(c: TriggerConfig, method: Builtin) -> TriggerConfig {
     to_function(c, KERNEL_PROGRAM_ID, method.name())
 }
+fn revision_limits() -> programs::Limits {
+    programs::Limits {
+        concurrency: 4.try_into().unwrap(),
+        pending_per_trigger: 8.try_into().unwrap(),
+        default: programs::Policy::Ordered,
+        rights: Rights::ALL,
+    }
+}
 /// A program with a concurrent `predict` and an exclusive `reset`.
 fn install(k: &mut Kernel, id: u64) {
-    assert!(k.install_program(
-        id,
-        programs::Limits {
-            concurrency: 4.try_into().unwrap(),
-            pending_per_trigger: 8.try_into().unwrap(),
-            default: programs::Policy::Ordered,
-            rights: Rights::ALL,
-        }
-    ));
+    assert!(k.install_program(id, revision_limits()));
     for (name, access) in [
         ("predict", Access::Concurrent(2.try_into().unwrap())),
         ("reset", Access::Exclusive),
@@ -410,6 +410,134 @@ fn retarget_moves_contract_slots_and_in_flight_rounds_keep_their_target() {
         .filter(|kind| *kind == ConfigEventKind::Edited)
         .collect();
     assert_eq!(kinds.len(), 1);
+}
+
+#[test]
+fn retarget_keeps_accepted_edits_and_delivers_the_new_entry_after_drain() {
+    let mut k = Kernel::new(4);
+    install(&mut k, 17);
+    install(&mut k, 18);
+    let h = reg(&mut k, 0, to_function(external("old"), 17, "predict"));
+    let running = fire_external(&mut k, h, "old", 1);
+    let edit = Arc::new(to_function(external("updated"), 17, "reset"));
+    k.replace_config(h, edit.clone(), version(2), 2).unwrap();
+    assert_eq!(k.config_version(h), Some(1));
+    assert_eq!(k.retarget_program(17, 18), Some(1));
+    assert_eq!(Some(running.target()), k.resolve(17, "predict"));
+    assert_eq!(k.config_version(h), Some(1));
+    assert!(matches!(
+        k.replace_config(h, edit, version(3), 3),
+        Err(ReplaceError::Version { current, .. }) if current == version(3)
+    ));
+    k.fail(running);
+    assert_eq!(k.config_version(h), Some(3));
+    assert_eq!(k.target(h), k.resolve(18, "reset"));
+    assert!(fire_external_opt(&mut k, h, "old", 4).is_none());
+    let turn = fire_external(&mut k, h, "updated", 5);
+    k.enqueue_program(Invocation { turn, event: 9 }).unwrap();
+    assert!(k.next_program(17, 6, |_| panic!()).is_none());
+    let call = k.next_program(18, 6, |_| panic!()).unwrap();
+    assert_eq!(Some(call.turn.target()), k.resolve(18, "reset"));
+    assert_eq!(call.event, 9);
+    k.fail(call.turn);
+}
+
+#[test]
+fn retarget_leaves_a_parked_redirect_to_an_unrelated_revision_alone() {
+    let mut k = Kernel::new(4);
+    for id in [17, 18, 19] {
+        install(&mut k, id);
+    }
+    let h = reg(&mut k, 0, to_function(external("go"), 17, "predict"));
+    let running = fire_external(&mut k, h, "go", 1);
+    let redirect = Arc::new(to_function(external("go"), 19, "reset"));
+    k.replace_config(h, redirect, version(2), 2).unwrap();
+    assert_eq!(k.retarget_program(17, 18), Some(0));
+    k.fail(running);
+    assert_eq!(k.config_version(h), Some(2));
+    assert_eq!(k.target(h), k.resolve(19, "reset"));
+}
+
+#[test]
+fn retarget_follows_a_pending_model_to_program_transition() {
+    let mut k = Kernel::new(4);
+    install(&mut k, 17);
+    install(&mut k, 18);
+    let h = k
+        .register_config(
+            0,
+            Ring::Reactor,
+            Rights::FIRE | Rights::INFERENCE,
+            Arc::new(external("go")),
+            0,
+        )
+        .unwrap();
+    let running = fire_external(&mut k, h, "go", 1);
+    let next = Arc::new(to_function(external("go"), 17, "predict"));
+    k.replace_config(h, next, version(2), 2).unwrap();
+    assert!(!k.permits(h, Rights::RUN));
+    assert!(k.retarget_allowed(17, 18, &revision_limits()));
+    assert_eq!(k.retarget_program(17, 18), Some(1));
+    assert_eq!(running.target(), Target::Llm);
+    assert!(!k.permits(h, Rights::RUN));
+    k.fail(running);
+    assert!(k.permits(h, Rights::RUN));
+    assert_eq!(k.config_version(h), Some(3));
+    assert_eq!(k.target(h), k.resolve(18, "predict"));
+}
+
+#[test]
+fn retarget_refuses_to_regrant_run_to_a_revoked_pending_target() {
+    let mut k = Kernel::new(4);
+    install(&mut k, 17);
+    install(&mut k, 18);
+    let h = reg(&mut k, 0, external("go"));
+    let running = fire_external(&mut k, h, "go", 1);
+    let next = Arc::new(to_function(external("go"), 17, "predict"));
+    k.replace_config(h, next, version(2), 2).unwrap();
+    assert!(k.revoke(None, h, Rights::RUN, |_, _, _| true));
+    assert!(!k.retarget_allowed(17, 18, &revision_limits()));
+    assert_eq!(k.retarget_program(17, 18), None);
+    k.fail(running);
+    assert!(!k.permits(h, Rights::RUN));
+    assert!(fire_external_opt(&mut k, h, "go", 3).is_none());
+}
+
+#[test]
+fn retarget_rollback_before_drain_cancels_the_pending_cutover() {
+    let mut k = Kernel::new(4);
+    install(&mut k, 17);
+    install(&mut k, 18);
+    let h = reg(&mut k, 0, to_function(external("go"), 17, "predict"));
+    let running = fire_external(&mut k, h, "go", 1);
+    assert_eq!(k.retarget_program(17, 18), Some(1));
+    assert_eq!(k.retarget_program(18, 17), Some(1));
+    assert_eq!(k.config_version(h), Some(3));
+    k.fail(running);
+    assert_eq!(k.target(h), k.resolve(17, "predict"));
+    assert_eq!(k.config_version(h), Some(3));
+}
+
+#[test]
+fn retarget_checks_a_pending_pin_before_moving_any_peer() {
+    let mut k = Kernel::new(4);
+    install(&mut k, 17);
+    install(&mut k, 18);
+    assert!(k.set_program_version(18, 2));
+    let peer = reg(&mut k, 0, to_function(external("peer"), 17, "predict"));
+    let h = reg(&mut k, 1, to_function(external("go"), 17, "predict"));
+    let running = fire_external(&mut k, h, "go", 1);
+    let mut pinned = to_function(external("go"), 17, "reset");
+    pinned.target.program.as_mut().unwrap().version = Some(1);
+    k.replace_config(h, Arc::new(pinned), version(2), 2)
+        .unwrap();
+    assert!(!k.retarget_allowed(17, 18, &revision_limits()));
+    assert_eq!(k.retarget_program(17, 18), None);
+    assert_eq!(k.target(peer), k.resolve(17, "predict"));
+    assert_eq!(k.config_version(peer), Some(1));
+    k.fail(running);
+    assert_eq!(k.target(h), k.resolve(17, "reset"));
+    assert_eq!(k.config_version(h), Some(2));
 }
 
 #[test]

@@ -1520,7 +1520,7 @@ impl Harness {
             // Reads and partial edits use the definition named by latest_version,
             // even when the host parked it outside the Harness. Running turns
             // and state.version keep the effective revision until drain.
-            let latest = s.pending.as_ref().map(|(config, _)| config).or(s.config.as_ref());
+            let latest = s.latest_config();
             if let Some(store) = self.configs.get(&text)
                 && latest.is_none_or(|config| store.config() == config)
             {

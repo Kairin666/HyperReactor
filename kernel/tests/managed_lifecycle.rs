@@ -1588,6 +1588,295 @@ fn hang_detection_falls_back_to_the_call_timeout() {
 
 #[cfg(windows)]
 #[test]
+fn rejected_named_route_leaves_the_new_revision_uninstalled() {
+    check_rejected_named_route(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn stopped_named_route_cannot_silently_activate_an_incompatible_revision() {
+    check_rejected_named_route(true);
+}
+
+#[cfg(windows)]
+fn export_entry(k: &mut Kernel, id: SubmissionId, name: &str) -> Target {
+    use hyperreactor_kernel::entries::{Access, Entry};
+    k.export(
+        id.0,
+        name,
+        Entry {
+            access: Access::Exclusive,
+            default: Policy::Ordered,
+            rights: limits(1).rights,
+        },
+    )
+    .unwrap()
+}
+
+#[cfg(windows)]
+fn named_endpoint(rig: &mut Rig, first: SubmissionId) -> Handle {
+    use hyperreactor_kernel::{
+        Ring,
+        contract::{
+            TriggerConfig,
+            config::{ProgramRef, SignalSpec, SourceKind, TargetKind},
+        },
+    };
+
+    let rights = limits(1).rights;
+    let target = export_entry(&mut rig.k, first, "run");
+    let mut config = TriggerConfig::default();
+    config.target.kind = TargetKind::Program;
+    config.target.program = Some(ProgramRef {
+        id: first.0,
+        version: None,
+        function: "run".into(),
+    });
+    config.source.kind = SourceKind::Signal;
+    config.source.signal = Some(SignalSpec { name: "*".into() });
+    config.limits.expires_at_us = Some(60_000_000);
+    let h = rig
+        .k
+        .register_config(1, Ring::Reactor, rights, config.into(), 0)
+        .unwrap();
+    rig.endpoint = Some(h);
+    let caller = rig.caller.as_ref().unwrap().source();
+    assert!(rig.k.set_call_grant(caller, target, true));
+    h
+}
+
+#[cfg(windows)]
+#[test]
+fn named_route_switch_keeps_the_old_reply_and_requires_a_new_entry_grant() {
+    use hyperreactor_kernel::contract::ConfigVersion;
+    const WORKER: &str = r#"
+use std::io::{self, BufRead};
+fn main() {
+    println!("ready");
+    for line in io::stdin().lock().lines().map_while(Result::ok) {
+        let parts: Vec<_> = line.splitn(4, ' ').collect();
+        assert_eq!(parts[0], "CALL1");
+        println!("CALL1 {} v1-{}-{}", parts[1], parts[2], parts[3]);
+    }
+}
+"#;
+    let dir = root("named-switch");
+    let mut rig = Rig::new(&dir, DeployPolicy::default());
+    rig.d = deployer(&dir, DeployPolicy::default()).with_call_protocol();
+    let first = rig.deploy(WORKER, "rust", 1);
+    let second = rig.deploy(&WORKER.replace("v1-", "v2-"), "rust", 1);
+    // Install both revisions and publish their immutable entry tables.
+    rig.d.switch(&mut rig.k, second).unwrap();
+    export_entry(&mut rig.k, second, "run");
+    let destination = export_entry(&mut rig.k, second, "reset");
+    rig.d.switch(&mut rig.k, first).unwrap();
+    export_entry(&mut rig.k, first, "reset");
+    let h = named_endpoint(&mut rig, first);
+    let (call, reply) = rig.call(json!(5));
+    assert_eq!(rig.d.call_version(call), Some(first));
+    let mut edit = (**rig.k.config(h).unwrap()).clone();
+    edit.target.program.as_mut().unwrap().function = "reset".into();
+    rig.k
+        .replace_config(h, edit.into(), ConfigVersion::new(2).unwrap(), 1)
+        .unwrap();
+    rig.d.switch(&mut rig.k, second).unwrap();
+    assert_eq!(rig.k.config_version(h), Some(1));
+    assert_eq!(rig.await_reply(&reply), json!("v1-run-5"));
+    assert_eq!(rig.k.config_version(h), Some(3));
+    assert_eq!(rig.k.target(h), Some(destination));
+
+    let caller = rig.caller.as_ref().unwrap();
+    assert!(
+        rig.k
+            .call(caller, h, json!(6), 1, |_, _| true, || false)
+            .is_none()
+    );
+    assert!(rig.k.set_call_grant(caller.source(), destination, true));
+    let (call, reply) = rig.call(json!(7));
+    assert_eq!(rig.d.call_version(call), Some(second));
+    assert_eq!(rig.await_reply(&reply), json!("v2-reset-7"));
+    drop(rig);
+    cleanup(&dir);
+}
+
+#[cfg(windows)]
+fn check_rejected_named_route(stopped: bool) {
+    let dir = root("named-route");
+    let mut rig = Rig::new(&dir, DeployPolicy::default());
+    let first = rig.deploy(THRESHOLD, "rust", 1);
+    rig.d.switch(&mut rig.k, first).unwrap();
+    let h = named_endpoint(&mut rig, first);
+    let target = rig.k.resolve(first.0, "run").unwrap();
+    assert_eq!(rig.round_trip(json!(200)), json!("hit"));
+
+    // Ready workers have no named entries until the host exports them.
+    let second = rig.deploy(V2, "rust", 1);
+    if stopped {
+        assert!(rig.d.hard_stop(&mut rig.k, first));
+        rig.pump_until(|reports| {
+            reports
+                .iter()
+                .any(|report| matches!(report, Report::Terminated { id, .. } if *id == first))
+        });
+    }
+    let previous = (!stopped).then_some(first);
+    assert_eq!(rig.d.active(), previous);
+    rig.d.take_reports();
+    assert_eq!(rig.k.program_version(second.0), None);
+    assert_eq!(
+        rig.d.switch(&mut rig.k, second),
+        Err(SwitchError::TriggerRejected)
+    );
+    assert_eq!(
+        rig.k.program_version(second.0),
+        None,
+        "failed cutover installed a program"
+    );
+    assert_eq!(rig.d.active(), previous);
+    assert_eq!(rig.d.status(second).unwrap().phase, Phase::Ready);
+    assert_eq!(rig.k.target(h), Some(target));
+    assert_eq!(rig.k.config_version(h), Some(1));
+    assert!(
+        !rig.d
+            .take_reports()
+            .iter()
+            .any(|r| matches!(r, Report::Activated { .. }))
+    );
+    if !stopped {
+        assert_eq!(rig.round_trip(json!(200)), json!("hit"));
+    }
+
+    // Removing the incompatible route makes the same worker usable.
+    assert!(rig.k.revoke(None, h, Rights::FIRE, |_, _, _| true));
+    rig.endpoint = None;
+    rig.activate(second);
+    assert_eq!(rig.round_trip(json!(200)), json!("v2:hit"));
+    drop(rig);
+    cleanup(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_new_revision_cannot_move_a_deployment_to_another_kernel() {
+    let dir = root("kernel-owner");
+    let mut rig = Rig::new(&dir, DeployPolicy::default());
+    let first = rig.deploy(THRESHOLD, "rust", 1);
+    rig.activate(first);
+    let endpoint = rig.endpoint.unwrap();
+    let second = rig.deploy(V2, "rust", 1);
+    let mut other = Kernel::new(4);
+    rig.d.take_reports();
+
+    assert_eq!(
+        rig.d.switch(&mut other, second),
+        Err(SwitchError::KernelRejected)
+    );
+    assert_eq!(rig.d.active(), Some(first));
+    assert_eq!(rig.d.status(second).unwrap().phase, Phase::Ready);
+    assert_eq!(other.program_version(second.0), None);
+    assert_eq!(rig.k.program_version(second.0), None);
+    assert_eq!(rig.k.target(endpoint), Some(Target::Program(first.0)));
+    assert!(
+        !rig.d
+            .take_reports()
+            .iter()
+            .any(|r| matches!(r, Report::Activated { .. }))
+    );
+    assert_eq!(rig.round_trip(json!(200)), json!("hit"));
+
+    rig.activate(second);
+    assert_eq!(rig.round_trip(json!(200)), json!("v2:hit"));
+    rig.d.take_reports();
+    assert_eq!(
+        rig.d.rollback(&mut other),
+        Err(RollbackError::KernelRejected)
+    );
+    assert_eq!(rig.d.active(), Some(second));
+    assert_eq!(other.program_version(first.0), None);
+    assert_eq!(rig.k.target(endpoint), Some(Target::Program(second.0)));
+    assert!(
+        !rig.d
+            .take_reports()
+            .iter()
+            .any(|r| matches!(r, Report::Activated { .. } | Report::RolledBack { .. }))
+    );
+    assert_eq!(rig.d.rollback(&mut rig.k), Ok(first));
+    assert_eq!(rig.round_trip(json!(200)), json!("hit"));
+    drop(rig);
+    cleanup(&dir);
+}
+
+#[cfg(windows)]
+fn unrelated_invocation(k: &mut Kernel, id: SubmissionId) -> Handle {
+    assert!(k.install_program(id.0, limits(1)));
+    let h = k
+        .register_trigger(
+            2,
+            limits(1).rights,
+            Trigger {
+                target: Target::Program(id.0),
+                source: Source::External,
+                expires_us: u64::MAX,
+                max_fires: 4.try_into().unwrap(),
+                policy: None,
+            },
+        )
+        .unwrap();
+    let turn = k.trigger(h, Event::External, 1, || false).unwrap();
+    k.enqueue_program(Invocation { turn, event: 41 }).unwrap();
+    h
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_install_does_not_own_the_existing_program_queue() {
+    let dir = root("uninstalled-queue");
+    let mut rig = Rig::new(&dir, DeployPolicy::default());
+    let id = rig.deploy(THRESHOLD, "rust", 1);
+    let h = unrelated_invocation(&mut rig.k, id);
+    assert_eq!(
+        rig.d.switch(&mut rig.k, id),
+        Err(SwitchError::KernelRejected)
+    );
+    assert!(rig.d.retire(&mut rig.k, id));
+    assert!(rig.k.pending_invocation(id.0, h, 41));
+    let reports = rig.d.pump(&mut rig.k);
+    assert!(
+        !reports
+            .iter()
+            .any(|report| matches!(report, Report::QueueDropped { .. }))
+    );
+    let item = rig.k.next_program(id.0, 2, |_| panic!()).unwrap();
+    assert_eq!(item.event, 41);
+    rig.k.fail(item.turn);
+    drop(rig);
+    cleanup(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_install_does_not_own_the_existing_program_route() {
+    let dir = root("uninstalled-route");
+    let mut rig = Rig::new(&dir, DeployPolicy::default());
+    let id = rig.deploy(THRESHOLD, "rust", 1);
+    let h = unrelated_invocation(&mut rig.k, id);
+    assert_eq!(
+        rig.d.switch(&mut rig.k, id),
+        Err(SwitchError::KernelRejected)
+    );
+    let next = rig.deploy(V2, "rust", 1);
+    rig.activate(next);
+    assert_eq!(rig.k.target(h), Some(Target::Program(id.0)));
+    assert_eq!(rig.round_trip(json!(200)), json!("v2:hit"));
+    let item = rig.k.next_program(id.0, 2, |_| panic!()).unwrap();
+    assert_eq!(item.event, 41);
+    rig.k.fail(item.turn);
+    drop(rig);
+    cleanup(&dir);
+}
+
+#[cfg(windows)]
+#[test]
 fn switch_rejects_a_trigger_above_the_target_limits() {
     let dir = root("rights");
     let ceiling = Limits {

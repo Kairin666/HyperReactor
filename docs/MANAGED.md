@@ -162,12 +162,13 @@ fn switch(&mut self, k: &mut Kernel, id: SubmissionId) -> Result<(), SwitchError
 ```
 
 - 目标必须是 `Ready`，或者是进程仍存活的 `Draining` 版本。
-- 切换由 `Kernel::retarget_program(from, to)` 完成：内核是单写者，一趟调用把绑定在旧版本上的所有整程序 Trigger 改到新版本，没有轮次能看到半切换状态。
-- 已经发射的轮次保留旧目标，继续在旧工作进程上完成；已排队的调用由旧版本排空。新调用落到新版本。
+- `Kernel::retarget_program(from, to)` 与部署器共用切换检查和提交逻辑。内核依据最新受理的 Trigger 配置决定下一轮去向，只改其中的程序 ID。已受理的函数名、来源、版本约束等字段保留。等待生效的改绑若已指向其他程序就不参与本次切换，若指向待切出的版本则一起迁移。
+- 已经发射的轮次和已排队的调用继续用旧版本。`bound_triggers` 统计当前生效的绑定。旧轮结束前再次切换或回滚仍按最新配置处理，配置版本递增。若回滚后的全部内容与生效配置相同，取消等待中的变更。
 - 首次切换时在内核安装该版本（`install_program`），`active_revision()` 给出宿主绑定新 Trigger 应使用的版本号。
-- 切换前用 `Kernel::retarget_allowed(from, to, &limits)` 逐个复核绑定在旧版本上的 Trigger：只移动整程序目标，Trigger 的权限位必须在新版本的 `limits.rights` 之内，目标版本不能是独占或已声明具名入口，准入仍须满足。不满足时拒绝（`SwitchError::TriggerRejected` / `RollbackError::TriggerRejected`）。
-- 复核在安装和改写之前进行，被拒绝的切换不改路由，也不留下内核程序记录。
-- 当前没有活跃版本、但仍有 Trigger 绑定在被放弃的版本上时（例如回滚目标复核失败），`switch` 先把这些 Trigger 改到新版本。
+- 首次安装成功后，部署器归属该内核。对其他内核执行切换或回滚会返回 `KernelRejected`，不会安装版本、迁移路由或发布激活报告。
+- 只有部署器在该内核成功安装的版本才参与旧路由迁移和队列清理。提交编号与既有程序冲突导致安装失败时，回收该提交或激活其他版本都保留原程序的路由和排队调用。
+- `Kernel::retarget_allowed(from, to, &limits)` 预检目标和权限。旧式整程序 Trigger 可在安装前预检，目标需支持整程序调用。契约 Trigger 需要已安装且有同名入口的版本，检查版本约束、队列策略、程序及入口权限。模型转程序时预检包含将要生效的 `RUN`，已经撤销的执行权不会恢复。调用方还需要目标入口的独立授权。
+- 部署器在安装前检查整批替换，包括准入。即使当前没有活跃版本，也先收集所有待迁移的路由。任一项不兼容即返回 `SwitchError::TriggerRejected` 或 `RollbackError::TriggerRejected`，保留原路由，不留下新程序记录或激活报告。宿主可先解除不兼容的绑定，再重试同一个就绪版本。
 
 ### 停止后的排队调用
 
@@ -374,7 +375,7 @@ cargo test --offline --all-features --test managed_lifecycle
 
 **在 Windows 上，以下 reviewed Managed Windows worker 端到端用例现在默认运行，不带 `#[ignore]`，并由 `#[cfg(windows)]` 保证非 Windows 不编译/不启动 Windows worker：**
 - `host_program`：`managed_roi_from_program_ctx`、`managed_roi_tiles_and_relay`（内部 loop forward/second_worker/no_grant/no_delegate/widen/swapped/revoke 七 modes）。
-- `managed_lifecycle`：**该文件全部 29 条测试 = 3 条既有非 worker 测试（`submission_is_validated_before_anything_is_written`、`sha256_matches_known_vectors`、`failed_build_and_retirement_leave_foreign_directories_intact`）+ 3 条 F4A 已 promoted 的 reviewed worker tests（`managed_roi_round_trip`、`occupied_artifact_and_reused_staging_survive_cleanup`、`ready_reports_staging_cleanup_failure_while_successful`）+ 本轮新 promoted 的原 23 条编译/启动 trusted fixture 的旧 E2E（compile_timeout/failure/resource_limits/cancel、async deploy、retention、crash rollback/restart/tamper、watchdog、cancel/revoke、exclusive periodic binding、output/cpu/memory quota、queued calls、hang fallback、switch limits 等）= 29 条**；其中 **26 条是 `#[cfg(windows)]` 的 reviewed Windows worker tests，3 条是无 cfg 的非 worker 纯库测试**。Windows 默认 `cargo test --offline --all-features --test managed_lifecycle` 实际运行全部 29 条；**非 Windows 上实际被 `#[cfg(windows)]` 排除的是 26 条 worker tests（不 compile/不 launch），保留的正是上述 3 条无 cfg 的非 worker 纯库测试：`submission_is_validated_before_anything_is_written`、`sha256_matches_known_vectors`、`failed_build_and_retirement_leave_foreign_directories_intact`**。
+- `managed_lifecycle` 默认覆盖受信工作进程的编译、启动、资源限制、取消、回收、切换、回滚、崩溃和超时。具名入口用例还会用 `CALL1` 核对工作进程实际收到的函数名、调用回执和新入口授权，并检查切换失败后能否安全重试。
 
 默认 Windows 上 `cargo test --offline --all-features --test host_program` 与 `--test managed_lifecycle`（可加 `--release`）会实际编译并启动这些 reviewed worker；需要 `PATH` 中可用的 `rustc` 与正常可写的用户 `%TEMP%`/部署 root。**不需要外部 `icacls`、环境变量预置或 `--ignored`/`--include-ignored`**：正式 `Deployer`/受限编译路径会自动只对本次新建的一次性 staging 与 TrustedLowIntegrity fresh `v<id>` 设可继承 Low label（见上面的“Windows 受限编译目录的 Low mandatory label”及 F3 残余边界）；`native::compile_confined`/`prepare_staging` 对 caller 既有目录不降标签。
 
@@ -409,6 +410,8 @@ cargo test --offline --all-features --test managed_lifecycle
 | `isolated_call_without_reply_does_not_block_reclaim` | 永不回复的隔离调用不阻塞回收 |
 | `hang_detection_falls_back_to_the_call_timeout` | `hang_grace = None` 时的挂死兜底 |
 | `switch_rejects_a_trigger_above_the_target_limits` | 切换按新版本权限复核 Trigger |
+| `named_route_switch_keeps_the_old_reply_and_requires_a_new_entry_grant` | 旧调用正常结束，最新编辑随目标迁移，新入口需独立授权 |
+| `rejected_named_route_leaves_the_new_revision_uninstalled`、`stopped_named_route_cannot_silently_activate_an_incompatible_revision` | 活跃与停机状态下均拒绝不兼容切换，允许解除绑定后重试 |
 
 夹具来自 `kernel/examples/workers/`（`threshold.rs`、`threshold.cpp`、`noncooperative.rs`）。样例没有覆盖的行为（版本标记、崩溃、慢回复、超长回复、空转、申请大块内存、编译失败）使用测试文件内联的受信源码。
 
@@ -418,8 +421,7 @@ cargo test --offline --all-features --test managed_lifecycle
 - 工作进程使用一行请求、一行回复。缺省协议要求按序回复，CALL1 支持乱序回复。
 - 被取消或被隔离的调用，工作进程仍须回复一行，以便部署器回收跟踪状态。不回复的进程由挂死检测重启。
 - 声明检查是词法级的，复杂写法可能漏判。
-- 切换只移动整程序目标。Trigger 绑定到具名入口时切换被拒绝，需要宿主先改绑。
-- 权限复核只覆盖 Trigger 自身的权限位和准入；版本之间 `concurrency`、`pending_per_trigger` 的差异由各版本自己的 `Limits` 表达。
+- 旧式具名函数句柄固定到原版本，需要宿主显式改绑。契约中的函数名可以在满足前述检查的版本间切换。各版本的并发和排队容量仍由自己的 `Limits` 决定。
 - 编译器取自 `PATH`，没有固定路径，也没有校验编译器本身的哈希。
 - 回收后内核里该版本的程序记录仍然存在，只是不再使用。
 - 配额采样和看门狗都依赖宿主按时调用 `pump`。
