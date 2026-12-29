@@ -37,7 +37,14 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
   or pending utterance is outstanding emits Redirect (default) or Stop.
 - `python -m local_audio run-wav | serve-jsonl | probe-microphone | ...`;
   `stats()` exposes VRAM deltas, latency partial/final percentiles, RSS/CPU,
-  queue/bridge/host counts for later OCR co-residency runs.
+  queue/bridge/host counts for later OCR co-residency runs. `serve-jsonl`
+  reuses one resident ASR backend across repeated `transcribe` requests, with
+  a fresh VAD/pipeline/queue/bridge/host per request (independent sessions;
+  regression test covers two consecutive real CPU transcribes and the same
+  fake-backend transport case). Earlier commit `617c1892` reused the flushed
+  pipeline and failed the second request with `PipelineClosedError`; fixed in
+  the follow-up commit without changing model/device policy or event/gate
+  semantics. `run-wav` remains one-shot.
 - `kernel/examples/local_audio_voice_probe.rs`: independent JSONL driver of
   the real Rust `VoiceGate`/`VoiceState` used for field-for-field
   conformance; `tools/local_audio/rust_conformance.py` sends 125 synthetic

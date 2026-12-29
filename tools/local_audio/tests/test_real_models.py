@@ -11,7 +11,10 @@ microphone audio or model binaries are stored in this repository.
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -221,3 +224,51 @@ def test_real_sherpa_cuda_constructor_refusal_with_real_files():
     with pytest.raises(AsrUnavailable) as info:
         SherpaOnlineBackend(str(model_dir), device="cuda")
     assert info.value.code == "gpu_backend_unavailable"
+
+@pytest.mark.skipif(not CACHE, reason="HR_LOCAL_AUDIO_CACHE not set")
+def test_real_serve_jsonl_two_transcribes_same_resident_sherpa_backend():
+    """Real CLI subprocess: same serve-jsonl, two transcribe requests, same result.
+
+    This is the regression test for PipelineClosedError on the second request:
+    the prefix backend stays loaded, each request gets a fresh VAD/pipeline/
+    queue/bridge/host, and both responses must be successful and consistent.
+    """
+    cache = _require_cache()
+    model_dir = cache / "models" / "sherpa" / SHERPA_DIR
+    if not (model_dir / "tokens.txt").is_file():
+        pytest.skip("sherpa model not present in external cache")
+    wav_path = _sapi_en_sample(cache)
+    tool_dir = Path(__file__).resolve().parents[1]
+    cmd = [
+        sys.executable, "-m", "local_audio", "serve-jsonl",
+        "--asr", "sherpa", "--device", "cpu", "--cache-dir", str(cache),
+        "--language", "en", "--admission", "closed",
+        "--partial-interval-ms", "300", "--partial-min-audio-ms", "300",
+    ]
+    transcribe = json.dumps({"op": "transcribe", "wav": str(wav_path), "chunk_ms": 100})
+    payload = transcribe + "\n" + transcribe + "\n" + json.dumps({"op": "shutdown"}) + "\n"
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.run(
+        cmd, input=payload, cwd=str(tool_dir), env=env,
+        capture_output=True, text=True, encoding="utf-8", timeout=120,
+    )
+    assert proc.returncode == 0, (proc.returncode, proc.stderr[-1500:], proc.stdout[-1500:])
+    records = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    assert [r["event"] for r in records] == ["ready", "transcribe_result", "transcribe_result", "bye"]
+    ready, first, second = records[0], records[1], records[2]
+    # One resident backend, not a reload per request: same load time, same pid.
+    assert ready["stats"]["asr"] == "sherpa-onnx" and ready["stats"]["device"] == "cpu"
+    assert first["stats"]["load_ms"] == ready["stats"]["load_ms"] == second["stats"]["load_ms"]
+    assert first["stats"]["process"]["pid"] == second["stats"]["process"]["pid"] == ready["stats"]["process"]["pid"]
+    # The first transcribe was actually finished/flushed, then the second ran.
+    assert first["stats"]["pipeline"]["final_events"] == 1
+    assert second["stats"]["pipeline"]["final_events"] == 1
+    assert first["event_counts"] == second["event_counts"] == {"partial": 8, "final": 1}
+    assert first["finals"] == second["finals"] and len(first["finals"]) == 1
+    assert _norm(first["finals"][0]["text"]) == "please open the settings and check the network status"
+    assert first["acks"] == second["acks"]
+    assert [a["ack_kind"] for a in first["acks"]][0] == "Queued"
+    assert [a["ack_kind"] for a in first["acks"]][-1] == "Finalized"
+    # Backend latency counters accumulate across the two requests (resident model).
+    assert second["stats"]["backend_snapshot"]["latency_ms"]["final"]["count"] >= 2

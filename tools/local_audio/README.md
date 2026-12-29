@@ -319,6 +319,24 @@ python -m local_audio serve-jsonl --asr faster-whisper --device cuda --model tin
 # send: {"op":"shutdown"}
 ```
 
+`serve-jsonl` supports **multiple `transcribe` requests in one process**
+without reloading the ASR model. The loaded backend is the only object shared
+between requests: after `ready` (and after every completed or failed
+`transcribe`), the next `transcribe` builds a fresh VAD, pipeline, bounded
+queue, bridge and host mirror around that same backend. A completed request
+flushes and closes its pipeline; that closed VAD/pipeline is never reused
+(earlier revision `617c1892` reused it and raised `PipelineClosedError` on the
+second request). Requests are independent sessions: utterance ids restart at
+`first_utterance_id`, pending/estopped/host round state does not leak between
+requests, and backend latency counters accumulate across them. `run-wav`
+remains one-shot. Regression tests: deterministic
+`test_serve_jsonl.py` (same fake backend, two requests equal 1 final /
+Queued→Updated…→Finalized acks, distinct pipelines/VADs) and real CLI
+`test_real_models.py::test_real_serve_jsonl_two_transcribes_same_resident_sherpa_backend`
+(two consecutive transcribe requests to one `serve-jsonl` subprocess: same
+8 partials + final text, same acks, same load time/pid, backend final latency
+count accumulates).
+
 `LocalAudioWorker.stats()` / `serve-jsonl` `stats` returns top-level `asr`,
 `model`, `device`, `compute_type`, `device_policy`, `gpu_budget_mib`,
 `gpu_required_min_mib`, `gpu_preflight`, `vram` (total/system_used/free/
