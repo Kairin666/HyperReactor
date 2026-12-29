@@ -173,6 +173,7 @@ HTTP 和路由发送前还会检查工具策略。若 `send_tools=false`，请�
 
 1. `cancel()` 只登记请求，并立刻在调用线程上执行已登记的 interrupt（不阻塞），幂等。
 2. 传输层停止读取：
+   - 请求还在等 lane 时，取消信号只唤醒该请求。只有遇到容量不足且仍有等待预算时才登记信号。取消方无需取得连接池锁，工作线程不再每隔 5 ms 检查一次。请求重新取得池锁时先核对原有截止时间和取消状态，过期后扩容也不会发出这次请求。
    - `pump` 在两次读之间检查标志；它不会伸进一个已经阻塞的读，阻塞的读只能由 backend 的 interrupt 释放，读返回后 pump 再看标志。
    - ureq：每条 lane 一个 `ureq::Agent`，interrupt 调用 `Agent::shutdown()`，只关这条 lane 的连接，阻塞在 socket 上的读立刻返回。
 3. 发出终止事件 `Cancelled`。如果终止事件已经发出（已完成或已失败），不再补发。
@@ -188,6 +189,8 @@ HTTP 和路由发送前还会检查工具策略。若 `send_tools=false`，请�
 - 脚本化传输（`testing::ScriptedTransport`）的 `Block` 步骤同样在取消后 100 ms 内给出终止事件。
 
 测试结果：取消相关的测试都用信号而不是墙钟排序，上限（2 s）只防挂起，不卡时延；紧上限会把调度抖动变成失败。`cancel_ends_a_blocked_in_memory_stream` 等读线程进入阻塞读之后才取消，再等读被释放，然后断言终止事件是 `Cancelled`、通道关闭，并且泵线程自己写的日志顺序是 TextDelta → blocked → released → Cancelled。`cancel_unblocks_a_stalled_transport_request` 等假后端报告读已阻塞后才取消，再等 interrupt 释放它。`cancel_during_connect_reports_cancelled` 等连接尝试开始后才取消。`a_waiting_request_can_be_cancelled` 等第二个工作线程启动、且唯一的 lane 仍被占用时才取消。`cancel_ends_a_blocked_script` 用脚本里阻塞步骤前面的那个事件作为信号。全部用内存流，不碰网络。
+
+模块测试还会等到取消回调确实登记后再取消，并检查超时和正常取得 lane 都会撤销回调。宿主测试 `cancelling_a_contending_image_round_only_aborts_that_trigger` 让两个图像 Trigger 共享一个名额。第二轮须在第一轮结束工厂调用前收到传输取消确认，最终只有第一个 Trigger 发出图像并提交，第二个 Trigger 只产生一次中止记录。
 
 ## 7. 连接复用与预热
 
