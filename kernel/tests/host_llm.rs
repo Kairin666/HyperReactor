@@ -8069,6 +8069,9 @@ fn own_image_llm_macro_intent_is_refused_after_its_evidence_deadline() {
     assert!(fixture.events(&EventKind::Other("macro.invoked".to_owned())).is_empty(), "no Macro invocation may start from the stale own-image model");
     assert!(fixture.events(&EventKind::Other("macro.finished".to_owned())).is_empty());
     assert!(fixture.acts().is_empty(), "the stale own-image model Macro cannot dispatch its click");
+    // The direct Host steps above ran at action_at; continue cleanup at the
+    // following tick instead of fixture.now's earlier pre-step value.
+    fixture.now = action_at + 1_000;
     cancel_all_manual_rounds(&mut fixture);
 }
 
@@ -8113,6 +8116,9 @@ fn validity_only_expired_llm_can_still_call_and_signal() {
     let refused = fixture.events(&EventKind::Other("intent.refused".to_owned()));
     assert!(refused.iter().all(|event| event.data["reason"] != json!("stale_frame_evidence")), "validity alone never becomes a frame-evidence refusal: {refused:?}");
     assert_eq!(transport.streams(), 3, "the text-only model signal and call started their T2 listener children after validity elapsed");
+    // The direct Host steps above ran at after_validity; continue cleanup at the
+    // following tick instead of fixture.now's earlier pre-step value.
+    fixture.now = after_validity + 1_000;
     cancel_all_manual_rounds(&mut fixture);
 }
 
@@ -8450,5 +8456,6 @@ fn inherited_generation_llm_raw_click_after_scene_move_is_refused_before_queue()
     assert!(fixture.events(&EventKind::EffectQueued).iter().all(|event| event.trigger != Some(llm)), "the refused raw LLM click is never queued");
     assert!(fixture.events(&EventKind::EffectRejected).is_empty());
     assert!(fixture.acts().is_empty(), "the post-move raw LLM click never dispatches to the device");
+    fixture.now = clock;
     cancel_all_manual_rounds(&mut fixture);
 }
