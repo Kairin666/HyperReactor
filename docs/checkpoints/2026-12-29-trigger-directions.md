@@ -55,7 +55,7 @@
 cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example evaluate_program_routes
 ```
 
-示例在临时 Host 内让 Ring1 程序逐条调用同一个 Ring2 Trigger。候选程序只收到前景变化量与背景噪声。评分器保留标签，每次比较给当前程序和候选各 4 条校准样本、4 条留出样本。两次试用的留出集互不重叠。每条样本只允许一次调用，按轮检查两端实际启动和完成的程序。这里固定的是调用次数，未比较耗时或算力成本。
+示例在临时 Host 内让 Ring1 程序逐条调用同一个 Ring2 Trigger。候选程序只收到合成的前景变化量与背景噪声，评分器保留标签。每次试用有 4 条校准样本和 4 条留出样本。每条样本分别调用当前程序和候选程序各一次，共计分 16 次。两次试用复用校准集，留出集互不重叠。示例按轮检查两端实际启动和完成的程序，未比较耗时或算力成本。
 
 输出两行 JSON。只有校准正确数提高、留出正确数不降且留出误报不增加，才保留候选。第一行的灵敏阈值把校准正确数从 3 提到 4，却在留出集多报两次。评分器恢复原程序及其版本，Trigger 的配置版本前进到 3。第二行的去噪规则通过比较，配置版本前进到 4。两次决定后均另发一次不计分的调用确认当前路由。测试还覆盖错误程序版本和过期回滚请求。
 
@@ -76,7 +76,13 @@ layered=true replies=2 deliveries=[1, 0] draft=committed
 
 运行 `cargo test --offline --locked --all-features --manifest-path kernel/Cargo.toml --example composable_harness edit_inbox_history_while_drafting`，核对长流期间第二次插话的请求保留可复用的固定输入首项、将首轮答复替换为摘要并附上本轮问题，原归档仍保留首轮答复（仅对照本地前缀，未测云端缓存命中率）。
 
-将上条命令的测试名换成 `unload_both_reactions_while_drafting`，在转发器仍运行时撤销 Ring2 监听器和 Ring1 转发器。第二次插话仍能提交，通知不再启动转发轮。卸载只撤销这两个 Trigger 及其在途工作，程序本体保留，示例会在原槽位重新装载。
+默认演示只撤销监听器。运行整层卸载测试，在转发器仍运行时撤销 Ring2 监听器和 Ring1 转发器。
+
+```sh
+cargo test --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness unload_both_reactions_while_drafting
+```
+
+第二次插话仍能提交，通知不再启动转发轮。卸载只撤销这两个 Trigger 及其在途工作，程序本体保留，示例会在原槽位重新装载。当前由应用处理装载冲突。下一步要在不同应用组合模块时，提前识别重复订阅、授权和优先级冲突。
 
 ## 平台与性能
 

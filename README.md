@@ -38,6 +38,18 @@ The [example](kernel/examples/tg_demo.rs) uses a real scheduler and scripted mod
 
 Try changing the child's `"ms":100` to `"ms":500`. The timestamps should spread out while the number of committed branches stays the same.
 
+## Try concurrent input and a rollback
+
+Both examples run the Rust Host with synthetic data. Once the locked dependencies are cached, run them offline from the repository root.
+
+```sh
+cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness
+cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example evaluate_program_routes
+```
+
+- [Concurrent input](kernel/examples/composable_harness.rs) keeps a scripted draft stream open while a separate Trigger answers two messages. Both runs end with `draft=committed`. With the optional layer, expect `deliveries=[1, 0]`. The first notification starts a listener round. The second arrives after the listener is removed.
+- [Program selection](kernel/examples/evaluate_program_routes.rs) scores 16 calls per trial and makes one more to confirm the route. The first candidate causes extra false alarms. Restoring the original program advances the Trigger configuration to version 3. The second candidate passes at version 4. Check `keep` and `active.config` in the two JSON records.
+
 ## See a click before the stream ends
 
 Install Node.js 24 with npm and a local Google Chrome. From the same directory, run:

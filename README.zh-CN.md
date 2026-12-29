@@ -34,6 +34,18 @@ cargo run --locked --manifest-path kernel/Cargo.toml --example tg_demo
 
 试着把子任务的 `"ms":100` 改成 `"ms":500`。时间戳的间距会变化，提交的分支数仍为五个。
 
+## 试试并行插话和程序回滚
+
+两个示例都在真实 Rust 宿主上使用合成数据。锁定的依赖已缓存后，在仓库根目录离线运行。
+
+```sh
+cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness
+cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example evaluate_program_routes
+```
+
+- [并行插话](kernel/examples/composable_harness.rs)让脚本模型保持草稿输出流打开，由独立的 Trigger 回复两条消息。两次运行都以 `draft=committed` 结束。加装可选实时层后，`deliveries=[1, 0]` 表示卸载监听器后，第二次通知没有再启动监听轮。
+- [程序选择](kernel/examples/evaluate_program_routes.rs)每次试用计分 16 次，另调用一次确认路由。第一个候选增加了误报，恢复原程序时 Trigger 配置版本前进到 3。第二个候选通过，配置版本前进到 4。可核对两行 JSON 中的 `keep` 和 `active.config`。
+
 ## 观察模型流结束前的真实点击
 
 安装 Node.js 24、npm 和 Google Chrome，然后运行以下命令。
