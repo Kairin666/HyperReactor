@@ -11,30 +11,44 @@ const keys = new Set([
 const origin = process.hrtime.bigint();
 const now = () => Number(process.hrtime.bigint() - origin);
 
+function validSample(s) {
+  return s?.id === 1 && [s.x, s.y, s.width, s.height, s.dpi].every(Number.isSafeInteger)
+    && s.width > 0 && s.height > 0 && s.dpi > 0
+    && typeof s.visible === "boolean" && typeof s.foreground === "boolean";
+}
+
 // The window owns its input state. Changing focus never retargets the session.
 export class SyntheticWindow {
   id = 1;
   viewport = { w: 640, h: 400, dpr: 1.5 };
   origin = { x: -1024, y: 80 };
   pointer = { ...this.origin };
+  client = null;
   keys = new Set();
   buttons = new Set();
 
-  move(at, restore) {
+  position(at) {
     const { w, h, dpr } = this.viewport;
     if (!Number.isFinite(at?.x) || !Number.isFinite(at?.y)) return { code: "invalid_request" };
     if (at.x < 0 || at.y < 0 || at.x >= w || at.y >= h) return { code: "out_of_viewport" };
-    // Match the Host's whole-pixel viewport. When a dimension rounds down,
-    // the first outside device pixel can still lie inside the CSS rectangle.
-    const width = Math.round(w * dpr);
-    const height = Math.round(h * dpr);
+    // Host rounds a synthetic CSS viewport to whole pixels. A measured
+    // client already has exact pixel bounds, without the final CSS padding.
+    const width = this.client?.width ?? Math.round(w * dpr);
+    const height = this.client?.height ?? Math.round(h * dpr);
     if (at.x >= width / dpr || at.y >= height / dpr) return { code: "out_of_viewport" };
-    const x = this.origin.x + Math.min(Math.round(at.x * dpr), width - 1);
-    const y = this.origin.y + Math.min(Math.round(at.y * dpr), height - 1);
+    return {
+      x: this.origin.x + Math.min(Math.round(at.x * dpr), width - 1),
+      y: this.origin.y + Math.min(Math.round(at.y * dpr), height - 1),
+    };
+  }
+
+  move(at, restore) {
+    const point = this.position(at);
+    if (point.code) return point;
     const previous = this.pointer;
-    this.pointer = { x, y };
+    this.pointer = point;
     if (restore) this.pointer = previous;
-    return { detail: `pointer=${x},${y}` };
+    return { detail: `pointer=${point.x},${point.y}` };
   }
 
   apply({ op, at, text, restore }) {
@@ -59,17 +73,56 @@ export class SyntheticWindow {
   }
 }
 
-export function adapter(target, write, { blurOnDrag = false } = {}) {
+export function adapter(target, write, { blurOnDrag = false, readOnly = false } = {}) {
   let ready = false;
   let stopped = false;
+  let detached = false;
+  let visible = true;
   let foreground = true;
   let epoch = 1;
   const scene = () => ({
-    epoch, revision: epoch, foreground, visible: true, viewport: target.viewport,
+    epoch, revision: epoch, foreground, visible, viewport: target.viewport,
     url: "https://synthetic.invalid/window/1", title: "Synthetic desktop",
   });
+  // Only the local backend supplies observations. A missing window or a
+  // different owner can retire the old scene, never take over this session.
+  function observe(sample) {
+    if (detached) return;
+    if (sample === null) {
+      // A destroyed owner is terminal, even if it was already hidden. Do
+      // not re-advertise the dead client's previous viewport on the wire.
+      detached = true;
+      target.release();
+      epoch++;
+      write({ type: "event", kind: "scene", epoch, revision: epoch, visible: false, foreground: false });
+      write({ type: "estop", reason: "owned window unavailable" });
+      return;
+    }
+    const initializing = readOnly && !ready && !target.client;
+    const valid = validSample(sample);
+    const shown = valid && sample.visible;
+    const focused = shown && sample.foreground;
+    const resized = valid && (sample.width !== target.client?.width || sample.height !== target.client?.height);
+    const moved = valid && (sample.x !== target.origin.x || sample.y !== target.origin.y);
+    const scaled = valid && sample.dpi / 96 !== target.viewport.dpr;
+    if (!resized && !moved && !scaled && shown === visible && focused === foreground) return;
+    target.release();
+    visible = shown;
+    foreground = focused;
+    if (resized || moved || scaled) {
+      const { x, y, width, height, dpi } = sample;
+      const dpr = dpi / 96;
+      target.client = { width, height };
+      target.viewport = { w: Math.ceil(width / dpr), h: Math.ceil(height / dpr), dpr };
+      target.origin = { x, y };
+      target.pointer = { x, y };
+    }
+    if (initializing) return;
+    epoch++;
+    write({ type: "event", kind: "scene", ...scene() });
+  }
   function focus(active) {
-    if (active === foreground) return;
+    if (detached || !visible || active === foreground) return;
     if (!active) target.release();
     foreground = active;
     epoch++;
@@ -79,12 +132,14 @@ export function adapter(target, write, { blurOnDrag = false } = {}) {
   // These operations are synchronous and single-step. There is no queued work
   // or timer that could re-press an input after release, focus loss or stop.
   function act(msg) {
+    if (detached) return { code: "target_detached" };
     if (stopped) return { code: "estop" };
     if (!ready) return { code: "protocol" };
     if (!ops.includes(msg.op)) return { code: "unsupported_op" };
     if (msg.window != null && msg.window !== target.id) return { code: "wrong_window" };
     if (msg.epoch !== epoch) return { code: "epoch_mismatch" };
     if (msg.revision != null && msg.revision !== epoch) return { code: "revision_mismatch" };
+    if (readOnly) return { code: "unsupported_op" };
     if (!foreground) return { code: "not_foreground" };
     if (msg.ttl_ms != null && (!Number.isSafeInteger(msg.ttl_ms) || msg.ttl_ms <= 0)) {
       return { code: "expired" };
@@ -112,12 +167,15 @@ export function adapter(target, write, { blurOnDrag = false } = {}) {
     const fail = code => reply({ error: { code, message: code } });
     switch (msg.type) {
       case "hello":
+        if (detached) return fail("target_detached");
         ready = msg.protocol === protocol;
         if (!ready) return fail("protocol");
         return reply({ clock_ns: now(), caps: {
-          protocol, device: "synthetic-desktop", version: "1", ops, formats: [], scales: [], events: ["scene"],
+          protocol, device: readOnly ? "owned-window-observer" : "synthetic-desktop", version: "1",
+          // An empty list means legacy wildcard to Host. Advertise only scene.
+          ops: readOnly ? ["scene"] : ops, formats: [], scales: [], events: ["scene"],
         } });
-      case "scene": return reply(scene());
+      case "scene": return detached ? fail("target_detached") : reply(scene());
       case "act": {
         const started_ns = now();
         const { code, detail } = act(msg);
@@ -141,17 +199,18 @@ export function adapter(target, write, { blurOnDrag = false } = {}) {
       default: write({ type: "log", level: "warn", msg: "unknown request type" });
     }
   }
-  return { receive, focus };
+  return { receive, focus, observe };
 }
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
-  if (args.length && (args.length !== 1 || args[0] !== "--blur-on-drag")) {
+  const readOnly = args[0] === "--owned-fixture";
+  if (args.length > 1 || (args.length && !readOnly && args[0] !== "--blur-on-drag")) {
     throw new Error("usage: node desktop/adapter.mjs [--blur-on-drag]");
   }
   const target = new SyntheticWindow();
   const write = value => process.stdout.write(JSON.stringify(value) + "\n");
-  const device = adapter(target, write, { blurOnDrag: args.length === 1 });
+  const device = adapter(target, write, { readOnly, blurOnDrag: args[0] === "--blur-on-drag" });
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   try {
     for await (const line of input) {
@@ -160,6 +219,21 @@ if (import.meta.main) {
       catch {
         write({ type: "log", level: "warn", msg: "malformed JSON" });
         continue;
+      }
+      if (readOnly) {
+        // The private pipe keeps the original request separate from the
+        // fixture's observation. No request field can select an HWND.
+        const [sample, request] = message;
+        if (!validSample(sample)) {
+          device.observe(null);
+          device.receive(request);
+          break;
+        }
+        device.observe(sample);
+        const { dpr } = target.viewport;
+        const last = target.position({ x: (sample.width - 1) / dpr, y: (sample.height - 1) / dpr });
+        if (last.x !== sample.lastX || last.y !== sample.lastY) throw new Error("pixel mapping mismatch");
+        message = request;
       }
       device.receive(message);
       if (message?.type === "bye") break;
