@@ -346,6 +346,24 @@ fn assemble_payload(
     host: &Host, kernel: crate::checkpoint::KernelCheckpoint, saved_at_us: u64, revision: u64,
     forced: Option<&PendingItem>,
 ) -> Result<CheckpointPayload, String> {
+    #[cfg(feature = "sqlite")]
+    let mut kernel = kernel;
+    #[cfg(feature = "sqlite")]
+    if !host.rewind.is_empty() {
+        for slot in &mut kernel.slots {
+            let Some(recipe) = &mut slot.recipe else { continue; };
+            let h = Handle { kernel: kernel.kernel_id, slot: slot.slot, generation: slot.generation };
+            // Match rewind_next: a retarget or a successful edit can move
+            // the recipe without advancing the old cycle.
+            if let Some(cycle) = host.rewind.get(&h)
+                && cycle.depth != 0
+                && let Some(live) = host.kernel().lookup(h).and_then(|s| s.recipe.as_ref())
+                && std::sync::Arc::ptr_eq(&live.point, &cycle.cursor)
+            {
+                recipe.rewind_depth = Some(cycle.depth);
+            }
+        }
+    }
     let harness = host.harness.checkpoint_export()?;
     let permissions = host.harness.checkpoint_permissions();
     let registry = host.macro_runner.registry().checkpoint_export(saved_at_us)?;
@@ -421,6 +439,18 @@ fn signature_for_save(mut payload: CheckpointPayload) -> Result<(CheckpointPaylo
 
 fn validate_prefix_nodes(cp: &CheckpointPayload) -> Result<(), String> {
     for recipe in cp.kernel.slots.iter().filter_map(|slot| slot.recipe.as_ref()) {
+        // A cycle completes within 100 commits. The active limit may
+        // have been hot-edited since the preceding commit.
+        if let Some(depth) = recipe.rewind_depth {
+            if !(1..100).contains(&depth) {
+                return Err(format!("invalid checkpoint rewind depth {depth}"));
+            }
+            if !recipe.prefix_node.or(recipe.anchor_node).is_some_and(|id| id > 0 && id <= cp.archive.visible_version)
+                || recipe.fresh_items.is_some() || recipe.fresh_core.is_some()
+            {
+                return Err("checkpoint rewind depth requires an archived prefix".into());
+            }
+        }
         let Some(node) = recipe.prefix_node else { continue; };
         if node <= 0 || node > cp.archive.visible_version {
             return Err(format!("checkpoint prefix node {node} is outside the saved archive"));
@@ -648,6 +678,16 @@ pub fn restore_on_start(host: &mut Host, envelope: crate::checkpoint::Checkpoint
         } else {
             crate::prompt::checkpoint_fresh_point(recipe)?
         };
+        if let Some(depth) = recipe.rewind_depth {
+            // Walk only structural parents, never edit audit links. Keep
+            // the same Arcs as the restored recipe for rewind_next.
+            let anchor = std::iter::successors(Some(&point), |p| p.parent())
+                .nth(depth as usize)
+                .ok_or_else(|| format!("checkpoint rewind depth {depth} exceeds the prefix chain"))?;
+            host.rewind.insert(h, super::RewindCursor {
+                anchor: anchor.clone(), cursor: point.clone(), depth,
+            });
+        }
         host.harness.kernel_mut().restore_recipe_checkpoint(h, point, recipe)?;
     }
     #[cfg(not(feature = "sqlite"))]
@@ -1116,6 +1156,23 @@ fn inspect_archive_readonly(configured: Option<&str>, cp: &CheckpointPayload) ->
             .map_err(|e| format!("checkpoint archive mismatch: prefix node {node} cannot be read: {e}"))?;
         if !present {
             return Err(format!("checkpoint archive mismatch: prefix node {node} is unavailable"));
+        }
+    }
+    for recipe in cp.kernel.slots.iter().filter_map(|slot| slot.recipe.as_ref()) {
+        let Some(depth) = recipe.rewind_depth else { continue; };
+        let node = recipe.prefix_node.or(recipe.anchor_node).ok_or("missing rewind prefix")?;
+        let valid: bool = db.query_row(
+            "WITH RECURSIVE prefix(id, parent, distance) AS (
+                SELECT id, parent, 0 FROM checkpoints WHERE id = ?1
+                UNION ALL
+                SELECT c.id, c.parent, p.distance + 1 FROM prefix p
+                JOIN checkpoints c ON c.id = p.parent
+                WHERE c.id < p.id AND p.distance < ?2
+            ) SELECT EXISTS(SELECT 1 FROM prefix WHERE distance = ?2)",
+            [node, depth as i64], |row| row.get(0),
+        ).map_err(|e| format!("cannot validate checkpoint rewind depth: {e}"))?;
+        if !valid {
+            return Err(format!("checkpoint rewind depth {depth} exceeds the prefix chain"));
         }
     }
     for expected in &saved.heads {

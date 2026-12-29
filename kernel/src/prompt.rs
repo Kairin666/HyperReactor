@@ -2202,6 +2202,7 @@ impl Recipe {
         crate::checkpoint::RecipeCheckpoint {
             anchor_node: self.anchor_node,
             prefix_node: stored.filter(|node| Some(*node) != self.anchor_node),
+            rewind_depth: None,
             routes: self.routes.iter().map(|(name, h)| (name.clone(), crate::checkpoint::HandleCheckpoint { kernel: h.kernel, slot: h.slot, generation: h.generation })).collect(),
             advanced_tg: self.advanced_tg,
             macro_only: self.macro_only,
