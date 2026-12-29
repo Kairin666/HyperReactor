@@ -472,15 +472,22 @@ fn effect_intent(
     // Raw device effects from any model protocol (Functions tool chunks,
     // Compact/Symbol deltas, including selectors) are outbound actions. The
     // refreshed caller twin carries the model's own image evidence and any
-    // inherited minima/generation. Once that evidence is stale, refuse before
-    // action allow-checks, dependency parking or kernel enqueue. Output-only
-    // delivery and explicit KeyUp cleanup keep their own existing checks, as
-    // in the kernel expiry rule, and validity alone on a frame-evidence-free
-    // model round keeps its prior path.
+    // inherited minima/generation. If its scene generation has already moved,
+    // refuse before action allow-checks, dependency parking or kernel enqueue:
+    // the effect cannot enter a successor scene. A merely time-expired effect
+    // stays on the normal kernel path, which queues it and settles it as Stale
+    // with the round's rejection event and stale-action accounting. Output-only
+    // delivery and explicit KeyUp cleanup keep their own existing checks, as in
+    // the kernel expiry rule; validity alone on an evidence-free model round
+    // keeps its prior path.
     let cleanup = matches!(effect.op, Op::Speak | Op::Display | Op::Announce | Op::Capture | Op::KeyUp);
+    let generation_moved = round
+        .caller_twin
+        .evidence_generation()
+        .is_some_and(|generation| generation != host.scene().generation);
     if !cleanup
         && round.caller_twin.has_frame_evidence()
-        && !host.turn_frame_evidence_live(&round.caller_twin, now)
+        && generation_moved
     {
         round.refuse(queued, "stale_frame_evidence");
         return;
