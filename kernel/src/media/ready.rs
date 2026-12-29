@@ -709,19 +709,40 @@ impl ReadyStore {
     /// Drops the blocks `reason` makes stale and returns how many were
     /// dropped. Both pools are subject to every reason.
     pub fn invalidate(&mut self, reason: Invalidation) -> usize {
-        let mut dropped = 0;
-        for kind in [FrameKind::Planned, FrameKind::Latest] {
-            let doomed: Vec<ReadyKey> = self
-                .pool(kind)
-                .iter()
-                .filter(|(_, slot)| Self::is_stale(slot, &reason))
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in doomed {
-                if self.remove(kind, &key) {
-                    dropped += 1;
-                }
+        if matches!(reason, Invalidation::All) {
+            let dropped = self.planned.len() + self.latest.len();
+            self.planned.clear();
+            self.latest.clear();
+            self.order.clear();
+            self.bytes = 0;
+            self.payload_bytes = 0;
+            self.invalidated += dropped as u64;
+            return dropped;
+        }
+        let mut dropped = 0usize;
+        let Self {
+            planned,
+            latest,
+            order,
+            bytes,
+            payload_bytes,
+            ..
+        } = self;
+        for pool in [planned, latest] {
+            if pool.is_empty() {
+                continue;
             }
+            pool.retain(|_, slot| {
+                if Self::is_stale(slot, &reason) {
+                    order.remove(&slot.tick);
+                    *bytes -= slot.block.footprint() + Self::ENTRY_OVERHEAD;
+                    *payload_bytes -= slot.block.payload_len();
+                    dropped += 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
         self.invalidated += dropped as u64;
         dropped
@@ -774,27 +795,42 @@ impl ReadyStore {
     }
 
     fn lookup(&mut self, kind: FrameKind, key: &ReadyKey, reader: Handle) -> Option<Arc<ReadyBlock>> {
-        let Some(slot) = self.pool(kind).get(key) else {
-            self.misses += 1;
+        let Self {
+            planned,
+            latest,
+            order,
+            tick,
+            hits,
+            misses,
+            denied,
+            ..
+        } = self;
+        let pool = match kind {
+            FrameKind::Planned => planned,
+            FrameKind::Latest => latest,
+        };
+        let Some(slot) = pool.get_mut(key) else {
+            *misses += 1;
             return None;
         };
         // A latest block never leaves its own Trigger, whoever its readers are.
-        let readable = slot.block.is_readable_by(reader) && (kind == FrameKind::Planned || reader == key.trigger);
+        let readable =
+            slot.block.is_readable_by(reader) && (kind == FrameKind::Planned || reader == key.trigger);
         if !readable {
-            self.denied += 1;
-            self.misses += 1;
+            *denied += 1;
+            *misses += 1;
             return None;
         }
         let previous = slot.tick;
+        *tick += 1;
+        let next_tick = *tick;
+        slot.tick = next_tick;
         let block = Arc::clone(&slot.block);
-        self.tick += 1;
-        let tick = self.tick;
-        self.order.remove(&previous);
-        self.order.insert(tick, (kind, key.clone()));
-        if let Some(slot) = self.pool_mut(kind).get_mut(key) {
-            slot.tick = tick;
-        }
-        self.hits += 1;
+        let reused_key = order
+            .remove(&previous)
+            .map_or_else(|| key.clone(), |(_, old_key)| old_key);
+        order.insert(next_tick, (kind, reused_key));
+        *hits += 1;
         Some(block)
     }
 
@@ -835,17 +871,70 @@ impl ReadyStore {
         true
     }
 
-    fn remove(&mut self, kind: FrameKind, key: &ReadyKey) -> bool {
-        let Some(slot) = self.pool_mut(kind).remove(key) else {
-            return false;
-        };
-        self.order.remove(&slot.tick);
-        self.forget(&slot.block);
-        true
-    }
-
     fn forget(&mut self, block: &ReadyBlock) {
         self.bytes -= block.footprint() + Self::ENTRY_OVERHEAD;
         self.payload_bytes -= block.payload_len();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_key(trigger: Handle, seq: u64) -> ReadyKey {
+        ReadyKey {
+            trigger,
+            version: 1,
+            scene: seq,
+            feed_id: Arc::from("main"),
+            geometry: Geometry::new(
+                Region::new(0, 0, 10, 10).unwrap(),
+                (0, 0),
+                Scale::Device,
+                Dpr::new(1.0).unwrap(),
+                (10, 10),
+            ),
+            format: Format::Raw,
+            quality: 80,
+            frame_generation: seq,
+            interaction: 0,
+        }
+    }
+
+    #[test]
+    fn lookup_updates_lru_and_invalidate_handles_partial_and_all() {
+        let h = Handle { kernel: 1, slot: 0, generation: 1 };
+        let k1 = mk_key(h, 1);
+        let k2 = mk_key(h, 2);
+        let b1 = ReadyBlock::new(
+            k1.clone(),
+            FrameKind::Planned,
+            Payload::Jpeg(Arc::from(&b"abcd"[..])),
+            [h],
+            10,
+            100,
+            1,
+        )
+        .unwrap();
+        let b2 = ReadyBlock::new(
+            k2.clone(),
+            FrameKind::Latest,
+            Payload::Jpeg(Arc::from(&b"efgh"[..])),
+            [h],
+            20,
+            200,
+            1,
+        )
+        .unwrap();
+        let mut store = ReadyStore::new(1024 * 1024);
+        store.insert(b1).unwrap();
+        store.insert(b2).unwrap();
+        assert!(store.get(&k1, h).is_some());
+        assert_eq!(store.order.values().next().map(|(_, k)| k.scene), Some(2));
+        assert_eq!(store.invalidate(Invalidation::Expired { now_us: 150 }), 1);
+        assert_eq!(store.stats().blocks, 1);
+        assert_eq!(store.invalidate(Invalidation::All), 1);
+        assert_eq!(store.stats().blocks, 0);
+        assert_eq!(store.stats().bytes, 0);
     }
 }
