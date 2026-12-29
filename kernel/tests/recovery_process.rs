@@ -386,3 +386,5 @@ mod combined_model_uncertain;
 mod combined_program_uncertain_end;
 #[path = "recovery_process/combined_macro_uncertain.rs"]
 mod combined_macro_uncertain;
+#[path = "recovery_process/combined_model_possible.rs"]
+mod combined_model_possible;
