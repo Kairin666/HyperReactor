@@ -2792,6 +2792,16 @@ impl Archive {
         }
         Ok((classes, clearance))
     }
+    /// Recovery compares the entire committed archive, including nodes with
+    /// no live Trigger head. A scoped projection with no nodes is empty.
+    pub(crate) fn durable_node_max_from_db(db: &Connection) -> Result<i64> {
+        Ok(db.query_row("SELECT COALESCE(MAX(id),0) FROM checkpoints", [], |r| r.get(0))?)
+    }
+
+    pub(crate) fn durable_node_max(&self) -> Result<i64> {
+        Self::durable_node_max_from_db(&self.db)
+    }
+
     /// The record of one node. `None` when the archive has no such node.
     pub fn node(&self, id: i64) -> Result<Option<NodeInfo>> {
         self.db
