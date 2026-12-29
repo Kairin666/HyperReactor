@@ -44,26 +44,54 @@ struct Args {
     load: usize,
 }
 
-fn parse_args() -> Args {
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
         samples: 20_000,
         workers: 4,
         load: 0,
     };
-    let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
-        let value = it.next().and_then(|v| v.parse().ok());
-        match arg.as_str() {
-            "--samples" => args.samples = value.unwrap_or(args.samples),
-            "--workers" => args.workers = value.unwrap_or(args.workers),
-            "--load" => args.load = value.unwrap_or(args.load),
-            other => {
-                eprintln!("unknown argument {other}");
-                std::process::exit(2);
-            }
-        }
+        let target = match arg.as_str() {
+            "--samples" => &mut args.samples,
+            "--workers" => &mut args.workers,
+            "--load" => &mut args.load,
+            other => return Err(format!("unknown argument {other}")),
+        };
+        *target = it
+            .next()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| format!("{arg} requires a non-negative integer"))?;
     }
-    args
+    if args.samples == 0 || args.samples > isize::MAX as usize / size_of::<u64>() {
+        return Err("--samples must be positive and fit in the latency vector".into());
+    }
+    if args.workers == 0 {
+        return Err("--workers must be positive".into());
+    }
+    Ok(args)
+}
+
+#[test]
+fn only_omitted_options_get_the_default_workload() {
+    let parse = |args: &str| parse_args(args.split_whitespace().map(String::from));
+    let defaults = parse("").unwrap();
+    assert_eq!(
+        (defaults.samples, defaults.workers, defaults.load),
+        (20_000, 4, 0)
+    );
+    let custom = parse("--workers 1 --samples 2500 --load 0").unwrap();
+    assert_eq!((custom.samples, custom.workers, custom.load), (2500, 1, 0));
+    for input in [
+        "--samples",
+        "--samples 0",
+        "--samples invalid",
+        "--workers 0",
+        "--workers --samples 1",
+        "--load -1",
+    ] {
+        assert!(parse(input).is_err(), "{input}");
+    }
+    assert!(parse(&format!("--samples {}", usize::MAX)).is_err());
 }
 
 /// Interleave both methods on the same blocks, including the partial last one.
@@ -304,10 +332,13 @@ mod sys {
 }
 
 fn main() {
-    let args = parse_args();
+    let args = parse_args(std::env::args().skip(1)).unwrap_or_else(|error| {
+        eprintln!("bench_pool: {error}");
+        std::process::exit(2);
+    });
     let processors = thread::available_parallelism().map_or(0, |n| n.get());
     println!(
-        "bench_pool: {processors} logical processors, {} short workers, {} busy load threads",
+        "bench_pool: {processors} available processors, {} short workers, {} busy load threads",
         args.workers, args.load
     );
 
