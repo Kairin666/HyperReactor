@@ -49,6 +49,20 @@ fn every_measurement_returns_its_metrics_with_a_few_samples() {
         if name.starts_with("stages") {
             // The stage table lives in `stages`, not in `rows`.
             assert!(section.stages.len() >= 10, "the stage table is complete");
+            for label in [
+                "只有模型流（文本增量）",
+                "模型流 + 动作派发（封口一条 speak）",
+            ] {
+                let row = section
+                    .stages
+                    .iter()
+                    .find(|row| row.stage == label)
+                    .unwrap_or_else(|| panic!("missing stream stage: {label}"));
+                assert_eq!(
+                    row.stats.count, opts.samples,
+                    "{label} has one sample per event"
+                );
+            }
             for stage in &section.stages {
                 assert!(stage.stats.count > 0, "{name}: {} has no sample", stage.stage);
                 assert!(!stage.workload.is_empty(), "{name}: {} has a workload", stage.stage);

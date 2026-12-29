@@ -4527,6 +4527,113 @@ pub mod perf {
         note: String,
     }
 
+    // Keep the producer outside the measured step. A scripted worker can
+    // otherwise enqueue the entire stream, including its terminal event, in
+    // time for a single bounded drain.
+    #[derive(Default)]
+    struct StageStream(std::sync::OnceLock<(CancelToken, EventSink)>);
+
+    impl ModelTransport for StageStream {
+        fn stream_into(&self, _: ModelRequest, cancel: CancelToken, sink: EventSink) {
+            assert!(self.0.set((cancel, sink)).is_ok(), "one stream per round");
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum StreamStage {
+        Text,
+        Speak,
+    }
+
+    fn stream_workload(n: usize, stage: StreamStage) -> Workload {
+        let mut trigger = model_trigger(
+            None,
+            "bench",
+            Protocol::Functions,
+            "bench-model",
+            Vec::new(),
+            1,
+            "look at the screen",
+        );
+        trigger.input.tools.tail = vec!["click".to_owned(), "speak".to_owned()];
+        trigger.limits.max_fires = Some(1);
+        // Use the same round sizes for both arms. The parser and output
+        // policy limit one round, even if more samples were requested.
+        let limit = crate::host::intent::MAX_INTENTS.min(trigger.output.max_actions as usize);
+        let trigger = Arc::new(trigger);
+        let mut samples = Vec::with_capacity(n);
+        for offset in (0..n).step_by(limit) {
+            let count = limit.min(n - offset);
+            let probe = Probe::new(true);
+            let stream = Arc::new(StageStream::default());
+            let mut deps = HostDeps::new(Arc::new(TimedDevice::recording(probe.clone())));
+            deps.clock = Arc::new(ProbeClock(probe.clone()));
+            deps.model = Some(stream.clone());
+            deps.bus = EventBus::new(1 << 14);
+            let mut host = Host::new(base_config(8), deps);
+            observe_scene(&mut host, &probe);
+            let mut now = probe.now_us();
+            host.register(0, Ring::Reactor, Rights::ALL, trigger.clone(), now)
+                .expect("the Trigger is registered");
+            assert_eq!(host.deliver(external("bench"), now), 1);
+            let (cancel, sink) = stream.0.get().expect("delivery opened the model stream");
+            for index in 0..count {
+                let event = match stage {
+                    StreamStage::Text => TransportEvent::TextDelta("x".to_owned()),
+                    StreamStage::Speak => TransportEvent::FunctionArgsDone {
+                        call_id: format!("s{index}"),
+                        name: "speak".to_owned(),
+                        arguments: r#"{"text":"x"}"#.to_owned(),
+                    },
+                };
+                assert!(sink.send(event));
+                now += 100;
+                let started = Instant::now();
+                host.step(now);
+                let cost = started.elapsed().as_micros() as u64;
+                assert_eq!(
+                    host.llm_rounds().first().map(|r| r.seq),
+                    Some(index as u64 + 1),
+                    "each measured step must consume exactly one event"
+                );
+                samples.push(cost);
+            }
+            assert!(sink.send(completed()));
+            cancel.acknowledge();
+            settle_manual(&mut host, now);
+            let events = host.bus().snapshot(0);
+            assert!(events.iter().any(|e| e.kind == EventKind::RoundFinished));
+            if matches!(stage, StreamStage::Speak) {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e.kind == EventKind::EffectApplied)
+                        .count(),
+                    count,
+                    "every timed speak must actually apply"
+                );
+            }
+            host.shutdown();
+        }
+        Workload {
+            stage: match stage {
+                StreamStage::Text => "只有模型流（文本增量）",
+                StreamStage::Speak => "模型流 + 动作派发（封口一条 speak）",
+            },
+            workload: "已打开的模型流，每步恰好取走一个事件",
+            samples,
+            note: format!("每轮最多 {limit} 个事件，不计入队、流结束和轮次结算"),
+        }
+    }
+
+    #[test]
+    fn stream_steps_continue_in_a_fresh_round_at_the_intent_limit() {
+        let n = crate::host::intent::MAX_INTENTS + 1;
+        for stage in [StreamStage::Text, StreamStage::Speak] {
+            assert_eq!(stream_workload(n, stage).samples.len(), n);
+        }
+    }
+
     /// The `step()` cost of workloads that each contain one kind of work, and
     /// the spread of each workload over repeated groups. The difference
     /// against the idle step is deliberately not computed: under a loaded
@@ -4874,83 +4981,8 @@ pub mod perf {
             host.shutdown();
         }
 
-        // The model stream: one event per step.
-        for (label, events) in [
-            (
-                "只有模型流（文本增量）",
-                (0..n)
-                    .map(|_| TimedStep::Event(TransportEvent::TextDelta("x".to_owned())))
-                    .collect::<Vec<_>>(),
-            ),
-            (
-                "模型流 + 动作派发（封口一条 speak）",
-                (0..n)
-                    .map(|index| {
-                        TimedStep::Event(TransportEvent::FunctionArgsDone {
-                            call_id: format!("s{index}"),
-                            name: "speak".to_owned(),
-                            arguments: r#"{"text":"x"}"#.to_owned(),
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            ),
-        ] {
-            let probe = Probe::new(true);
-            let device = Arc::new(TimedDevice::recording(probe.clone()));
-            let mut script = events;
-            script.push(TimedStep::Event(completed()));
-            let transport = TimedTransport::repeating(probe.clone(), script);
-            let mut host = host_with(
-                &probe,
-                base_config(8),
-                ProgramRegistry::new(),
-                Some(transport),
-                device,
-                EventBus::new(1 << 14),
-            );
-            observe_scene(&mut host, &probe);
-            let now = probe.now_us();
-            let mut trigger = model_trigger(
-                None,
-                "bench",
-                Protocol::Functions,
-                "bench-model",
-                Vec::new(),
-                1,
-                "look at the screen",
-            );
-            trigger.input.tools.tail = vec!["click".to_owned(), "speak".to_owned()];
-            trigger.limits.max_fires = Some(1);
-            host.register(0, Ring::Reactor, Rights::ALL, Arc::new(trigger), now)
-                .expect("the Trigger is registered");
-            let mut manual = now;
-            host.deliver(external("bench"), manual);
-            let mut samples = Vec::with_capacity(n);
-            let deadline = Instant::now() + Duration::from_secs(120);
-            while samples.len() < n && Instant::now() < deadline {
-                let before = host.llm_rounds().first().map(|r| r.seq);
-                manual += 100;
-                let started = Instant::now();
-                host.step(manual);
-                let cost = started.elapsed().as_micros() as u64;
-                let after = host.llm_rounds().first().map(|r| r.seq);
-                match (before, after) {
-                    (Some(before), Some(after)) if after > before => samples.push(cost),
-                    (_, None) => break,
-                    _ => {}
-                }
-                if settled(&host) {
-                    break;
-                }
-            }
-            workloads.push(Workload {
-                stage: label,
-                workload: "一轮已打开的模型流，每步恰好取走一个事件",
-                samples,
-                note: "只计取走事件的那一步".to_owned(),
-            });
-            host.shutdown();
-        }
+        workloads.push(stream_workload(n, StreamStage::Text));
+        workloads.push(stream_workload(n, StreamStage::Speak));
 
         // The program executor: requests a program thread sends to the host.
         for (program, function, label) in [
