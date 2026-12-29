@@ -51,6 +51,14 @@ The compile timeout, resource limit, cancelled build, two watchdog, hang detecti
 
 The default test run skips the Chrome fixtures. Use the browser command above for the current Chrome suite. Other suites with ignored cases include `host_process`, `isolation_untrusted`, `programs` and `w6_context`. Check each suite's prerequisites before using `--include-ignored`.
 
+### Host and adapter shutdown
+
+Run `cargo test --locked --manifest-path kernel/Cargo.toml --test w0_process -- --test-threads=1` with Node.js on `PATH`. The recording adapter is a local fixture. On Linux, install `pgrep` from procps and mount procfs. Each test starts its host in a private process group so the check can detect a surviving adapter even after its parent exits. The test also verifies that the panel port refuses connections and can be bound again. Windows uses the existing PowerShell process snapshot.
+
+The five shutdown checks in `npm run test:resident` also use `pgrep` on Linux. Each checks the entire group of the host it started. Other concurrent test runs have their own groups.
+
+In `host_process`, Playwright starts the browser in a separate group. The Linux shutdown checks use `pgrep` to find PIDs matching the fixture's unique directory, then check the executable names in procfs. This covers Node and Chrome or Chromium processes that name the directory, including a detached browser with its own profile. The diagnostics include only the PID and device type.
+
 ## Regenerate the contract
 
 The source of truth is the Rust field registry and generator. In PowerShell, run the following from the repository root and inspect the diff.
