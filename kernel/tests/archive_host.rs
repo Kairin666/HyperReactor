@@ -1085,6 +1085,50 @@ fn edits_change_the_prefix_length_and_over_budget_is_reported_not_truncated() {
 }
 
 #[test]
+fn another_writer_on_the_same_archive_cannot_confirm_a_pending_host_commit() {
+    use hyperreactor_kernel::history::Writer;
+    use std::sync::{Mutex, mpsc};
+
+    let mut host = ArchiveHost::ephemeral().unwrap();
+    let other = Writer::start(host.open_connection().unwrap(), 2);
+    let (first_done, paused) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let gate = Mutex::new(Some(resume));
+    host.set_wake_notifier(Some(Arc::new(move || {
+        if let Some(resume) = gate.lock().unwrap().take() {
+            let _ = first_done.send(());
+            let _ = resume.recv_timeout(Duration::from_secs(10));
+        }
+    })));
+
+    let first = point(vec![user("first")]);
+    host.commit(None, first.clone()).unwrap();
+    paused.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(host.writes_ready());
+    let round = RoundRef::host(host.node_of(&first).unwrap());
+    assert_eq!(host.sql_query(&round, LATEST, &[]).unwrap(), rendered_rows(&["first"]));
+
+    // Commit to a paused queue, then finish a barrier on an idle queue
+    // connected to exactly the same SQLite archive.
+    host.commit(None, point(vec![user("second")])).unwrap();
+    assert_eq!(host.writer_watermark(), (2, 1));
+    assert!(!host.caught_up());
+    assert!(host.sql().barrier(&other));
+    let recorded = host.await_writes(Duration::ZERO);
+    let before = host.sql_query(&round, LATEST, &[]).unwrap();
+    let read = host.query_watermarks().pop().unwrap();
+    release.send(()).unwrap();
+
+    assert_eq!(before, SqlText::Failed("not yet visible".into()));
+    assert!(!recorded && !read.succeeded() && !read.reached());
+    assert_eq!(host.sql().progress(&other), (0, 0));
+    assert!(host.await_writes(Duration::from_secs(5)));
+    assert_eq!(host.sql_query(&round, LATEST, &[]).unwrap(), rendered_rows(&["second"]));
+    let read = host.query_watermarks().pop().unwrap();
+    assert!(read.succeeded() && read.reached());
+}
+
+#[test]
 fn model_sql_queries_run_as_the_round_principal() {
     let mut w = World::new("sql-intent", vec![sql_block("latest")]);
     w.host

@@ -16,7 +16,7 @@
 use crate::{
     Handle, Turn,
     contract::config::{BlockKind, TriggerConfig},
-    history::{self, Archive, Principal, Verb, Writer},
+    history::{self, Archive, Principal, Verb, Writer, WriterQueue},
     prompt::{CAPTURE_FEED_ID_OFFSET, CachePoint, Feed, Kind, SIGNAL_FEED_ID_OFFSET},
 };
 use serde_json::Value;
@@ -264,7 +264,7 @@ pub struct SqlSource {
     identity: Identity,
     limits: TextLimits,
     max_wait: Duration,
-    progress: Mutex<HashMap<[u8; 16], Progress>>,
+    progress: Mutex<HashMap<WriterQueue, Progress>>,
     slot: Arc<(Mutex<Slot>, Condvar)>,
     started: AtomicU64,
 }
@@ -362,12 +362,22 @@ impl SqlSource {
         point: Arc<CachePoint>,
     ) -> Result<(), TrySendError<Arc<CachePoint>>> {
         writer.enqueue(point)?;
-        self.progress
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(writer.key())
-            .or_default()
-            .pending += 1;
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        let queue = writer.queue();
+        if let Some(entry) = progress.get_mut(queue) {
+            entry.pending += 1;
+        } else {
+            // Replacing a stopped writer starts a fresh ticket sequence.
+            // Drop retired queues when a new one first accepts a point.
+            progress.retain(|owner, _| owner.is_live());
+            progress.insert(
+                queue.clone(),
+                Progress {
+                    pending: 1,
+                    covered: 0,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -376,13 +386,13 @@ impl SqlSource {
     /// of them a completed barrier has recorded as visible. A successful fresh
     /// query requires `covered >= pending`.
     pub fn progress(&self, writer: &Writer) -> (u64, u64) {
-        let progress = self.progress_entry(writer.key());
+        let progress = self.progress_entry(writer.queue());
         (progress.pending, progress.covered)
     }
     /// Whether every point handed to `writer` through [`SqlSource::enqueue`]
     /// is committed. Never blocks and starts no thread.
     pub fn caught_up(&self, writer: &Writer) -> bool {
-        let progress = self.progress_entry(writer.key());
+        let progress = self.progress_entry(writer.queue());
         progress.covered >= progress.pending
     }
 
@@ -391,7 +401,7 @@ impl SqlSource {
     /// own waiting queue: it waits as long as the writer needs, and `false`
     /// means the writer stopped first. Never call it on the scheduler thread.
     pub fn barrier(&self, writer: &Writer) -> bool {
-        let key = writer.key();
+        let key = writer.queue();
         let target = self.progress_entry(key).pending;
         match writer.wait_visible() {
             Ok(_) => {
@@ -588,13 +598,13 @@ impl SqlSource {
             .ok_or_else(|| not_wired(format!("no SQL Program named {name} is registered")))
     }
 
-    fn progress_entry(&self, key: [u8; 16]) -> Progress {
-        *self
-            .progress
+    fn progress_entry(&self, key: &WriterQueue) -> Progress {
+        self.progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(key)
-            .or_default()
+            .get(key)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// A nonblocking barrier through an earlier sample. The caller binds
@@ -604,16 +614,16 @@ impl SqlSource {
         if writer.watermark().1 < required {
             return false;
         }
-        self.cover(writer.key(), pending);
+        self.cover(writer.queue(), pending);
         true
     }
 
-    fn cover(&self, key: [u8; 16], target: u64) {
+    fn cover(&self, key: &WriterQueue, target: u64) {
         if let Some(progress) = self
             .progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(&key)
+            .get_mut(key)
         {
             progress.covered = progress.covered.max(target);
         }
@@ -629,7 +639,7 @@ impl SqlSource {
         if budget.is_zero() {
             return false;
         }
-        let key = writer.key();
+        let key = writer.queue();
         let deadline = Instant::now() + budget;
         let (lock, cv) = &*self.slot;
         let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);

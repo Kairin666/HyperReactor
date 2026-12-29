@@ -840,6 +840,42 @@ fn a_round_reads_what_was_just_committed() {
 }
 
 #[test]
+fn fresh_barriers_on_the_same_archive_account_for_each_queue_separately() {
+    let mut w = World::new("same-archive");
+    let mut sql = patient_source_for(w.consumer, "reader", Duration::from_secs(10));
+    sql.register("latest", Program::new(LATEST).unwrap()).unwrap();
+    let block = SqlBlock::of(text_feed(0));
+    w.commit(w.source, say("zero"));
+    w.flush();
+    w.grant("reader", 1, Scope::Branch);
+    let other = Arc::new(Writer::start(Archive::open(&w.path).unwrap(), 2));
+    assert_eq!(w.writer.key(), other.key());
+
+    let cp = w.round(w.source, say("one"));
+    sql.enqueue(&w.writer, cp).unwrap();
+    w.flush(); // Physically visible, still unconfirmed by this source.
+    let t = w.turn(w.consumer);
+    let text = sql.text_for_fresh(&t, block, &w.reader, &other, Duration::from_secs(10));
+    assert_eq!(rows(&text), one("one"));
+    assert_eq!(sql.progress(&w.writer), (1, 0));
+    assert_eq!(sql.progress(&other), (0, 0));
+    assert_eq!(sql.text_for_now(&t, block, &w.reader, &w.writer), not_visible());
+    assert!(sql.barrier(&w.writer));
+    assert_eq!(sql.progress(&w.writer), (1, 1));
+    w.k.fail(t);
+
+    // Retire the confirmed queue and continue on the same archive.
+    let old = std::mem::replace(&mut w.writer, other);
+    Arc::try_unwrap(old).ok().unwrap().finish().unwrap();
+    let cp = w.round(w.source, say("two"));
+    sql.enqueue(&w.writer, cp).unwrap();
+    assert_eq!(sql.progress(&w.writer), (1, 0));
+    assert!(sql.barrier(&w.writer));
+    assert_eq!(sql.progress(&w.writer), (1, 1));
+    w.close();
+}
+
+#[test]
 fn a_round_says_not_yet_visible_instead_of_returning_an_older_value() {
     let mut w = World::new("behind");
     let mut sql = patient_source_for(w.consumer, "reader", Duration::from_secs(10));

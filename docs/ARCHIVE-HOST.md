@@ -2,7 +2,7 @@
 
 `kernel/src/archive_host.rs` 是把 `history::Archive`（不可变检查点归档）、`history::Writer`（异步落盘）、`sql_source::SqlSource`（SQL 输入块文本）接到模型轮上的独立模块。它不持有 `Host` / `ModelRound` 的内部状态，只依赖 `history` / `sql_source` / `prompt` / `host::intent::EditOp` / `Harness` 的公开接口；`host/**` 的接入由宿主负责人完成，步骤见第 9 节（本次修订了同轮 `Edit` 的在途前缀、`Harness` 共享归档、`sql:` 块配置来源与接线顺序）。
 
-测试在 `kernel/tests/archive_host.rs`（19 个用例）。模块整体受 `#[cfg(feature = "sqlite")]` 保护；`kernel/src/lib.rs` 只在 `pub mod` 声明区末尾加了一行 `pub mod archive_host;`。本任务没有改 `host/**`、`history.rs`、`sql_source.rs`、`harness.rs`、契约或依赖。
+模块受 `#[cfg(feature = "sqlite")]` 保护。宿主集成测试见 `kernel/tests/archive_host.rs`。写入进度还涉及 `history::Writer` 的队列票号和 `sql_source::SqlSource` 对每个队列的确认记录。
 
 ## 1. 构造与所有权
 
@@ -495,10 +495,11 @@ cargo test --offline --all-features
 cargo clippy --offline --all-features --all-targets
 ```
 
-`kernel/tests/archive_host.rs` 共 19 个用例（原 12 个 + 本次 7 个）：
+`kernel/tests/archive_host.rs` 共 20 个用例。
 
 - 原 12：六类结果、Keep/Delete/Edit 不可变新节点与旧前缀不变、未授权世界不变、跨分支 write、读己之写/未追平/有界等待、`sql_query` 身份与 ACL、预算、内存归档；
 - 新增 7：`an_edit_rebases_the_in_flight_round_and_follow_true_advances_to_it`、`follow_false_keeps_the_edit_as_fork_base_while_the_head_is_the_last_commit`、`a_turn_without_a_recipe_cannot_be_rebased`、`harness_shares_the_same_archive_including_in_memory`、`sql_text_classifies_into_the_error_taxonomy`、`model_sql_rendering_matches_block_rendering_under_truncation_and_hidden_tables`、`the_budget_assertion_pins_the_required_string_content_item_rule`。
+- `another_writer_on_the_same_archive_cannot_confirm_a_pending_host_commit` 在同一份归档上启动两个写入器。宿主队列暂停时，另一队列的确认不会推进宿主进度。此时查询返回 `not yet visible`，待宿主写入成功后才返回新行。
 
 ## 13. W6-r2 纠偏：临时磁盘契约、水位、动态 tg ACL、SQL 唤醒与授权压缩
 
