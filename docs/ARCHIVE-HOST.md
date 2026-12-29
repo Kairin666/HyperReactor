@@ -570,6 +570,8 @@ API：`ArchiveHost::ephemeral()` 是规范名；`ArchiveHost::in_memory()` 保�
 
 ### 13.6 小规模同负载数值与未测清单
 
+当前 `w6_r2_bench` 按最近秩计算分位数。60 次提交的 P50 取升序第 30 项，200 次查询的 P99 取第 198 项。`visible` 记录 `commit` 返回后等待 `await_writes` 成功的耗时，入队耗时单列。下方历史数据保留原测量结果，旧脚本在分位秩恰为整数时多取了后一项。
+
 - 归档微基准 `examples/w6_r2_bench.rs`（同一 60 次 2 项载荷点、200 次 `SELECT count(*) FROM checkpoints` 查询、单进程、未交错、debug 构建、非受控机器）：`ephemeral`：`commit` 入队 P50 8.2 µs / P99 23.3 µs，提交到 `await_writes` 可见 P50 1457.7 µs / P99 8364.7 µs，查询 P50 2340.0 µs / P99 4533.9 µs，打开期间 db 4096 B + wal 2,245,432 B + shm 32,768 B = 2,282,296 B。`durable` 同负载：入队 P50 9.7 / P99 29.9 µs，可见 P50 3843.9 / P99 15346.1 µs，查询 P50 2253.3 / P99 3598.0 µs，磁盘字节相同（WAL 未 checkpoint）。原始输出 `archive_microbench.log`。仅作量级参考：一次运行、不同时不同机器负载，不能当作 ephemeral/durable 的统计显著结论。
 
 - **未测/未做**：真实物理磁盘满与只读 TEMP；旧版 shared-cache 与新版 temp-WAL 的同负载交错对比；hr-host 进程或真实模型中 SQL 信号空闲尾延迟；大量并发/长稳 40 轮以上的额外压力（本轮回归保留既有 40 轮）；跨机 TEMP/回收 pid；W6.7 的 CLI/审批链、多图压缩、并发编辑竞争；动态 tg 授予/撤销归档 Edit（契约无 edit 动词）；同 holder/target/right/level 的双动态来源（权限库拒绝重复授权）；在途 SQL 信号 payload 撤销清洗窗口的真实端到端反例（防御性分支）。

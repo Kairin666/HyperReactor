@@ -5,7 +5,7 @@
 //! supported archive backings of ArchiveHost: the default `ephemeral` private
 //! temp file and a `durable` archive.path file. Reported:
 //!   * enqueue latency of ArchiveHost::commit (host-thread call, returns once queued),
-//!   * visibility latency from commit() to a successful bounded await_writes,
+//!   * time spent in a successful bounded await_writes after commit() returns,
 //!   * bounded sql_query latency (Rows/Empty answers; includes the watermark ledger),
 //!   * on-disk bytes of db + -wal + -shm while the host is open after the batch.
 //! This is a single non-interleaved run: use it as an order-of-magnitude check,
@@ -35,12 +35,22 @@ fn point(index: usize) -> Arc<CachePoint> {
 
 fn micros(d: Duration) -> f64 { d.as_secs_f64() * 1_000_000.0 }
 
+/// One-based nearest rank for a nonempty batch, as in the host reports.
 fn percentile(sorted: &[f64], p: usize) -> f64 {
-    let index = ((sorted.len() * p) / 100).min(sorted.len().saturating_sub(1));
-    sorted[index]
+    let rank = (sorted.len() as u128 * p as u128).div_ceil(100) as usize;
+    sorted[rank - 1]
 }
 
-fn bench(label: &str, mut host: ArchiveHost, samples: usize) {
+#[test]
+fn quantiles_use_one_based_nearest_ranks() {
+    let sorted: Vec<f64> = (1..=200).map(f64::from).collect();
+    assert_eq!(percentile(&sorted[..60], 50), 30.0);
+    assert_eq!(percentile(&sorted[..61], 50), 31.0);
+    assert_eq!(percentile(&sorted, 99), 198.0);
+    assert_eq!(percentile(&sorted[..1], 99), 1.0);
+}
+
+fn bench(label: &str, host: ArchiveHost, samples: usize) {
     let location = host.location().expect("wired").to_owned();
     // Warm-up: the first commit also creates the payload/checkpoint for the root.
     host.commit(None, point(usize::MAX)).expect("warm-up commit");
