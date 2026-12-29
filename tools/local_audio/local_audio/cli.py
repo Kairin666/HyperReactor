@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from .asr import (
     AsrError,
@@ -69,13 +69,14 @@ def _add_worker_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--energy-threshold", type=float, default=0.02)
 
 
-def _build_worker(args: argparse.Namespace) -> LocalAudioWorker:
+def _build_backend(args: argparse.Namespace) -> Any:
+    """Construct the one expensive ASR backend (kept resident by serve-jsonl)."""
     cache = args.cache_dir or os.environ.get("HR_LOCAL_AUDIO_CACHE")
     if args.asr == "faster-whisper":
         if not cache:
             raise AsrError("cache_dir_required", "set --cache-dir or HR_LOCAL_AUDIO_CACHE")
         download_root = os.path.join(cache, "models", "faster-whisper")
-        backend: Any = FasterWhisperBackend(
+        return FasterWhisperBackend(
             args.model,
             device=args.device,
             gpu_budget_mib=args.gpu_budget_mib,
@@ -87,23 +88,31 @@ def _build_worker(args: argparse.Namespace) -> LocalAudioWorker:
             partial_beam_size=args.partial_beam_size,
             local_files_only=args.local_files_only,
         )
-    else:
-        model_dir = args.model_dir
-        if not model_dir:
-            if not cache:
-                raise AsrError("cache_dir_required", "set --cache-dir, --model-dir or HR_LOCAL_AUDIO_CACHE")
-            model_dir = os.path.join(cache, "models", "sherpa", SHERPA_DIR)
-        backend = SherpaOnlineBackend(model_dir, device=args.device, num_threads=args.num_threads)
+    model_dir = args.model_dir
+    if not model_dir:
+        if not cache:
+            raise AsrError("cache_dir_required", "set --cache-dir, --model-dir or HR_LOCAL_AUDIO_CACHE")
+        model_dir = os.path.join(cache, "models", "sherpa", SHERPA_DIR)
+    return SherpaOnlineBackend(model_dir, device=args.device, num_threads=args.num_threads)
 
+
+def _build_vad(args: argparse.Namespace) -> Any:
+    """Construct a fresh streaming VAD; a flushed VAD instance is closed."""
     if args.vad == "silero":
+        cache = args.cache_dir or os.environ.get("HR_LOCAL_AUDIO_CACHE")
         silero = args.silero_model
         if not silero:
             if not cache:
                 raise AsrError("cache_dir_required", "set --silero-model or HR_LOCAL_AUDIO_CACHE")
             silero = os.path.join(cache, "models", "silero", "silero_vad.onnx")
-        vad: Any = SileroVad(silero)
-    else:
-        vad = EnergyVad(threshold_rms=args.energy_threshold)
+        return SileroVad(silero)
+    return EnergyVad(threshold_rms=args.energy_threshold)
+
+
+def _build_worker(args: argparse.Namespace, *, backend: Any = None) -> LocalAudioWorker:
+    if backend is None:
+        backend = _build_backend(args)
+    vad = _build_vad(args)
 
     source = SourceInfo(
         kind="wav_file_chunks",
@@ -326,33 +335,58 @@ def _cmd_run_wav(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_serve_jsonl(args: argparse.Namespace) -> int:
-    worker = _build_worker(args)
-    print(json.dumps({"event": "ready", "schema": "hyperreactor.local_audio.jsonl_worker/1", "stats": worker.stats()}, ensure_ascii=False), flush=True)
-    for raw_line in sys.stdin:
+def serve_jsonl(
+    make_session: Callable[[], LocalAudioWorker],
+    lines: Iterable[str],
+    emit: Callable[[dict[str, Any]], None],
+    *,
+    chunk_ms: int = 100,
+    pace: bool = False,
+) -> int:
+    """Serve stats/transcribe/shutdown JSONL with one resident ASR backend.
+
+    make_session must return a fresh LocalAudioWorker sharing the already
+    loaded backend. A flushed pipeline/VAD is closed, so every transcribe
+    request gets a fresh VAD, pipeline, queue, bridge and host mirror while
+    the expensive model backend stays resident. Requests are independent
+    transcripts; utterance ids restart from first_utterance_id per request.
+    """
+    worker = make_session()
+    emit({"event": "ready", "schema": "hyperreactor.local_audio.jsonl_worker/1", "stats": worker.stats()})
+    for raw_line in lines:
         line = raw_line.strip()
         if not line:
             continue
         try:
             req = json.loads(line)
         except json.JSONDecodeError:
-            print(json.dumps({"event": "error", "code": "invalid_json"}), flush=True)
+            emit({"event": "error", "code": "invalid_json"})
+            continue
+        if not isinstance(req, dict):
+            emit({"event": "error", "code": "invalid_request"})
             continue
         op = req.get("op")
         try:
             if op == "stats":
-                print(json.dumps({"event": "stats", "stats": worker.stats()}, ensure_ascii=False), flush=True)
+                emit({"event": "stats", "stats": worker.stats()})
             elif op == "transcribe":
                 wav_path = req.get("wav")
                 if not wav_path:
-                    print(json.dumps({"event": "error", "code": "wav_required"}), flush=True)
+                    emit({"event": "error", "code": "wav_required"})
                     continue
                 wav = read_wav_pcm16(wav_path)
-                source = SourceInfo("wav_file_chunks", wav.source_id, TARGET_RATE, 1, "monotonic_us", bool(req.get("pace", False)))
-                worker.source = source
-                worker.pipeline.source = source
-                worker.bridge.source = source
-                events, results, wall_ms = run_wav(worker, wav, int(req.get("chunk_ms", args.chunk_ms)), bool(req.get("pace", args.pace)))
+                request_pace = bool(req.get("pace", pace))
+                source = SourceInfo("wav_file_chunks", wav.source_id, TARGET_RATE, 1, "monotonic_us", request_pace)
+                session_worker = make_session()
+                session_worker.source = source
+                session_worker.pipeline.source = source
+                session_worker.bridge.source = source
+                events, results, wall_ms = run_wav(
+                    session_worker, wav, int(req.get("chunk_ms", chunk_ms)), request_pace
+                )
+                # Only adopt the session after it completed successfully;
+                # the next transcribe still constructs another new session.
+                worker = session_worker
                 response = {
                     "event": "transcribe_result",
                     "source_id": wav.source_id,
@@ -369,17 +403,31 @@ def _cmd_serve_jsonl(args: argparse.Namespace) -> int:
                     ],
                     "stats": worker.stats(),
                 }
-                print(json.dumps(response, ensure_ascii=False), flush=True)
+                emit(response)
             elif op == "shutdown":
-                print(json.dumps({"event": "bye"}), flush=True)
+                emit({"event": "bye"})
                 break
             else:
-                print(json.dumps({"event": "error", "code": "unknown_op"}), flush=True)
+                emit({"event": "error", "code": "unknown_op"})
         except AsrError as error:
-            print(json.dumps({"event": "error", **error.to_dict()}, ensure_ascii=False), flush=True)
+            emit({"event": "error", **error.to_dict()})
         except Exception as error:
-            print(json.dumps({"event": "error", "code": type(error).__name__, "message": str(error)[:200]}), flush=True)
+            emit({"event": "error", "code": type(error).__name__, "message": str(error)[:200]})
     return 0
+
+
+def _cmd_serve_jsonl(args: argparse.Namespace) -> int:
+    # One loaded backend for the whole process lifetime; VAD + pipeline etc.
+    # are per request and never reuse a flushed instance.
+    backend = _build_backend(args)
+
+    def make_session() -> LocalAudioWorker:
+        return _build_worker(args, backend=backend)
+
+    def emit(obj: dict[str, Any]) -> None:
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+    return serve_jsonl(make_session, sys.stdin, emit, chunk_ms=args.chunk_ms, pace=args.pace)
 
 
 def _cmd_probe_microphone(args: argparse.Namespace) -> int:
