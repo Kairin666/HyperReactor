@@ -1,0 +1,33 @@
+{
+  "schema": "hyperreactor.local_audio.microphone_probe/1",
+  "runtime": {
+    "os": "Windows 11 x64",
+    "python": "3.14.4",
+    "sounddevice": "0.5.6",
+    "portaudio": "V19.7.0-devel (1246976)"
+  },
+  "default_input_probe": {
+    "opened": true,
+    "device_class": "laptop microphone array (default input, hostapi 0)",
+    "requested_sample_rate_hz": 16000,
+    "capture_seconds": 0.5,
+    "frames": 8000,
+    "rms_dbfs": -60.63,
+    "peak": 0.01328,
+    "raw_audio_saved": false,
+    "used_for_asr_evidence": false,
+    "note": "a real microphone stream opened and returned samples; stats only, no raw audio saved, no speech-ASR claim from this capture"
+  },
+  "loopback_attempt": {
+    "device_class": "reported input of Senary Audio output, candidate loopback, hostapi 3 (WDM-KS)",
+    "opened": false,
+    "error_real": "PortAudioError: Error opening InputStream: Unanticipated host error [PaErrorCode -9999]: Blocking API not supported yet [Windows WDM-KS error -9999]",
+    "raw_audio_saved": false,
+    "note": "loopback is not verified; WAV chunk replay is the ASR evidence input"
+  },
+  "unverified": [
+    "live microphone speech -> VAD -> ASR end-to-end accuracy",
+    "WASAPI loopback capture",
+    "co-residency with an OCR worker (stats/refusal interfaces exist; joint run not yet performed)"
+  ]
+}

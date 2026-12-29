@@ -1,0 +1,357 @@
+import numpy as np
+import pytest
+
+from local_audio import (
+    BackendInfo,
+    BoundedTranscriptQueue,
+    ControlEvent,
+    LocalAudioWorker,
+    QueueFullError,
+    SourceInfo,
+    TranscriptEvent,
+    VoiceBridge,
+    VoiceGateMirror,
+    VoiceHostMirror,
+)
+from helpers import (
+    ManualClock,
+    SR,
+    make_event,
+    make_worker,
+    silence,
+    tone,
+    two_turn_audio,
+)
+
+
+def collect(worker, audio, *, chunk_size=1600, clock=None, step_us=0):
+    events = []
+    results = []
+    for start in range(0, len(audio), chunk_size):
+        if clock is not None and step_us:
+            clock.advance(step_us)
+        results.extend(worker.submit_chunk(audio[start : start + chunk_size]))
+        events.extend(worker.pipeline.last_events)
+    results.extend(worker.finish())
+    events.extend(worker.pipeline.last_events)
+    return events, results
+
+
+def test_partial_revisions_final_timestamps_source_and_merged_admission():
+    clock = ManualClock(1_000_000)
+    worker = make_worker(clock, admission_open=False, max_pending=2)
+    audio = np.concatenate([tone(800), silence(600)])
+    events, results = collect(worker, audio, clock=clock, step_us=25_000)
+    partials = [e for e in events if e.kind == "partial"]
+    finals = [e for e in events if e.kind == "final"]
+    assert len(partials) >= 2, "the fake ASR revises its text at the 200 ms cadence"
+    assert len(finals) == 1
+    uid = finals[0].utterance_id
+    assert all(e.utterance_id == uid for e in partials + finals)
+    assert [e.revision for e in partials] == list(range(1, len(partials) + 1))
+    assert len({e.text for e in partials}) == len(partials), "each partial revision changes text"
+    assert finals[0].revision == len(partials) + 1
+    assert finals[0].is_final and not partials[0].is_final
+    assert finals[0].text.startswith("final ") and finals[0].confidence == 0.75
+    # timestamps, TTLs, source and backend provenance on every emitted event
+    previous_created = 0
+    for e in events:
+        assert e.created_at_us >= previous_created
+        previous_created = e.created_at_us
+        assert e.valid_until_us - e.created_at_us == (5_000_000 if e.kind == "partial" else 10_000_000)
+        assert e.ttl_us == (5_000_000 if e.kind == "partial" else 10_000_000)
+        assert e.audio_end_us > e.audio_start_us
+        assert e.audio_start_us >= 0
+        assert e.source.kind == "synthetic" and e.source.id == "unit-test-synthetic"
+        assert e.source.sample_rate_hz == 16000 and e.source.channels == 1
+        assert e.backend.asr == "fake-length-asr" and e.backend.vad == "energy_rms"
+        d = e.to_dict()
+        assert d["schema"] == "hyperreactor.local_audio.transcript/1"
+        assert d["source"]["kind"] == "synthetic" and d["ttl_us"] == e.ttl_us
+    assert [e.audio_end_us for e in partials + finals] == sorted(e.audio_end_us for e in partials + finals)
+    assert finals[0].audio_end_us > partials[-1].audio_end_us or finals[0].audio_end_us == partials[-1].audio_end_us
+    # ack timeline while the simulated voice lane is full: first Queued, revisions Updated, final Finalized
+    assert [(r.event_kind, r.ack.kind, r.ack.reason) for r in results] == (
+        [("partial", "Queued", "voice_slots")]
+        + [("partial", "Updated", None)] * (len(partials) - 1)
+        + [("final", "Finalized", None)]
+    )
+    assert all(r.ack.queue_len == 1 for r in results)
+    assert results[-1].ack.text_bytes == len(finals[0].text.encode("utf-8"))
+    assert worker.host.dispatched == []
+    assert len(worker.host.events_named("voice.query.finalized")) == 1
+    assert len(worker.host.events_named("voice.query.updated")) == len(partials) - 1
+    # capacity frees -> exactly one round carries the FINAL bounded text and final seq
+    worker.host.set_admission(True)
+    assert worker.host.try_admit_front(clock()) == ("started", 1)
+    assert len(worker.host.dispatched) == 1
+    sent = worker.host.dispatched[0]
+    assert sent.utterance_id == uid and sent.text == finals[0].text
+    assert sent.confidence == finals[0].confidence and sent.at_us == finals[0].created_at_us
+    assert sent.seq == results[-1].ack.seq
+    # front-end late-revision guard: nothing after the final reaches the host
+    late = make_event(
+        "partial", utterance_id=uid, revision=len(partials) + 5, text="late",
+        created_at_us=clock(), ttl_us=5_000_000,
+    )
+    before_events = len(worker.host.events)
+    res = worker.bridge.handle(late, clock())
+    assert res.status == "late_after_final" and res.reason == "utterance_closed"
+    assert res.ack is None and len(worker.host.events) == before_events
+    assert worker.pipeline.stats()["partial_events"] == len(partials)
+    assert worker.pipeline.stats()["final_events"] == 1
+
+
+def test_event_validity_window_is_enforced_before_gate_and_host():
+    clock = ManualClock(1_000_000)
+    host = VoiceHostMirror()
+    bridge = VoiceBridge(VoiceGateMirror(), host, clock)
+    expires = clock() + 1000
+    event = make_event("partial", utterance_id=5, revision=1, created_at_us=clock(), valid_until_us=expires)
+    clock.now_us = expires - 1
+    ok = bridge.handle(event, clock())
+    assert ok.status == "submitted" and ok.ack.kind == "Accepted" and bridge._next_seq == 1
+    # second utterance with an already-expired event: gate/host/seq untouched
+    expired = make_event("final", utterance_id=6, revision=1, created_at_us=clock(), valid_until_us=expires)
+    clock.now_us = expires
+    seq_before = bridge._next_seq
+    events_before = len(host.events)
+    res = bridge.handle(expired, clock())
+    assert (res.status, res.reason) == ("expired", "stale_event")
+    assert res.ack is None and res.indication is None
+    assert bridge._next_seq == seq_before and len(host.events) == events_before
+    assert host.state.pending_len() == 0 and len(host.dispatched) == 1
+    # explicit now_us overrides the clock for the half-open check
+    late = bridge.handle(make_event("partial", utterance_id=7, revision=1, created_at_us=0, valid_until_us=10), now_us=10)
+    assert (late.status, late.reason) == ("expired", "stale_event")
+    # direct host construction guard still allows at_us=0 data timestamp
+    assert VoiceGateMirror().query(1, 8, "hi", None, 0).at_us == 0
+
+
+def test_bridge_guards_revision_and_gate_errors_do_not_reach_host():
+    clock = ManualClock(10_000_000)
+    host = VoiceHostMirror(admission_open=False)
+    bridge = VoiceBridge(VoiceGateMirror(), host, clock)
+    e1 = make_event("partial", utterance_id=9, revision=2, text="ok", created_at_us=clock(), ttl_us=10_000_000)
+    r1 = bridge.handle(e1, clock())
+    assert r1.status == "submitted" and r1.ack.kind == "Queued"
+    # same or lower revision is stale at the trusted front end; no seq consumed
+    seq_before = bridge._next_seq
+    r2 = bridge.handle(make_event("partial", utterance_id=9, revision=2, text="again", created_at_us=clock(), ttl_us=10_000_000), clock())
+    assert (r2.status, r2.reason) == ("stale_revision", "non_monotonic_revision")
+    assert bridge._next_seq == seq_before and r2.ack is None
+    # gate boundaries still apply even for typed events: 1 MiB+ text is typed rejected
+    huge = make_event("partial", utterance_id=11, revision=1, text="x" * 1_048_577, created_at_us=clock(), ttl_us=10_000_000)
+    r3 = bridge.handle(huge, clock())
+    assert (r3.status, r3.reason) == ("gate_rejected", "transcript_too_large")
+    assert r3.ack is None and not host.state.is_known(11) and host.state.pending_len() == 1
+
+
+def test_bounded_queue_coalesces_evicts_prioritizes_finals_and_refuses_full_of_finals():
+    queue = BoundedTranscriptQueue(3)
+    for uid in range(1, 6):
+        outcome = queue.offer(make_event("partial", utterance_id=uid, revision=1, text=f"p{uid}", created_at_us=100, ttl_us=10_000))
+        assert len(queue) <= 3
+    assert [e.utterance_id for e in queue.items()] == [3, 4, 5]
+    assert queue.counters["dropped_oldest_partials"] == 2
+    assert queue.offer(make_event("partial", utterance_id=4, revision=2, text="p4new", created_at_us=100, ttl_us=10_000)) == "coalesced_partial"
+    assert [e.utterance_id for e in queue.items()] == [3, 4, 5]
+    assert queue.items()[1].revision == 2 and queue.items()[1].text == "p4new"
+    assert queue.counters["coalesced_partials"] == 1 and len(queue) <= 3
+    # finals evict queued partials, never each other
+    assert queue.offer(make_event("final", utterance_id=6, revision=2, text="f6", created_at_us=100, ttl_us=10_000)) == "queued_evicting_partial_for_final"
+    assert [e.utterance_id for e in queue.items()] == [4, 5, 6]
+    assert queue.offer(make_event("final", utterance_id=7, revision=1, text="f7", created_at_us=100, ttl_us=10_000)) == "queued_evicting_partial_for_final"
+    assert queue.offer(make_event("final", utterance_id=8, revision=1, text="f8", created_at_us=100, ttl_us=10_000)) == "queued_evicting_partial_for_final"
+    assert [e.utterance_id for e in queue.items()] == [6, 7, 8]
+    assert queue.counters["evicted_partials_for_final"] == 3
+    with pytest.raises(QueueFullError) as err:
+        queue.offer(make_event("final", utterance_id=9, revision=1, text="f9", created_at_us=100, ttl_us=10_000))
+    assert err.value.code == "queue_full"
+    with pytest.raises(QueueFullError):
+        queue.offer(make_event("partial", utterance_id=10, revision=1, text="p10", created_at_us=100, ttl_us=10_000))
+    assert len(queue) == 3 and [e.utterance_id for e in queue.items()] == [6, 7, 8]
+    assert queue.counters["refused_full"] == 2
+    drained = queue.drain(1000)
+    assert [e.utterance_id for e in drained] == [6, 7, 8] and len(queue) == 0
+    assert queue.counters["drained"] == 3
+
+
+def test_queue_drain_drops_expired_events_without_submission():
+    queue = BoundedTranscriptQueue(4)
+    queue.offer(make_event("partial", utterance_id=1, revision=1, text="old", created_at_us=100, ttl_us=50))
+    queue.offer(make_event("partial", utterance_id=2, revision=1, text="new", created_at_us=100, ttl_us=1000))
+    assert [e.utterance_id for e in queue.drain(150)] == [2]
+    assert queue.counters["expired_on_drain"] == 1 and queue.counters["drained"] == 1
+
+
+def test_worker_paused_consumer_keeps_backlog_bounded_and_coalesces_partials():
+    clock = ManualClock(2_000_000)
+    worker = make_worker(clock, auto_drain=False, max_queue=2, admission_open=False,
+                         partial_interval_ms=100, partial_min_audio_ms=100)
+    audio = np.concatenate([tone(800), silence(600)])
+    max_len = 0
+    all_events = []
+    for start in range(0, len(audio), 1600):
+        clock.advance(25_000)
+        worker.submit_chunk(audio[start : start + 1600])
+        all_events.extend(worker.pipeline.last_events)
+        max_len = max(max_len, len(worker.queue))
+        assert len(worker.queue) <= 2
+    worker.finish()
+    all_events.extend(worker.pipeline.last_events)
+    assert max_len <= 2
+    assert worker.queue.counters["coalesced_partials"] >= 1
+    assert worker.queue.counters["offered"] == worker.pipeline.stats()["partial_events"] + worker.pipeline.stats()["final_events"]
+    assert worker.host.dispatched == []
+    queued_before_drain = len(worker.queue)
+    assert queued_before_drain == 2
+    drained_results = worker.drain(clock())
+    assert len(drained_results) == 2
+    assert [r.event_kind for r in drained_results] == ["partial", "final"]
+    assert [r.ack.kind for r in drained_results] == ["Queued", "Finalized"]
+    # Earlier superseded partials never reached the host; only newest text did.
+    assert len(worker.host.events_named("voice.query.updated")) == 0
+    final_event = [e for e in all_events if e.kind == "final"][0]
+    assert worker.host.state.pending_of(1001).text == final_event.text
+    worker.host.set_admission(True)
+    assert worker.host.try_admit_front(clock())[0] == "started"
+    assert worker.host.dispatched[0].text == final_event.text
+
+
+def test_admitted_first_partial_makes_later_revisions_and_final_duplicate():
+    clock = ManualClock(3_000_000)
+    worker = make_worker(clock, admission_open=True)
+    events, results = collect(worker, np.concatenate([tone(800), silence(600)]), clock=clock, step_us=25_000)
+    partials = [e for e in events if e.kind == "partial"]
+    finals = [e for e in events if e.kind == "final"]
+    assert len(partials) >= 2 and len(finals) == 1
+    assert results[0].ack.kind == "Accepted" and results[0].ack.round == 1
+    assert all(r.ack.kind == "Duplicate" for r in results[1:])
+    # Existing Host semantics: the first partial already became the request;
+    # later partials/final do not modify it and final is not retroactive.
+    assert len(worker.host.dispatched) == 1
+    assert worker.host.dispatched[0].text == partials[0].text
+    assert worker.host.dispatched[0].text != finals[0].text
+    assert not worker.host.state.is_finalized(1001)
+    assert worker.host.events_named("voice.query.finalized") == []
+
+
+def test_barge_in_redirect_mid_speech_cancels_active_round_and_new_utterance_starts():
+    clock = ManualClock(4_000_000)
+    worker = make_worker(clock, admission_open=True, barge_in_mode="redirect")
+    events, results = collect(worker, two_turn_audio(800, 600, 800), clock=clock, step_us=25_000)
+    partials = [e for e in events if e.kind == "partial"]
+    finals = [e for e in events if e.kind == "final"]
+    uids = sorted({e.utterance_id for e in events})
+    assert uids == [1001, 1002], "the second VAD segment is a new utterance"
+    assert len([e for e in finals if e.utterance_id == 1001]) == 1
+    assert len([e for e in finals if e.utterance_id == 1002]) == 1
+    # control result is emitted at speech onset, before the new utterance's partial
+    idx = next(i for i, r in enumerate(results) if r.event_kind == "barge_in_redirect")
+    assert results[idx].indication.kind == "redirect" and not results[idx].indication.is_final
+    assert results[idx].ack.kind == "Redirected"
+    assert results[idx].ack.superseded == [1001]
+    assert results[idx].ack.cancelled_rounds == [1]
+    assert results[idx].ack.ignored == []
+    assert all(r.event_kind in ("partial", "final") for r in results[:idx])
+    assert results[idx + 1].event_kind == "partial" and results[idx + 1].utterance_id == 1002
+    assert results[idx + 1].ack.kind == "Accepted" and results[idx + 1].ack.round == 2
+    # first round was cancelled before its final was admitted; its late revisions are no-ops
+    assert results[0].ack.kind == "Accepted" and results[0].ack.round == 1
+    old_tail = [r for r in results[:idx] if r.utterance_id == 1001][1:]
+    assert old_tail and all(r.ack.kind == "Duplicate" for r in old_tail)
+    assert worker.host.rounds[1]["status"] == "ended"
+    assert worker.host.rounds[1]["outcome"] == "voice_redirect"
+    assert worker.host.active_voice_ids() == [1002]
+    assert [d.round for d in worker.host.dispatched] == [1, 2]
+    assert [d.utterance_id for d in worker.host.dispatched] == [1001, 1002]
+    assert worker.barge_in_events and len(worker.barge_in_events) == 1
+    # a late event for the redirected utterance is closed at the front end
+    late = make_event("final", utterance_id=1001, revision=99, text="late old final",
+                      created_at_us=clock(), ttl_us=10_000_000)
+    seq_before = worker.bridge._next_seq
+    res = worker.bridge.handle(late, clock())
+    assert res.status == "late_after_final" and res.reason == "utterance_closed"
+    assert worker.bridge._next_seq == seq_before
+    assert worker.host.state.is_finalized(1001) is False
+    redirected = worker.host.events_named("voice.redirected")
+    assert len(redirected) == 1 and redirected[0]["reason"] == "voice_redirect"
+    assert "late" not in repr(worker.host.events)
+
+
+def test_barge_in_stop_is_deterministic_and_estops_later_speech():
+    clock = ManualClock(5_000_000)
+    worker = make_worker(clock, admission_open=True, barge_in_mode="stop")
+    events, results = collect(worker, two_turn_audio(800, 600, 800), clock=clock, step_us=25_000)
+    idx = next(i for i, r in enumerate(results) if r.event_kind == "barge_in_stop")
+    stop_result = results[idx]
+    assert stop_result.indication.kind == "stop" and not stop_result.indication.is_final
+    assert stop_result.ack.kind == "Stopped" and stop_result.ack.reason == "voice_stop"
+    assert stop_result.indication.reason == "barge_in_stop"
+    assert all(r.ack.kind != "Rejected" for r in results[:idx])
+    new_tail = [r for r in results[idx + 1 :] if r.utterance_id == 1002]
+    assert new_tail and all(r.ack.kind == "Rejected" and r.ack.reason == "estopped" for r in new_tail)
+    assert worker.host.estopped == "voice_stop"
+    assert worker.host.rounds[1]["outcome"] == "voice_stop"
+    assert len(worker.host.dispatched) == 1 and worker.host.dispatched[0].utterance_id == 1001
+    assert len(worker.host.events_named("estop")) == 1
+    assert worker.host.events_named("estop")[0] == {"reason": "voice_stop", "source": "voice"}
+    assert worker.host.events_named("voice.stopped")[0]["detail"] == "barge_in_stop"
+    assert worker.host.events_named("voice.stopped")[0]["reason"] == "voice_stop"
+    assert len(worker.host.events_named("voice.stopped")) == 1
+    # the audio pipeline still emitted local transcript hypotheses for the
+    # second turn; they just never become host work after Stop.
+    assert [e.kind for e in events if e.utterance_id == 1002].count("final") == 1
+
+
+def test_permission_withdrawal_rejects_new_final_without_closure_and_fresh_id_works():
+    clock = ManualClock(6_000_000)
+    worker = make_worker(clock, admission_open=True)
+    worker.host.revoke("fire")
+    event = make_event("final", utterance_id=77, revision=1, text="final without fire",
+                       created_at_us=clock(), ttl_us=10_000_000)
+    res = worker.bridge.handle(event, clock())
+    assert (res.status, res.reason) == ("host_rejected", "no_fire")
+    assert res.ack.kind == "Rejected" and res.ack.reason == "no_fire"
+    assert worker.host.dispatched == []
+    assert not worker.host.state.is_finalized(77)
+    assert worker.host.events_named("voice.query.finalized") == []
+    worker.host.grant("fire")
+    fresh = make_event("final", utterance_id=78, revision=1, text="fresh final",
+                       created_at_us=clock(), ttl_us=10_000_000)
+    fresh_res = worker.bridge.handle(fresh, clock())
+    assert fresh_res.ack.kind == "Accepted" and fresh_res.ack.round == 1
+    assert len(worker.host.dispatched) == 1 and worker.host.dispatched[0].utterance_id == 78
+
+
+def test_permission_withdrawal_after_pending_audio_partial_blocks_admission_and_later_audio():
+    clock = ManualClock(7_000_000)
+    worker = make_worker(clock, admission_open=False, max_pending=4)
+    # first 400 ms of tone is enough for VAD confirmation and one partial
+    first_chunk = np.concatenate([tone(400), silence(80)])
+    res1 = []
+    ev1 = []
+    for start in range(0, len(first_chunk), 1600):
+        clock.advance(25_000)
+        res1.extend(worker.submit_chunk(first_chunk[start : start + 1600]))
+        ev1.extend(worker.pipeline.last_events)
+    assert any(e.kind == "partial" for e in ev1)
+    assert res1[0].ack.kind == "Queued" and res1[0].ack.reason == "voice_slots"
+    assert worker.host.state.pending_len() == 1 and worker.host.dispatched == []
+    # revoke the owner's fire grant while its utterance is still pending
+    worker.host.revoke("fire")
+    worker.host.set_admission(True)
+    outcome = worker.host.try_admit_front(clock())
+    assert outcome == ("rejected", "no_fire")
+    assert worker.host.state.pending_len() == 0 and worker.host.dispatched == []
+    assert any(e["reason"] == "no_fire" for e in worker.host.events_named("voice.rejected"))
+    # keep streaming the same utterance: it is now known-but-not-pending, so
+    # revisions/final are Duplicate no-ops forever (and never get dispatched).
+    rest = np.concatenate([tone(500), silence(700)])
+    events, results = collect(worker, rest, clock=clock, step_us=25_000)
+    assert any(e.kind == "final" for e in events)
+    assert results and all(r.ack.kind == "Duplicate" for r in results)
+    assert worker.host.dispatched == []
+    assert not worker.host.state.is_finalized(1001)
+    assert worker.host.events_named("voice.query.finalized") == []
