@@ -212,6 +212,9 @@ fn combined_winner_applied_archive_commit_and_late_pending_hardkill_recovers_wit
     assert!(host.rounds().is_empty() && host.llm_rounds().is_empty(), "no old rounds restored");
     assert_eq!(host.deliver(Event::ExternalChannel { channel: "flow".into() }, NOW + 50_000), 0, "paused recovery ignores new delivery");
     host.step(NOW + 51_000);
+    // A restarted host needs its own scene observation. Wait while still
+    // paused so a fast fresh click cannot race the initial device reply.
+    until(&mut host, NOW + 51_000, |h| h.scene().observed);
     assert_eq!(transport.requests().len(), 0, "paused step issues no model request");
     assert!(device.acts().is_empty(), "paused step issues no device action");
     assert_eq!(host.device_receipts().count(), 2, "still exactly winner+late receipts");
