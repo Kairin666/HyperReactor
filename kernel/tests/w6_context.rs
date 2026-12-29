@@ -838,6 +838,77 @@ fn suffix_text(request: &ModelRequest) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn partial_revoke_keeps_authorized_program_text_until_the_producer_stops() {
+    let mut world = World::new(
+        HostConfig::default(),
+        vec![vec![completed()]; 3],
+        program_reporter(),
+    );
+    let mut config = program_trigger("prog");
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    let producer = world.register(1, config);
+    let reader = world.register(
+        0,
+        model_trigger("read", vec![program_block("program:17.report")]),
+    );
+    let manager = world
+        .host
+        .register(
+            2,
+            Ring::System,
+            Rights::ALL,
+            Arc::new(text_trigger("admin")),
+            world.now,
+        )
+        .unwrap();
+    world.host.allow_root(reader, producer, "read").unwrap();
+    for right in ["hid", "stop", "run"] {
+        world.host.allow_root(manager, producer, right).unwrap();
+    }
+    world.deliver("prog");
+    world.settle();
+    let revoke = |world: &mut World, command: &str| {
+        let h = world.host.harness_mut();
+        let mut turn = h
+            .kernel_mut()
+            .trigger(
+                manager,
+                Event::ExternalChannel {
+                    channel: "admin".into(),
+                },
+                world.now,
+                || true,
+            )
+            .unwrap();
+        h.tg(&mut turn, command, world.now).unwrap();
+        h.kernel_mut().fail(turn);
+        world.settle();
+    };
+    revoke(&mut world, "revoke T2 hid");
+    assert!(!world.host.kernel().permits(producer, Rights::HID));
+    assert!(world.host.kernel().permits(producer, Rights::RUN));
+    world.deliver("read");
+    world.settle();
+
+    world.host.withdraw_root(reader, producer, "read");
+    world.deliver("read");
+    world.settle();
+
+    revoke(&mut world, "revoke T2 run");
+    world.deliver("read");
+    world.settle();
+    let requests = world.transport.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(suffix_text(&requests[0]).contains("program says hi"));
+    assert!(suffix_text(&requests[1]).contains("not authorized"));
+    assert!(suffix_text(&requests[2]).contains("producer stopped"));
+    for request in &requests[1..] {
+        assert!(!suffix_text(request).contains("program says hi"));
+    }
+    assert_eq!(world.events(EventKind::ProgramStarted).len(), 1);
+}
+
+#[test]
 fn program_output_failure_does_not_publish_unpermitted_free_text() {
     let registry = program_reporter_with(Arc::new(|ctx| {
         ctx.text("partial marker");

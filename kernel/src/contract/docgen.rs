@@ -54,7 +54,7 @@ const EVENT_MEANING: &[(ConfigEventKind, &str)] = &[
     (ConfigEventKind::Deleted, "`delete Tn`，撤销该代实例的全部运行权限并终止"),
     (ConfigEventKind::Expired, "到达 `limits.expires_at_us`"),
     (ConfigEventKind::Exhausted, "`limits.max_fires` 用尽"),
-    (ConfigEventKind::Revoked, "撤权使实例停摆，例如撤 FIRE"),
+    (ConfigEventKind::Revoked, "note 为能力名列表时仅撤对应能力，fire 表示停发射，缺省表示内核终止实例"),
 ];
 
 const LEVEL_MEANING: &[(Level, &str, &str)] = &[

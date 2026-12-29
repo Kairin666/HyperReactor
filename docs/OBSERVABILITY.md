@@ -47,7 +47,7 @@ pub struct ObsEvent {
 |---|---|---|
 | `trigger.created` | `config_version`（或 `version`）、`source`、`status`、`next_due_us` | 建立 Trigger 视图；状态缺省 `running` |
 | `trigger.config_changed` | `version`（或 `config_version`）、`actor`（或 `from`，操作者）、`changes[]{path,before,after}` | 更新配置版本；记录变更前后与操作者 |
-| `trigger.state_changed` | `from`、`to`、`error`、`next_due_us` | 更新状态、最近错误、下次到期 |
+| `trigger.state_changed` | `from`、`to`、`error`、`next_due_us` | 更新状态、最近错误、下次到期。`to=revoked` 且 `scope=capabilities` 时仅记录撤权，`note` 列出收回的能力，`actor` 标明操作者。保留当前运行状态，不发 `trigger.finished` |
 | `trigger.fired` | `next_due_us` | 发射计数 +1；更新下次到期 |
 | `trigger.pre_roll` | `lead_ms`（仅记录） | 预卷计数 +1 |
 | `trigger.finished` | `status`、`reason` | 状态缺省 `finished`；记录结束原因；清空下次到期 |
