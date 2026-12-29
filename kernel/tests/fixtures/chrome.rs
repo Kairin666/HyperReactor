@@ -3,6 +3,16 @@
 // Chrome delivered exactly one trusted click to the intended element.
 use super::*;
 
+// HRT_TEST_CHANNEL=msedge runs the same cases with the installed Microsoft
+// Edge channel instead of the default Chrome channel.
+fn test_channel(config: &mut Value) {
+    if let Ok(channel) = std::env::var("HRT_TEST_CHANNEL") {
+        if !channel.is_empty() {
+            config["device"]["channel"] = json!(channel);
+        }
+    }
+}
+
 // Chrome startup precedes registration and can consume the entire pre-roll
 // of an absolute first_ms. All five cases use one period from registration.
 // A large test clock offset exercises this boundary without a slow machine.
@@ -11,6 +21,7 @@ fn write_chrome_config(evidence: &Evidence, config: &mut Value) -> PathBuf {
         let start_us: u64 = raw.parse().expect("unsigned Chrome test clock offset");
         config["clock"] = json!({"start_us": start_us});
     }
+    test_channel(config);
     write_config(evidence, config)
 }
 

@@ -13,6 +13,15 @@ Run these commands from the repository root. Use a recent Rust toolchain, a C/C+
 
 The browser checks require Google Chrome. They use an isolated test page. Some cases send keyboard or pointer input to the browser fixture. Keep the default headless mode during other work. Do not pass private paths or real API keys.
 
+Set `HRT_TEST_CHANNEL=msedge` to run the same page and cases against the installed Microsoft Edge instead of the default Chrome channel (in PowerShell, set `$env:HRT_TEST_CHANNEL='msedge'` first):
+
+```sh
+HRT_TEST_CHANNEL=msedge node --test browser/adapter.test.mjs
+HRT_TEST_CHANNEL=msedge npm run test:browser
+```
+
+The adapter's `hello.caps.engine` reports the requested channel and the product and version of the engine that actually launched. The Node adapter suite is not part of `npm test`; run it directly when changing `browser/adapter.mjs`.
+
 Run `npm run test:browser -- wave2_active_vision` to check the 1,500 ms evidence window. A fresh, ephemeral ROI permits one click and the next view shows the new page. A committed image from the previous 2,500 ms tick or a click delayed by 2,700 ms produces one stale rejection and no adapter action. Set `HRT_TEST_SLOW_VISION_CLICK=1` to hold the successful click round open for 2,700 ms after navigation and verify that the next dependent round waits for completion.
 
 ## Focus a change

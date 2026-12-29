@@ -228,6 +228,7 @@ const caps = () => ({
   device: "browser",
   version: VERSION,
   protocol: PROTOCOL,
+  engine: { ...engine },
   ops: OPS,
   formats: ["jpeg", "png"],
   scales: ["css", "device"],
@@ -267,6 +268,27 @@ let browser = null;
 let context = null;
 let page = null;
 let browserPid = null;
+// Filled once the browser is launched, before any request is read: the
+// channel that was requested plus the engine identity it actually started.
+let engine = { channel, product: "", version: "" };
+
+async function describeEngine(started, channel) {
+  const info = { channel, product: "", version: "" };
+  if (!started) return info;
+  try {
+    info.version = started.version();
+    const cdp = await started.newBrowserCDPSession();
+    try {
+      const version = await cdp.send("Browser.getVersion");
+      if (typeof version?.product === "string") info.product = version.product;
+    } finally {
+      await cdp.detach().catch(() => {});
+    }
+  } catch (error) {
+    log("warn", `engine probe failed: ${error?.message ?? error}`);
+  }
+  return info;
+}
 let closing = false;
 let cdpSession = null;
 let mainFrameId = null;
@@ -1646,6 +1668,7 @@ async function main() {
     context = await browser.newContext({ viewport, deviceScaleFactor });
     page = await context.newPage();
   }
+  engine = await describeEngine(browser, channel);
 
   const cdp = await context.newCDPSession(page);
   await setupIsolatedWorld(cdp);
