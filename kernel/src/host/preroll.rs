@@ -3111,10 +3111,10 @@ impl PreRoll {
         } else {
             Vec::new()
         };
-        let mut pixel_buffers: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
+        let mut pixel_buffers: Vec<std::borrow::Cow<'_, [u8]>> = Vec::with_capacity(frames.len());
         for frame in &frames {
             match media::codec::rgba8(frame) {
-                Ok(borrowed) => pixel_buffers.push(borrowed.into_owned()),
+                Ok(borrowed) => pixel_buffers.push(borrowed),
                 Err(cause) => {
                     host.bus().emit(
                         now,
@@ -3127,6 +3127,13 @@ impl PreRoll {
                 }
             }
         }
+        let views: Vec<FrameView<'_>> = frames
+            .iter()
+            .zip(pixel_buffers.iter())
+            .filter_map(|(frame, pixels)| {
+                FrameView::new(frame.width, frame.height, pixels.as_ref(), frame.captured_us, frame.sequence)
+            })
+            .collect();
         let mut images = Vec::new();
         let mut image_formats = Vec::new();
         let mut skipped_formats = Vec::new();
@@ -3135,13 +3142,6 @@ impl PreRoll {
             let Ok(encoding) = Encoding::parse(format.as_str()) else {
                 continue;
             };
-            let views: Vec<FrameView<'_>> = frames
-                .iter()
-                .zip(pixel_buffers.iter())
-                .filter_map(|(frame, pixels)| {
-                    FrameView::new(frame.width, frame.height, pixels, frame.captured_us, frame.sequence)
-                })
-                .collect();
             let request = EncodeRequest {
                 frames: &views,
                 format: encoding,
