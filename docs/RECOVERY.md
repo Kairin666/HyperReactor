@@ -153,7 +153,7 @@ cargo test --offline --locked --all-features --manifest-path kernel/Cargo.toml -
 - `uncertain` 包括派发前的保守记录（`device_request`）和等待设备回执的动作（`device_effect`）。候选可能因资源冲突、依赖或守卫未通过而未发出。重启不重放动作，已经发生的物理效果不能回滚。轮次归属与设备所有权分别记录，详见 [OBSERVABILITY.md](OBSERVABILITY.md)。
 - `interrupted`：在途模型/模型请求等被中断的工作；同样报告一次，不把旧模型请求重放。`pending.dispatches` 中仍有 live 粒度的描述符会覆盖对应的粗粒度描述符；恢复报告不是设备收据。
 
-**组合崩溃窗口（真实子进程硬杀）。** 两个重叠轮次（模型轮或 Program 轮）与真实设备动作并存时，恢复只读 durable 文件且不重放；八个回归分别核对：
+**组合崩溃窗口（真实子进程硬杀）。** 两个重叠轮次（模型轮或 Program 轮）与真实设备动作并存时，恢复只读 durable 文件且不重放；九个回归分别核对：
 
 - winner 的点击已 Applied 且归档分支已提交、迟到轮只有 Pending 设备票据：winner 前缀保留，迟到轮的 Pending 收据恢复为 `uncertain` 并保留原 `action_id`/票据/轮次/归属（`kernel/tests/recovery_process/combined_winner_late.rs`）。
 - winner 的点击已 Applied 且归档分支已提交、迟到轮也已 Applied 但模型流未结束且未 abort 时被硬杀：两条收据都保持 `Applied`，`uncertain` 为空，`interrupted` 仅报告一条迟到 `model_request`（`kernel/tests/recovery_process/combined_late_applied.rs`）。
@@ -163,6 +163,7 @@ cargo test --offline --locked --all-features --manifest-path kernel/Cargo.toml -
 - winner 模型轮已提交、迟到轮是 Program 轮且其点击仍被设备适配器持有为 Pending 时硬杀：winner 收据保持 `Applied`，Program 收据恢复为 `Uncertain` 并保留归属，`abandoned` 仅一条 `program_request`，`uncertain` 仅一条 `device_effect`，`interrupted` 为空，winner 前缀保留；恢复后新交付分别产生新的模型请求与新的 Program 点击（`kernel/tests/recovery_process/combined_program_pending.rs`）。
 - winner 模型轮已提交、迟到轮是 Program 轮且其点击已 `Applied` 但 Program 轮体尚未结束时硬杀：两条收据都保持 `Applied` 并保留归属，`abandoned` 仅一条 `program_request`，`uncertain` 与 `interrupted` 为空，winner 前缀保留；恢复后新交付分别产生新的模型请求与新的 Program 点击（`kernel/tests/recovery_process/combined_program_applied.rs`）。
 - winner 模型轮已提交、迟到轮是第二个模型 Trigger 的轮次且其宏调用 `press` 的设备点击仍被适配器持有为 Pending 时硬杀：winner 收据保持 `Applied`，宏收据恢复为 `Uncertain` 并保留归属与 invocation id，`interrupted` 仅一条 `model_request`、`abandoned` 仅一条 `macro_invocation`（`macro_id`/版本保留）、`uncertain` 仅一条 `device_effect`，三项均归属第二个 Trigger，宏定义与 use 授权随检查点恢复，winner 前缀保留；恢复后新交付分别产生新的模型点击与新的宏点击（`kernel/tests/recovery_process/combined_macro_pending.rs`）。
+- winner 模型轮已提交、迟到轮是第二个模型 Trigger 的轮次且其 `press_then_wait` 宏的点击已 `Applied`、宏自身停在等待中的模型步骤时硬杀：两条收据都保持 `Applied` 并保留归属与 invocation id，`interrupted` 仅一条 `macro_model_step`（`macro_id`/版本/epoch 保留、归属第二个 Trigger），`abandoned` 与 `uncertain` 为空（粒度描述符覆盖粗粒度宏调用，不重复报告），宏定义与 use 授权随检查点恢复，winner 前缀保留；恢复后新交付分别产生新的模型点击与新的宏点击（`kernel/tests/recovery_process/combined_macro_applied.rs`）。
 
 这些窗口都断言恢复后 Trigger 为 paused、显式 resume 不发出动作或模型请求、新模型交付只携带 winner 已提交前缀、新动作分配比旧 lineage 更大的 `action_id.session`；不模拟操作系统掉电或磁盘损坏。
 
