@@ -5,12 +5,25 @@ This fake never loads torch or a model and never touches a GPU. It exists so the
 Rust bridge and the Host/Trigger semantics tests can run on machines without CUDA.
 Real inference evidence is produced separately by ocr_worker.py --self-test and
 the ignored real-GPU integration test.
+
+Test-only hooks (all off by default, so normal protocol behavior is unchanged):
+  --start-marker PATH   write {"pid", "request_id", "generation", "delay_ms", ...}
+                        immediately BEFORE the delay sleep executes
+  --dump-env PATH       write the sorted names of this child's environment
+  --oversize-bytes N    emit one unterminated response line larger than N
+  --anomaly KIND        tamper with the result line (invalid_json, unknown_status,
+                        wrong_generation, wrong_request_id, wrong_expires,
+                        bad_confidence, bad_bbox, over_budget_memory, crash)
+  --bad-ready KIND      tamper with the ready line (budget, engine, device,
+                        network, protocol)
+  --mode no-read        emit ready, then never read stdin (write-block test)
 """
 from __future__ import annotations
 
 import argparse
 import base64
 import json
+import os
 import sys
 import time
 
@@ -22,8 +35,15 @@ def now_ms() -> int:
 
 
 def emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=True) + "\n")
     sys.stdout.flush()
+
+
+def write_json_file(path: str, obj: dict) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, path)
 
 
 def main() -> int:
@@ -36,12 +56,20 @@ def main() -> int:
     ap.add_argument("--vram-budget-mib", type=int, default=1024)
     ap.add_argument("--max-frame-bytes", type=int, default=24 * 1024 * 1024)
     ap.add_argument("--model-dir", default=None)
-    ap.add_argument("--mode", choices=["ok", "refuse", "hang"], default="ok")
+    ap.add_argument("--mode", choices=["ok", "refuse", "hang", "no-read"], default="ok")
     ap.add_argument("--delay-ms", type=int, default=0)
     ap.add_argument("--refuse-code", default="cuda_oom")
     ap.add_argument("--startup-refuse-code", default=None)
+    ap.add_argument("--start-marker", default=None)
+    ap.add_argument("--dump-env", default=None)
+    ap.add_argument("--oversize-bytes", type=int, default=0)
+    ap.add_argument("--anomaly", default=None)
+    ap.add_argument("--bad-ready", default=None)
     args, _unknown = ap.parse_known_args()
     budget = int(args.vram_budget_mib)
+    if args.dump_env:
+        with open(args.dump_env, "w", encoding="utf-8") as fh:
+            json.dump(sorted(os.environ.keys()), fh)
     if args.startup_refuse_code:
         emit({
             "type": "error", "code": args.startup_refuse_code,
@@ -49,15 +77,31 @@ def main() -> int:
             "details": {"budget_mib": budget, "free_mib": 128.0},
         })
         return 3
-    emit({
-        "type": "ready", "protocol": PROTOCOL, "engine": "fake-easyocr", "engine_version": "fixture",
+    ready = {
+        "type": "ready", "protocol": PROTOCOL, "engine": "easyocr", "engine_version": "fixture-fake",
         "torch_version": "0", "cuda_version": "0", "device": "cuda:0",
         "device_name": "deterministic fake worker (no GPU used)",
         "vram": {"budget_mib": budget, "total_mib": 8187.5, "free_mib_before_load": 7106.0,
                  "allocated_mib": 0.0, "reserved_mib": 0.0},
         "models": {"detector": "fake", "recognizer": "fake", "quantize": False},
-        "load_ms": 0.0, "network": "offline",
-    })
+        "load_ms": 0.0, "network": "offline_downloads_disabled",
+    }
+    if args.bad_ready == "budget":
+        ready["vram"]["budget_mib"] = budget + 1
+    elif args.bad_ready == "engine":
+        ready["engine"] = "other-engine"
+    elif args.bad_ready == "device":
+        ready["device"] = "cudafake:0"
+    elif args.bad_ready == "network":
+        ready["network"] = "downloads_enabled"
+    elif args.bad_ready == "protocol":
+        ready["protocol"] = 2
+    elif args.bad_ready == "missing-vram":
+        ready.pop("vram", None)
+    emit(ready)
+    if args.mode == "no-read":
+        while True:
+            time.sleep(30.0)
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -101,6 +145,18 @@ def main() -> int:
         if len(raw) > args.max_frame_bytes:
             emit({**base, "status": "refused", "code": "frame_too_large", "message": "frame exceeds max_frame_bytes"})
             continue
+        if args.oversize_bytes > 0:
+            sys.stdout.write("{" + "x" * args.oversize_bytes)
+            sys.stdout.flush()
+            time.sleep(30.0)
+        if args.start_marker:
+            # This is written after the request has been fully read and
+            # validated, immediately before entering the delay sleep.
+            write_json_file(args.start_marker, {
+                "pid": os.getpid(), "request_id": request_id, "generation": gen,
+                "expires_at_ms": exp, "started_at_ms": started,
+                "delay_ms": args.delay_ms, "mode": args.mode,
+            })
         if args.mode == "hang":
             time.sleep(30.0)
         elif args.delay_ms > 0:
@@ -115,14 +171,40 @@ def main() -> int:
             continue
         x1, x2 = min(6.0, width * 0.25), min(46.0, width * 0.75)
         y1, y2 = min(8.0, height * 0.2), min(20.0, height * 0.45)
-        emit({**base, "status": "ok", "completed_at_ms": completed,
-              "width": width, "height": height,
-              "latency_ms": round(max(0.0, completed - started), 3),
-              "regions": [
-                  {"text": f"frame {width}x{height}", "bbox": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]], "confidence": 0.98},
-                  {"text": "保存更改", "bbox": [[8.0, min(28.0, height - 20.0)], [50.0, min(28.0, height - 20.0)], [50.0, min(42.0, height - 4.0)], [8.0, min(42.0, height - 4.0)]], "confidence": 0.91},
-              ],
-              "memory": {"budget_mib": budget, "peak_allocated_mib": 0.0, "allocated_mib": 0.0, "reserved_mib": 0.0, "free_mib": 0.0}})
+        response = {
+            **base, "status": "ok", "completed_at_ms": completed,
+            "width": width, "height": height,
+            "latency_ms": round(max(0.0, completed - started), 3),
+            "regions": [
+                {"text": f"frame {width}x{height}", "bbox": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]], "confidence": 0.98},
+                {"text": "保存更改", "bbox": [[8.0, min(28.0, height - 20.0)], [50.0, min(28.0, height - 20.0)], [50.0, min(42.0, height - 4.0)], [8.0, min(42.0, height - 4.0)]], "confidence": 0.91},
+            ],
+            "memory": {"budget_mib": budget, "peak_allocated_mib": 0.0, "allocated_mib": 0.0, "reserved_mib": 0.0, "free_mib": 0.0},
+        }
+        anomaly = args.anomaly
+        if anomaly == "invalid_json":
+            sys.stdout.write("this is not json\n")
+            sys.stdout.flush()
+            continue
+        if anomaly == "unknown_status":
+            response["status"] = "maybe"
+        elif anomaly == "wrong_generation":
+            response["generation"] = gen + 1
+        elif anomaly == "wrong_request_id":
+            response["request_id"] = request_id + "-stale"
+        elif anomaly == "wrong_expires":
+            response["expires_at_ms"] = exp + 1
+        elif anomaly == "bad_confidence":
+            response["regions"][0]["confidence"] = 1.5
+        elif anomaly == "bad_bbox":
+            response["regions"][0]["bbox"] = response["regions"][0]["bbox"][:3]
+        elif anomaly == "over_budget_memory":
+            response["memory"]["peak_allocated_mib"] = float(budget) + 50.0
+        elif anomaly == "crash":
+            sys.stderr.write("fake-stderr-marker: worker crashed in the fake test\n")
+            sys.stderr.flush()
+            return 7
+        emit(response)
     return 0
 
 
