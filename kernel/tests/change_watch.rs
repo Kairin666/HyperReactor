@@ -1381,6 +1381,168 @@ fn changed_button_after(samples: usize) -> Vec<CaptureReply> {
 }
 
 #[test]
+fn the_last_fire_releases_a_capped_watcher_while_the_program_finishes() {
+    check_watcher_handoff(false);
+}
+
+#[test]
+fn a_single_round_program_releases_a_capped_watcher_while_it_finishes() {
+    check_watcher_handoff(true);
+}
+
+fn held_change_reader() -> (
+    ProgramRegistry,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<(u64, bool)>,
+) {
+    use std::sync::mpsc;
+
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(wait);
+    let (seen, sample) = mpsc::channel();
+    let programs = registry_for_test(Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+        let frame = ctx.change_frame().ok_or("missing final sample")?;
+        seen.send((frame.sequence, ctx.is_grace()))
+            .map_err(|_| "observer stopped")?;
+        gate.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "program did not drain")?;
+        ctx.renew();
+        Ok(())
+    })));
+    (programs, release, sample)
+}
+
+fn check_watcher_handoff(once: bool) {
+    use hyperreactor_kernel::contract::config::RenewMode;
+
+    // The first program consumes the initial change and remains active.
+    // Only the second feed should sample the later change.
+    let button = paint(canvas(), 8, 8, 12, 12, [240, 20, 20, 255]);
+    let later = paint(canvas(), 36, 26, 10, 10, [20, 200, 90, 255]);
+    let mut replies = vec![reply(&canvas()); 5];
+    replies.extend(vec![reply(&button); 7]);
+    replies.extend(vec![reply(&later); 60]);
+    let (programs, release, sample) = held_change_reader();
+    let mut world = World::build(replies, None, Some(programs), 1, 8 * 1024 * 1024);
+    let mut last = program_config(1, NoiseFilter::Standard);
+    if once {
+        last.lifecycle.renew_mode = RenewMode::Once;
+    } else {
+        last.limits.max_fires = Some(1);
+    }
+    let first = world.register(last);
+    let peer = world
+        .host
+        .register(
+            1,
+            Ring::Reactor,
+            Rights::ALL,
+            Arc::new(config(2, 0, 600, 0, NoiseFilter::Standard)),
+            world.clock.now(),
+        )
+        .unwrap();
+    world.advance_ms(1000);
+    let changes = world.changes();
+    assert_eq!(world.host.kernel().state(first).unwrap().inflight(), 1);
+    assert_eq!(
+        sample.try_recv().unwrap(),
+        (changes[0]["frame_seq"].as_u64().unwrap(), false)
+    );
+    assert_eq!(
+        world.host.kernel().state(peer).unwrap().fires(),
+        1,
+        "a program with no remaining fires still occupied the only watcher"
+    );
+    assert_eq!(world.transport.requests().len(), 1);
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0]["feed"], 1);
+    assert_eq!(changes[1]["feed"], 2);
+    let stats = world.host.change_watch_stats();
+    assert_eq!(stats.watchers_created, 2);
+    assert_eq!(stats.watchers_dropped, 1);
+    release.send(()).unwrap();
+    world.advance_ms(200);
+    assert!(world.host.rounds().is_empty());
+}
+
+#[test]
+fn a_paused_confirmation_stops_sampling_before_the_program_returns() {
+    halt_confirmation_watcher(false);
+}
+
+#[test]
+fn a_draining_confirmation_stops_sampling_before_the_program_returns() {
+    halt_confirmation_watcher(true);
+}
+
+fn halt_confirmation_watcher(drain: bool) {
+    use hyperreactor_kernel::contract::{ConfigVersion, state::Status};
+
+    let (programs, release, sample) = held_change_reader();
+    let mut world = World::with_programs(changed_button_after(5), programs);
+    let mut cfg = program_config(1, NoiseFilter::Standard);
+    cfg.lifecycle.grace = true;
+    let trigger = world.register(cfg);
+    world.advance_ms(600);
+    let observed = sample.try_recv().expect("the program received the change");
+    assert!(observed.1);
+    assert_eq!(
+        world.host.kernel().state(trigger).unwrap().status(),
+        Status::InGrace
+    );
+    let original = world.host.kernel().config(trigger).unwrap().clone();
+    let mut next = (*original).clone();
+    if drain {
+        next = inspect_source(&next);
+    } else {
+        next.lifecycle.enabled = false;
+    }
+    world
+        .host
+        .kernel_mut()
+        .replace_config(
+            trigger,
+            Arc::new(next),
+            ConfigVersion::new(2).unwrap(),
+            world.clock.now(),
+        )
+        .unwrap();
+    let before = world.host.change_watch_stats().requests;
+    world.advance_ms(300);
+    let after = world.host.change_watch_stats().requests;
+    assert_eq!(world.host.kernel().state(trigger).unwrap().inflight(), 1);
+    release.send(()).unwrap();
+    world.advance_ms(200);
+    assert_eq!(
+        after, before,
+        "new captures while a confirmation was halted"
+    );
+    assert!(world.host.rounds().is_empty());
+    assert_eq!(world.host.change_watch_stats().watchers_dropped, 1);
+    assert_eq!(world.host.kernel().config_version(trigger), Some(2));
+    if !drain {
+        assert_eq!(
+            world.host.kernel().state(trigger).unwrap().status(),
+            Status::Paused
+        );
+        world
+            .host
+            .kernel_mut()
+            .replace_config(
+                trigger,
+                original,
+                ConfigVersion::new(3).unwrap(),
+                world.clock.now(),
+            )
+            .unwrap();
+        world.advance_ms(150);
+        assert!(world.host.change_watch_stats().requests > after);
+    }
+}
+
+#[test]
 fn a_queued_confirmation_cannot_dispatch_a_new_watcher_without_a_change() {
     use hyperreactor_kernel::{
         Decision, Outcome,
