@@ -3823,8 +3823,9 @@ fn main() {
         if line.starts_with("ROI2 ") {
             let f: Vec<_> = line.splitn(19,' ').collect();
             assert_eq!(f[1],"2");
+            let sequence = if f[18] == "\"auto_roi_stale\"" { "1" } else { "7" };
             for (i, x, bytes) in [(2,"11",[7,6,5,8]), (10,"12",[11,10,9,12])] {
-                assert_eq!(&f[i+2..i+7], &[x,"20","1","1","7"]);
+                assert_eq!(&f[i+2..i+7], &[x,"20","1","1",sequence]);
                 let h = f[i+1].parse().unwrap();
                 unsafe {
                     assert!(MapViewOfFile(h,2,0,0,4).is_null());
@@ -3886,6 +3887,20 @@ fn main() {
         1,
         1,
     )));
+    if auto_stale {
+        use hyperreactor_kernel::adapter::{CaptureReply, Frame, ImageGeometry, Rect, Scale};
+        // The latest feed starts sampling as soon as the scene is observed.
+        // Supply its first reply through the bridge: an injected frame would
+        // race the device's first (unlabelled) sample for the same store.
+        let roi = Rect { x: 11, y: 20, width: 2, height: 1 };
+        let geometry = ImageGeometry::new(roi, 11, 20, Scale::Device, 1.0, 2, 1, 800, 600).unwrap();
+        device.script_capture(CaptureReply {
+            frame: Frame { w: 2, h: 1, format: "raw".into(), bytes: (5..=12).collect() },
+            geometry: Some(geometry),
+            started_us: NOW,
+            finished_us: NOW,
+        });
+    }
     let auto_round_evidence = Arc::new(Mutex::new(Vec::<ObservedRoundEvidence>::new()));
     let auto_polls = Arc::new(AtomicU64::new(0));
     let mut deps = HostDeps::new(device.clone());
@@ -4109,18 +4124,28 @@ fn main() {
         host.scene().observed
     });
     assert_eq!(host.scene().epoch, 1);
-    let frame = Arc::new(StoredFrame {
-        id: 1,
-        width: 3,
-        height: 1,
-        pixels: (1..=12).collect(),
-        encoded: false,
-        captured_us: NOW,
-        sequence: 7,
-        scene: 1,
-        geometry: Roi::new(10, 20, 3, 1).unwrap(),
-    });
-    host.frames().publish_in_scene(frame, host.scene().generation);
+    if auto_stale {
+        wait_condition("first automatic ROI capture", || {
+            host.step(NOW);
+            host.frames().latest().is_some()
+        });
+        let frame = host.frames().latest().unwrap();
+        assert_eq!((frame.sequence, frame.captured_us, frame.scene), (1, NOW, 1));
+        assert_eq!(frame.geometry, Roi::new(11, 20, 2, 1).unwrap());
+    } else {
+        let frame = Arc::new(StoredFrame {
+            id: 1,
+            width: 3,
+            height: 1,
+            pixels: (1..=12).collect(),
+            encoded: false,
+            captured_us: NOW,
+            sequence: 7,
+            scene: 1,
+            geometry: Roi::new(10, 20, 3, 1).unwrap(),
+        });
+        host.frames().publish_in_scene(frame, host.scene().generation);
+    }
     assert_eq!(
         host.deliver(
             Event::ExternalChannel {
@@ -4146,6 +4171,9 @@ fn main() {
         let deadline = NOW + 400 * MS;
         wait_condition("managed auto ROI mirrors its evidence onto RoundState", || {
             host.step(clock.now());
+            if let Some(answer) = done.lock().unwrap().as_ref() {
+                panic!("managed call ended before adopting evidence: {answer:?}");
+            }
             auto_round_evidence.lock().unwrap().iter().any(|round| {
                 round.program == id.0
                     && round.evidence_us == Some(NOW)
