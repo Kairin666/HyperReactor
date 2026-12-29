@@ -376,3 +376,5 @@ mod combined_macro_possible;
 mod combined_model_rejected;
 #[path = "recovery_process/combined_macro_rejected.rs"]
 mod combined_macro_rejected;
+#[path = "recovery_process/combined_macro_returned.rs"]
+mod combined_macro_returned;
