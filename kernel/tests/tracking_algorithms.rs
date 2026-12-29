@@ -2,9 +2,13 @@
 //! scripted model output. Only trusted Rust supplies predictors; JSON never
 //! carries code/source/factories. The tracker keeps all host policy bounds and
 //! submits only measured candidate centers, never a predicted coordinate.
+#[path = "support/tracking_frame.rs"]
+mod tracking_frame;
+use tracking_frame::tracking_frame;
+
 use hyperreactor_kernel::{
     Handle, Rights, Ring,
-    adapter::{ActOp, Candidate, CaptureReply, Frame, SceneInfo, Viewport},
+    adapter::{ActOp, Candidate, SceneInfo, Viewport},
     contract::{TriggerConfig, config::{BlockKind, BlockSpec, ExternalSpec, Protocol, RenewMode, RpmClass, SourceKind, TargetKind}},
     host::{
         Host, HostDeps, ManualClock,
@@ -32,32 +36,6 @@ fn scene_at(epoch: u64, revision: u64, dpr: f64) -> SceneInfo {
 }
 fn item(id: u64, label: &str, x: i32, y: i32, w: u32, h: u32, generation: u64) -> Candidate {
     Candidate { object_id: id, kind: "button".to_owned(), label: label.to_owned(), x, y, w, h, selected: false, generation }
-}
-
-fn frame_jpeg(cx: Option<(i32, i32)>) -> CaptureReply {
-    use jpeg_encoder::{ColorType, Encoder};
-    let (w, h) = (200u32, 150u32);
-    let mut rgb = vec![0u8; (w * h * 3) as usize];
-    for (i, px) in rgb.chunks_exact_mut(3).enumerate() {
-        let x = (i as u32) % w;
-        let y = (i as u32) / w;
-        px[0] = 8 + (x % 8) as u8;
-        px[1] = 16 + (y % 8) as u8;
-        px[2] = 24;
-    }
-    if let Some((cx, cy)) = cx {
-        for y in (cy - 4)..=(cy + 4) {
-            for x in (cx - 4)..=(cx + 4) {
-                let at = ((y * w as i32 + x) * 3) as usize;
-                rgb[at] = 240;
-                rgb[at + 1] = 30;
-                rgb[at + 2] = 30;
-            }
-        }
-    }
-    let mut bytes = Vec::new();
-    Encoder::new(&mut bytes, 98).encode(&rgb, w as u16, h as u16, ColorType::Rgb).unwrap();
-    CaptureReply { frame: Frame { w, h, format: "jpeg".to_owned(), bytes }, geometry: None, started_us: 0, finished_us: 0 }
 }
 
 fn builtin(name: &str) -> TrackingAlgorithmConfig {
@@ -117,10 +95,13 @@ impl TrackWorld {
         Self::new_with_tracks(scripts, tracking, register, Vec::new())
     }
     fn new_with_tracks(scripts: Vec<Vec<Step>>, tracking: TrackingConfig, register: &[(&str, u32)], extra_tracks: Vec<VisionTrackConfig>) -> Self {
-        let device = RecordingDevice::new(scene_at(1, 1, 1.0));
+        // Both proactive and lazy bindings must map CSS measurements to
+        // physical kernel clicks and back to the same viewport position.
+        let device = RecordingDevice::new(scene_at(1, 1, 2.0));
         device.set_candidate_items(vec![item(1, "Go", 80, 60, 40, 20, 1)]);
+        let frame = tracking_frame(Some((100, 70)), 2.0);
         for _ in 0..400 {
-            device.script_capture(frame_jpeg(Some((100, 70))));
+            device.script_capture(frame.clone());
         }
         let device = Arc::new(device);
         let mut config = HostConfig::default();

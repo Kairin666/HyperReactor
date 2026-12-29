@@ -4,9 +4,13 @@
 //! host configuration and drives a protocol device (RecordingDevice) through
 //! real `candidates` requests/replies. No test calls `set_candidates` here:
 //! the only way a snapshot appears is the host's adapter round trip.
+#[path = "support/tracking_frame.rs"]
+mod tracking_frame;
+use tracking_frame::tracking_frame;
+
 use hyperreactor_kernel::{
     Handle, Rights, Ring, Turn,
-    adapter::{Candidate, CaptureReply, Caps, Device, DeviceMessage, DeviceRequest, Event as AdapterEvent, EventKind as AdapterEventKind, Failure, Frame, ResponseBody, SceneInfo, Ticket, Viewport},
+    adapter::{Candidate, Caps, Device, DeviceMessage, DeviceRequest, Event as AdapterEvent, EventKind as AdapterEventKind, Failure, ResponseBody, SceneInfo, Ticket, Viewport},
     contract::{TriggerConfig, config::{BlockKind, BlockSpec, ExternalSpec, Protocol, RpmClass, SourceKind, TargetKind}},
     host::{
         Host, HostDeps, ManualClock,
@@ -438,44 +442,62 @@ fn a_caller_without_view_cannot_use_the_published_snapshot() {
     assert_eq!(world.stats_for("allowed").consumed, 1);
 }
 
-/// Encode one 200x150 RGB frame; optionally a 9x9 red icon block centred at
-/// (cx, cy). JPEG is the real adapter capture format and goes through the
-/// host's production decoder and view pool.
-fn frame_jpeg(cx: Option<(i32, i32)>) -> CaptureReply {
-    use jpeg_encoder::{ColorType, Encoder};
-    let (w, h) = (200u32, 150u32);
-    let mut rgb = vec![0u8; (w * h * 3) as usize];
-    for (i, px) in rgb.chunks_exact_mut(3).enumerate() {
-        let x = (i as u32) % w;
-        let y = (i as u32) / w;
-        px[0] = 8 + (x % 8) as u8;
-        px[1] = 16 + (y % 8) as u8;
-        px[2] = 24;
-    }
-    if let Some((cx, cy)) = cx {
-        for y in (cy - 4)..=(cy + 4) {
-            for x in (cx - 4)..=(cx + 4) {
-                let at = ((y * w as i32 + x) * 3) as usize;
-                rgb[at] = 240;
-                rgb[at + 1] = 30;
-                rgb[at + 2] = 30;
-            }
-        }
-    }
-    let mut bytes = Vec::new();
-    Encoder::new(&mut bytes, 98).encode(&rgb, w as u16, h as u16, ColorType::Rgb).unwrap();
-    CaptureReply {
-        frame: Frame { w, h, format: "jpeg".to_owned(), bytes },
-        geometry: None,
+#[cfg(not(feature = "browser-host"))]
+#[test]
+fn embedded_vision_requests_raw_and_publishes_exact_bgra_pixels() {
+    use hyperreactor_kernel::adapter::{CaptureReply, Frame, ImageGeometry, Rect, Scale};
+    let device = RecordingDevice::new(scene_at(1, 1, 1.0));
+    let roi = Rect { x: 10, y: 20, width: 2, height: 1 };
+    let capture = |format: &str, w: u32, bytes: Vec<u8>| CaptureReply {
+        frame: Frame { w, h: 1, format: format.into(), bytes },
+        geometry: Some(ImageGeometry::new(roi, 10, 20, Scale::Css, 1.0, w, 1, 800, 600).unwrap()),
         started_us: 0,
         finished_us: 0,
-    }
+    };
+    let pixels = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    device.script_capture(capture("jpeg", 2, pixels.clone()));
+    device.script_capture(capture("raw", 1, pixels.clone()));
+    device.script_capture(capture("raw", 2, vec![0; 7]));
+    device.script_capture(capture("raw", 2, vec![0; 9]));
+    device.script_capture(capture("raw", 2, pixels));
+    let vision = VisionConfig {
+        enabled: true,
+        refresh_ms: 10,
+        timeout_ms: 200,
+        roi: Some(CandidateRoi { x: 10, y: 20, width: 2, height: 1 }),
+        ..VisionConfig::default()
+    };
+    let mut world = World::with_device_and_vision(device, feed(false), vision);
+    assert!(world.pump_until(|w| w.host.vision_stats().answers >= 4));
+    assert!(world.host.tools().view_pool().is_none());
+    assert_eq!(world.host.vision_stats().rejected, 4);
+    let rejected = world.events("vision.rejected");
+    let reasons: Vec<_> = rejected.iter().map(|e| e.data["code"].as_str().unwrap()).collect();
+    assert_eq!(reasons, ["bad_frame", "bad_frame", "decode_failed", "decode_failed"]);
+    assert!(world.pump_until(|w| w.host.vision_stats().answers >= 5));
+    let requests = world.device.requests();
+    let captures: Vec<_> = requests
+        .iter()
+        .filter_map(|(_, req, _)| match req {
+            DeviceRequest::Capture(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(captures.len(), 5);
+    assert!(captures.iter().all(|c| c.format == "raw" && c.scale == Scale::Css));
+    assert_eq!(world.host.vision_stats().published, 1);
+    let pool = world.host.tools().view_pool().unwrap();
+    let frame = pool.lock().unwrap().latest().unwrap();
+    assert_eq!(frame.bounds(), Roi::new(10, 20, 2, 1).unwrap());
+    assert_eq!(frame.bytes(), &[3, 2, 1, 4, 7, 6, 5, 8]);
 }
 
 fn tracked_world() -> World {
     let device = RecordingDevice::new(scene_at(1, 1, 1.0));
     device.set_candidate_items(vec![item(1, "Go", 80, 60, 40, 20, 1)]);
-    for _ in 0..4 { device.script_capture(frame_jpeg(Some((100, 70)))); }
+    for _ in 0..4 {
+        device.script_capture(tracking_frame(Some((100, 70)), 1.0));
+    }
     let vision = VisionConfig {
         enabled: true,
         refresh_ms: 20,
@@ -632,6 +654,87 @@ fn check_final_tool_call(name: &str, once: bool, revoke: Option<Rights>) {
 }
 
 #[test]
+fn vision_refuses_misregistered_pixels_before_binding_or_clicking() {
+    use hyperreactor_kernel::adapter::{ImageGeometry, Rect, Scale};
+    let device = RecordingDevice::new(scene_at(1, 1, 1.5));
+    device.set_candidate_items(vec![item(1, "Go", 90, 81, 40, 20, 1)]);
+    let roi = Rect { x: 10, y: 20, width: 200, height: 150 };
+    let view = |rect, origin: (i32, i32), scale, dpr, width, viewport_w| {
+        let mut reply = tracking_frame(Some((100, 71)), dpr);
+        reply.geometry = Some(
+            ImageGeometry::new(rect, origin.0, origin.1, scale, dpr, width, 150, viewport_w, 600).unwrap(),
+        );
+        reply
+    };
+    // Every image has the right dimensions and a plausible icon. Only the
+    // device's description distinguishes them from the requested CSS view.
+    let css = Scale::Css;
+    let invalid = [
+        view(roi, (11, 20), css, 1.5, 200, 800),
+        view(Rect { y: 21, ..roi }, (10, 20), css, 1.5, 200, 800),
+        view(roi, (10, 20), Scale::Device, 1.5, 200, 800),
+        view(roi, (10, 20), css, 1.0, 200, 800),
+        view(roi, (10, 20), css, 1.5, 199, 800),
+        view(roi, (10, 20), css, 1.5, 200, 801),
+    ];
+    let count = invalid.len() as u64 + 1;
+    let mut missing = tracking_frame(Some((100, 71)), 1.5);
+    missing.geometry = None;
+    device.script_capture(missing);
+    for reply in invalid {
+        device.script_capture(reply);
+    }
+    let vision = VisionConfig {
+        enabled: true,
+        refresh_ms: 50,
+        roi: Some(CandidateRoi { x: 10, y: 20, width: 200, height: 150 }),
+        tracks: vec![VisionTrackConfig {
+            name: "go".to_owned(),
+            label: "Go".to_owned(),
+            icon_px: 9,
+            speed_px_s: 1_200,
+            max_gap_us: 1_000_000,
+            max_error_px: 48,
+        }],
+        ..VisionConfig::default()
+    };
+    let mut world = World::with_device_and_vision(device, feed(true), vision);
+    assert!(world.pump_until(|w| w.host.vision_stats().answers >= count));
+    assert!(world.host.candidate_stats().published > 0);
+    let turn = world.turn();
+    let now = world.clock.now() + 1;
+    if let Some((round, _)) = world.host.signal_tool("track", &turn, json!({"track":"go"}), now) {
+        assert!(world.pump_until(|w| w.host.rounds().get(round).is_none()));
+    }
+    world.host.kernel_mut().fail(turn);
+    assert!(world.device.acts().is_empty(), "a mismatched view authorized a click");
+    assert!(world.host.tools().view_pool().is_none());
+    assert!(world.host.tools().track("go").is_none());
+    assert_eq!(world.host.vision_stats().published, 0);
+    let rejects = world.events("vision.rejected");
+    assert_eq!(rejects.len() as u64, count);
+    assert_eq!(rejects[0].data["code"], "geometry_missing");
+    assert!(rejects[1..].iter().all(|e| e.data["code"] == "geometry_mismatch"));
+    assert!(rejects.iter().all(|e| e.data["ticket"].is_u64() && e.data["issuer_version"].is_u64()));
+
+    // CSS images use the CSS origin even at fractional device scale.
+    world.device.script_capture(view(roi, (10, 20), css, 1.5, 200, 800));
+    assert!(world.pump_until(|w| w.host.tools().track("go").is_some()));
+    let turn = world.turn();
+    let now = world.clock.now() + 1;
+    let (round, _) = world.host.signal_tool("track", &turn, json!({"track":"go"}), now).unwrap();
+    assert!(world.pump_until(|w| w.host.rounds().get(round).is_none()));
+    world.host.kernel_mut().fail(turn);
+    let acts = world.device.acts();
+    assert_eq!(acts.len(), 1);
+    let at = acts[0].at.unwrap();
+    // The measured center stays at (110, 91). The kernel acts at the
+    // nearest physical pixel (165, 136.5 rounded up to 137).
+    assert_eq!(world.host.tools().track("go").unwrap().position(world.clock.now()), Some((110, 91)));
+    assert_eq!((at.x, at.y), (110.0, 137.0 / 1.5));
+}
+
+#[test]
 fn the_adapter_view_producer_publishes_frames_binds_track_and_clicks_once() {
     let mut world = tracked_world();
     assert!(world.pump_until(|w| w.host.tools().track("go").is_some()), "the production view producer bound the track");
@@ -665,7 +768,7 @@ fn the_adapter_view_producer_publishes_frames_binds_track_and_clicks_once() {
     // A frame without the icon makes the tracker non-visible (Occluded or
     // terminal); an already-held reference reports no measured position and a
     // new track call cannot produce another click.
-    world.device.script_capture(frame_jpeg(None));
+    world.device.script_capture(tracking_frame(None, 1.0));
     assert!(
         world.pump_until(|w| {
             let now = w.clock.now();
@@ -743,8 +846,8 @@ fn feeds_offer_refresh_and_timeout_deadlines_to_next_wake_us() {
     assert_eq!(world.host.bridge().outstanding(), 1, "only the one live candidate ticket is outstanding");
 
     // Vision capture requests/rules wake the host too (no tracks needed for the
-    // capture loop itself). Synthetic RecordingDevice frames are refused as
-    // non-JPEG, but the rejection still schedules the next attempt and wake.
+    // capture loop itself). Synthetic RecordingDevice frames are refused for
+    // the wrong size, but the rejection still schedules the next attempt and wake.
     let device = RecordingDevice::new(scene_at(1, 1, 1.0));
     let vision = VisionConfig { enabled: true, refresh_ms: 20, timeout_ms: 200, max_age_ms: 1_000, roi: None, tracks: Vec::new() };
     let mut vworld = World::with_device_and_vision(device, CandidateFeedConfig::default(), vision);
@@ -1191,7 +1294,7 @@ impl Device for HoldCaptureDevice {
 /// but the reply waits in the pump while the manual clock advances.
 fn delayed_view(started_us: u64, elapsed: u64, prior_size: Option<(u32, u32)>) -> Host {
     let inner = Arc::new(RecordingDevice::new(scene_at(1, 1, 1.0)));
-    let mut capture = frame_jpeg(None);
+    let mut capture = tracking_frame(None, 1.0);
     capture.started_us = started_us;
     capture.finished_us = started_us;
     inner.script_capture(capture);
@@ -1233,11 +1336,11 @@ fn delayed_view(started_us: u64, elapsed: u64, prior_size: Option<(u32, u32)>) -
 /// Hold one view capture at its request instant NOW and return the host, the
 /// holding wrapper, the injected manual clock and the capture ticket. The
 /// caller chooses the step-entry instant at which the reply is folded and a
-/// later reading of the same clock: that gap models the synchronous JPEG
+/// later reading of the same clock: that gap models the synchronous frame
 /// decode between the entry now and the post-decode publication check.
 fn held_view_for_publication(max_age_ms: u64, started_us: u64, track_expires_at_us: Option<u64>) -> (Host, Arc<HoldCaptureDevice>, Arc<ManualClock>, Ticket) {
     let inner = Arc::new(RecordingDevice::new(scene_at(1, 1, 1.0)));
-    let mut capture = frame_jpeg(None);
+    let mut capture = tracking_frame(None, 1.0);
     capture.started_us = started_us;
     capture.finished_us = started_us;
     inner.script_capture(capture);
@@ -1449,7 +1552,7 @@ fn candidate_and_view_replies_recheck_the_original_live_issuer_before_publicatio
     for mode in ["live", "revoked", "any_only", "track_only", "rebound", "edited", "paused", "expired", "stop_first", "stop_last"] {
         let inner = Arc::new(RecordingDevice::new(scene_at(1, 1, 1.0)));
         inner.set_candidate_items(vec![item(1, "Go", 80, 60, 40, 20, 1)]);
-        inner.script_capture(frame_jpeg(Some((100, 70))));
+        inner.script_capture(tracking_frame(Some((100, 70)), 1.0));
         let wrapped = Arc::new(HoldCaptureDevice::new(inner.clone()));
         wrapped.hold.store(true, Ordering::SeqCst);
         let mut cfg = HostConfig::default();
@@ -1665,7 +1768,7 @@ fn a_view_pool_bounds_change_drops_old_active_trackers_and_rebinds_cleanly() {
     let device = RecordingDevice::new(scene_at(1, 1, 1.0));
     device.set_candidate_items(vec![item(1, "Go", 80, 60, 40, 20, 1)]);
     for _ in 0..8 {
-        device.script_capture(frame_jpeg(Some((100, 70))));
+        device.script_capture(tracking_frame(Some((100, 70)), 1.0));
     }
     let vision = VisionConfig {
         enabled: true,

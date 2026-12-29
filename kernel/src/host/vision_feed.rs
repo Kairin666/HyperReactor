@@ -16,6 +16,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
+// Follow the change watcher: embedded devices supply tightly packed RGBA8
+// when the browser JPEG codec is not compiled into the host.
+const VIEW_FORMAT: &str = if cfg!(feature = "browser-host") { "jpeg" } else { "raw" };
+
 /// Observable accounting of the adapter-view producer.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VisionFeedStats {
@@ -75,6 +79,7 @@ struct TrackTemplate {
     bounds: Roi,
     frame: Frame,
     center: (i32, i32),
+    dpr: f64,
     policy: TrackPolicy,
     source: Option<IdentitySource>,
     handle: crate::Handle,
@@ -291,7 +296,7 @@ impl Host {
         let request = CaptureRequest {
             roi: Some(view_roi),
             scale: Scale::Css,
-            format: "jpeg".to_owned(),
+            format: VIEW_FORMAT.to_owned(),
             quality: 85,
             // Never Hide: Chrome's caret-hiding screenshot path mutates the page
             // and would make this very capture produce a mutation signal,
@@ -322,7 +327,7 @@ impl Host {
         );
     }
 
-    /// Fold one completed vision capture: decode JPEG into BGRA, publish it
+    /// Fold one completed vision capture: convert to BGRA, publish it
     /// into the ToolState view pool, then bind/observe
     /// the configured trackers on that exact frame.
     pub(crate) fn ingest_vision_capture(&mut self, ticket: adapter::Ticket, reply: &adapter::CaptureReply, now: u64) {
@@ -355,17 +360,41 @@ impl Host {
             return;
         }
         let expected = pending.view_roi;
-        if reply.frame.w != expected.width || reply.frame.h != expected.height || reply.frame.format != "jpeg" {
-            self.reject_vision(now, "bad_frame", format!("capture {}x{} {} is not the requested {}x{} jpeg view", reply.frame.w, reply.frame.h, reply.frame.format, expected.width, expected.height), interval_us);
+        if reply.frame.w != expected.width || reply.frame.h != expected.height || reply.frame.format != VIEW_FORMAT {
+            self.reject_vision(now, "bad_frame", format!("capture {}x{} {} is not the requested {}x{} {VIEW_FORMAT} view", reply.frame.w, reply.frame.h, reply.frame.format, expected.width, expected.height), interval_us);
             return;
         }
-        // Bound the synchronous host-thread decode budget before zune-jpeg
-        // runs: the compressed bytes and decoded pixels are both capped. The
-        // decode happens before the view-pool lock is taken (never under it).
-        const MAX_VISION_JPEG_BYTES: usize = 4 * 1024 * 1024;
+        // Track centres become viewport actions without another transform.
+        // Only a device-reported, one-to-one CSS view can justify this map.
+        // At CSS scale the adapter uses k = 1 even on a high-DPR screen.
+        let problem = match reply.geometry {
+            None => Some(("geometry_missing", "the device did not report the view geometry")),
+            Some(g) if g.scale() != Scale::Css
+                || g.roi() != expected
+                || g.origin_dev() != (expected.x, expected.y)
+                || (g.width(), g.height()) != (reply.frame.w, reply.frame.h)
+                || g.dpr().to_bits() != pending.dpr.to_bits()
+                || self.scene.viewport.is_none_or(|v| (v.w, v.h) != (g.viewport_w(), g.viewport_h())) =>
+            {
+                Some(("geometry_mismatch", "the reported view does not match the requested CSS pixels"))
+            }
+            Some(_) => None,
+        };
+        if let Some((code, detail)) = problem {
+            self.vision.next_due_us = now.saturating_add(interval_us);
+            self.record_vision_reject(now, code, detail.to_owned(), Some(&pending));
+            return;
+        }
+        // Cap both the input and the pixel count before any allocation or
+        // conversion. Keep the work outside the view-pool lock.
         const MAX_VISION_PIXELS: u64 = 4_000_000;
+        const MAX_INPUT_BYTES: usize = if cfg!(feature = "browser-host") {
+            4 * 1024 * 1024
+        } else {
+            MAX_VISION_PIXELS as usize * 4
+        };
         let pixels_count = u64::from(reply.frame.w).saturating_mul(u64::from(reply.frame.h));
-        if reply.frame.bytes.len() > MAX_VISION_JPEG_BYTES || pixels_count == 0 || pixels_count > MAX_VISION_PIXELS {
+        if reply.frame.bytes.len() > MAX_INPUT_BYTES || pixels_count == 0 || pixels_count > MAX_VISION_PIXELS {
             self.reject_vision(now, "frame_too_large", format!("capture {} bytes / {pixels_count} pixels exceeds the bounded vision decode budget", reply.frame.bytes.len()), interval_us);
             return;
         }
@@ -387,11 +416,16 @@ impl Host {
                 format!("view frame is {age} us old"), Some(&pending));
             return;
         }
-        let Some(pixels) = decode_jpeg_bgra(&reply.frame.bytes, reply.frame.w, reply.frame.h) else {
-            self.reject_vision(now, "decode_failed", "the captured frame is not a decodable JPEG of the view size".to_owned(), interval_us);
+        let Some(pixels) = decode_view_bgra(&reply.frame.bytes, reply.frame.w, reply.frame.h) else {
+            let reason = if cfg!(feature = "browser-host") {
+                "the captured frame is not a decodable JPEG of the view size"
+            } else {
+                "the raw frame must contain exactly four RGBA bytes per pixel"
+            };
+            self.reject_vision(now, "decode_failed", reason.to_owned(), interval_us);
             return;
         };
-        // The JPEG decode is synchronous on the host thread. `now` is the
+        // Conversion is synchronous on the host thread. `now` is the
         // step-entry instant read before it ran, so it cannot by itself prove
         // the frame is still fresh at publication. Re-read the same injected
         // host clock (never earlier than `now`) before any bounds or
@@ -411,9 +445,8 @@ impl Host {
                 format!("view frame is {age} us old"), Some(&pending));
             return;
         }
-        // The frame carries viewport CSS coordinates directly: its pool bounds
-        // are the captured viewport rectangle, so measured track centres are
-        // already in the coordinate space an adapter act expects.
+        // Keep measurements and icon checks in viewport CSS coordinates.
+        // Each bound reference maps its own measurements to physical actions.
         let Some(bounds) = Roi::new(expected.x, expected.y, reply.frame.w, reply.frame.h) else {
             self.reject_vision(now, "bad_frame", "the view has no valid bounds".to_owned(), interval_us);
             return;
@@ -570,7 +603,7 @@ impl Host {
                 // Write chosen + live token into the tracker's OWN reference
                 // (not a clone), then publish a clone. active observes the
                 // internal token to detect disable/remove on the next frame.
-                tracker.assign_algorithm(chosen.clone(), live);
+                tracker.assign_css_view(chosen.clone(), live, pending.dpr);
                 let reference = tracker.reference();
                 self.tools.bind_track(binding.name.clone(), reference);
                 self.bus.emit(
@@ -588,6 +621,7 @@ impl Host {
                     bounds,
                     frame: frame.clone(),
                     center: (cx, cy),
+                    dpr: pending.dpr,
                     policy,
                     source: Some(source),
                     handle: track_handle,
@@ -627,7 +661,7 @@ impl Host {
         // Same rule as proactive bindings: store chosen/live inside the
         // ActiveTrack's tracker so its next-frame live check can revoke only
         // this algorithm variant, never another binding for the name.
-        tracker.assign_algorithm(algorithm.clone(), live);
+        tracker.assign_css_view(algorithm.clone(), live, template.dpr);
         let reference = tracker.reference();
         let use_primary = *algorithm == self.tracking.default_id
             && self.tools.track(name).is_none_or(|track| !track.algorithm_is_live());
@@ -658,7 +692,7 @@ impl Host {
 }
 
 #[cfg(feature = "browser-host")]
-fn decode_jpeg_bgra(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+fn decode_view_bgra(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     use zune_jpeg::{JpegDecoder, zune_core::bytestream::ZCursor};
     if bytes.len() > 16_777_216 {
         return None;
@@ -682,6 +716,14 @@ fn decode_jpeg_bgra(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(feature = "browser-host"))]
-fn decode_jpeg_bgra(_bytes: &[u8], _width: u32, _height: u32) -> Option<Vec<u8>> {
-    None
+fn decode_view_bgra(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if bytes.len() != len {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len);
+    for rgba in bytes.chunks_exact(4) {
+        out.extend_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+    }
+    Some(out)
 }

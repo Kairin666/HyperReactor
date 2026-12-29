@@ -331,7 +331,7 @@ impl Kernel {
         }
         let hit = track.as_ref().and_then(|t| t.resolve(reserved));
         if let Some(d) = hit {
-            let (x, y) = d.center();
+            let (x, y) = d.physical;
             job.action = Action::Click { x, y };
         }
         let mut submit = || {

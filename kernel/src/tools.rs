@@ -952,7 +952,7 @@ impl Kernel {
         let Some(hit) = track.resolve(now) else {
             return Err(turn);
         };
-        let (x, y) = hit.center();
+        let (x, y) = hit.physical;
         // The tracked action is still originated by this authenticated caller;
         // evaluate its declared guards against the final tracked coordinates.
         let authority = turn.sender();

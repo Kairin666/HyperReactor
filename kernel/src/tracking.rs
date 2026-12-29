@@ -93,6 +93,9 @@ pub struct TrackRef {
     icon: Arc<Icon>,
     age: u64,
     identity: Option<Identity>,
+    /// Physical action pixels per measured image pixel. Kernel and manual
+    /// trackers already use physical pixels. CSS views bind their own DPR.
+    action_scale: f64,
     /// Host-published algorithm chosen for this binding (P04). None is a
     /// legacy/manual reference created before algorithm metadata existed.
     algorithm: Option<TrackAlgorithmId>,
@@ -130,7 +133,7 @@ impl TrackRef {
     pub fn identity(&self) -> Option<Identity> {
         self.identity
     }
-    /// Last confirmed, measured center. Never an extrapolated coordinate.
+    /// Last confirmed center in the tracked frame's coordinate system.
     pub fn position(&self, now: u64) -> Option<(i32, i32)> {
         self.visible(now).map(|s| s.last.center())
     }
@@ -157,18 +160,42 @@ pub(crate) struct Click {
     epoch: u64,
     latest: Box<dyn Fn() -> Option<Frame> + Send + Sync>,
 }
+
+/// Keep the original detection for the icon recheck, and use only the
+/// physical center for kernel actions, including the final guard evaluation.
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedClick {
+    measured: Detection,
+    pub(crate) physical: (i32, i32),
+}
+
 impl Click {
-    pub(crate) fn resolve(&self, now: u64) -> Option<Detection> {
+    pub(crate) fn resolve(&self, now: u64) -> Option<ResolvedClick> {
         let s = self.target.visible(now)?;
-        (s.epoch == self.epoch).then_some(s.last)
+        let scale = self.target.action_scale;
+        if s.epoch != self.epoch || !scale.is_finite() || scale < 1.0 {
+            return None;
+        }
+        let (x, y) = s.last.center();
+        let physical = if scale == 1.0 {
+            (x, y)
+        } else {
+            let axis = |value: i32| {
+                let scaled = (f64::from(value) * scale).round();
+                (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&scaled).then_some(scaled as i32)
+            };
+            (axis(x)?, axis(y)?)
+        };
+        Some(ResolvedClick { measured: s.last, physical })
     }
     /// Keep publication serialized with the short inline device submission.
     pub(crate) fn submit(
         &self,
-        hit: Detection,
+        resolved: ResolvedClick,
         now: u64,
         start: impl FnOnce(u64) -> bool,
     ) -> Option<bool> {
+        let hit = resolved.measured;
         if self.target.algorithm_live.as_ref().is_some_and(|live| !live.load(Ordering::SeqCst)) {
             return None;
         }
@@ -253,6 +280,7 @@ impl Tracker {
             icon,
             age: policy.max_age_us,
             identity: identity.as_ref().map(|(_, key)| *key),
+            action_scale: 1.0,
             algorithm: None,
             algorithm_live: None,
         };
@@ -304,7 +332,8 @@ impl Tracker {
     /// tracker and its live registry token. Unlike mutating a clone returned
     /// by reference(), this updates the tracker's own reference so vision_feed
     /// can observe revocation on the next frame and unbind the right variant.
-    pub(crate) fn assign_algorithm(&mut self, algorithm: TrackAlgorithmId, live: Arc<AtomicBool>) {
+    pub(crate) fn assign_css_view(&mut self, algorithm: TrackAlgorithmId, live: Arc<AtomicBool>, dpr: f64) {
+        self.reference.action_scale = dpr;
         self.reference.assign_algorithm(algorithm, live);
     }
     pub fn state(&self) -> State {
@@ -708,6 +737,7 @@ pub mod continuous {
                 icon,
                 age: policy.max_age_us,
                 identity: identity.as_ref().map(|(_, key)| *key),
+                action_scale: 1.0,
                 algorithm: None,
                 algorithm_live: None,
             };
