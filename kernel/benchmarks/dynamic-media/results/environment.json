@@ -1,0 +1,122 @@
+{
+ "captured_at_local": "2026-12-30T00:41:53+08:00",
+ "os": "Windows-11-10.0.26200-SP0",
+ "os_system": "Windows",
+ "os_release": "11",
+ "os_version": "10.0.26200",
+ "machine": "AMD64",
+ "cpu_model": "AMD Ryzen 9 7940HX with Radeon Graphics",
+ "ram_total_bytes": 16412348416,
+ "python": "3.14.4",
+ "python_executable": "C:\\Python314\\python.exe",
+ "packages": {
+  "easyocr": "1.7.2",
+  "torch": "2.12.0+cu126",
+  "torchvision": "0.27.0+cu126",
+  "numpy": "2.4.6",
+  "pillow": "12.2.0",
+  "matplotlib": "3.11.0"
+ },
+ "rustc": "rustc 1.96.0 (ac68faa20 2026-05-25)",
+ "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)",
+ "git_head": "3ec81e0da23f1aa3dcde5cafa7da24ded7cc26be",
+ "git_branch": "dsh/dynamic-encoding-bench",
+ "git_status_short": "?? docs/checkpoints/2026-12-29-dsh-dynamic-media.md\n?? docs/figures/dynamic-media/\n?? kernel/benchmarks/dynamic-media/\n?? kernel/examples/bench_dynamic_media.rs\n?? kernel/examples/bench_dynamic_media_request.rs",
+ "cpu_physical_cores": 16,
+ "cpu_logical_processors": 32,
+ "gpus_nvidia_smi": [
+  {
+   "name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+   "memory_total_mib": "8188",
+   "driver_version": "610.62",
+   "compute_capability": "8.9"
+  }
+ ],
+ "disk_free_bytes_D": 164667797504,
+ "bench_meta_selected": {
+  "schema": 1,
+  "profile": "release",
+  "encodings": [
+   "raw",
+   "flow",
+   "rgb",
+   "rank",
+   "slit",
+   "boxes",
+   "glyph",
+   "trail",
+   "grid"
+  ],
+  "counts": [
+   2,
+   4,
+   8,
+   16
+  ],
+  "repeats": 5,
+  "warmups_per_condition": 1,
+  "jpeg_quality": 90,
+  "timing_boundary": "encode_ns: media::encode::encode only. jpeg_ns: media::codec::encode_jpeg(pixels,width,height,quality). base64_data_url_ns: base64_encode + data URL text. json_ns: input_image content part construction + serde_json::to_vec. total_ns: their sum. Excludes capture, scheduling, prompt text, annotations serialization, the surrounding request envelope, HTTP/TLS and model time.",
+  "frame_age_boundary": "newest_age_us = total_ns / 1000 after the latest capture; oldest_age_us = window_span_us + newest_age_us; mean_age_us = newest_age_us + window_span_us / 2. Capture-to-request-ready only; no queue, network or model time.",
+  "started_unix_s": 1798557386
+ },
+ "ocr_meta_selected": {
+  "tool": "easyocr",
+  "easyocr_version": "1.7.2",
+  "torch_version": "2.14.0.dev20260613+cu126",
+  "torch_cuda_version": "12.6",
+  "device": "cuda",
+  "cuda_available": true,
+  "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "gpu_total_memory_bytes": 8585216000,
+  "reader_languages": [
+   "ch_sim",
+   "en"
+  ],
+  "download_enabled": false,
+  "reader_load_s": 1.9627,
+  "model_cache": {
+   "directory": "~/.EasyOCR/model",
+   "files": [
+    {
+     "name": "craft_mlt_25k.pth",
+     "bytes": 83152330
+    },
+    {
+     "name": "zh_sim_g2.pth",
+     "bytes": 21951421
+    }
+   ]
+  },
+  "readtext_kwargs": {
+   "detail": 1,
+   "paragraph": false,
+   "text_threshold": 0.5,
+   "low_text": 0.3
+  },
+  "note": "OCR probe of visible text/status; not a VLM and not an end-to-end task-success measurement."
+ },
+ "request_bench_meta_selected": {
+  "schema": 1,
+  "profile": "release",
+  "scene": "multi_region",
+  "encodings": [
+   "raw",
+   "grid"
+  ],
+  "requested_images": [
+   2,
+   4,
+   8
+  ],
+  "repeats": 5,
+  "warmups_per_config": 1,
+  "jpeg_quality": 90,
+  "cadence_us": 62500,
+  "started_unix_s": 1798561371,
+  "finished_unix_s": 1798561411,
+  "budget_semantics": "HostConfig.budget.max_images and TriggerConfig.capture.budget.max_images; effective max = min(non-null). host/assembly.rs apply_image_budget -> trim_images removes the first unpinned SuffixPart::Image in suffix order, which in this fixture are the oldest staged candidates. Degraded reason text is the real RoundAssembled event degraded[] entry.",
+  "timing_boundary": "Probe microsecond clock: deliver_start_us before Host::deliver; deliver_return_us right after it returns; body_seen_us inside HttpBackend::open before parsing; dispatch_us = body_seen_us - deliver_start_us; assembly_serialization_us = body_seen_us - deliver_return_us (black-box host step(s): scheduling + assembly + budgeting + request/body serialization + worker handoff); settle_us = settled_us - deliver_start_us. Excludes Host::new, Trigger registration, image build/encode/JPEG, warmups and OS process startup.",
+  "age_boundary": "stage_now = probe.now_us() at block construction. Candidate captured_us = stage_now - (last_frame - endpoint)*cadence; last_frame=15. At body_seen_us an image age = body_seen_us - captured_us. oldest_image_age_us = max over delivered images. oldest_underlying_frame_age_us also adds (endpoint - window_start)*cadence for grid's inner frames. Ages are capture-to-request-body-ready; no model or queue time."
+ }
+}

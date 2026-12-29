@@ -1,0 +1,165 @@
+# Dynamic media encoding benchmark (task media-bench, 2026-12-29)
+
+Reproducible measurement of the nine `media::encode` encodings on a deterministic,
+synthetic dynamic-UI corpus.  It adds no production behaviour and changes no default:
+the Rust files are `kernel/examples/bench_dynamic_media.rs` (single-image encoding) and
+`kernel/examples/bench_dynamic_media_request.rs` (request-level `max_images` follow-up);
+everything else here is measurement code, generated raw data or the report input tables.
+The human report is
+`docs/checkpoints/2026-12-29-dsh-dynamic-media.md`.
+
+## One command from the repo root
+
+```sh
+python kernel/benchmarks/dynamic-media/run_dynamic_media.py --device cuda
+```
+
+The default work directory is `target/dynamic-media-bench` (gitignored; about 340 MB
+of temporary RGBA frames plus one PPM per valid condition).  Tracked results and
+figures go to `kernel/benchmarks/dynamic-media/results/` and
+`docs/figures/dynamic-media/`.  The run is:
+
+1. `synth_ui.py --out target/dynamic-media-bench/corpus` - deterministic Pillow UI
+   frames, `manifest.json`, ground-truth tokens and glyph events.
+2. `cargo run --offline --locked --manifest-path kernel/Cargo.toml --all-features
+   --release --example bench_dynamic_media -j 4 -- --manifest ... --out
+   kernel/benchmarks/dynamic-media/results/raw_measurements.json --emit
+   target/dynamic-media-bench/ppm --counts 2,4,8,16 --repeats 5 --warmups 1
+   --quality 90`
+3. `python kernel/benchmarks/dynamic-media/ocr_eval.py --measurements ...
+   --images target/dynamic-media-bench/ppm --out .../raw_ocr.json --device cuda`
+4. `python kernel/benchmarks/dynamic-media/analyze.py --measurements ... --ocr ...
+   --out-dir .../results --figures docs/figures/dynamic-media --images .../ppm`
+5. `run_dynamic_media.py --environment-only` (also called by the full command).
+
+`--device cpu` is an explicit opt-in; with the default `cuda` the OCR script exits when
+torch CUDA is unavailable instead of falling back.  The scripts use only local files
+and the cached EasyOCR models; they make no provider/API call and need no API key.
+
+## Request-level max_images follow-up
+
+```sh
+python kernel/benchmarks/dynamic-media/run_request_budget.py
+```
+
+This second, independent one-command run reuses or creates the same corpus, runs
+`--example bench_dynamic_media_request` through a real Host and an offline HTTP
+`HttpBackend` Recorder, then runs `analyze_request.py` and the shared environment
+collector.  It needs no OCR and makes no network call.  Use `--skip-synth --skip-build`
+to reuse existing stages.  It writes `results/raw_request_budget.json`,
+`results/summary_request_budget.csv`, `results/summary_request_budget_runs.csv`,
+`results/report_tables_request.md`, and updates `environment.json`.  The report section
+is 2.6.
+
+## Files
+
+| file | purpose |
+|---|---|
+| `synth_ui.py` | Six 1280x720 scenes x 16 frames at 16 Hz (62.5 ms): `text_change`, `progress`, `pointer`, `scroll`, `multi_region`, `noise`.  Writes raw RGBA8 frames + `manifest.json` (timestamps, ground-truth tokens, events). |
+| `ocr_eval.py` | Runs locally cached EasyOCR `Reader(['ch_sim','en'], gpu=True, download_enabled=False)` over the 198 emitted PPMs; stores raw boxes, confidence, bounding boxes, reading-order text.  OCR probe, not a VLM. |
+| `analyze.py` | Recomputes all summary CSVs and figures from the two raw JSON files; writes `report_tables.md`. |
+| `run_dynamic_media.py` | Orchestrator for the main run + shared `environment.json` collector. |
+| `analyze_request.py` | Aggregates `raw_request_budget.json` into the two request CSVs and `report_tables_request.md`. |
+| `run_request_budget.py` | One-command orchestrator for the request-level `max_images` follow-up (no OCR). |
+| `results/raw_request_budget.json` | Unmodified output of `bench_dynamic_media_request`: meta, 32 conditions, 160 runs (5 measured + 1 discarded warmup per condition). |
+| `results/summary_request_budget.csv` | One row per (encoding, K, budget) condition: delivered/dropped, exact body byte range, degradation, latency and frame-age P50/P95/max. |
+| `results/summary_request_budget_runs.csv` | One flat row per measured run (160), including delivered candidates, per-image ages, timings and degraded text. |
+| `results/report_tables_request.md` | Generated request-level tables quoted in report section 2.6. |
+| `results/raw_measurements.json` | Unmodified output of `bench_dynamic_media`: meta, 6 scene summaries, 216 conditions (198 ok, 18 rejected `TooFewFrames`), 990 timed runs (5 per valid condition), 198 OCR cases with tokens. |
+| `results/raw_ocr.json` | Unmodified EasyOCR output for the 198 encoded images (0 case errors): per-image reading-order text, boxes, confidence, elapsed seconds, and model/runtime metadata. |
+| `results/summary_conditions.csv` | One row per condition: payload bytes, P50/P95/max for every stage and age field, strict/fuzzy token recall or rejection detail. |
+| `results/summary_pooled.csv` | Scene-pooled (mixed, not per-scene) stats per encoding x frame count. |
+| `results/summary_tokens_n8.csv` | N=8 token hit/miss detail and reading-order OCR text. |
+| `results/report_tables.md` | Numeric tables generated from the raw JSON (the report quotes them). |
+| `results/environment.json` | OS/CPU/GPU/RAM/tool versions/GPU driver + selected measurement metadata. |
+| `docs/figures/dynamic-media/*.png` | Payload, latency, latency-components, recall heatmap/curves, contact sheet. |
+
+## Data definitions (also embedded in `raw_measurements.json.meta`)
+
+* **Window**: for frame count N, the last N of the 16 frames are passed to one
+  `media::encode::encode` call, so N=2/4/8/16 covers 62.5/187.5/437.5/937.5 ms.
+  All encodings use `EncodeParams::default()`; the only events are the 20 manifest
+  events for the `pointer` scene (moves, clicks, hover, key), which only `glyph` reads.
+* **Payload**: `encoded_rgba_bytes` (pre-JPEG pixels), `jpeg_bytes` (quality 90),
+  `base64_chars`, `data_url_bytes`, `image_part_json_bytes` (UTF-8 bytes of
+  `{"type":"input_image","image_url":"data:image/jpeg;base64,..."}`, the on-wire JSON
+  part, main payload metric), `annotation_count`, `annotation_note_bytes` (raw text
+  the host would append after the image) and `image_plus_annotation_json_bytes`.
+* **Timing** (per repetition, nanoseconds): `encode_ns` = `media::encode::encode` only;
+  `jpeg_ns` = `media::codec::encode_jpeg(pixels,width,height,90)`; `base64_data_url_ns`
+  = `adapter::base64_encode` + data URL prefix; `json_ns` = building + serialising
+  the `input_image` content part; `total_ns` = their sum.  Boundary is the moment that
+  one JSON part is ready to travel.  Excludes capture/scheduling, prompt text,
+  annotation serialisation, the surrounding request envelope, HTTP/TLS and model time.
+* **Frame age**: `newest_age_us = total_ns / 1000` (capture of the final frame to
+  request-ready); `oldest_age_us = window_span_us + newest_age_us`;
+  `mean_age_us = newest_age_us + window_span_us / 2`.  Raw relative offsets are in
+  `conditions[].frame_offsets_from_final_us` (negative, oldest first).
+* **OCR score**: normalize via uppercase ASCII letters/digits only; strict token recall
+  = expected final-frame token is a substring of reading-order OCR text.  Fuzzy >=0.85
+  also accepts a single OCR box or <=4 consecutive boxes at Levenshtein similarity 0.85.
+* **Rejected conditions**: when N < `Encoding::min_frames()` the row is `status=rejected`
+  with `error_kind=TooFewFrames`, never padded with duplicate frames.
+
+### Request-level `max_images` follow-up (`raw_request_budget.json.meta`)
+
+* **Scene / K**: `multi_region`; K in {2,4,8} images per request are the last K sampling
+  windows ending at consecutive frames 16-K..15, staged oldest first, one
+  `PreparedSample::Images` block of feed 0, all unpinned.  `raw` candidates use only
+  their endpoint frame; `grid` candidates use the four frames ending at that endpoint
+  (`EncodeParams::default()`, JPEG q90, annotations included).  `capture.feeds["latest"].count=K`.
+* **Budget matrix**: Trigger `capture.budget.max_images` in {unset, 2, 4, 8} over both
+  encodings and K=2/4/8 (24 conditions), plus K=8 host-level confirmation
+  `HostConfig.budget.max_images` = 2, 8 and both levels set (8 conditions). 32 conditions
+  x (1 warmup + 5 measured fresh-Host runs) = 160 measured runs.
+* **Real request body**: each run builds a fresh Host (Probe clock, TimedDevice recording,
+  offline `HttpTransport::with_backend` Recorder); `host.deliver` -> Host step/assembly ->
+  Recorder `open(&HttpRequest)` sees the actual serialized `req.body`. `body_bytes` =
+  UTF-8 bytes of that complete body; `image_count` = number of `input_image` content parts
+  parsed from it; delivered candidates are matched by exact URL. `dropped_count` =
+  requested - delivered. `degraded[]` is the real `RoundAssembled` event payload.
+* **Timing boundary** (Probe microseconds, same clock Host uses): `deliver_start_us`
+  before `Host::deliver`; `deliver_return_us` after it returns; `body_seen_us` inside
+  `HttpBackend::open` before parsing. `dispatch_us = body_seen_us - deliver_start_us`;
+  `assembly_serialization_us = body_seen_us - deliver_return_us` (black-box: host step(s),
+  scheduling, assembly, image budgeting, request/body serialization and worker handoff);
+  `settle_us = settled_us - deliver_start_us`.  Excludes image encode/JPEG/base64 built
+  before staging, Host::new, registration, warmups and process startup.  Not a pure
+  serialization microbenchmark.
+* **Age boundary**: `stage_now` at block construction; `captured_us = stage_now -
+  (15 - endpoint)*62.5 ms`; image age = `body_seen_us - captured_us` (anchored at the
+  window endpoint); `oldest_image_age_us = max` over delivered candidates;
+  `oldest_underlying_frame_age_us` additionally counts the 3 earlier grid frames
+  (`(endpoint - window_start)*62.5 ms`).
+* **Observed budget semantics**: Host's `apply_image_budget` uses
+  `min(trigger.capture.budget.max_images, host budget.max_images)` (non-null values) and
+  `trim_images` removes the first/oldest unpinned `SuffixPart::Image`; degraded text is
+  e.g. `the capture budget dropped 6 oldest unpinned image(s)`. K=8 -> 2/4 drops 6/4 oldest
+  candidates and keeps the last 2/4. Same delivered set yields identical image URLs.
+  One-byte body size variation is visible across some settings/invocations (host text or
+  metadata not isolated); raw JSON is authoritative and summaries carry min/max.
+
+
+## Measured machine (2026-12-29, Asia/Shanghai)
+
+Windows 11 26200 x64; AMD Ryzen 9 7940HX (16 cores / 32 threads); 16 GB RAM;
+NVIDIA GeForce RTX 4060 Laptop GPU 8188 MiB (driver 610.62, CUDA 12.6); rustc/cargo
+1.96.0; Python 3.14.4; torch runtime 2.14.0.dev20260613+cu126; EasyOCR 1.7.2;
+Pillow 12.2.0. Benchmark `started_unix_s` 1798557386 -> 2026-12-29 23:16:26+08:00,
+finished 23:16:46 (20 s); OCR 198 images sum 100.8 s plus 2.0 s reader load.
+Request-level follow-up: 2026-12-30 00:22:51-00:23:31 +08:00 (40 s), same machine/build;
+see `raw_request_budget.json.meta`.
+See `results/environment.json` for exact fields.
+
+## Notes
+
+* Results are one machine / one session; CPU was not isolated from other team tasks.
+  Use comparisons within this table, not absolute cross-machine comparisons.
+* OCR is a proxy for whether the visible text/status survives the encoding.  It is not
+  a VLM, not an action-success measure, and makes no claim about model reasoning.
+* For `grid`, OCR sees all four cells, so a token hit does not prove the final cell
+  (bottom-right) was read; see the report limitations.
+* The request-level follow-up was run once (5 repeats per condition) on the shared machine;
+  dispatch/assembly wall times are noisy, while body bytes, image counts and degraded
+  events are deterministic apart from occasional 1-byte body size shifts. It covers only
+  `max_images` (not `max_bytes`/`max_tokens`), un-pinned images and raw/grid.
