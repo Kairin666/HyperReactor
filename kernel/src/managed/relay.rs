@@ -89,6 +89,11 @@ fn start(host: &mut Host, parent: &mut Turn, bytes: &[u8], routes: Option<&[(cra
 
 impl Deployer {
     pub(crate) fn pump_host(&mut self, host: &mut Host) -> Vec<Report> {
+        // Relay requests and replies also advance outside the worker pump.
+        // A different host must not start or consume the owner's relay.
+        if !self.accepts_kernel(host.kernel()) {
+            return Vec::new();
+        }
         let mut reports = self.pump(host.kernel_mut());
         if !self.roi_relay {
             return reports;

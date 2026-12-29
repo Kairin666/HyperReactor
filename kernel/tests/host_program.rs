@@ -3683,6 +3683,12 @@ fn managed_auto_roi_evidence_wakes_stale_effect() {
 
 #[cfg(windows)]
 #[test]
+fn managed_relay_ignores_a_poll_from_another_host() {
+    managed_roi_case("foreign_relay");
+}
+
+#[cfg(windows)]
+#[test]
 fn managed_roi_tiles_and_relay() {
     for mode in [
         "forward",
@@ -3734,6 +3740,7 @@ fn managed_roi_case(mode: &'static str) {
         runner: Rc<RefCell<ManagedRunner>>,
         observed: Option<Arc<Mutex<Vec<ObservedRoundEvidence>>>>,
         polls: Option<Arc<AtomicU64>>,
+        foreign: Option<(Box<Host>, Arc<AtomicU64>)>,
     }
     impl ProgramRunner for Driver {
         fn programs(&self) -> Vec<u64> {
@@ -3777,6 +3784,12 @@ fn managed_roi_case(mode: &'static str) {
                 }
             }
             runner.pump(host);
+            if let Some((other, polls)) = &mut self.foreign
+                && runner.deployer().versions().iter().any(|v| v.inflight != 0)
+            {
+                polls.fetch_add(1, Ordering::SeqCst);
+                assert!(runner.pump(other).is_empty(), "foreign host consumed a live call");
+            }
         }
         fn cancel_all(&mut self, host: &mut Host, why: &str) {
             self.runner.borrow_mut().cancel_all(host, why);
@@ -3903,11 +3916,17 @@ fn main() {
     }
     let auto_round_evidence = Arc::new(Mutex::new(Vec::<ObservedRoundEvidence>::new()));
     let auto_polls = Arc::new(AtomicU64::new(0));
+    let foreign_polls = Arc::new(AtomicU64::new(0));
     let mut deps = HostDeps::new(device.clone());
     deps.runners.push(Box::new(Driver {
         runner: runner.clone(),
         observed: auto_stale.then(|| auto_round_evidence.clone()),
         polls: auto_stale.then(|| auto_polls.clone()),
+        foreign: (mode == "foreign_relay").then(|| {
+            let device = Arc::new(RecordingDevice::new(scene("https://example.com", 1, 1)));
+            let other = Host::new(HostConfig::default(), HostDeps::new(device));
+            (Box::new(other), foreign_polls.clone())
+        }),
     }));
     let mut sink_id = 19;
     // A fresh, exactly sized probe would be consumed if the downstream
@@ -3934,6 +3953,7 @@ fn main() {
             runner: downstream.clone(),
             observed: None,
             polls: None,
+            foreign: None,
         }));
         sink_id = id.0;
         (id, downstream)
@@ -4288,7 +4308,7 @@ fn main() {
         assert!(!events.iter().any(|e| e.kind == EventKind::ProgramStarted && e.data["program"] == id.0));
         assert_eq!(events.iter().filter(|e|
             e.kind == EventKind::RoundAborted && e.round == refusal.round).count(), 1);
-    } else if !tiled || mode == "forward" || auto_stale {
+    } else if !tiled || matches!(mode, "forward" | "foreign_relay") || auto_stale {
         assert_eq!(answer.unwrap(), json!(true), "{mode}");
     } else {
         assert!(answer.is_err(), "{mode}: {answer:?}");
@@ -4315,9 +4335,12 @@ fn main() {
         if mode == "revoke" {
             2
         } else {
-            u64::from(mode == "forward" || auto_stale)
+            u64::from(matches!(mode, "forward" | "foreign_relay") || auto_stale)
         }
     );
+    if mode == "foreign_relay" {
+        assert!(foreign_polls.load(Ordering::SeqCst) > 0);
+    }
     if mode == "second_worker" {
         assert_eq!(probe.hits(), 0, "the same physical tile was copied twice");
     }

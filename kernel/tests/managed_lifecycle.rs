@@ -1877,6 +1877,114 @@ fn failed_install_does_not_own_the_existing_program_route() {
 
 #[cfg(windows)]
 #[test]
+fn foreign_kernel_cannot_feed_a_same_numbered_program_to_the_worker() {
+    let dir = root("foreign-queue");
+    let mut rig = Rig::new(&dir, DeployPolicy::default());
+    let id = rig.deploy(THRESHOLD, "rust", 1);
+    rig.activate(id);
+    let mut other = Kernel::new(4);
+    let h = unrelated_invocation(&mut other, id);
+    assert!(
+        rig.d
+            .next(&mut other, 1, |_| panic!("foreign cancellation"))
+            .is_none()
+    );
+    assert!(other.pending_invocation(id.0, h, 41));
+    assert_eq!(rig.d.status(id).unwrap().inflight, 0);
+    assert_eq!(rig.round_trip(json!(200)), json!("hit"));
+    let local = other.next_program(id.0, 2, |_| panic!()).unwrap();
+    assert_eq!(local.event, 41);
+    other.fail(local.turn);
+    drop(rig);
+    cleanup(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn foreign_kernel_cannot_consume_owner_reports_or_replies() {
+    let dir = root("foreign-pump");
+    let mut rig = Rig::new(&dir, DeployPolicy::default());
+    let id = rig.deploy(THRESHOLD, "rust", 1);
+    rig.activate(id);
+    let (_, reply) = rig.call(json!(200));
+    let mut other = Kernel::new(4);
+    assert!(rig.d.pump(&mut other).is_empty());
+    let reports = rig.d.take_reports();
+    assert!(reports.contains(&Report::Activated { id }));
+    assert_eq!(rig.await_reply(&reply), json!("hit"));
+    drop(rig);
+    cleanup(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn foreign_kernel_cannot_cancel_an_owners_call_or_stop_its_worker() {
+    let dir = root("foreign-stop");
+    let mut rig = Rig::new(&dir, DeployPolicy::default());
+    let id = rig.deploy(THRESHOLD, "rust", 1);
+    rig.activate(id);
+    let (call, reply) = rig.call(json!(200));
+    let mut other = Kernel::new(4);
+    assert_eq!(
+        rig.d.bind_exclusive(&mut other, call).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(!rig.d.cancel(&mut other, call));
+    assert!(!rig.d.hard_stop(&mut other, id));
+    rig.d.shutdown(&mut other);
+    assert_eq!(rig.d.status(id).unwrap().phase, Phase::Active);
+    assert_eq!(rig.await_reply(&reply), json!("hit"));
+    assert_eq!(rig.round_trip(json!(4)), json!("idle"));
+    drop(rig);
+    cleanup(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn foreign_kernel_cannot_reclaim_a_ready_worker() {
+    let dir = root("foreign-reclaim");
+    let mut policy = DeployPolicy::default();
+    policy.keep_recent = 0;
+    let mut rig = Rig::new(&dir, policy);
+    let active = rig.deploy(THRESHOLD, "rust", 1);
+    rig.activate(active);
+    let spare = rig.deploy(V2, "rust", 1);
+    let mut other = Kernel::new(4);
+    assert!(!rig.d.retire(&mut other, spare));
+    assert!(rig.d.gc(&mut other).is_empty());
+    assert_eq!(rig.d.status(spare).unwrap().phase, Phase::Ready);
+    assert_eq!(rig.d.gc(&mut rig.k), vec![spare]);
+    assert_eq!(rig.round_trip(json!(200)), json!("hit"));
+    drop(rig);
+    cleanup(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_install_does_not_own_another_queue_in_the_bound_kernel() {
+    let dir = root("uninstalled-in-owner");
+    let mut rig = Rig::new(&dir, DeployPolicy::default());
+    let active = rig.deploy(THRESHOLD, "rust", 1);
+    rig.activate(active);
+    let collision = rig.deploy(V2, "rust", 1);
+    let h = unrelated_invocation(&mut rig.k, collision);
+    assert_eq!(
+        rig.d.switch(&mut rig.k, collision),
+        Err(SwitchError::KernelRejected)
+    );
+    assert!(rig.d.retire(&mut rig.k, collision));
+    assert_eq!(rig.d.active(), Some(active));
+    assert_eq!(rig.round_trip(json!(200)), json!("hit"));
+    assert!(rig.k.pending_invocation(collision.0, h, 41));
+    let item = rig.k.next_program(collision.0, 2, |_| panic!()).unwrap();
+    assert_eq!(item.event, 41);
+    rig.k.fail(item.turn);
+    drop(rig);
+    cleanup(&dir);
+}
+
+#[cfg(windows)]
+#[test]
 fn switch_rejects_a_trigger_above_the_target_limits() {
     let dir = root("rights");
     let ceiling = Limits {
