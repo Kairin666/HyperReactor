@@ -331,7 +331,7 @@ impl Kernel {
         }
         let hit = track.as_ref().and_then(|t| t.resolve(reserved));
         if let Some(d) = hit {
-            let (x, y) = d.center();
+            let (x, y) = d.physical;
             job.action = Action::Click { x, y };
         }
         let mut submit = || {
@@ -364,7 +364,7 @@ impl Kernel {
                 return request.submit(lease, now, start).unwrap_or(false);
             }
             match (&track, hit) {
-                (Some(t), Some(d)) => t.submit(d, now, start).unwrap_or(false),
+                (Some(t), Some(d)) => t.submit(self, d, now, start).unwrap_or(false),
                 (Some(_), None) => false,
                 (None, _) => start(u64::MAX),
             }

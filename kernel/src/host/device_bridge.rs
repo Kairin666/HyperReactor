@@ -274,6 +274,14 @@ struct LocalEffect {
     input_owner: Option<RoundId>,
 }
 
+/// Direct callers use the bridge as the consumer. Producer requests must
+/// first pass the Host's ticket, authority, age and scene checks.
+#[derive(Clone, Copy)]
+enum CandidateConsumer {
+    Bridge,
+    Host,
+}
+
 /// The device bridge of one host.
 pub struct DeviceBridge {
     device: Arc<dyn Device>,
@@ -308,7 +316,7 @@ pub struct DeviceBridge {
     candidates_epoch: Option<u64>,
     /// Tickets of outstanding `candidates` requests made by the host. Kept so
     /// the device pump stays active until the reply (or disconnect) arrives.
-    candidate_tickets: Vec<adapter::Ticket>,
+    candidate_tickets: Vec<(adapter::Ticket, CandidateConsumer)>,
     /// Tickets of outstanding host-issued captures (pre-roll or the vision feed).
     capture_tickets: Vec<adapter::Ticket>,
     /// Applied or uncertain holds. Unanswered holds live in `pending`.
@@ -574,8 +582,19 @@ impl DeviceBridge {
     /// bridge keeps for element metadata.
     pub fn request_candidates(&mut self, roi: Option<adapter::Rect>, now: u64) -> adapter::Ticket {
         let ticket = self.device.send(DeviceRequest::Candidates { roi }, now);
-        self.candidate_tickets.push(ticket);
+        self.candidate_tickets.push((ticket, CandidateConsumer::Bridge));
         ticket
+    }
+
+    pub(super) fn request_candidate_feed(&mut self, roi: Option<adapter::Rect>, now: u64) -> adapter::Ticket {
+        let ticket = self.device.send(DeviceRequest::Candidates { roi }, now);
+        self.candidate_tickets.push((ticket, CandidateConsumer::Host));
+        ticket
+    }
+
+    fn take_candidate_request(&mut self, ticket: adapter::Ticket) -> Option<CandidateConsumer> {
+        let index = self.candidate_tickets.iter().position(|(known, _)| *known == ticket)?;
+        Some(self.candidate_tickets.swap_remove(index).1)
     }
 
     /// The host abandoned a `candidates` request (timeout, scene change,
@@ -583,7 +602,7 @@ impl DeviceBridge {
     /// outstanding and cannot keep the device pump awake forever. A late reply
     /// for the forgotten ticket is still rejected by the host's ticket check.
     pub fn forget_candidate_request(&mut self, ticket: adapter::Ticket) {
-        self.candidate_tickets.retain(|known| *known != ticket);
+        self.take_candidate_request(ticket);
     }
 
     /// The host abandoned a host-issued capture (vision timeout/scene change/
@@ -743,9 +762,19 @@ impl DeviceBridge {
     /// Drop candidates that belong to an older scene generation.
     pub fn invalidate_candidates(&mut self, epoch: u64) {
         if self.candidates_epoch.is_some_and(|known| known != epoch) {
-            self.candidates.clear();
-            self.candidates_epoch = None;
+            self.clear_candidate_metadata();
         }
+    }
+
+    pub(super) fn clear_candidate_metadata(&mut self) {
+        self.candidates.clear();
+        self.candidates_epoch = None;
+    }
+
+    pub(super) fn cache_candidate_metadata(&mut self, epoch: u64, items: &[adapter::Candidate]) {
+        self.candidates.clear();
+        self.candidates.extend_from_slice(items);
+        self.candidates_epoch = Some(epoch);
     }
 
     /// Candidates the device listed in the current scene generation.
@@ -1225,32 +1254,20 @@ impl DeviceBridge {
                     out.push(BridgeEvent::Capture { ticket, reply });
                 }
                 ResponseBody::Candidates(reply) => {
-                    self.candidate_tickets.retain(|known| *known != ticket);
-                    // Keep the old element-metadata cache for ClickObject only
-                    // when the reply states the scene currently in ctx.scene.
-                    // A reply for a newer/older generation is passed on to the
-                    // host (which may publish it after its own checks) but never
-                    // cached here under the wrong generation.
-                    match reply.scene.as_ref() {
-                        Some(meta) if meta.epoch == ctx.scene.epoch => {
-                            self.candidates = reply.items.clone();
-                            self.candidates_epoch = Some(ctx.scene.epoch);
-                        }
-                        Some(_) => {
-                            if self.candidates_epoch.is_some_and(|epoch| epoch != ctx.scene.epoch) {
-                                self.candidates.clear();
-                                self.candidates_epoch = None;
-                            }
-                        }
-                        None => {}
+                    // A late or unvalidated feed reply must never replace
+                    // security metadata for an object-targeted action.
+                    if let Some(CandidateConsumer::Bridge) = self.take_candidate_request(ticket)
+                        && let Some(meta) = &reply.scene
+                        && meta.epoch == ctx.scene.epoch && meta.revision == ctx.scene.revision
+                    {
+                        self.cache_candidate_metadata(meta.epoch, &reply.items);
                     }
                     out.push(BridgeEvent::Candidates { ticket, reply });
                 }
                 ResponseBody::Eval(value) => out.push(BridgeEvent::Eval { ticket, value }),
                 ResponseBody::Failed(failure) => {
                     self.capture_tickets.retain(|known| *known != ticket);
-                    if self.candidate_tickets.contains(&ticket) {
-                        self.candidate_tickets.retain(|known| *known != ticket);
+                    if self.take_candidate_request(ticket).is_some() {
                         out.push(BridgeEvent::CandidateFailed { ticket, failure });
                     } else {
                         out.push(BridgeEvent::Failed { ticket, failure });

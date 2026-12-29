@@ -379,7 +379,22 @@ let (round, reply) = host.signal_tool("any", &caller_turn, payload, now)?;
 - **冷启动保护。** 候选 feed 启用且尚无快照时，宿主不能假定启动/适配器就绪比首个周期 `first_ms` 快。首个满足候选 feed 条件的 `step` 记下 `cold_start_since_us`；只要尚无快照且签发 Trigger 仍有 VIEW|HID、设备在线未紧停，契约配置的 **Periodic LLM Trigger** 在该步起 `tools.candidates.timeout_ms` 内被调度器跳过：due 保留、不消耗次数、不做 admission/fire，也不让 `next_wake_us` 空转；`next_wake_us` 同时给出该有界宽限到期时刻。同一 drive 仍照常拉取场景并发出第一个 candidates 请求；首个合法快照一旦发布（下一 step 的 poll_device 可见），下一 step 立即按原 due 触发模型轮，任何/track 已有真实观测。若宽限到期仍无快照，则恢复原调度语义：逾期周期轮照常触发并由 any/track fail-closed 拒绝（有界等待，不永久饿死）。首次快照发布、feed 关闭、失权、紧停或断开都会清除锚点；场景失效后重新拉取期间再次适用本轮宽限。该保护只影响显式开启 `tools.candidates` 时的契约 Periodic LLM 实例，不改外部/信号/Condition/Once 或其他程序 Trigger，也不改变 candidate 回包校验。
 - **观测与性能。** 宿主线程只做有界本地校验与一次整值交换，不等待网络、截图或锁外推理；设备泵因候选/采集 ticket 保持在途而继续轮询。`candidate.requested / candidate.published / candidate.rejected / candidate.invalidated` 事件与 `Host::candidate_stats()` 记录 `requests, answers, published, rejected, invalidated, abandoned, last_request_us, last_answer_us, last_fetch_us, last_publish_us, last_captured_us, last_age_us, last_version, last_count, last_epoch, last_revision, last_dpr, last_roi, last_request, last_reject_code, last_reject, last_invalidated`。预约时的快照年龄由 `tools.candidates.max_age_ms` 约束（`Host::candidate_max_age_us`），超龄拒绝。
 
-**适配器视图生产者（track）。** `tools.vision.enabled=true` 时，`Host::pump_vision` 周期发 `capture`（`scale=css`, JPEG, CSS ROI = `tools.vision.roi` 或整视口；有界等待 `timeout_ms`），选择结果经 `Host::ingest_vision_capture` 用 `browser-host` 的 JPEG 解码成 BGRA，写入 `ToolState::view` 的帧池（`Host::vision_stats()` 记录采集/年龄/锁等待/拒绝原因）。随后在同一帧上：已绑定 tracker 调 `observe`；未绑定的 `tools.vision.tracks[]` 按精确 `label` 从最近候选快照取对象身份（namespace/object/generation）与中心，抽取 `icon_px` 方形图标补丁，`tracking::Tracker::start` 的身份源要求图标命中中心等于候选当前中心（换页或目标消失即不可见），成功则 `ToolState::bind_track(name, reference)`，使 `track` 工具以绑定身份测量中心提交点击。场景变化、签发 `track` Trigger 失去 VIEW/HID、断开或紧停会解除绑定并清空在途采集；`vision.requested / vision.frame / vision.track_bound / vision.track_lost / vision.rejected / vision.reset` 留痕。该生产者需要 `browser-host` 特性才能解码 JPEG；没有该特性时回包被拒绝 `decode_failed`，不会凭候选坐标伪造视图。
+**场景修订与对象信息。** `Host::poll_device` 收到新修订号时立即撤回候选和追踪绑定、放弃在途采样，并清除设备桥用于对象安全检查的旧信息。即使随后直接调用 `dispatch_effects`，旧观测也不能用于新修订。仅修订号变化时保留当前代次、任务账本和无关事件。宿主采样经过完整校验并发布后才更新设备桥的对象信息。直接调用 `DeviceBridge::request_candidates` 仍可查询对象信息，回包必须匹配在途票号、当前页面代次与修订号。
+
+**适配器视图生产者（track）。** 启用 `tools.vision.enabled` 后，`Host::pump_vision` 按 `scale=css` 采集 `tools.vision.roi` 指定的区域，未指定时采集整视口。等待上限为 `timeout_ms`。两种构建都要求回包格式和尺寸与请求一致，最多 4,000,000 像素。
+
+- 启用 `browser-host` 的宿主请求 JPEG，压缩数据上限为 4 MiB。
+- 没有 `browser-host` 时，嵌入式设备需支持 `raw`，每像素按 R、G、B、A 各一字节紧密排列。长度必须恰好为 `4 × 宽 × 高`。宿主转换为 BGRA，保留透明度。仅支持 JPEG 的设备请配合浏览器构建使用。
+
+追踪需要设备随每帧提供 [`geometry`](COORDINATES.md)。`scale` 必须为 `css`，`roi` 与请求一致，`origin_dev` 等于请求矩形的左上角。CSS 缩放的换算系数为 1，即使设备像素比为 1.5，采集区域从 (10, 20) 开始时也应报告 (10, 20)。图像尺寸须与帧一致，视口和设备像素比须与采集场景一致。缺失时记 `geometry_missing`，不一致时记 `geometry_mismatch`，两者都在解码前拒绝并记录票号与签发版本。过去省略几何信息的嵌入式设备需要补报这些字段才能使用追踪。
+
+`Host::ingest_vision_capture` 将转换后的 BGRA 写入 `ToolState::view` 帧池。格式或尺寸不符会返回 `bad_frame`，解码失败或原始像素长度不符会返回 `decode_failed`，超限返回 `frame_too_large`。拒绝时不发布视图。`Host::vision_stats()` 记录采集、年龄、锁等待和拒绝原因。
+
+视图中的图标复核、`TrackRef::position` 和 `vision.track_bound` 事件都使用视口 CSS 像素。宿主绑定的追踪动作在入队和最终预约时分别用最新测量中心乘以该视图的设备像素比，四舍五入到物理像素，供内核检查和派发。设备桥再按场景像素比换回 CSS 坐标。直接用物理像素帧创建的追踪器保持原有单位。
+
+候选列表和图像各有时限。使用候选身份绑定的追踪器在提交点击前，还会核对当前列表的签发权限、采样年龄、命名空间、对象、代次和中心。等待指针期间若同一对象在原位刷新，点击仍可继续。若候选被撤回、对象被替换或位置已变，旧测量不能发出点击。候选年龄等于 `tools.candidates.max_age_ms` 时仍可用，超出即拒绝，即使图像仍然有效。此检查只尝试读取一次本地快照，读取失败也会拒绝。
+
+已绑定的 tracker 在同一帧上调用 `observe`。未绑定的 `tools.vision.tracks[]` 按精确 `label` 从最近候选快照取得对象身份（namespace/object/generation）与中心，提取 `icon_px` 方形图标。`tracking::Tracker::start` 要求图标命中中心与当前候选中心一致，成功后通过 `ToolState::bind_track(name, reference)` 绑定。点击使用跟踪到的测量位置。场景变化、签发 `track` 的 Trigger 失去 VIEW/HID、断开或急停都会解除绑定并清空在途采集。可查看 `vision.requested`、`vision.frame`、`vision.track_bound`、`vision.track_lost`、`vision.rejected` 和 `vision.reset` 事件。
 
 宿主在解码前以及解码后、更换帧池前核对 `tools.vision.max_age_ms`。采样开始时间为零或晚于回执处理时间时，按本次请求的签发时间保守计龄。解码后的复核按宿主注入时钟的当前读数（与本次回执处理时刻取较晚者）重新计龄，恰好达到上限仍可发布，超过上限则按发布时刻年龄拒绝；`vision.frame` 的 `age_us` 与 `Host::vision_stats().last_frame_age_us` 记的也是发布时刻年龄。超限回执记为 `vision.rejected`（`frame_expired`），附带原始票号和签发 Trigger 版本，不创建、替换或推进帧池。解码后、年龄判定前还会按同一发布时刻复核签发者是否仍有效、是否已急停或断开；失效以 `issuer_changed` 优先拒绝。发布和取得该帧引用共用一次非阻塞加锁，后续发布不会改变这次交给跟踪器的帧。
 

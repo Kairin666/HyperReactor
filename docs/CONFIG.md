@@ -144,7 +144,7 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 | `tools.candidates.max_age_ms` | uint | `2000` | 候选快照在预约时的最大年龄；超龄拒绝，不盲点 |
 | `tools.candidates.timeout_ms` | uint | `1000` | 单个 `candidates` 请求的有界等待；超时后另发新请求，旧回包视为迟到 |
 | `tools.candidates.roi` | object|null | `null` | 候选列出的 CSS ROI `{x,y,width,height}`；null 为整视口 |
-| `tools.vision.enabled` | bool | `false` | 适配器视图生产者：周期 capture→解码→`publish_view`→按候选身份 `bind_track`；需 `tools.enabled` |
+| `tools.vision.enabled` | bool | `false` | 需 `tools.enabled`。按候选身份绑定追踪。启用 `browser-host` 的构建采集 JPEG，精简构建采集紧密排列的 `raw` RGBA8。设备均需报告 CSS 视图的 `geometry`，见[追踪采样说明](HOST.md)。 |
 | `tools.vision.refresh_ms` | uint | `100` | 视图采集周期 |
 | `tools.vision.timeout_ms` | uint | `1000` | 单个视图采集的有界等待 |
 | `tools.vision.max_age_ms` | uint | `800` | 视图帧在 track 校验时的最大年龄 |

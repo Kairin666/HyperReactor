@@ -4,9 +4,13 @@
 //! host configuration and drives a protocol device (RecordingDevice) through
 //! real `candidates` requests/replies. No test calls `set_candidates` here:
 //! the only way a snapshot appears is the host's adapter round trip.
+#[path = "support/tracking_frame.rs"]
+mod tracking_frame;
+use tracking_frame::tracking_frame;
+
 use hyperreactor_kernel::{
     Handle, Rights, Ring, Turn,
-    adapter::{Candidate, CaptureReply, Caps, Device, DeviceMessage, DeviceRequest, Event as AdapterEvent, EventKind as AdapterEventKind, Failure, Frame, ResponseBody, SceneInfo, Ticket, Viewport},
+    adapter::{Candidate, Caps, Device, DeviceMessage, DeviceRequest, Event as AdapterEvent, EventKind as AdapterEventKind, Failure, ResponseBody, SceneInfo, Ticket, Viewport},
     contract::{TriggerConfig, config::{BlockKind, BlockSpec, ExternalSpec, Protocol, RpmClass, SourceKind, TargetKind}},
     host::{
         Host, HostDeps, ManualClock,
@@ -358,12 +362,14 @@ fn timeout_then_late_and_superseded_replies_never_replace_the_newer_version() {
     let accepted = world.host.tools().candidates().unwrap();
     assert_eq!((accepted.version, accepted.request, accepted.items[0].label.as_str()), (1, 2, "New"));
     assert_eq!((accepted.items[0].x, accepted.items[0].y), (200, 200));
+    assert_eq!(world.host.bridge().candidates(), accepted.items.as_slice());
 
     // The old request's reply now arrives late with older-looking content. It
     // must not overwrite the newer version, nor count as published.
     world.device.set_candidate_items(vec![item(1, "Stale", 10, 10, 40, 20, 1)]);
     assert!(world.device.answer_request(first));
     assert!(world.pump_until(|w| w.host.candidate_stats().last_reject_code == Some("late_observation")));
+    assert_eq!(world.host.bridge().candidates(), accepted.items.as_slice(), "object metadata rolled back");
     let after = world.host.tools().candidates().unwrap();
     assert_eq!((after.version, after.request, after.items[0].label.as_str()), (1, 2, "New"));
     assert_eq!(world.host.candidate_stats().published, 1);
@@ -438,47 +444,69 @@ fn a_caller_without_view_cannot_use_the_published_snapshot() {
     assert_eq!(world.stats_for("allowed").consumed, 1);
 }
 
-/// Encode one 200x150 RGB frame; optionally a 9x9 red icon block centred at
-/// (cx, cy). JPEG is the real adapter capture format and goes through the
-/// host's production decoder and view pool.
-fn frame_jpeg(cx: Option<(i32, i32)>) -> CaptureReply {
-    use jpeg_encoder::{ColorType, Encoder};
-    let (w, h) = (200u32, 150u32);
-    let mut rgb = vec![0u8; (w * h * 3) as usize];
-    for (i, px) in rgb.chunks_exact_mut(3).enumerate() {
-        let x = (i as u32) % w;
-        let y = (i as u32) / w;
-        px[0] = 8 + (x % 8) as u8;
-        px[1] = 16 + (y % 8) as u8;
-        px[2] = 24;
-    }
-    if let Some((cx, cy)) = cx {
-        for y in (cy - 4)..=(cy + 4) {
-            for x in (cx - 4)..=(cx + 4) {
-                let at = ((y * w as i32 + x) * 3) as usize;
-                rgb[at] = 240;
-                rgb[at + 1] = 30;
-                rgb[at + 2] = 30;
-            }
-        }
-    }
-    let mut bytes = Vec::new();
-    Encoder::new(&mut bytes, 98).encode(&rgb, w as u16, h as u16, ColorType::Rgb).unwrap();
-    CaptureReply {
-        frame: Frame { w, h, format: "jpeg".to_owned(), bytes },
-        geometry: None,
+#[cfg(not(feature = "browser-host"))]
+#[test]
+fn embedded_vision_requests_raw_and_publishes_exact_bgra_pixels() {
+    use hyperreactor_kernel::adapter::{CaptureReply, Frame, ImageGeometry, Rect, Scale};
+    let device = RecordingDevice::new(scene_at(1, 1, 1.0));
+    let roi = Rect { x: 10, y: 20, width: 2, height: 1 };
+    let capture = |format: &str, w: u32, bytes: Vec<u8>| CaptureReply {
+        frame: Frame { w, h: 1, format: format.into(), bytes },
+        geometry: Some(ImageGeometry::new(roi, 10, 20, Scale::Css, 1.0, w, 1, 800, 600).unwrap()),
         started_us: 0,
         finished_us: 0,
-    }
+    };
+    let pixels = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    device.script_capture(capture("jpeg", 2, pixels.clone()));
+    device.script_capture(capture("raw", 1, pixels.clone()));
+    device.script_capture(capture("raw", 2, vec![0; 7]));
+    device.script_capture(capture("raw", 2, vec![0; 9]));
+    device.script_capture(capture("raw", 2, pixels));
+    let vision = VisionConfig {
+        enabled: true,
+        refresh_ms: 10,
+        timeout_ms: 200,
+        roi: Some(CandidateRoi { x: 10, y: 20, width: 2, height: 1 }),
+        ..VisionConfig::default()
+    };
+    let mut world = World::with_device_and_vision(device, feed(false), vision);
+    assert!(world.pump_until(|w| w.host.vision_stats().answers >= 4));
+    assert!(world.host.tools().view_pool().is_none());
+    assert_eq!(world.host.vision_stats().rejected, 4);
+    let rejected = world.events("vision.rejected");
+    let reasons: Vec<_> = rejected.iter().map(|e| e.data["code"].as_str().unwrap()).collect();
+    assert_eq!(reasons, ["bad_frame", "bad_frame", "decode_failed", "decode_failed"]);
+    assert!(world.pump_until(|w| w.host.vision_stats().answers >= 5));
+    let requests = world.device.requests();
+    let captures: Vec<_> = requests
+        .iter()
+        .filter_map(|(_, req, _)| match req {
+            DeviceRequest::Capture(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(captures.len(), 5);
+    assert!(captures.iter().all(|c| c.format == "raw" && c.scale == Scale::Css));
+    assert_eq!(world.host.vision_stats().published, 1);
+    let pool = world.host.tools().view_pool().unwrap();
+    let frame = pool.lock().unwrap().latest().unwrap();
+    assert_eq!(frame.bounds(), Roi::new(10, 20, 2, 1).unwrap());
+    assert_eq!(frame.bytes(), &[3, 2, 1, 4, 7, 6, 5, 8]);
 }
 
 fn tracked_world() -> World {
+    tracked_world_with(feed(true), 20)
+}
+
+fn tracked_world_with(candidates: CandidateFeedConfig, view_refresh_ms: u64) -> World {
     let device = RecordingDevice::new(scene_at(1, 1, 1.0));
     device.set_candidate_items(vec![item(1, "Go", 80, 60, 40, 20, 1)]);
-    for _ in 0..4 { device.script_capture(frame_jpeg(Some((100, 70)))); }
+    for _ in 0..4 {
+        device.script_capture(tracking_frame(Some((100, 70)), 1.0));
+    }
     let vision = VisionConfig {
         enabled: true,
-        refresh_ms: 20,
+        refresh_ms: view_refresh_ms,
         timeout_ms: 200,
         max_age_ms: 1_000,
         roi: Some(CandidateRoi { x: 0, y: 0, width: 200, height: 150 }),
@@ -491,7 +519,210 @@ fn tracked_world() -> World {
             max_error_px: 48,
         }],
     };
-    World::with_device_and_vision(device, feed(true), vision)
+    World::with_device_and_vision(device, candidates, vision)
+}
+
+fn click_bound_track(world: &mut World) -> hyperreactor_kernel::signals::Poll {
+    let turn = world.turn();
+    let (round, reply) =
+        world.host.signal_tool("track", &turn, json!({"track":"go"}), world.clock.now()).unwrap();
+    assert!(world.pump_until(|w| w.host.rounds().get(round).is_none()));
+    let result = reply.poll(world.host.kernel(), &turn);
+    world.host.kernel_mut().fail(turn);
+    result
+}
+
+#[test]
+fn track_evidence_expires_at_the_earlier_candidate_deadline() {
+    use hyperreactor_kernel::signals::Poll;
+    for (age, allowed) in [(100_000, true), (100_001, false)] {
+        let mut candidates = feed(true);
+        candidates.max_age_ms = 100;
+        let mut world = tracked_world_with(candidates, 500);
+        assert!(world.pump_until(|w| w.host.tools().track("go").is_some()));
+        world.device.hold_candidates(true);
+        let captured = world.host.tools().candidates().unwrap().captured_us;
+        world.clock.advance(captured + age - world.clock.now());
+        let image = world.host.tools().track("go").unwrap();
+        assert_eq!(image.position(world.clock.now()), Some((100, 70)));
+        let result = click_bound_track(&mut world);
+        assert_eq!(world.device.acts().len(), usize::from(allowed), "candidate age {age}");
+        assert_eq!(matches!(result, Poll::Returned(_)), allowed);
+        if !allowed {
+            assert_eq!(result, Poll::Cancelled);
+        }
+    }
+}
+
+#[test]
+fn track_evidence_does_not_outlive_the_listing_issuer() {
+    use hyperreactor_kernel::signals::Poll;
+    let mut world = tracked_world_with(feed(true), 500);
+    assert!(world.pump_until(|w| w.host.tools().track("go").is_some()));
+    let any = world.host.tool_handle("any").unwrap();
+    assert!(world.host.kernel_mut().revoke(None, any, Rights::VIEW, |_, _, _| true));
+    let result = click_bound_track(&mut world);
+    assert!(world.host.tools().candidates().is_none());
+    assert!(world.device.acts().is_empty(), "the withdrawn listing still authorized a tracked click");
+    assert_eq!(result, Poll::Cancelled);
+}
+
+fn poll_new_revision(world: &mut World, event: bool) {
+    let generation = world.host.scene().generation;
+    world.device.set_scene(scene_at(1, 2, 1.0));
+    world.device.set_candidate_items(vec![item(2, "Go", 80, 60, 40, 20, 1)]);
+    if event {
+        world.device.push(DeviceMessage::Event(AdapterEvent {
+            kind: AdapterEventKind::Scene,
+            epoch: Some(1),
+            revision: Some(2),
+            data: json!({"type":"event","kind":"scene","epoch":1,"revision":2}),
+        }));
+    } else {
+        world.host.bridge_mut().request_scene(world.clock.now()).unwrap();
+    }
+    for _ in 0..200 {
+        world.host.poll_device(world.clock.now());
+        if world.host.scene().revision == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(world.host.scene().revision, 2);
+    assert_eq!(world.host.scene().generation, generation);
+}
+
+#[test]
+fn direct_bridge_lookups_keep_current_metadata_separate_from_the_managed_feed() {
+    let mut world = World::fresh(vec![item(1, "Go", 80, 60, 40, 20, 1)], feed(false));
+    let request = |world: &mut World| {
+        world.host.bridge_mut().request_candidates(None, world.clock.now());
+        assert!(world.pump_until(|w| w.host.bridge().outstanding() == 0));
+        assert!(world.host.tools().candidates().is_none());
+    };
+    request(&mut world);
+    assert_eq!(world.host.bridge().candidates()[0].object_id, 1);
+    poll_new_revision(&mut world, true);
+    assert!(world.host.bridge().candidates().is_empty());
+    request(&mut world);
+    assert_eq!(world.host.bridge().candidates()[0].object_id, 2);
+    world.device.set_scene(scene_at(1, 1, 1.0));
+    world.device.set_candidate_items(vec![item(3, "Stale", 80, 60, 40, 20, 1)]);
+    request(&mut world);
+    assert_eq!(world.host.bridge().candidates()[0].object_id, 2);
+}
+
+#[test]
+fn revision_poll_abandons_a_listing_and_its_late_reply_cannot_restore_object_metadata() {
+    let mut world = tracked_world_with(feed(true), 500);
+    assert!(world.pump_until(|w| w.host.tools().track("go").is_some()));
+    assert_eq!(world.host.bridge().candidates().len(), 1);
+    world.device.hold_candidates(true);
+    assert!(world.pump_until(|w| !w.device.held_request_tickets().is_empty()));
+    let ticket = world.device.held_request_tickets()[0];
+    let abandoned = world.host.candidate_stats().abandoned;
+    poll_new_revision(&mut world, false);
+    assert!(world.host.tools().candidates().is_none());
+    assert!(world.host.bridge().candidates().is_empty());
+    assert_eq!(world.host.candidate_stats().abandoned, abandoned + 1);
+    // Even an answer stamped with the *new* revision belongs to the retired ticket.
+    assert!(world.device.answer_request(ticket));
+    assert!(world.pump_until(|w| w.host.candidate_stats().last_reject_code == Some("late_observation")));
+    assert!(world.host.bridge().candidates().is_empty());
+    assert!(world.host.tools().candidates().is_none());
+}
+
+#[test]
+fn track_evidence_is_checked_again_after_waiting_for_the_pointer() {
+    use Change::*;
+    use hyperreactor_kernel::signals::Poll;
+    #[derive(Debug, Clone, Copy)]
+    enum Change {
+        Refresh,
+        Replace,
+        Move,
+        Revoke,
+        SceneEvent,
+        SceneReply,
+    }
+    for change in [Refresh, Replace, Move, Revoke, SceneEvent, SceneReply] {
+        let id = if matches!(change, Replace) { 2 } else { 1 };
+        let x = if matches!(change, Move) { 86 } else { 80 };
+        let allowed = matches!(change, Refresh);
+        let mut world = tracked_world_with(feed(true), 500);
+        assert!(world.pump_until(|w| w.host.tools().track("go").is_some()));
+        let frame = world.host.vision_stats().published;
+        let now = world.clock.now();
+        let peer = register_caller(&mut world.host, 1, "peer", now);
+        let peer_turn = world
+            .host
+            .kernel_mut()
+            .trigger(peer, Event::ExternalChannel { channel: "peer".to_owned() }, now, || true)
+            .unwrap();
+        world.device.hold_acts(true);
+        let (first, _) = world
+            .host
+            .signal_tool("any", &peer_turn, json!({"task":"occupy-pointer","count":1}), now)
+            .unwrap();
+        assert!(world.pump_until(|w| w.device.held_tickets().len() == 1));
+        let turn = world.turn();
+        let (second, reply) =
+            world.host.signal_tool("track", &turn, json!({"track":"go"}), world.clock.now()).unwrap();
+        assert_eq!(reply.poll(world.host.kernel(), &turn), Poll::Pending);
+        assert_eq!(world.device.acts().len(), 1);
+        let version = world.host.tools().candidates().unwrap().version;
+        world.device.set_candidate_items(vec![item(id, "Go", x, 60, 40, 20, 1)]);
+        assert!(world.pump_until(|w| {
+            w.host
+                .tools()
+                .candidates()
+                .is_some_and(|s| s.version > version && s.items[0].object_id == id && s.items[0].x == x)
+        }));
+        assert_eq!(world.host.vision_stats().published, frame);
+        assert_eq!(reply.poll(world.host.kernel(), &turn), Poll::Pending);
+        world.device.hold_acts(false);
+        world.device.start_acts();
+        // Drain the receipt without running a producer pass. The direct
+        // dispatch entry must also catch withdrawal while the cell is full.
+        for _ in 0..200 {
+            world.host.poll_device(world.clock.now());
+            if world.host.bridge().stats().applied == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(world.host.bridge().stats().applied, 1);
+        if matches!(change, Revoke) {
+            let issuer = world.host.tool_handle("any").unwrap();
+            assert!(world.host.kernel_mut().revoke(None, issuer, Rights::HID, |_, _, _| true));
+        }
+        assert!(world.host.tools().candidates().is_some());
+        let revised = matches!(change, SceneEvent | SceneReply);
+        if revised {
+            poll_new_revision(&mut world, matches!(change, SceneEvent));
+        }
+        assert_eq!(world.host.dispatch_effects(world.clock.now()), usize::from(allowed), "{change:?}");
+        if revised {
+            assert!(world.host.tools().candidates().is_none());
+            assert!(world.host.bridge().candidates().is_empty());
+            assert!(world.host.tools().track("go").is_none());
+        }
+        assert!(world.pump_until(|w| w.host.rounds().get(first).is_none() && w.host.rounds().get(second).is_none()));
+        assert_eq!(world.device.acts().len(), 1 + usize::from(allowed), "identity {id} at {x}");
+        let result = reply.poll(world.host.kernel(), &turn);
+        if allowed {
+            assert!(matches!(result, Poll::Returned(_)));
+        } else {
+            assert_eq!(result, Poll::Cancelled);
+        }
+        world.host.kernel_mut().fail(turn);
+        world.host.kernel_mut().fail(peer_turn);
+        if revised {
+            assert!(world.pump_until(|w| {
+                w.host.tools().candidates().is_some_and(|s| s.revision == 2 && s.items[0].object_id == 2)
+            }));
+        }
+    }
 }
 
 #[test]
@@ -632,6 +863,87 @@ fn check_final_tool_call(name: &str, once: bool, revoke: Option<Rights>) {
 }
 
 #[test]
+fn vision_refuses_misregistered_pixels_before_binding_or_clicking() {
+    use hyperreactor_kernel::adapter::{ImageGeometry, Rect, Scale};
+    let device = RecordingDevice::new(scene_at(1, 1, 1.5));
+    device.set_candidate_items(vec![item(1, "Go", 90, 81, 40, 20, 1)]);
+    let roi = Rect { x: 10, y: 20, width: 200, height: 150 };
+    let view = |rect, origin: (i32, i32), scale, dpr, width, viewport_w| {
+        let mut reply = tracking_frame(Some((100, 71)), dpr);
+        reply.geometry = Some(
+            ImageGeometry::new(rect, origin.0, origin.1, scale, dpr, width, 150, viewport_w, 600).unwrap(),
+        );
+        reply
+    };
+    // Every image has the right dimensions and a plausible icon. Only the
+    // device's description distinguishes them from the requested CSS view.
+    let css = Scale::Css;
+    let invalid = [
+        view(roi, (11, 20), css, 1.5, 200, 800),
+        view(Rect { y: 21, ..roi }, (10, 20), css, 1.5, 200, 800),
+        view(roi, (10, 20), Scale::Device, 1.5, 200, 800),
+        view(roi, (10, 20), css, 1.0, 200, 800),
+        view(roi, (10, 20), css, 1.5, 199, 800),
+        view(roi, (10, 20), css, 1.5, 200, 801),
+    ];
+    let count = invalid.len() as u64 + 1;
+    let mut missing = tracking_frame(Some((100, 71)), 1.5);
+    missing.geometry = None;
+    device.script_capture(missing);
+    for reply in invalid {
+        device.script_capture(reply);
+    }
+    let vision = VisionConfig {
+        enabled: true,
+        refresh_ms: 50,
+        roi: Some(CandidateRoi { x: 10, y: 20, width: 200, height: 150 }),
+        tracks: vec![VisionTrackConfig {
+            name: "go".to_owned(),
+            label: "Go".to_owned(),
+            icon_px: 9,
+            speed_px_s: 1_200,
+            max_gap_us: 1_000_000,
+            max_error_px: 48,
+        }],
+        ..VisionConfig::default()
+    };
+    let mut world = World::with_device_and_vision(device, feed(true), vision);
+    assert!(world.pump_until(|w| w.host.vision_stats().answers >= count));
+    assert!(world.host.candidate_stats().published > 0);
+    let turn = world.turn();
+    let now = world.clock.now() + 1;
+    if let Some((round, _)) = world.host.signal_tool("track", &turn, json!({"track":"go"}), now) {
+        assert!(world.pump_until(|w| w.host.rounds().get(round).is_none()));
+    }
+    world.host.kernel_mut().fail(turn);
+    assert!(world.device.acts().is_empty(), "a mismatched view authorized a click");
+    assert!(world.host.tools().view_pool().is_none());
+    assert!(world.host.tools().track("go").is_none());
+    assert_eq!(world.host.vision_stats().published, 0);
+    let rejects = world.events("vision.rejected");
+    assert_eq!(rejects.len() as u64, count);
+    assert_eq!(rejects[0].data["code"], "geometry_missing");
+    assert!(rejects[1..].iter().all(|e| e.data["code"] == "geometry_mismatch"));
+    assert!(rejects.iter().all(|e| e.data["ticket"].is_u64() && e.data["issuer_version"].is_u64()));
+
+    // CSS images use the CSS origin even at fractional device scale.
+    world.device.script_capture(view(roi, (10, 20), css, 1.5, 200, 800));
+    assert!(world.pump_until(|w| w.host.tools().track("go").is_some()));
+    let turn = world.turn();
+    let now = world.clock.now() + 1;
+    let (round, _) = world.host.signal_tool("track", &turn, json!({"track":"go"}), now).unwrap();
+    assert!(world.pump_until(|w| w.host.rounds().get(round).is_none()));
+    world.host.kernel_mut().fail(turn);
+    let acts = world.device.acts();
+    assert_eq!(acts.len(), 1);
+    let at = acts[0].at.unwrap();
+    // The measured center stays at (110, 91). The kernel acts at the
+    // nearest physical pixel (165, 136.5 rounded up to 137).
+    assert_eq!(world.host.tools().track("go").unwrap().position(world.clock.now()), Some((110, 91)));
+    assert_eq!((at.x, at.y), (110.0, 137.0 / 1.5));
+}
+
+#[test]
 fn the_adapter_view_producer_publishes_frames_binds_track_and_clicks_once() {
     let mut world = tracked_world();
     assert!(world.pump_until(|w| w.host.tools().track("go").is_some()), "the production view producer bound the track");
@@ -665,7 +977,7 @@ fn the_adapter_view_producer_publishes_frames_binds_track_and_clicks_once() {
     // A frame without the icon makes the tracker non-visible (Occluded or
     // terminal); an already-held reference reports no measured position and a
     // new track call cannot produce another click.
-    world.device.script_capture(frame_jpeg(None));
+    world.device.script_capture(tracking_frame(None, 1.0));
     assert!(
         world.pump_until(|w| {
             let now = w.clock.now();
@@ -743,8 +1055,8 @@ fn feeds_offer_refresh_and_timeout_deadlines_to_next_wake_us() {
     assert_eq!(world.host.bridge().outstanding(), 1, "only the one live candidate ticket is outstanding");
 
     // Vision capture requests/rules wake the host too (no tracks needed for the
-    // capture loop itself). Synthetic RecordingDevice frames are refused as
-    // non-JPEG, but the rejection still schedules the next attempt and wake.
+    // capture loop itself). Synthetic RecordingDevice frames are refused for
+    // the wrong size, but the rejection still schedules the next attempt and wake.
     let device = RecordingDevice::new(scene_at(1, 1, 1.0));
     let vision = VisionConfig { enabled: true, refresh_ms: 20, timeout_ms: 200, max_age_ms: 1_000, roi: None, tracks: Vec::new() };
     let mut vworld = World::with_device_and_vision(device, CandidateFeedConfig::default(), vision);
@@ -1191,7 +1503,7 @@ impl Device for HoldCaptureDevice {
 /// but the reply waits in the pump while the manual clock advances.
 fn delayed_view(started_us: u64, elapsed: u64, prior_size: Option<(u32, u32)>) -> Host {
     let inner = Arc::new(RecordingDevice::new(scene_at(1, 1, 1.0)));
-    let mut capture = frame_jpeg(None);
+    let mut capture = tracking_frame(None, 1.0);
     capture.started_us = started_us;
     capture.finished_us = started_us;
     inner.script_capture(capture);
@@ -1233,11 +1545,11 @@ fn delayed_view(started_us: u64, elapsed: u64, prior_size: Option<(u32, u32)>) -
 /// Hold one view capture at its request instant NOW and return the host, the
 /// holding wrapper, the injected manual clock and the capture ticket. The
 /// caller chooses the step-entry instant at which the reply is folded and a
-/// later reading of the same clock: that gap models the synchronous JPEG
+/// later reading of the same clock: that gap models the synchronous frame
 /// decode between the entry now and the post-decode publication check.
 fn held_view_for_publication(max_age_ms: u64, started_us: u64, track_expires_at_us: Option<u64>) -> (Host, Arc<HoldCaptureDevice>, Arc<ManualClock>, Ticket) {
     let inner = Arc::new(RecordingDevice::new(scene_at(1, 1, 1.0)));
-    let mut capture = frame_jpeg(None);
+    let mut capture = tracking_frame(None, 1.0);
     capture.started_us = started_us;
     capture.finished_us = started_us;
     inner.script_capture(capture);
@@ -1271,6 +1583,36 @@ fn held_view_for_publication(max_age_ms: u64, started_us: u64, track_expires_at_
     assert_eq!(host.vision_stats().last_request_us, Some(NOW));
     let ticket = wrapped.held_tickets()[0];
     (host, wrapped, clock, ticket)
+}
+
+#[test]
+fn revision_poll_forgets_a_pending_capture_before_a_late_view_can_arrive() {
+    let (mut host, wrapped, clock, ticket) = held_view_for_publication(500, NOW, None);
+    wrapped.inner.push(DeviceMessage::Event(AdapterEvent {
+        kind: AdapterEventKind::UserInput,
+        epoch: Some(1),
+        revision: Some(2),
+        data: json!({"input":"pointermove"}),
+    }));
+    let now = clock.advance(1_000);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.scene().revision != 2 {
+        assert!(Instant::now() < deadline, "revision event did not arrive");
+        host.poll_device(now);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(host.vision_stats().abandoned, 1);
+    assert_eq!(host.bridge().outstanding(), 0);
+    wrapped.release_held(false, &[ticket]);
+    while host.vision_stats().rejected == 0 {
+        assert!(Instant::now() < deadline, "late capture did not settle");
+        host.poll_device(now);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let stats = host.vision_stats();
+    assert_eq!(stats.last_reject_code, Some("late_observation"));
+    assert_eq!((stats.published, stats.rejected), (0, 1));
+    assert!(host.tools().view_pool().is_none());
 }
 
 /// Fold the held reply with entry_now as the caller's now while the same
@@ -1449,7 +1791,7 @@ fn candidate_and_view_replies_recheck_the_original_live_issuer_before_publicatio
     for mode in ["live", "revoked", "any_only", "track_only", "rebound", "edited", "paused", "expired", "stop_first", "stop_last"] {
         let inner = Arc::new(RecordingDevice::new(scene_at(1, 1, 1.0)));
         inner.set_candidate_items(vec![item(1, "Go", 80, 60, 40, 20, 1)]);
-        inner.script_capture(frame_jpeg(Some((100, 70))));
+        inner.script_capture(tracking_frame(Some((100, 70)), 1.0));
         let wrapped = Arc::new(HoldCaptureDevice::new(inner.clone()));
         wrapped.hold.store(true, Ordering::SeqCst);
         let mut cfg = HostConfig::default();
@@ -1665,7 +2007,7 @@ fn a_view_pool_bounds_change_drops_old_active_trackers_and_rebinds_cleanly() {
     let device = RecordingDevice::new(scene_at(1, 1, 1.0));
     device.set_candidate_items(vec![item(1, "Go", 80, 60, 40, 20, 1)]);
     for _ in 0..8 {
-        device.script_capture(frame_jpeg(Some((100, 70))));
+        device.script_capture(tracking_frame(Some((100, 70)), 1.0));
     }
     let vision = VisionConfig {
         enabled: true,
