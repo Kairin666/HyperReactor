@@ -268,6 +268,14 @@ impl RightsSpec {
     pub fn missing(&self, other: &Self) -> Option<Capability> {
         other.0.iter().copied().find(|bit| !self.contains(*bit))
     }
+
+    pub(crate) fn extend(&mut self, other: &Self) {
+        for &bit in &other.0 {
+            if !self.contains(bit) {
+                self.0.push(bit);
+            }
+        }
+    }
 }
 
 impl From<Capability> for RightsSpec {

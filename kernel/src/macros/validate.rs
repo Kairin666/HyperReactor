@@ -273,7 +273,7 @@ pub fn compile(def: &MacroDef) -> Result<Plan, Invalid> {
                 missing,
             });
         }
-        union = RightsSpec::new(union.bits().iter().copied().chain(step.rights.bits().iter().copied()));
+        union.extend(&step.rights);
         if let Some(output) = &step.output
             && !is_label(&output.name, MAX_LABEL_LEN)
         {
