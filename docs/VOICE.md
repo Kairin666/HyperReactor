@@ -56,6 +56,7 @@ match q.kind() { VoiceKind::Query => {}, _ => unreachable!() }
 - `Accepted`：轮次已由 `Kernel::deliver_external_to` 针对唯一 voice owner 生成并通过 `dispatch_turn` 启动；`ack.round` 给出 RoundId。voice 预留槽满/RPM 满时返回 `Queued{reason:"voice_slots"|"voice_rpm"|..., queue_len}`。
 - 若上一 voice 轮次已离开流式阶段但仍在 `Draining`/`Committing`（例如等待设备回执或异步归档提交），下一个 pending Query 会等到该轮提交/结束后的下一步再启动（此时 ack 可为 `Queued{reason:"voice_commit_pending"}`），避免用陈旧分支基点启动后继轮次；这只是等待，不占新额度。
 - `max_pending` 只计算尚未被准入的 utterance。队列满后的新 utterance 返回 `Rejected("queue_full")`；重复 `utterance_id` 或 partial 修订不占新槽。
+- **排队期间换绑。** 宿主把已进入待发队列的转写绑定到当时接收 Trigger 的完整 `Handle`，包括代次。处理新 Query、修订或重试前，若语音通道已解绑或接收者改变，宿主为旧队列中的每条话语发出一次 `voice.rejected`，原因是 `voice_owner_changed`。事件不含转写正文。原有去重和终稿标记仍然有效，新接收者可以接收新话语。同一接收者的正常配置更新仍需通过派发时的权限检查。跨线程邮箱中尚未由宿主处理的输入在处理时确定接收者。
 - 等待按 FIFO；释放 voice 槽（`admission_release_epoch` 前进）或真实退款时刻到达后，宿主在下一步/下一次 drive 的服务点重试。等待中的 Query 不是普通调度事件，不消耗普通配额；同一 pending utterance 不会因重复轮询而变成多个轮次。
 - **partial / 合并**：同一 `utterance_id` 的后续**非final** Query 在它仍 pending（voice 槽/RPM 满而尚未准入）时只替换待发文本（用新 `seq`、可选更新 confidence、`at_us`），返回 `Updated`，**不再触发**第二个轮次；等到真正准入时使用最后一次文本。首个 Query 若立即获准，则它已成为真实轮次，之后的同 id 修订返回 `Duplicate`，不进入/修改已发出的请求，也不会重触发。
 - **显式 final（Phase142）**：`gate.query_final(seq, utterance_id, text, confidence, at_us)` 是唯一的 final 标记构造（`is_final()==true`），参数/校验与 query 相同，final revision 携最终待发文本/confidence。语义冻结如下：
