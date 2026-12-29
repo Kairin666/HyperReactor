@@ -262,12 +262,21 @@ pub struct ModelRound {
 }
 
 impl ModelRound {
+    fn owner_revoked(&self, kernel: &crate::Kernel) -> bool {
+        self.aborted.is_none()
+            && self.state != ModelState::Done
+            && kernel.lookup(self.source).is_some_and(|slot| slot.fully_revoked)
+    }
+
     /// Whether the next step has something to do for this round without an
     /// outside event: a drain that can collect its stream, or a commit that
     /// can run. A round that waits for a transport event, a call reply or a
     /// device receipt has nothing to offer here; those producers wake the
     /// loop themselves.
     pub fn can_advance(&self, kernel: &crate::Kernel) -> bool {
+        if self.owner_revoked(kernel) {
+            return true;
+        }
         if matches!(self.state, ModelState::Streaming | ModelState::Draining)
             && (intents::can_resume_effects(kernel, self) || self.barrier_clear(kernel))
         {
@@ -1106,6 +1115,13 @@ fn pump_round(host: &mut Host, id: RoundId, now: u64) {
         || round.turn.as_ref().is_some_and(Turn::cancelled);
     if cancelled && round.state != ModelState::Done {
         cancel_detached(host, round, now);
+        return;
+    }
+    if round.owner_revoked(host.kernel()) {
+        abort(host, &mut round, "trigger revoked", now);
+        if !end_aborted(host, &mut round, now) {
+            host.llm_rounds.push(round);
+        }
         return;
     }
     match round.state {
