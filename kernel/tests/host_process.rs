@@ -449,6 +449,72 @@ fn processes(marker: &str, names: &[&str]) -> Vec<(u32, String, String)> {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "fixtures/linux_pids.rs"]
+mod linux_pids;
+
+#[cfg(target_os = "linux")]
+fn live_devices(marker: &str) -> Vec<String> {
+    // The adapter and the detached browser both name the unique fixture
+    // directory in their arguments. Only request PIDs for that path component.
+    assert!(marker.starts_with("hr-host-"));
+    assert!(marker.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    let mut found = Vec::new();
+    for pid in linux_pids::pgrep(&["--full", "--", &format!("/{marker}/")]) {
+        // Node 24 can report MainThread as its task name. Check the executable.
+        let exe = match std::fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(exe) => exe,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // exited
+            Err(e) => panic!("reading fixture executable for {pid}: {e}"),
+        };
+        let name = match exe.file_name().and_then(|s| s.to_str()) {
+            Some("node" | "nodejs") => "node",
+            Some("chrome" | "chromium" | "chromium-browser") => "chrome",
+            _ => continue,
+        };
+        found.push(format!("{pid} {name}"));
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn live_devices(marker: &str) -> Vec<String> {
+    processes(marker, &["node.exe", "chrome.exe"])
+        .into_iter()
+        .map(|(pid, name, _)| format!("{pid} {name}"))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_device_check_distinguishes_concurrent_profiles_outside_the_host_group() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = TempDir::new("device-check");
+    let other = TempDir::new("device-check");
+    // Playwright starts the browser in its own group. Use two disposable
+    // Node children with separate profiles and close stdin to reap each one.
+    let spawn = |dir: &TempDir| {
+        Command::new("node")
+            .args(["-e", "process.stdin.resume()", "--"])
+            .arg(format!("--user-data-dir={}", dir.path().join("profile").display()))
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("start the profile fixture")
+    };
+    let mut device = spawn(&dir);
+    let mut parallel = spawn(&other);
+    let before = live_devices(&dir.marker());
+    assert!(device.wait().unwrap().success());
+    let after = live_devices(&dir.marker());
+    let concurrent = live_devices(&other.marker());
+    assert!(parallel.wait().unwrap().success());
+    assert_eq!(before, [format!("{} node", device.id())]);
+    assert!(after.is_empty(), "{after:?}");
+    assert_eq!(concurrent, [format!("{} node", parallel.id())]);
+}
+
 /// Node and Chrome processes of this test. The lookup is retried until it is
 /// empty: a browser takes a moment to die.
 fn leftover_processes(marker: &str) -> Vec<String> {
@@ -457,10 +523,7 @@ fn leftover_processes(marker: &str) -> Vec<String> {
     // that was only slow to exit.
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
-        let found: Vec<String> = processes(marker, &["node.exe", "chrome.exe"])
-            .into_iter()
-            .map(|(pid, name, _)| format!("{pid} {name}"))
-            .collect();
+        let found = live_devices(marker);
         if found.is_empty() || Instant::now() >= deadline {
             return found;
         }

@@ -39,6 +39,8 @@ Run `cargo test --locked --manifest-path kernel/Cargo.toml --test w0_process -- 
 
 The five shutdown checks in `npm run test:resident` also use `pgrep` on Linux. Each checks the entire group of the host it started. Other concurrent test runs have their own groups.
 
+In `host_process`, Playwright starts the browser in a separate group. The Linux shutdown checks use `pgrep` to find PIDs matching the fixture's unique directory, then check the executable names in procfs. This covers Node and Chrome or Chromium processes that name the directory, including a detached browser with its own profile. The diagnostics include only the PID and device type.
+
 ## Regenerate the contract
 
 The source of truth is the Rust field registry and generator. In PowerShell, run the following from the repository root and inspect the diff.
