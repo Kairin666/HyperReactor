@@ -11,7 +11,15 @@ Run these commands from the repository root. Use a recent Rust toolchain, a C/C+
 | `npm run test:ring2` | Local Chrome page and one streaming action | `panel_applied_before_completion=true` |
 | `npm run test:browser` | All ignored browser cases from both Chrome modules | 14 cases including pixel-only canvas changes and active vision |
 
-The browser checks require Google Chrome. They use an isolated test page. Some cases send keyboard or pointer input to the browser fixture. Keep the default headless mode during other work. Do not pass private paths or real API keys.
+The host browser checks above require Google Chrome. They use an isolated test page. Some cases send keyboard or pointer input to the browser fixture. Keep the default headless mode during other work. Do not pass private paths or real API keys.
+
+On Linux, `node --test browser/adapter-launch.test.mjs` checks startup and shutdown with `--channel system-chromium` for both temporary and persistent profiles. These checks skip when `/usr/bin/chromium` is absent. The host accepts the same channel in `device.channel`.
+
+Run `npm run test:adapter:linux` for the headless adapter suite with `/usr/bin/chromium`. The script sets `HRT_TEST_CHANNEL=system-chromium`. It serves three fixed HTML fixtures on an ephemeral IPv4 loopback port so it also works where file navigation is restricted. The default `node --test browser/adapter.test.mjs` still uses Chrome and local files. The loopback option applies only to adapter tests. The separate host tests exercise action policy on their original file pages.
+
+Run `npm run test:host-process:linux` for seven real `hr-host` process checks with the same Chromium installation. These cases use `about:blank` for a real browser session and viewport, including a device capture. They check startup, configuration errors, model routing, shutdown, panel control and self-test records. The command sets `HRT_TEST_SYSTEM_CHROMIUM=1` only for this run. Host checks that need document content, navigation or clicks keep their original Chrome fixtures.
+
+In a container, use an init process that reaps orphaned browser helpers (for example, `docker run --init`).
 
 Set `HRT_TEST_CHANNEL=msedge` to run the same page and cases against the installed Microsoft Edge instead of the default Chrome channel (in PowerShell, set `$env:HRT_TEST_CHANNEL='msedge'` first):
 
