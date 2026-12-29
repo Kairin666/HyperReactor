@@ -135,7 +135,7 @@ hr-host --config <你的durable配置.json> --recovery-check --recovery-receipts
 - `uncertain` 包括派发前的保守记录（`device_request`）和等待设备回执的动作（`device_effect`）。候选可能因资源冲突、依赖或守卫未通过而未发出。重启不重放动作，已经发生的物理效果不能回滚。轮次归属与设备所有权分别记录，详见 [OBSERVABILITY.md](OBSERVABILITY.md)。
 - `interrupted`：在途模型/模型请求等被中断的工作；同样报告一次，不把旧模型请求重放。`pending.dispatches` 中仍有 live 粒度的描述符会覆盖对应的粗粒度描述符；恢复报告不是设备收据。
 
-**组合崩溃窗口（真实子进程硬杀）。** 两个重叠轮次（模型轮或 Program 轮）与真实设备动作并存时，恢复只读 durable 文件且不重放；六个回归分别核对：
+**组合崩溃窗口（真实子进程硬杀）。** 两个重叠轮次（模型轮或 Program 轮）与真实设备动作并存时，恢复只读 durable 文件且不重放；七个回归分别核对：
 
 - winner 的点击已 Applied 且归档分支已提交、迟到轮只有 Pending 设备票据：winner 前缀保留，迟到轮的 Pending 收据恢复为 `uncertain` 并保留原 `action_id`/票据/轮次/归属（`kernel/tests/recovery_process/combined_winner_late.rs`）。
 - winner 的点击已 Applied 且归档分支已提交、迟到轮也已 Applied 但模型流未结束且未 abort 时被硬杀：两条收据都保持 `Applied`，`uncertain` 为空，`interrupted` 仅报告一条迟到 `model_request`（`kernel/tests/recovery_process/combined_late_applied.rs`）。
@@ -143,6 +143,7 @@ hr-host --config <你的durable配置.json> --recovery-check --recovery-receipts
 - winner 已提交、迟到轮 Applied 且其过期基线已被归档冲突检查实际拒绝（`RoundAborted`，原因含 `archive commit conflict` / `stale archive commit`）并结束轮次后硬杀：两条收据保持 `Applied` 与归属，`pending` 中不再残留 `model_round`/`model_request`/`device_effect` 描述符，报告三类待处理项均为空（`kernel/tests/recovery_process/combined_recovery_edges.rs`）。
 - winner 已提交、迟到轮的点击仍被设备适配器持有为 Pending（未应答）时其模型流完成并进入 `Draining` 后硬杀：winner 收据保持 `Applied`、迟到收据恢复为 `Uncertain`，`uncertain` 仅一条 `device_effect`，`interrupted` 仅一条粗粒度 `model_round`（`round:1`），`abandoned` 为空，迟到输出不进入归档（`kernel/tests/recovery_process/combined_recovery_edges.rs`）。
 - winner 模型轮已提交、迟到轮是 Program 轮且其点击仍被设备适配器持有为 Pending 时硬杀：winner 收据保持 `Applied`，Program 收据恢复为 `Uncertain` 并保留归属，`abandoned` 仅一条 `program_request`，`uncertain` 仅一条 `device_effect`，`interrupted` 为空，winner 前缀保留；恢复后新交付分别产生新的模型请求与新的 Program 点击（`kernel/tests/recovery_process/combined_program_pending.rs`）。
+- winner 模型轮已提交、迟到轮是 Program 轮且其点击已 `Applied` 但 Program 轮体尚未结束时硬杀：两条收据都保持 `Applied` 并保留归属，`abandoned` 仅一条 `program_request`，`uncertain` 与 `interrupted` 为空，winner 前缀保留；恢复后新交付分别产生新的模型请求与新的 Program 点击（`kernel/tests/recovery_process/combined_program_applied.rs`）。
 
 这些窗口都断言恢复后 Trigger 为 paused、显式 resume 不发出动作或模型请求、新模型交付只携带 winner 已提交前缀、新动作分配比旧 lineage 更大的 `action_id.session`；不模拟操作系统掉电或磁盘损坏。
 
