@@ -5086,12 +5086,6 @@ pub mod perf {
 
     // ---- the real adapter boundary ----------------------------------------
 
-    fn file_url(path: &std::path::Path) -> String {
-        let text = path.to_string_lossy().replace('\\', "/");
-        let text = text.strip_prefix("//?/").unwrap_or(&text);
-        format!("file:///{text}")
-    }
-
     /// The cross-process boundary: a real `node browser/adapter.mjs` against
     /// headless Chrome and the fixture page, driven by the same host.
     pub fn cross_process(opts: &Options) -> Section {
@@ -5123,7 +5117,13 @@ pub mod perf {
             return section;
         }
         let probe = Probe::new(true);
-        let url = file_url(&fixture);
+        let url = match crate::adapter::local_file_url(&fixture) {
+            Ok(url) => url,
+            Err(error) => {
+                section.untested("跨进程边界", format!("无法解析页面路径 {error}"));
+                return section;
+            }
+        };
         let args = vec![
             adapter.to_string_lossy().into_owned(),
             "--url".to_owned(),
