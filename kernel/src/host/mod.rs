@@ -344,12 +344,12 @@ impl VoiceControlHandle {
     pub fn wake(&self) { self.shared.wake.wake(); }
 }
 
-/// Admission retry bookkeeping for the oldest pending voice Query.
+/// Why the oldest pending Query is waiting. A recipient's own limit
+/// precedes admission, so it cannot rely on an admission refund timer.
 #[derive(Debug, Clone, Copy)]
-struct VoiceRetry {
-    release_epoch: u64,
-    at: Option<u64>,
-    reason: Option<Refusal>,
+enum VoiceRetry {
+    RecipientBusy,
+    Admission { release_epoch: u64, at: Option<u64>, reason: Refusal },
 }
 
 /// Outcome of trying the oldest pending voice Query.
@@ -4402,19 +4402,44 @@ impl Host {
         }
     }
 
+    fn voice_at_capacity(slot: &crate::Slot) -> bool {
+        slot.config.as_ref().is_some_and(|c| slot.active as u32 >= c.effective_max_inflight())
+    }
+
+    // Only an otherwise live recipient can start waiting for an in-flight turn.
+    fn voice_recipient_busy(&self, owner: Handle, now: u64) -> bool {
+        let Some(slot) = self.kernel().lookup(owner) else { return false };
+        slot.state == crate::State::Running && !slot.stopped
+            && !crate::triggers::halted(slot)
+            && !crate::triggers::exhausted(slot)
+            && !crate::triggers::single_round(slot)
+            && now >= slot.runtime.last
+            && slot.config.as_ref().and_then(|c| c.limits.expires_at_us).is_none_or(|at| now < at)
+            && Self::voice_at_capacity(slot)
+    }
+
     fn voice_retry_allowed(&self, now: u64) -> bool {
         if self.voice_state.pending_len() == 0 { return false; }
         let Some(retry) = self.voice_retry else { return true; };
+        let VoiceRetry::Admission { release_epoch, at, reason } = retry else {
+            // As for a full voice lane, a temporary pause while busy must
+            // not discard queued speech. Recheck lifecycle at dispatch,
+            // but never keep waiting on a changed owner or missing right.
+            return !self.voice_owner_check().is_ok_and(|owner| {
+                self.voice_queue_owner == Some(owner)
+                    && self.kernel().lookup(owner).is_some_and(Self::voice_at_capacity)
+            });
+        };
         let kernel = self.harness.kernel();
-        if matches!(retry.reason, Some(Refusal::Voice | Refusal::Concurrency | Refusal::Clock))
-            && kernel.admission_release_epoch() != retry.release_epoch
+        if matches!(reason, Refusal::Voice | Refusal::Concurrency | Refusal::Clock)
+            && kernel.admission_release_epoch() != release_epoch
         {
             return true;
         }
-        if retry.reason == Some(Refusal::Clock) && kernel.admission_clock_is_current(now) {
+        if reason == Refusal::Clock && kernel.admission_clock_is_current(now) {
             return true;
         }
-        retry.at.is_some_and(|at| now >= at)
+        at.is_some_and(|at| now >= at)
     }
 
     fn voice_reject_pending_all(&mut self, now: u64, code: &str) -> Option<VoiceAttempt> {
@@ -4445,7 +4470,11 @@ impl Host {
     /// transcripts accepted for the old one. Preserve dedupe and finality.
     fn voice_sync_recipient(&mut self, now: u64) {
         self.apply_queued_config();
-        let owner = self.kernel().voice_binding();
+        // A fully revoked owner can retain its slot until its last round
+        // drains. Drop queued speech as soon as that generation retires.
+        let owner = self.kernel().voice_binding().filter(|&h| {
+            self.kernel().lookup(h).is_some_and(|s| !s.fully_revoked)
+        });
         if self.voice_queue_owner != owner {
             if self.voice_state.pending_len() != 0 {
                 self.voice_reject_pending_all(now, "voice_owner_changed");
@@ -4491,19 +4520,23 @@ impl Host {
             Err(_) => return self.voice_reject_front(now, "payload_refused"),
         };
         if turns.is_empty() {
-            if let Some(reason) = owner_refusal {
+            let code = if let Some(reason) = owner_refusal {
                 let kernel = self.harness.kernel();
                 let release_epoch = kernel.admission_release_epoch();
                 let at = self.admission_retry_at(now, owner, Some(reason));
-                self.voice_retry = Some(VoiceRetry { release_epoch, at, reason: Some(reason) });
-                let code = Self::voice_refusal_code(reason);
-                self.bus.emit(now, EventKind::Other("voice.queued".to_owned()), Some(owner), None, json!({
-                    "seq": front.seq, "utterance_id": front.utterance_id, "reason": code,
-                    "queue_len": self.voice_state.pending_len(), "channel": self.config.voice.channel,
-                }));
-                return Some(VoiceAttempt::Queued { reason: code.to_owned() });
-            }
-            return self.voice_reject_pending_all(now, "owner_not_fireable");
+                self.voice_retry = Some(VoiceRetry::Admission { release_epoch, at, reason });
+                Self::voice_refusal_code(reason)
+            } else if model && self.voice_recipient_busy(owner, now) {
+                self.voice_retry = Some(VoiceRetry::RecipientBusy);
+                "inflight_cap"
+            } else {
+                return self.voice_reject_pending_all(now, "owner_not_fireable");
+            };
+            self.bus.emit(now, EventKind::Other("voice.queued".to_owned()), Some(owner), None, json!({
+                "seq": front.seq, "utterance_id": front.utterance_id, "reason": code,
+                "queue_len": self.voice_state.pending_len(), "channel": self.config.voice.channel,
+            }));
+            return Some(VoiceAttempt::Queued { reason: code.to_owned() });
         }
         let Some(pending) = self.voice_state.take_pending(front.utterance_id) else { return None; };
         let payload = pending.payload();
@@ -4597,9 +4630,11 @@ impl Host {
                     .filter(|p| p.utterance_id == utid)
                     .map_or((0, 0, false), |p| (p.text.len(), p.original_bytes, p.truncated));
                 if front.as_ref().is_none_or(|p| p.utterance_id != utid) {
-                    let reason = self.voice_retry
-                        .and_then(|r| r.reason)
-                        .map_or("waiting_admission", Self::voice_refusal_code);
+                    let reason = match self.voice_retry {
+                        Some(VoiceRetry::Admission { reason, .. }) => Self::voice_refusal_code(reason),
+                        Some(VoiceRetry::RecipientBusy) => "inflight_cap",
+                        None => "waiting_admission",
+                    };
                     let mut ack = Self::voice_ack(ind, VoiceAckKind::Queued).with_reason(reason);
                     ack.queue_len = self.voice_state.pending_len();
                     ack.text_bytes = Some(bytes);
@@ -5847,9 +5882,9 @@ impl Host {
         if self.voice_state.pending_len() > 0 && !self.is_estopped() {
             if self.voice_retry_allowed(now) {
                 offer(now.saturating_add(1));
-            } else if let Some(retry) = self.voice_retry {
-                if let Some(at) = retry.at { offer(at); }
-                if retry.reason == Some(Refusal::Clock) {
+            } else if let Some(VoiceRetry::Admission { at, reason, .. }) = self.voice_retry {
+                if let Some(at) = at { offer(at); }
+                if reason == Refusal::Clock {
                     offer(self.harness.kernel().admission_clock_floor_us());
                 }
             }
