@@ -1621,6 +1621,76 @@ fn search_step(id: &str, query: &str) -> Step {
 }
 
 #[test]
+fn context_edit_preserves_tool_pairs_or_keeps_the_unedited_prefix() {
+    let next_input = |follow: bool, edit: Value, refused: bool| {
+        let mut trigger = external_trigger("go", json!(null));
+        trigger["inference"]["tool_search"] = json!("on");
+        trigger["input"]["tools"]["tail"] = json!(["speak"]);
+        trigger["rights"] = json!(["fire", "renew", "commit", "run", "tts", "inference"]);
+        trigger["context"] = json!({"follow": follow, "edit": edit});
+        let done = Step::Event(TransportEvent::Completed { usage: None });
+        let transport = ScriptedTransport::new(vec![
+            vec![
+                search_step("lookup", "speak"),
+                Step::Event(TransportEvent::TextDelta("work log".to_owned())),
+                done.clone(),
+            ],
+            vec![done],
+        ]);
+        let doc = json!({"model": model_section(), "triggers": [trigger]});
+        let (mut host, handles) = boot(doc, Arc::new(transport.clone()));
+        let mut now = NOW;
+        run_round(&mut host, "go", &mut now);
+        let events = host.bus().snapshot(0);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| {
+                    e.kind.as_str() == "context.edit.refused" && e.trigger == Some(handles[0])
+                })
+                .count(),
+            usize::from(refused),
+            "follow={follow}, edit={edit}"
+        );
+        let commit = events
+            .iter()
+            .find(|e| e.kind == EventKind::RoundCommitted)
+            .unwrap();
+        assert_eq!(commit.data["cache_receipt"], false);
+        assert!(commit.data["cache_hit_tokens"].is_null());
+        // Pin the suffix clock across policies regardless of worker timing.
+        now = NOW + 5_000_000;
+        run_round(&mut host, "go", &mut now);
+        host.shutdown();
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].input.len(), 1);
+        requests[1].input.clone()
+    };
+
+    let append = next_input(true, json!([]), false);
+    assert_eq!(append.len(), 5);
+    assert_eq!(append[1]["type"], "tool_search_call");
+    assert_eq!(append[2]["type"], "tool_search_output");
+    assert_eq!(append[1]["call_id"], "lookup");
+    assert_eq!(append[2]["call_id"], "lookup");
+    assert_eq!(append[3]["role"], "assistant");
+    let local = next_input(true, json!([{"Keep":3},{"Edit":[1,"brief"]}]), false);
+    assert_eq!(local[..3], append[..3]);
+    assert_eq!(local[3], json!({"role":"user","content":"brief"}));
+    assert_eq!(local[4..], append[4..]);
+    let folded = next_input(true, json!([{"Keep":1},{"Edit":[2,"searched"]}]), false);
+    assert_eq!(folded[0], append[0]);
+    assert_eq!(folded[1], json!({"role":"user","content":"searched"}));
+    assert_eq!(folded[2..], append[3..]);
+    for keep in [1, 2] {
+        let split = json!([{"Keep":keep},{"Delete":1}]);
+        assert_eq!(next_input(true, split.clone(), true), append);
+        assert_eq!(next_input(false, split, false), append[4..]);
+    }
+}
+
+#[test]
 fn tool_search_pairs_a_client_call_with_only_the_live_tail_and_replays_on_next_fire() {
     let mut on = external_trigger("go", json!(null));
     on["inference"]["tool_search"] = json!("on");
