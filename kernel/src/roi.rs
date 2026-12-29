@@ -101,6 +101,13 @@ impl RoiPlan {
         if regions.is_empty() || regions.len() > 16 {
             return None;
         }
+        if regions.len() == 1 {
+            return Some(Self {
+                regions: regions.to_vec(),
+                tiles: vec![(regions[0], 1)],
+                split: false,
+            });
+        }
         let mut xs = Vec::new();
         let mut ys = Vec::new();
         for r in regions {
