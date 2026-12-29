@@ -254,14 +254,21 @@ pub(crate) fn prepare_shadow(host: &Host, attempt: ShadowAttempt<'_>) -> Option<
     if !attempt.send_tools && !attempt.tools.is_empty() {
         return mark_ineligible(&mut state, "provider tool suppression does not match the host budget");
     }
-    let model = attempt.model.to_owned();
-    let attempted = {
-        let cache = state.caches.entry(model.clone()).or_insert_with(|| ModelCache::new(attempt.limits));
+    let attempted = if let Some(cache) = state.caches.get_mut(attempt.model) {
+        assemble_candidate(cache, &attempt, suffix)
+    } else {
+        let model = attempt.model.to_owned();
+        let cache = state
+            .caches
+            .entry(model)
+            .or_insert_with(|| ModelCache::new(attempt.limits));
         assemble_candidate(cache, &attempt, suffix)
     };
     match attempted {
         Ok(assembled) => {
-            state.last_model = Some(model);
+            if state.last_model.as_deref() != Some(attempt.model) {
+                state.last_model = Some(attempt.model.to_owned());
+            }
             Some(PreparedShadow {
                 bytes: assembled.bytes,
                 budget: assembled.budget,
@@ -293,7 +300,7 @@ fn history_version(cache: &mut ModelCache, point: &Arc<CachePoint>) -> u64 {
 
 /// Comma-joined compact JSON of a value slice, byte-identical to the fragment
 /// `request_cache::Segment::build` produces.
-fn serialized_fragment(values: &[Value]) -> Arc<str> {
+fn serialized_fragment_bytes(values: &[Value]) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     for (index, value) in values.iter().enumerate() {
         if index > 0 {
@@ -301,7 +308,7 @@ fn serialized_fragment(values: &[Value]) -> Arc<str> {
         }
         serde_json::to_writer(&mut buf, value).expect("serializing a JSON value into memory cannot fail");
     }
-    Arc::from(String::from_utf8(buf).expect("serde_json writes well-formed UTF-8"))
+    buf
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -358,26 +365,29 @@ fn assemble_candidate(
     }
     // Keep every version whose CachePoint is still alive in any recipe, not only
     // this round's chain: sibling Triggers and readers must not prune each other.
-    let live_history: Vec<u64> = cache
-        .history
-        .values()
-        .filter(|(weak, _)| weak.strong_count() > 0)
-        .map(|(_, version)| *version)
-        .collect();
-    cache.history.retain(|_, entry| entry.0.strong_count() > 0);
+    let mut live_history: Vec<u64> = Vec::with_capacity(cache.history.len());
+    cache.history.retain(|_, (weak, version)| {
+        let alive = weak.strong_count() > 0;
+        if alive {
+            live_history.push(*version);
+        }
+        alive
+    });
     cache.cache.prune_to(HISTORY, &live_history);
 
     let mut tools_version: Option<u64> = None;
     let mut tools_segment: Option<Arc<Segment>> = None;
     if attempt.send_tools && !attempt.tools.is_empty() {
-        let fragment = serialized_fragment(attempt.tools);
-        let hash = fnv1a(fragment.as_bytes());
+        let fragment_bytes = serialized_fragment_bytes(attempt.tools);
+        let fragment_str =
+            std::str::from_utf8(&fragment_bytes).expect("serde_json writes well-formed UTF-8");
+        let hash = fnv1a(&fragment_bytes);
         let existing = cache
             .tools_witness
             .get(&hash)
             .and_then(|list| {
                 list.iter()
-                    .find(|witness| witness.fragment.as_ref() == fragment.as_ref())
+                    .find(|witness| witness.fragment.as_ref() == fragment_str)
                     .map(|witness| witness.version)
             });
         let version = match existing {
@@ -387,6 +397,7 @@ fn assemble_candidate(
                 // both get their own version instead of reusing cached bytes.
                 let version = cache.next_tools;
                 cache.next_tools = cache.next_tools.wrapping_add(1);
+                let fragment: Arc<str> = Arc::from(fragment_str);
                 cache.tools_witness.entry(hash).or_default().push(ToolWitness { version, fragment });
                 version
             }
