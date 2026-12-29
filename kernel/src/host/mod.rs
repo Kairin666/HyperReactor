@@ -50,7 +50,7 @@ use crate::{
     programs::Invocation,
     tools::Stream,
     transport::ModelTransport,
-    triggers::{RegisterError, Target},
+    triggers::{RegisterError, Target, exhausted, halted, single_round},
     wait::DeadlineWait,
 };
 use config::HostConfig;
@@ -5797,10 +5797,9 @@ impl Host {
     /// The next instant at which the scheduler itself will act: a due timer or
     /// an expiry.
     ///
-    /// `Harness::deadline` is not used: it reports the current clock for
-    /// every `PendingGrace` instance, including the ones the scheduler will
-    /// refuse to start, which would turn a sleeping host into a spin. A Grace
-    /// round that can start is consumed by `step` itself.
+    /// `Harness::deadline` can offer the current clock for a confirmation
+    /// still waiting on model capacity. Use future deadlines here so that
+    /// wait cannot spin. A startable Grace round is consumed by `step`.
     fn scheduler_deadline(&self) -> Option<u64> {
         let kernel = self.harness.kernel();
         let now = self.now;
@@ -7551,32 +7550,6 @@ fn handle_of_label(kernel: u64, label: &str) -> Option<Handle> {
         slot: slot.parse::<usize>().ok()?.checked_sub(1)?,
         generation: generation.parse().ok()?,
     })
-}
-
-/// Whether the scheduler refuses to start a round of this slot right now.
-fn halted(slot: &crate::Slot) -> bool {
-    slot.paused
-        || slot.awaiting.is_some()
-        || slot.pending.is_some()
-        || slot.config.as_ref().is_some_and(|c| !c.lifecycle.enabled)
-}
-
-/// The instance has no round left to start.
-fn exhausted(slot: &crate::Slot) -> bool {
-    slot.runtime.spent
-        || slot
-            .config
-            .as_ref()
-            .is_some_and(|c| c.limits.max_fires.is_some_and(|n| slot.fires >= u64::from(n)))
-}
-
-/// `lifecycle.renew_mode = once`: the instance ends after the round it started.
-fn single_round(slot: &crate::Slot) -> bool {
-    slot.fires >= 1
-        && slot
-            .config
-            .as_ref()
-            .is_some_and(|c| c.lifecycle.renew_mode == crate::contract::config::RenewMode::Once)
 }
 
 /// The instant at which a round's freshness budget runs out. After it the

@@ -1427,8 +1427,8 @@ impl Harness {
                     return Some(expiry);
                 }
                 Some(match s.state {
-                    State::PendingGrace => self.clock,
-                    State::InGrace => expiry,
+                    State::PendingGrace if crate::triggers::grace_schedulable(s) => self.clock,
+                    State::PendingGrace | State::InGrace => expiry,
                     _ => match self.kernel.next_due_us(h) {
                         Some(due) => due.min(expiry),
                         None => expiry,

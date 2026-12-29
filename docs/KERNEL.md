@@ -239,6 +239,8 @@
 - 热更新在 `explicit` 和 `auto` 之间切换时，普通轮的静默按发射时的配置解释。后续轮次使用新配置。旧轮迟于新轮结束时仍按决策序号去重，当前撤权、次数上限和停止状态仍优先。
 - 变化帧轮静默结束时不补 Grace。即使同一拍排空并切换了来源，也要等新来源自己的事件。切换到 `frame_change` 时，监听器必须等待实际变化或锚点。新来源生效时清除旧来源尚未发射的确认。排空期间撤回这次切换，原来源保留确认。
 - `renew_mode = once`：发射一轮后结束，不产生终态。它的准入负载按 `limits.max_fires` 计算。
+- 实例已有发射记录时，改为 `once` 会取消未启动的确认轮。调低 `max_fires` 至已用次数或更低时，实例以 `exhausted` 结束。没有在途轮次就立即释放槽位，否则等最后一轮归还许可。`stop fire` 仍保留实例。
+- `tg pause` 保留未发出的确认轮，`tg get` 显示 `paused`。恢复后仍可发出一次免费确认。等待替换配置生效期间，未发出的确认轮显示 `draining`。
 - `lifecycle.grace`：常驻确认模式。该实例由来源事件启动的每一轮都是确认轮（`Turn::is_grace()` 为真，仍需显式续订），但照普通轮计一次 fire，并照常推进周期、冷却、`owed` 与 `once` 的 spent、记录 `last_fire_us`；达到 `max_fires` 即 `Exhausted`，续订不能延长预算。只有静默后紧邻的一次 `Event::Grace` 确认免 fire（`renew` 仍不增加 fires/expiry）。
 - 宏目标：`TargetKind::Macro` 现在映射为 `Target::Macro { id: u64, version: Option<u64> }`；注册表与宿主在独立模块，内核不检查宏是否发布。`target_of` 与 `check_target` 返回/接收该变体；`check_target` 要求配置的权限含 `Rights::RUN`（错误 `TargetError::Rights`），缺 `target.macro` 或 id=0 报契约校验/`TargetError::NoMacro`。`TargetError::MacroUnsupported` 已移除。内核只把直接宏钉进 `Turn`；宿主派发该轮时由同一个 `MacroRunner` 解析 published/未退役版本、live `use` grant、批准、预算与步骤权限，启动前拒绝不在内核生成效果。
 - 直接宏的 `target.macro.id` 是 `u64`，宿主按规范十进制字符串映射到注册表 `MacroDef.id`（见 `docs/MACROS.md` 第 12 节）；`version` 为 null 取启动时最新未退役版本，显式版本固定，均不回退。

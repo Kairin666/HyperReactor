@@ -156,6 +156,24 @@ impl World {
         }
     }
     fn advance_ms(&mut self, ms: u64) { self.steps((ms / 10) as usize); }
+    // A device reply and a program completion arrive on worker threads.
+    // Do not spend the simulated capture timeout waiting for a thread slice.
+    fn wait_at_now(&mut self, observed: impl Fn(&Self) -> bool) {
+        let now = self.clock.now();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            self.host.step(now);
+            if observed(self) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watcher did not settle at {now}: {:?}",
+                self.host.change_watch_stats()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     fn captures(&self) -> usize {
         self.device.requests().iter().filter(|(_, request, _)| matches!(request, adapter::DeviceRequest::Capture(_))).count()
     }
@@ -1753,7 +1771,15 @@ fn switch_change_source_during_program(start_on_change: bool) {
             [(true, false), (false, false), (false, true)]
         );
     } else {
-        world.advance_ms(1000);
+        // Keep the full second of sampling. Wait for each scripted frame
+        // and its program (if any) before advancing to the next sample.
+        for _ in 0..20 {
+            world.clock.advance(50 * MS);
+            world.wait_at_now(|w| {
+                let stats = w.host.change_watch_stats();
+                stats.frames == stats.requests && w.host.rounds().is_empty()
+            });
+        }
         assert_eq!(*calls.lock().unwrap(), [(false, false), (true, false)]);
     }
     assert_eq!(world.changes().len(), 1);
@@ -2337,8 +2363,8 @@ fn change_frame_rechecks_the_same_sample_on_every_read() {
                     kind: adapter::EventKind::Scene, epoch: Some(2), revision: Some(2),
                     data: json!({"type": "event", "kind": "scene"}),
                 }));
-                world.steps(3);
-                assert_ne!(world.host.scene().epoch, first.scene);
+                world.wait_at_now(|w| w.host.scene().epoch != first.scene);
+                assert_eq!(world.host.scene().epoch, 2);
             }
             _ => unreachable!(),
         }

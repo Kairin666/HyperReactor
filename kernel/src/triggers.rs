@@ -1018,12 +1018,23 @@ pub(super) fn exhausted(slot: &Slot) -> bool {
 }
 
 /// `lifecycle.renew_mode = once`: the instance ends after the round it started.
-fn single_round(slot: &Slot) -> bool {
+pub(super) fn single_round(slot: &Slot) -> bool {
     slot.fires >= 1
         && slot
             .config
             .as_ref()
             .is_some_and(|c| c.lifecycle.renew_mode == RenewMode::Once)
+}
+
+/// A pending confirmation is free, but it cannot outlive the right to
+/// start a round. Admission and target availability are checked separately.
+pub(super) fn grace_schedulable(slot: &Slot) -> bool {
+    slot.state == State::PendingGrace
+        && !slot.stopped
+        && !halted(slot)
+        && !exhausted(slot)
+        && !single_round(slot)
+        && slot.config.as_ref().is_some_and(|c| (slot.active as u32) < c.effective_max_inflight())
 }
 
 /// Whether a changed leaf belongs to the section that decides when rounds start.
@@ -1436,7 +1447,8 @@ impl Kernel {
                         State::Running if s.stopped => Status::Revoked,
                         State::Running if s.paused || !config.lifecycle.enabled => Status::Paused,
                         State::Running => Status::Running,
-                        State::PendingGrace if s.paused => Status::Paused,
+                        State::PendingGrace if s.pending.is_some() => Status::Draining,
+                        State::PendingGrace if s.paused || !config.lifecycle.enabled => Status::Paused,
                         State::PendingGrace => Status::PendingGrace,
                         State::InGrace => Status::InGrace,
                         State::Draining => Status::Draining,
@@ -1709,6 +1721,9 @@ impl Kernel {
             Plan::Install => {
                 s.pending = None;
                 self.install_config(h.slot, next, version, now, emit);
+                // With no outstanding turn there is no later completion
+                // to retire a generation whose new limit is already spent.
+                self.settle_fire_limit(h.slot, now);
             }
         }
     }
@@ -2977,6 +2992,28 @@ impl Kernel {
         self.rebind(slot);
     }
 
+    /// Apply the current limit after an edit or completion. Keep the last
+    /// permit alive until it returns. A fire-only stop retains its slot.
+    fn settle_fire_limit(&mut self, slot: usize, now: u64) -> Option<crate::Outcome> {
+        let s = &self.slots[slot];
+        if s.stopped || matches!(s.state, State::Vacant | State::Draining) {
+            return None;
+        }
+        let spent = exhausted(s);
+        if !spent && !single_round(s) {
+            return None;
+        }
+        if s.active > 0 {
+            return Some(crate::Outcome::Stale);
+        }
+        if spent {
+            self.end(slot, Status::Exhausted, now, false);
+        } else {
+            self.slots[slot].stop();
+        }
+        Some(crate::Outcome::Stopped)
+    }
+
     /// Completion of a round of a contract-configured instance. A
     /// `config.lifecycle.grace` confirmation round has already been charged by
     /// `fire_config`, so `spent`/`single_round` bind it like any other round;
@@ -2990,33 +3027,17 @@ impl Kernel {
         if s.stopped {
             return Outcome::Continued;
         }
-        let spent = exhausted(s);
-        let single = single_round(s);
-        if s.latest_decision >= turn.sequence
+        let stale = s.latest_decision >= turn.sequence
             || (turn.grace && s.state != State::InGrace)
-            || (!turn.grace && s.state != State::Running)
-        {
-            if s.active == 0 && s.state == State::Running && (spent || single) {
-                if spent {
-                    self.end(slot, Status::Exhausted, self.clock, false);
-                } else {
-                    self.slots[slot].stop();
-                }
-            }
+            || (!turn.grace && s.state != State::Running);
+        // An older turn can be the last permit to return while a newer
+        // decision has already queued Grace. Its decision stays stale.
+        let limit = self.settle_fire_limit(slot, self.clock);
+        if stale {
             return Outcome::Stale;
         }
-        // No round is left to start: the instance ends when its last round
-        // returns. `renew_mode = once` ends without a terminal status.
-        if spent || single {
-            if s.active > 0 {
-                return Outcome::Stale;
-            }
-            if spent {
-                self.end(slot, Status::Exhausted, self.clock, false);
-            } else {
-                self.slots[slot].stop();
-            }
-            return Outcome::Stopped;
+        if let Some(outcome) = limit {
+            return outcome;
         }
         if decision.is_none() && !turn.grace {
             return Outcome::Continued;
@@ -3144,7 +3165,7 @@ impl Kernel {
         let mut event_superseded = 0u32;
         let mut cooldown = None;
         if silent_grace {
-            if s.state != State::PendingGrace || exhausted(s) || capped {
+            if !grace_schedulable(s) {
                 return None;
             }
         } else {
