@@ -728,6 +728,8 @@ impl OutputSink for RecordingOutput {
 // T-PERF2: host hot-path measurement scaffold
 // ---------------------------------------------------------------------------
 
+pub mod machine_cpu;
+
 /// Measurement scaffold for the host hot path (T-PERF2 / P0-A).
 ///
 /// Everything here only observes. It drives a real `Host` through its public
@@ -778,7 +780,6 @@ pub mod perf {
     };
     use std::{
         collections::{BTreeMap, HashMap, VecDeque},
-        process::Stdio,
         sync::{
             Arc, Mutex, PoisonError,
             atomic::{AtomicBool, AtomicU64, Ordering},
@@ -912,6 +913,13 @@ pub mod perf {
         pub spinners: usize,
     }
 
+    impl LoadSample {
+        fn set_spinners(&mut self, spinners: usize) {
+            self.spinners = spinners;
+            self.tier = if spinners > 0 { "controlled saturation" } else { "as measured" }.to_owned();
+        }
+    }
+
     /// Everything one measurement function produced.
     #[derive(Debug, Default)]
     pub struct Section {
@@ -927,6 +935,31 @@ pub mod perf {
     }
 
     impl Section {
+        fn begin(opts: &Options, scenario: &str) -> Self {
+            let mut section = Self::default();
+            if opts.load {
+                section.load.push(LoadSample {
+                    scenario: scenario.to_owned(),
+                    when: "before",
+                    tier: "as measured".to_owned(),
+                    cpu_percent: machine_load(),
+                    spinners: 0,
+                });
+            }
+            section
+        }
+
+        fn finish(mut self) -> Self {
+            if let Some(before) = self.load.first() {
+                self.load.push(LoadSample {
+                    when: "after",
+                    cpu_percent: machine_load(),
+                    ..before.clone()
+                });
+            }
+            self
+        }
+
         pub fn note(&mut self, note: impl Into<String>) {
             self.notes.push(note.into());
         }
@@ -1953,11 +1986,13 @@ pub mod perf {
 
     // ---- machine load -----------------------------------------------------
 
-    /// Whole-machine CPU load in percent, read once through WMI. `None` when
-    /// the platform has no such reading or the helper fails.
+    /// Whole-machine CPU load in percent. Windows uses WMI and Linux
+    /// measures a 100 ms interval outside the timed workload via /proc/stat.
+    /// Returns `None` when the platform or helper cannot supply a reading.
     pub fn machine_load() -> Option<f64> {
         #[cfg(windows)]
         {
+            use std::process::Stdio;
             for shell in ["powershell", "pwsh"] {
                 let output = std::process::Command::new(shell)
                     .args([
@@ -1978,7 +2013,14 @@ pub mod perf {
             }
             None
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            use super::machine_cpu::{busy_percent, system_busy};
+            let before = system_busy()?;
+            thread::sleep(Duration::from_millis(100));
+            busy_percent(Some(before), system_busy())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             None
         }
@@ -2024,31 +2066,42 @@ pub mod perf {
         }
     }
 
-    /// Load samples around one scenario. `spinners` is the number of CPU
-    /// spinners the run keeps alive; the tier says which arm this is.
+    /// Take two adjacent load samples without a workload between them.
+    /// Real scenarios start a section before the workload and finish it afterwards.
     pub fn load_samples(opts: &Options, scenario: &str, spinners: usize) -> Vec<LoadSample> {
-        if !opts.load {
-            return Vec::new();
+        let mut samples = Section::begin(opts, scenario).finish().load;
+        for sample in &mut samples {
+            sample.set_spinners(spinners);
         }
-        let tier = if spinners > 0 { "controlled saturation" } else { "as measured" };
-        let before = machine_load();
-        let after = machine_load();
-        vec![
-            LoadSample {
-                scenario: scenario.to_owned(),
-                when: "before",
-                tier: tier.to_owned(),
-                cpu_percent: before,
-                spinners,
-            },
-            LoadSample {
-                scenario: scenario.to_owned(),
-                when: "after",
-                tier: tier.to_owned(),
-                cpu_percent: after,
-                spinners,
-            },
-        ]
+        samples
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn machine_load_brackets_the_workload_and_honors_the_switch() {
+        let mut opts = Options::smoke();
+        assert!(Section::begin(&opts, "off").finish().load.is_empty());
+        opts.load = true;
+        let mut section = Section::begin(&opts, "work");
+        assert_eq!(section.load.len(), 1);
+        assert_eq!(section.load[0].when, "before");
+        section.note("measured");
+        let section = section.finish();
+        assert_eq!(section.notes, ["measured"]);
+        assert_eq!(section.load.len(), 2);
+        assert_eq!(section.load[1].when, "after");
+        for sample in &section.load {
+            assert_eq!(sample.scenario, "work");
+            assert_eq!(sample.tier, "as measured");
+            assert_eq!(sample.spinners, 0);
+            if let Some(percent) = sample.cpu_percent {
+                assert!((0.0..=100.0).contains(&percent));
+            }
+        }
+        let skipped = cross_process(&opts);
+        assert!(!skipped.untested.is_empty());
+        assert_eq!(skipped.load.len(), 2);
+        assert_eq!(skipped.load[1].when, "after");
     }
 
     // ---- T-PERF2 part 2 end ----
@@ -2389,10 +2442,7 @@ pub mod perf {
     /// which the bench thread steps exactly at the deadline, which separates
     /// the wait mechanism from the scheduler itself.
     pub fn m1(opts: &Options, samples: usize) -> Section {
-        let mut section = Section {
-            load: load_samples(opts, "M1", 0),
-            ..Default::default()
-        };
+        let mut section = Section::begin(opts, "M1");
         let period_ms = 20u64;
 
         // (a) the real loop.
@@ -2568,7 +2618,7 @@ pub mod perf {
             }
             host.shutdown();
         }
-        section
+        section.finish()
     }
 
     // ---- M2: program event -> execution starts ----------------------------
@@ -2577,10 +2627,7 @@ pub mod perf {
     /// for a Kernel Program; and the pure-kernel arm `deliver -> enqueue ->
     /// next_program`.
     pub fn m2(opts: &Options, samples: usize) -> Section {
-        let mut section = Section {
-            load: load_samples(opts, "M2", 0),
-            ..Default::default()
-        };
+        let mut section = Section::begin(opts, "M2");
 
         // (a) a thread program: the probe is the first line of its body.
         {
@@ -2780,7 +2827,7 @@ pub mod perf {
                 section.rows.push(row);
             }
         }
-        section
+        section.finish()
     }
 
     // ---- M3: prepared input -> model request ------------------------------
@@ -2789,10 +2836,7 @@ pub mod perf {
     /// the call of `ModelTransport::stream`. Text only, text plus one image
     /// and text plus eight images, all staged as real JPEG data URLs.
     pub fn m3(opts: &Options, samples: usize) -> Section {
-        let mut section = Section {
-            load: load_samples(opts, "M3", 0),
-            ..Default::default()
-        };
+        let mut section = Section::begin(opts, "M3");
         for (label, images) in [("只有文本", 0usize), ("文本 + 1 张图", 1), ("文本 + 8 张图", 8)] {
             let probe = Probe::new(true);
             let device = Arc::new(TimedDevice::recording(probe.clone()));
@@ -2879,7 +2923,7 @@ pub mod perf {
             }
             host.shutdown();
         }
-        section
+        section.finish()
     }
 
     // ---- M4: complete instruction -> dispatch -----------------------------
@@ -3008,10 +3052,7 @@ pub mod perf {
     /// waits 30 ms and the Trigger fires every 40 ms, so the round that starts
     /// the stream has long returned to the wait when the sealing event arrives.
     pub fn m4_asleep(opts: &Options, samples: usize) -> Section {
-        let mut section = Section {
-            load: load_samples(opts, "M4 host asleep", 0),
-            ..Default::default()
-        };
+        let mut section = Section::begin(opts, "M4 host asleep");
         let run = m4_loop_with(samples, false, true, 30, 40);
         let rounds = &run.analysis.rounds;
         let total = spans(rounds, |r| r.span(r.seal_us, r.send_us));
@@ -3050,7 +3091,7 @@ pub mod perf {
             section.rows.push(row);
         }
         section.slowest.extend(slowest(rounds, 3));
-        section
+        section.finish()
     }
 
     /// The pure-kernel arm: seal one instruction and take the job out of the
@@ -3138,10 +3179,7 @@ pub mod perf {
     /// M4. The real loop for a multi-parameter Functions call and for a
     /// single-character Symbols instruction, plus the pure-kernel arms.
     pub fn m4(opts: &Options, samples: usize) -> Section {
-        let mut section = Section {
-            load: load_samples(opts, "M4", 0),
-            ..Default::default()
-        };
+        let mut section = Section::begin(opts, "M4");
         for (label, symbols) in [("多参数指令（Functions click {x,y}）", false), ("单字符指令（Symbols 'a'）", true)] {
             let run = m4_loop(samples, symbols, true);
             let rounds = &run.analysis.rounds;
@@ -3227,7 +3265,7 @@ pub mod perf {
         ) {
             section.rows.push(row);
         }
-        section
+        section.finish()
     }
 
     // ---- T-PERF2 part 3 end ----
@@ -3471,10 +3509,7 @@ pub mod perf {
     /// M5. The light Trigger's M1, M2 and M4 next to 0, 1, 8 and 64 heavy
     /// Triggers, each of which assembles a request with eight prepared images.
     pub fn m5(opts: &Options) -> Section {
-        let mut section = Section {
-            load: load_samples(opts, "M5", 0),
-            ..Default::default()
-        };
+        let mut section = Section::begin(opts, "M5");
         let duration = Duration::from_secs(if opts.repeats > 1 { 6 } else { 2 });
         let mut baseline: Option<(Stats, Stats, Stats)> = None;
         for heavy in [0usize, 1, 8, 64] {
@@ -3571,7 +3606,7 @@ pub mod perf {
         section.note(
             "M5：重轮只组装请求、不封口指令，所以设备上的每个 act 都属于轻 Trigger；重轮的动作派发不计入轻 Trigger 的 M4。",
         );
-        section
+        section.finish()
     }
 
     // ---- M6: a long-context round next to a light one ---------------------
@@ -3626,10 +3661,7 @@ pub mod perf {
     /// seals a single character. The light M4 is split by whether the sealing
     /// event landed inside a heavy round's assembly window.
     pub fn m6(opts: &Options) -> Section {
-        let mut section = Section {
-            load: load_samples(opts, "M6", 0),
-            ..Default::default()
-        };
+        let mut section = Section::begin(opts, "M6");
         let duration = Duration::from_secs(if opts.repeats > 1 { 8 } else { 3 });
         let probe = Probe::new(true);
         let device = Arc::new(TimedDevice::recording(probe.clone()));
@@ -3979,7 +4011,7 @@ pub mod perf {
         }
         section.slowest.extend(slowest(&analysis.rounds, 3));
         host.shutdown();
-        section
+        section.finish()
     }
 
     // ---- M7: pre-roll encoding after the trigger --------------------------
@@ -4195,10 +4227,7 @@ pub mod perf {
     /// trigger, and how often a block is ready at all under the default and
     /// the tuned pre-roll settings.
     pub fn m7(opts: &Options) -> Section {
-        let mut section = Section {
-            load: load_samples(opts, "M7", 0),
-            ..Default::default()
-        };
+        let mut section = Section::begin(opts, "M7");
         #[cfg(feature = "browser-host")]
         {
             for (width, height) in [(640u32, 480u32), (1280, 720)] {
@@ -4314,7 +4343,7 @@ pub mod perf {
                 check.with_block.len()
             ));
         }
-        section
+        section.finish()
     }
 
     // ---- the audit's stress scenarios -------------------------------------
@@ -4325,10 +4354,7 @@ pub mod perf {
     /// `bursts = 32` its `burst`.
     pub fn stress(opts: &Options, bursts: usize, count: usize, period_ms: u64) -> Section {
         let name = format!("stress bursts={bursts} period={period_ms}ms count={count}");
-        let mut section = Section {
-            load: load_samples(opts, &name, 0),
-            ..Default::default()
-        };
+        let mut section = Section::begin(opts, &name);
         let probe = Probe::new(true);
         let device = Arc::new(TimedDevice::recording(probe.clone()));
         let mut script = vec![TimedStep::Wait(Duration::from_millis(3))];
@@ -4455,7 +4481,7 @@ pub mod perf {
             section.note(format!("压力（{bursts}）：未正常结束的轮次：{}", unfinished.join(" | ")));
         }
         host.shutdown();
-        section
+        section.finish()
     }
 
     // ---- T-PERF2 part 4 end ----
@@ -4519,10 +4545,7 @@ pub mod perf {
     /// against the idle step is deliberately not computed: under a loaded
     /// machine it is smaller than the spread between groups.
     pub fn stages(opts: &Options) -> Section {
-        let mut section = Section {
-            load: load_samples(opts, "stages", 0),
-            ..Default::default()
-        };
+        let mut section = Section::begin(opts, "stages");
         let n = opts.samples.min(500);
         let mut groups: Vec<Vec<Workload>> = Vec::new();
         for _ in 0..opts.stage_repeats.max(1) {
@@ -5075,7 +5098,7 @@ pub mod perf {
         section.note(
             "“只有动作派发”没有独立负载：公开 API 下就绪的作业总在同一步里被派发，只能量“模型流 + 派发”与“程序执行器 + 派发”两条合并负载。",
         );
-        section
+        section.finish()
     }
 
     // ---- the real adapter boundary ----------------------------------------
@@ -5089,10 +5112,11 @@ pub mod perf {
     /// The cross-process boundary: a real `node browser/adapter.mjs` against
     /// headless Chrome and the fixture page, driven by the same host.
     pub fn cross_process(opts: &Options) -> Section {
-        let mut section = Section {
-            load: load_samples(opts, "cross-process", 0),
-            ..Default::default()
-        };
+        cross_process_inner(opts).finish()
+    }
+
+    fn cross_process_inner(opts: &Options) -> Section {
+        let mut section = Section::begin(opts, "cross-process");
         // The adapter imports `playwright-core`, which Node resolves from the
         // script's own directory upwards. A worktree without `node_modules`
         // needs `HR_BENCH_BROWSER_DIR` to point at a `browser/` that has it.
@@ -5274,10 +5298,7 @@ pub mod perf {
     /// The same scenario with the recorders on and off. The two rows are
     /// computed from the event bus alone, so both arms measure the same thing.
     pub fn overhead(opts: &Options) -> Section {
-        let mut section = Section {
-            load: load_samples(opts, "overhead", 0),
-            ..Default::default()
-        };
+        let mut section = Section::begin(opts, "overhead");
         for on in [true, false] {
             let run = m4_loop(opts.samples.min(600), false, on);
             let rounds = &run.analysis.rounds;
@@ -5303,7 +5324,7 @@ pub mod perf {
                 run.analysis.completion.applied
             ));
         }
-        section
+        section.finish()
     }
 
     // ---- the whole run ----------------------------------------------------
@@ -5376,6 +5397,9 @@ pub mod perf {
         }
         if let Some(saturator) = saturator {
             saturator.stop();
+            for sample in out.iter_mut().flat_map(|(_, section)| &mut section.load) {
+                sample.set_spinners(spinners);
+            }
         }
         if opts.first_only {
             out.truncate(1);

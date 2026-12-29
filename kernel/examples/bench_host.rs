@@ -8,6 +8,11 @@
 //! socket; the cross-process section starts a real `node browser/adapter.mjs`
 //! against headless Chrome and says so when it cannot.
 //!
+//! On Linux, the load rows show whole-system CPU utilization over a 100 ms
+//! interval before and another after each section, outside its metric timings.
+//! These include other processes and may differ from container CPU usage.
+//! `--no-load` skips both observations.
+//!
 //! Switches: `--samples N` (light metrics), `--long N` (M1, M2, M3, M4 and the
 //! host-asleep arm), `--heavy N`, `--repeats N`, `--stress N`,
 //! `--stage-repeats N`, `--saturate`, `--no-cross`, `--no-load`, `--only PREFIX`,
