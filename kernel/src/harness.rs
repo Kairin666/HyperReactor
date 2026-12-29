@@ -2721,30 +2721,31 @@ impl Harness {
                 true
             });
         }
-        for event in &mut events {
-            let Some(text) = event
+        for mut event in events {
+            let text = event
                 .after
                 .as_ref()
                 .or(event.before.as_ref())
-                .map(|c| c.identity.id.clone())
-            else {
-                continue;
-            };
-            let version = self
-                .handle(&text)
-                .filter(|h| !self.legacy(*h))
+                .map(|c| c.identity.id.as_str());
+            let handle = text.and_then(|id| self.handle(id)).filter(|h| !self.legacy(*h));
+            let version = handle
                 .and_then(|h| self.kernel.latest_version(h))
                 .or_else(|| {
                     gone_version
                         .as_ref()
-                        .filter(|(id, _)| *id == text)
+                        .filter(|(id, _)| Some(id.as_str()) == text)
                         .map(|(_, version)| *version)
                 });
             if let Some(version) = version {
                 event.version = version;
             }
+            // Decide at acceptance. By the time the host drains the queue,
+            // this revision may have taken effect or been superseded.
+            let parked = handle
+                .and_then(|h| self.kernel.lookup(h))
+                .is_some_and(|s| s.pending.is_some());
+            self.kernel.events.push_back(crate::QueuedConfigEvent { event, parked });
         }
-        self.kernel.push_events(events);
         for change in &outcome.grants {
             let (grant, granted) = match change {
                 GrantChange::Issued(view) => (view.id, true),
