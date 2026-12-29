@@ -1,0 +1,389 @@
+{
+ "evidence": "local_combo_token_scale_estimate",
+ "schema": "hyperreactor.local_combo.token_estimate/1",
+ "generated_at_utc": "2026-12-29T16:41:08.720Z",
+ "cloud_api_called": false,
+ "paid_api_called": false,
+ "api_keys_used": false,
+ "cloud_latency": "NOT TESTED",
+ "cloud_success_rate": "NOT TESTED",
+ "cloud_billing": "NOT TESTED",
+ "method": {
+  "repo_formula_source": "docs/BUDGET.md sections 2.1 (text), 2.2 (image), 2.3 structural overhead, 3 (preset values)",
+  "text_formula": "text_tokens(s) = ceil(ascii_bytes(s)/3.5 + wide_chars(s)/1.0); empty string = 0",
+  "image_formula": "image_tokens = min(cap, ceil(effective_area * cap / max_area)); low: effective_area = low_edge^2; high: effective_area = clamp(w*h, min_area, max_area)",
+  "preset": {
+   "name": "deepseek-flash preset from docs/BUDGET.md section 3",
+   "text": {
+    "ascii_bytes_per_token": 3.5,
+    "wide_chars_per_token": 1.0,
+    "per_request": 4,
+    "per_item": 4,
+    "per_block": 2,
+    "per_tool": 2
+   },
+   "image": {
+    "low_edge": 512,
+    "min_area": 295936,
+    "max_area": 1690000,
+    "cap": 1024
+   }
+  },
+  "chars_over_4": "ceil(len(s)/4) on Unicode code points; crude cross-check, underestimates CJK relative to repo formula",
+  "envelope": "repo formula: per_request 4 + per_item 4 + per_block 2; a single user item with prompt text block + image block = 4+4+2+2 = 12; local text-only single item = 4+4+2 = 10",
+  "prompt_assumption": "fixed representative prompts are assumptions; actual prompt wording would move text tokens by a few tokens only",
+  "chat_history_tools_output_tokens": "excluded from both sides; only one request's input content is compared",
+  "image_annotations": "excluded (not counted in image tokens; media-bench byte-accounting note not converted to tokens)"
+ },
+ "formula_checks": [
+  {
+   "formula": "image_tokens(1024,1024,high)",
+   "expected_from_docs": 636,
+   "got": 636,
+   "pass": true
+  },
+  {
+   "formula": "image_tokens(512,512,low)",
+   "expected_from_docs": 159,
+   "got": 159,
+   "pass": true
+  },
+  {
+   "formula": "image_tokens(512,512,high)",
+   "expected_from_docs": 180,
+   "got": 180,
+   "pass": true
+  },
+  {
+   "formula": "image_tokens(2000,2000,high)",
+   "expected_from_docs": 1024,
+   "got": 1024,
+   "pass": true
+  },
+  {
+   "formula": "text_tokens(207 ascii bytes)",
+   "expected_from_docs": 60,
+   "got": 60,
+   "pass": true
+  }
+ ],
+ "local_measured": {
+  "requests_used": {
+   "ocr": 50,
+   "asr": 50,
+   "excluded_warmup": 2
+  },
+  "ocr_structured_payload": {
+   "description": "compact JSON of sanitized ocr.result signal payload (kind/operator/generation/expires_at_ms/width/height/regions with text, bbox, confidence)",
+   "summary": {
+    "payload_chars": {
+     "n": 50,
+     "min": 678.0,
+     "mean": 678.84,
+     "p50": 679.0,
+     "p95": 679.0,
+     "p99": 679.0,
+     "max": 679.0
+    },
+    "payload_utf8_bytes": {
+     "n": 50,
+     "min": 686.0,
+     "mean": 686.84,
+     "p50": 687.0,
+     "p95": 687.0,
+     "p99": 687.0,
+     "max": 687.0
+    },
+    "payload_text_tokens": {
+     "n": 50,
+     "min": 197.0,
+     "mean": 197.0,
+     "p50": 197.0,
+     "p95": 197.0,
+     "p99": 197.0,
+     "max": 197.0
+    },
+    "payload_chars_over_4": {
+     "n": 50,
+     "min": 170.0,
+     "mean": 170.0,
+     "p50": 170.0,
+     "p95": 170.0,
+     "p99": 170.0,
+     "max": 170.0
+    },
+    "regions_json_text_tokens": {
+     "n": 50,
+     "min": 159.0,
+     "mean": 159.0,
+     "p50": 159.0,
+     "p95": 159.0,
+     "p99": 159.0,
+     "max": 159.0
+    },
+    "regions_json_chars_over_4": {
+     "n": 50,
+     "min": 137.0,
+     "mean": 137.0,
+     "p50": 137.0,
+     "p95": 137.0,
+     "p99": 137.0,
+     "max": 137.0
+    },
+    "readable_text_tokens": {
+     "n": 50,
+     "min": 25.0,
+     "mean": 25.0,
+     "p50": 25.0,
+     "p95": 25.0,
+     "p99": 25.0,
+     "max": 25.0
+    },
+    "readable_text_chars_over_4": {
+     "n": 50,
+     "min": 19.0,
+     "mean": 19.0,
+     "p50": 19.0,
+     "p95": 19.0,
+     "p99": 19.0,
+     "max": 19.0
+    }
+   }
+  },
+  "asr_final_transcript": {
+   "description": "space-joined final transcript text; plus the finals JSON array as structured cross-check",
+   "summary": {
+    "final_text_chars": {
+     "n": 50,
+     "min": 54.0,
+     "mean": 54.0,
+     "p50": 54.0,
+     "p95": 54.0,
+     "p99": 54.0,
+     "max": 54.0
+    },
+    "final_text_utf8_bytes": {
+     "n": 50,
+     "min": 54.0,
+     "mean": 54.0,
+     "p50": 54.0,
+     "p95": 54.0,
+     "p99": 54.0,
+     "max": 54.0
+    },
+    "final_text_tokens": {
+     "n": 50,
+     "min": 16.0,
+     "mean": 16.0,
+     "p50": 16.0,
+     "p95": 16.0,
+     "p99": 16.0,
+     "max": 16.0
+    },
+    "final_text_chars_over_4": {
+     "n": 50,
+     "min": 14.0,
+     "mean": 14.0,
+     "p50": 14.0,
+     "p95": 14.0,
+     "p99": 14.0,
+     "max": 14.0
+    },
+    "finals_json_text_tokens": {
+     "n": 50,
+     "min": 29.0,
+     "mean": 29.0,
+     "p50": 29.0,
+     "p95": 29.0,
+     "p99": 29.0,
+     "max": 29.0
+    },
+    "finals_json_chars_over_4": {
+     "n": 50,
+     "min": 25.0,
+     "mean": 25.0,
+     "p50": 25.0,
+     "p95": 25.0,
+     "p99": 25.0,
+     "max": 25.0
+    }
+   }
+  },
+  "representative_ocr_payload_example_chars": 678,
+  "representative_asr_text": "Please open the settings and check the network status."
+ },
+ "upstream_encoding_snapshot": {
+  "snapshot_file": "upstream-encoding-raw-glyph-n8.json",
+  "note": "Read-only snapshot of the two recommended upstream media-bench encoding rows (raw N=8 and glyph N=8) taken before that branch was merged; one encoded image per encoded request, 1280x720 JPEG q90. Used only to anchor the pure-cloud VLM token-scale estimate; no VLM was called.",
+  "source_file_sha256": "91fbffafdb8065b8e44eaebb113b2b5a57084ecf792b565887720a150ad36cbb",
+  "rows_used": [
+   "raw",
+   "glyph"
+  ]
+ },
+ "scenarios": [
+  {
+   "id": "ocr_static_960x540",
+   "local_measured": {
+    "evidence": "measured local EasyOCR structured ocr.result payload from the 50 measured co-residency requests (median)",
+    "tokens_repo_formula_median": 197.0,
+    "tokens_chars_over_4_median": 170.0,
+    "envelope_text_item_overhead_tokens": 10,
+    "with_text_item_envelope": 207.0
+   },
+   "pure_cloud_vlm_estimate": {
+    "status": "ESTIMATE ONLY — NOT TESTED (no cloud API/model call, no credentials, no billing data)",
+    "image_width": 960,
+    "image_height": 540,
+    "images_per_request": 1,
+    "image_tokens_low_detail": 159,
+    "image_tokens_high_detail": 315,
+    "prompt_text_tokens": 31,
+    "prompt": "Read all visible text in this screenshot and return each line with its bounding box and confidence as JSON.",
+    "text_plus_image_item_envelope_tokens": 12,
+    "input_tokens_low_detail": 202,
+    "input_tokens_high_detail": 358,
+    "content_tokens_excluding_envelope_high": 346
+   },
+   "estimate_ratio": {
+    "local_over_cloud_high": 0.578,
+    "estimated_input_token_reduction_pct_vs_cloud_high": 42.2,
+    "estimated_input_token_reduction_pct_vs_cloud_low": -2.5,
+    "note": "ratio of per-request input text tokens only; not latency, throughput, accuracy or price"
+   },
+   "note": "pure-cloud alternative directly sends the same 960x540 synthetic UI screenshot + prompt; no cloud call made"
+  },
+  {
+   "id": "dynamic_screen_raw_n8_1280x720",
+   "local_measured": {
+    "evidence": "proxy: measured local OCR structured payload median (960x540 fixture); not OCR on media-bench's 1280x720 frames",
+    "tokens_repo_formula_median": 197.0,
+    "tokens_chars_over_4_median": 170.0,
+    "envelope_text_item_overhead_tokens": 10,
+    "with_text_item_envelope": 207.0
+   },
+   "pure_cloud_vlm_estimate": {
+    "status": "ESTIMATE ONLY — NOT TESTED (no cloud API/model call, no credentials, no billing data)",
+    "image_width": 1280,
+    "image_height": 720,
+    "images_per_request": 1,
+    "image_tokens_low_detail": 159,
+    "image_tokens_high_detail": 559,
+    "prompt_text_tokens": 34,
+    "prompt": "These images show recent frames from a changing UI. Report the current visible state and the observed changes as JSON.",
+    "text_plus_image_item_envelope_tokens": 12,
+    "input_tokens_low_detail": 205,
+    "input_tokens_high_detail": 605,
+    "content_tokens_excluding_envelope_high": 593
+   },
+   "estimate_ratio": {
+    "local_over_cloud_high": 0.342,
+    "estimated_input_token_reduction_pct_vs_cloud_high": 65.8,
+    "estimated_input_token_reduction_pct_vs_cloud_low": -1.0,
+    "note": "ratio of per-request input text tokens only; not latency, throughput, accuracy or price"
+   },
+   "note": "media-bench snapshot row: one encoded image per request at 1280x720 JPEG q90 (N=8 window). Image token count depends on dimensions/detail only, not on encoded bytes, so image_part_json_bytes is context for transport not tokens. Annotation text excluded from tokens.",
+   "upstream_media_bench_snapshot_row": {
+    "encoding": "raw",
+    "frames": 8,
+    "status": "ok",
+    "scenes_ok": 6,
+    "scenes_rejected": 0,
+    "runs": 30,
+    "mean_image_part_json_bytes": 133599.3,
+    "mean_jpeg_bytes": 100152.7,
+    "mean_data_url_bytes": 133562.3,
+    "mean_encoded_rgba_bytes": 3686400.0,
+    "total_p50_ms": 8.056,
+    "total_p95_ms": 8.683,
+    "total_max_ms": 8.748,
+    "ocr_cases": 6,
+    "ocr_strict_recall_mean": 1.0,
+    "ocr_strict_recall_min": 1.0,
+    "ocr_fuzzy_recall_mean": 1.0,
+    "ocr_fuzzy_recall_min": 1.0
+   },
+   "upstream_encoding_only_p50_ms_local": 8.056,
+   "upstream_ocr_strict_recall_mean": 1.0
+  },
+  {
+   "id": "dynamic_screen_glyph_n8_1280x720",
+   "local_measured": {
+    "evidence": "proxy: measured local OCR structured payload median (960x540 fixture); not OCR on media-bench's 1280x720 frames",
+    "tokens_repo_formula_median": 197.0,
+    "tokens_chars_over_4_median": 170.0,
+    "envelope_text_item_overhead_tokens": 10,
+    "with_text_item_envelope": 207.0
+   },
+   "pure_cloud_vlm_estimate": {
+    "status": "ESTIMATE ONLY — NOT TESTED (no cloud API/model call, no credentials, no billing data)",
+    "image_width": 1280,
+    "image_height": 720,
+    "images_per_request": 1,
+    "image_tokens_low_detail": 159,
+    "image_tokens_high_detail": 559,
+    "prompt_text_tokens": 34,
+    "prompt": "These images show recent frames from a changing UI. Report the current visible state and the observed changes as JSON.",
+    "text_plus_image_item_envelope_tokens": 12,
+    "input_tokens_low_detail": 205,
+    "input_tokens_high_detail": 605,
+    "content_tokens_excluding_envelope_high": 593
+   },
+   "estimate_ratio": {
+    "local_over_cloud_high": 0.342,
+    "estimated_input_token_reduction_pct_vs_cloud_high": 65.8,
+    "estimated_input_token_reduction_pct_vs_cloud_low": -1.0,
+    "note": "ratio of per-request input text tokens only; not latency, throughput, accuracy or price"
+   },
+   "note": "media-bench snapshot row: one encoded image per request at 1280x720 JPEG q90 (N=8 window). Image token count depends on dimensions/detail only, not on encoded bytes, so image_part_json_bytes is context for transport not tokens. Annotation text excluded from tokens.",
+   "upstream_media_bench_snapshot_row": {
+    "encoding": "glyph",
+    "frames": 8,
+    "status": "ok",
+    "scenes_ok": 6,
+    "scenes_rejected": 0,
+    "runs": 30,
+    "mean_image_part_json_bytes": 134132.7,
+    "mean_jpeg_bytes": 100552.8,
+    "mean_data_url_bytes": 134095.7,
+    "mean_encoded_rgba_bytes": 3686400.0,
+    "total_p50_ms": 7.98,
+    "total_p95_ms": 8.817,
+    "total_max_ms": 9.666,
+    "ocr_cases": 6,
+    "ocr_strict_recall_mean": 1.0,
+    "ocr_strict_recall_min": 1.0,
+    "ocr_fuzzy_recall_mean": 1.0,
+    "ocr_fuzzy_recall_min": 1.0
+   },
+   "upstream_encoding_only_p50_ms_local": 7.98,
+   "upstream_ocr_strict_recall_mean": 1.0
+  },
+  {
+   "id": "asr_transcript_from_audio",
+   "local_measured": {
+    "evidence": "measured local faster-whisper tiny final transcript text from 50 measured co-residency requests (median)",
+    "tokens_repo_formula_median": 16.0,
+    "tokens_chars_over_4_median": 14.0,
+    "finals_json_structured_tokens_median": 29.0,
+    "final_text_example": "Please open the settings and check the network status.",
+    "envelope_text_item_overhead_tokens": 10,
+    "with_text_item_envelope": 26.0
+   },
+   "pure_cloud_vlm_estimate": {
+    "status": "NOT APPLICABLE for an image-only VLM; NOT TESTED / NOT ESTIMATED for a cloud audio-capable model",
+    "image_route": "An image-only VLM cannot receive or transcribe the WAV. docs/BUDGET.md defines only text and image token rules; no audio token rule exists in this repository.",
+    "audio_route": "A cloud audio-capable model's audio token scale is provider-specific and was not estimated or tested here (no paid API, no credentials).",
+    "note": "If a pure-cloud VLM watches the screen as video frames instead, its image-token cost per request is the dynamic_screen_* rows above; that visual route does not by itself transcribe the spoken WAV."
+   },
+   "estimate_ratio": null
+  }
+ ],
+ "caveats": [
+  "Cloud figures are offline token-scale ESTIMATES only. No paid API, endpoint, credential or network call was used; cloud latency, success rate, accuracy, throughput and billing are NOT TESTED.",
+  "Local token counts are computed from actual measured local outputs (structured JSON payloads and final transcripts). Actual provider tokenizers/scaling may differ from the repo planning formula; calibrate against provider usage replies before quoting cost.",
+  "The dynamic-screen local-side token proxy uses the measured 960x540 OCR payload, not OCR run on media-bench's 1280x720 frames; upstream media-bench rows anchor only the cloud-side image dimensions and context.",
+  "Per-request comparison covers one request's input tokens; it excludes output tokens, tool definitions, conversation history, annotations, retries and cache discounts.",
+  "The ASR row has no image-only VLM equivalent: audio transcription requires an audio-capable model and its token rule is not in this repository's budget formula."
+ ]
+}

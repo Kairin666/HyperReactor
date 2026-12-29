@@ -1,0 +1,103 @@
+phase,round,worker,order_in_round,request_id,success,client_latency_ms,worker_latency_ms,worker_wall_ms,asr_final_decode_ms,status,error_code,sent_utc,recv_utc,sent_mono_ms,recv_mono_ms,exact_lines,char_accuracy,region_count,final_count,final_text,ocr_peak_allocated_mib,ocr_reserved_mib,ocr_allocated_mib
+warmup,1,ocr,1,ocr-warm-001,True,479.088,440.407,,,ok,,2026-12-29T16:40:31.178Z,2026-12-29T16:40:31.657Z,23094.405,23573.502,5,1.0,5,,,392.86,436.0,110.96
+warmup,1,asr,2,asr-warm-001,True,781.46,,654.154,49.409,transcribe_result,,2026-12-29T16:40:31.658Z,2026-12-29T16:40:32.440Z,23574.435,24355.902,,,,1,Please open the settings and check the network status.,,,
+alt,1,ocr,1,ocr-alt-001,True,180.1,157.049,,,ok,,2026-12-29T16:40:32.440Z,2026-12-29T16:40:32.620Z,24356.062,24536.171,5,1.0,5,,,400.96,436.0,110.96
+alt,1,asr,2,asr-alt-001,True,530.387,,409.676,34.197,transcribe_result,,2026-12-29T16:40:32.621Z,2026-12-29T16:40:33.151Z,24537.247,25067.642,,,,1,Please open the settings and check the network status.,,,
+alt,2,asr,1,asr-alt-002,True,531.611,,380.437,35.664,transcribe_result,,2026-12-29T16:40:33.152Z,2026-12-29T16:40:33.683Z,25067.727,25599.344,,,,1,Please open the settings and check the network status.,,,
+alt,2,ocr,2,ocr-alt-002,True,188.771,158.418,,,ok,,2026-12-29T16:40:33.683Z,2026-12-29T16:40:33.872Z,25599.406,25788.186,5,1.0,5,,,400.99,436.0,110.96
+alt,3,ocr,1,ocr-alt-003,True,192.99,160.565,,,ok,,2026-12-29T16:40:33.873Z,2026-12-29T16:40:34.066Z,25789.253,25982.252,5,1.0,5,,,400.99,436.0,110.96
+alt,3,asr,2,asr-alt-003,True,514.28,,399.321,39.104,transcribe_result,,2026-12-29T16:40:34.067Z,2026-12-29T16:40:34.581Z,25983.35,26497.637,,,,1,Please open the settings and check the network status.,,,
+alt,4,asr,1,asr-alt-004,True,555.163,,390.43,40.049,transcribe_result,,2026-12-29T16:40:34.582Z,2026-12-29T16:40:35.137Z,26497.704,27052.876,,,,1,Please open the settings and check the network status.,,,
+alt,4,ocr,2,ocr-alt-004,True,192.004,165.661,,,ok,,2026-12-29T16:40:35.137Z,2026-12-29T16:40:35.329Z,27052.949,27244.959,5,1.0,5,,,400.96,436.0,110.96
+alt,5,ocr,1,ocr-alt-005,True,233.7,175.981,,,ok,,2026-12-29T16:40:35.330Z,2026-12-29T16:40:35.564Z,27246.047,27479.756,5,1.0,5,,,400.99,436.0,110.96
+alt,5,asr,2,asr-alt-005,True,516.39,,392.451,38.783,transcribe_result,,2026-12-29T16:40:35.565Z,2026-12-29T16:40:36.081Z,27480.911,27997.307,,,,1,Please open the settings and check the network status.,,,
+alt,6,asr,1,asr-alt-006,True,527.901,,395.417,40.831,transcribe_result,,2026-12-29T16:40:36.081Z,2026-12-29T16:40:36.609Z,27997.371,28525.28,,,,1,Please open the settings and check the network status.,,,
+alt,6,ocr,2,ocr-alt-006,True,187.604,162.503,,,ok,,2026-12-29T16:40:36.609Z,2026-12-29T16:40:36.797Z,28525.362,28712.974,5,1.0,5,,,400.99,436.0,110.96
+alt,7,ocr,1,ocr-alt-007,True,202.57,170.188,,,ok,,2026-12-29T16:40:36.798Z,2026-12-29T16:40:37.000Z,28714.084,28916.662,5,1.0,5,,,400.96,436.0,110.96
+alt,7,asr,2,asr-alt-007,True,566.051,,422.434,43.688,transcribe_result,,2026-12-29T16:40:37.002Z,2026-12-29T16:40:37.568Z,28917.771,29483.829,,,,1,Please open the settings and check the network status.,,,
+alt,8,asr,1,asr-alt-008,True,536.525,,410.471,43.732,transcribe_result,,2026-12-29T16:40:37.568Z,2026-12-29T16:40:38.104Z,29483.897,30020.431,,,,1,Please open the settings and check the network status.,,,
+alt,8,ocr,2,ocr-alt-008,True,171.685,148.559,,,ok,,2026-12-29T16:40:38.104Z,2026-12-29T16:40:38.276Z,30020.516,30192.209,5,1.0,5,,,400.99,436.0,110.96
+alt,9,ocr,1,ocr-alt-009,True,191.815,163.607,,,ok,,2026-12-29T16:40:38.277Z,2026-12-29T16:40:38.469Z,30193.278,30385.101,5,1.0,5,,,400.99,436.0,110.96
+alt,9,asr,2,asr-alt-009,True,533.249,,400.21,41.535,transcribe_result,,2026-12-29T16:40:38.470Z,2026-12-29T16:40:39.003Z,30386.156,30919.41,,,,1,Please open the settings and check the network status.,,,
+alt,10,asr,1,asr-alt-010,True,516.992,,389.4,43.486,transcribe_result,,2026-12-29T16:40:39.003Z,2026-12-29T16:40:39.520Z,30919.497,31436.496,,,,1,Please open the settings and check the network status.,,,
+alt,10,ocr,2,ocr-alt-010,True,180.548,159.726,,,ok,,2026-12-29T16:40:39.520Z,2026-12-29T16:40:39.701Z,31436.569,31617.124,5,1.0,5,,,400.96,436.0,110.96
+alt,11,ocr,1,ocr-alt-011,True,203.118,170.724,,,ok,,2026-12-29T16:40:39.702Z,2026-12-29T16:40:39.905Z,31618.204,31821.332,5,1.0,5,,,400.99,436.0,110.96
+alt,11,asr,2,asr-alt-011,True,545.224,,381.628,43.188,transcribe_result,,2026-12-29T16:40:39.906Z,2026-12-29T16:40:40.451Z,31822.162,32367.392,,,,1,Please open the settings and check the network status.,,,
+alt,12,asr,1,asr-alt-012,True,497.927,,377.913,35.941,transcribe_result,,2026-12-29T16:40:40.451Z,2026-12-29T16:40:40.949Z,32367.482,32865.415,,,,1,Please open the settings and check the network status.,,,
+alt,12,ocr,2,ocr-alt-012,True,175.733,154.192,,,ok,,2026-12-29T16:40:40.949Z,2026-12-29T16:40:41.125Z,32865.484,33041.226,5,1.0,5,,,400.99,436.0,110.96
+alt,13,ocr,1,ocr-alt-013,True,190.633,162.572,,,ok,,2026-12-29T16:40:41.126Z,2026-12-29T16:40:41.317Z,33042.282,33232.922,5,1.0,5,,,400.96,436.0,110.96
+alt,13,asr,2,asr-alt-013,True,511.531,,396.258,37.062,transcribe_result,,2026-12-29T16:40:41.318Z,2026-12-29T16:40:41.829Z,33234.031,33745.572,,,,1,Please open the settings and check the network status.,,,
+alt,14,asr,1,asr-alt-014,True,498.192,,364.292,38.295,transcribe_result,,2026-12-29T16:40:41.830Z,2026-12-29T16:40:42.328Z,33745.694,34243.894,,,,1,Please open the settings and check the network status.,,,
+alt,14,ocr,2,ocr-alt-014,True,181.231,159.401,,,ok,,2026-12-29T16:40:42.328Z,2026-12-29T16:40:42.509Z,34243.962,34425.201,5,1.0,5,,,400.99,436.0,110.96
+alt,15,ocr,1,ocr-alt-015,True,196.949,169.249,,,ok,,2026-12-29T16:40:42.510Z,2026-12-29T16:40:42.707Z,34426.261,34623.217,5,1.0,5,,,400.99,436.0,110.96
+alt,15,asr,2,asr-alt-015,True,496.759,,383.018,40.989,transcribe_result,,2026-12-29T16:40:42.708Z,2026-12-29T16:40:43.205Z,34624.341,35121.106,,,,1,Please open the settings and check the network status.,,,
+alt,16,asr,1,asr-alt-016,True,534.35,,398.537,37.828,transcribe_result,,2026-12-29T16:40:43.205Z,2026-12-29T16:40:43.739Z,35121.175,35655.532,,,,1,Please open the settings and check the network status.,,,
+alt,16,ocr,2,ocr-alt-016,True,194.206,158.73,,,ok,,2026-12-29T16:40:43.739Z,2026-12-29T16:40:43.934Z,35655.616,35849.831,5,1.0,5,,,400.96,436.0,110.96
+alt,17,ocr,1,ocr-alt-017,True,217.826,171.997,,,ok,,2026-12-29T16:40:43.935Z,2026-12-29T16:40:44.153Z,35850.868,36068.704,5,1.0,5,,,400.99,436.0,110.96
+alt,17,asr,2,asr-alt-017,True,569.416,,439.319,37.845,transcribe_result,,2026-12-29T16:40:44.154Z,2026-12-29T16:40:44.723Z,36069.852,36639.275,,,,1,Please open the settings and check the network status.,,,
+alt,18,asr,1,asr-alt-018,True,543.281,,382.436,38.851,transcribe_result,,2026-12-29T16:40:44.723Z,2026-12-29T16:40:45.266Z,36639.342,37182.63,,,,1,Please open the settings and check the network status.,,,
+alt,18,ocr,2,ocr-alt-018,True,179.195,156.481,,,ok,,2026-12-29T16:40:45.267Z,2026-12-29T16:40:45.446Z,37182.716,37361.919,5,1.0,5,,,400.99,436.0,110.96
+alt,19,ocr,1,ocr-alt-019,True,203.312,172.765,,,ok,,2026-12-29T16:40:45.447Z,2026-12-29T16:40:45.650Z,37362.995,37566.314,5,1.0,5,,,400.96,436.0,110.96
+alt,19,asr,2,asr-alt-019,True,514.606,,401.952,42.392,transcribe_result,,2026-12-29T16:40:45.651Z,2026-12-29T16:40:46.166Z,37567.374,38081.991,,,,1,Please open the settings and check the network status.,,,
+alt,20,asr,1,asr-alt-020,True,509.84,,377.316,43.322,transcribe_result,,2026-12-29T16:40:46.166Z,2026-12-29T16:40:46.676Z,38082.06,38591.907,,,,1,Please open the settings and check the network status.,,,
+alt,20,ocr,2,ocr-alt-020,True,177.04,155.405,,,ok,,2026-12-29T16:40:46.676Z,2026-12-29T16:40:46.853Z,38591.976,38769.023,5,1.0,5,,,400.99,436.0,110.96
+conc,1,ocr,0,ocr-conc-001,True,237.455,206.87,,,ok,,2026-12-29T16:40:46.854Z,2026-12-29T16:40:47.092Z,38770.598,39008.064,5,1.0,5,,,400.99,436.0,110.96
+conc,1,asr,0,asr-conc-001,True,630.22,,490.714,39.544,transcribe_result,,2026-12-29T16:40:46.854Z,2026-12-29T16:40:47.485Z,38770.518,39400.748,,,,1,Please open the settings and check the network status.,,,
+conc,2,ocr,0,ocr-conc-002,True,225.731,203.611,,,ok,,2026-12-29T16:40:47.485Z,2026-12-29T16:40:47.711Z,39401.434,39627.173,5,1.0,5,,,400.96,436.0,110.96
+conc,2,asr,0,asr-conc-002,True,614.664,,493.776,42.703,transcribe_result,,2026-12-29T16:40:47.485Z,2026-12-29T16:40:48.100Z,39401.377,40016.054,,,,1,Please open the settings and check the network status.,,,
+conc,3,ocr,0,ocr-conc-003,True,231.846,203.718,,,ok,,2026-12-29T16:40:48.100Z,2026-12-29T16:40:48.332Z,40016.58,40248.44,5,1.0,5,,,400.99,436.0,110.96
+conc,3,asr,0,asr-conc-003,True,610.219,,491.371,42.025,transcribe_result,,2026-12-29T16:40:48.100Z,2026-12-29T16:40:48.711Z,40016.501,40626.729,,,,1,Please open the settings and check the network status.,,,
+conc,4,ocr,0,ocr-conc-004,True,225.261,199.467,,,ok,,2026-12-29T16:40:48.711Z,2026-12-29T16:40:48.936Z,40627.348,40852.617,5,1.0,5,,,400.99,436.0,110.96
+conc,4,asr,0,asr-conc-004,True,606.906,,482.929,38.275,transcribe_result,,2026-12-29T16:40:48.711Z,2026-12-29T16:40:49.318Z,40627.297,41234.214,,,,1,Please open the settings and check the network status.,,,
+conc,5,ocr,0,ocr-conc-005,True,223.991,197.612,,,ok,,2026-12-29T16:40:49.319Z,2026-12-29T16:40:49.543Z,41234.85,41458.85,5,1.0,5,,,400.96,436.0,110.96
+conc,5,asr,0,asr-conc-005,True,612.985,,491.227,41.174,transcribe_result,,2026-12-29T16:40:49.319Z,2026-12-29T16:40:49.932Z,41234.79,41847.784,,,,1,Please open the settings and check the network status.,,,
+conc,6,ocr,0,ocr-conc-006,True,219.198,193.645,,,ok,,2026-12-29T16:40:49.932Z,2026-12-29T16:40:50.151Z,41848.317,42067.523,5,1.0,5,,,400.99,436.0,110.96
+conc,6,asr,0,asr-conc-006,True,604.304,,474.939,36.735,transcribe_result,,2026-12-29T16:40:49.932Z,2026-12-29T16:40:50.536Z,41848.266,42452.579,,,,1,Please open the settings and check the network status.,,,
+conc,7,ocr,0,ocr-conc-007,True,233.895,208.381,,,ok,,2026-12-29T16:40:50.537Z,2026-12-29T16:40:50.771Z,42453.137,42687.046,5,1.0,5,,,400.99,436.0,110.96
+conc,7,asr,0,asr-conc-007,True,610.273,,489.346,40.162,transcribe_result,,2026-12-29T16:40:50.537Z,2026-12-29T16:40:51.147Z,42453.047,43063.332,,,,1,Please open the settings and check the network status.,,,
+conc,8,ocr,0,ocr-conc-008,True,243.718,217.057,,,ok,,2026-12-29T16:40:51.148Z,2026-12-29T16:40:51.391Z,43063.945,43307.673,5,1.0,5,,,400.96,436.0,110.96
+conc,8,asr,0,asr-conc-008,True,664.162,,507.458,44.572,transcribe_result,,2026-12-29T16:40:51.148Z,2026-12-29T16:40:51.812Z,43063.874,43728.044,,,,1,Please open the settings and check the network status.,,,
+conc,9,ocr,0,ocr-conc-009,True,228.835,202.948,,,ok,,2026-12-29T16:40:51.812Z,2026-12-29T16:40:52.041Z,43728.641,43957.486,5,1.0,5,,,400.99,436.0,110.96
+conc,9,asr,0,asr-conc-009,True,632.547,,501.118,42.961,transcribe_result,,2026-12-29T16:40:51.812Z,2026-12-29T16:40:52.445Z,43728.545,44361.1,,,,1,Please open the settings and check the network status.,,,
+conc,10,ocr,0,ocr-conc-010,True,229.343,203.886,,,ok,,2026-12-29T16:40:52.446Z,2026-12-29T16:40:52.675Z,44361.736,44591.087,5,1.0,5,,,400.99,436.0,110.96
+conc,10,asr,0,asr-conc-010,True,610.983,,487.224,36.724,transcribe_result,,2026-12-29T16:40:52.445Z,2026-12-29T16:40:53.056Z,44361.683,44972.675,,,,1,Please open the settings and check the network status.,,,
+conc,11,ocr,0,ocr-conc-011,True,257.216,210.366,,,ok,,2026-12-29T16:40:53.057Z,2026-12-29T16:40:53.314Z,44973.379,45230.604,5,1.0,5,,,400.96,436.0,110.96
+conc,11,asr,0,asr-conc-011,True,613.05,,494.01,35.318,transcribe_result,,2026-12-29T16:40:53.057Z,2026-12-29T16:40:53.670Z,44973.31,45586.37,,,,1,Please open the settings and check the network status.,,,
+conc,12,ocr,0,ocr-conc-012,True,229.705,202.664,,,ok,,2026-12-29T16:40:53.671Z,2026-12-29T16:40:53.901Z,45587.39,45817.111,5,1.0,5,,,400.99,436.0,110.96
+conc,12,asr,0,asr-conc-012,True,600.781,,480.567,39.086,transcribe_result,,2026-12-29T16:40:53.671Z,2026-12-29T16:40:54.272Z,45587.252,46188.049,,,,1,Please open the settings and check the network status.,,,
+conc,13,ocr,0,ocr-conc-013,True,227.688,201.819,,,ok,,2026-12-29T16:40:54.272Z,2026-12-29T16:40:54.500Z,46188.583,46416.284,5,1.0,5,,,400.99,436.0,110.96
+conc,13,asr,0,asr-conc-013,True,612.603,,485.169,36.621,transcribe_result,,2026-12-29T16:40:54.272Z,2026-12-29T16:40:54.885Z,46188.505,46801.116,,,,1,Please open the settings and check the network status.,,,
+conc,14,ocr,0,ocr-conc-014,True,236.487,210.206,,,ok,,2026-12-29T16:40:54.885Z,2026-12-29T16:40:55.122Z,46801.663,47038.164,5,1.0,5,,,400.96,436.0,110.96
+conc,14,asr,0,asr-conc-014,True,626.518,,506.297,39.866,transcribe_result,,2026-12-29T16:40:54.885Z,2026-12-29T16:40:55.512Z,46801.562,47428.089,,,,1,Please open the settings and check the network status.,,,
+conc,15,ocr,0,ocr-conc-015,True,220.398,193.872,,,ok,,2026-12-29T16:40:55.512Z,2026-12-29T16:40:55.733Z,47428.695,47649.107,5,1.0,5,,,400.99,436.0,110.96
+conc,15,asr,0,asr-conc-015,True,597.89,,478.699,38.538,transcribe_result,,2026-12-29T16:40:55.512Z,2026-12-29T16:40:56.110Z,47428.539,48026.438,,,,1,Please open the settings and check the network status.,,,
+conc,16,ocr,0,ocr-conc-016,True,250.855,210.19,,,ok,,2026-12-29T16:40:56.111Z,2026-12-29T16:40:56.362Z,48026.956,48277.823,5,1.0,5,,,400.99,436.0,110.96
+conc,16,asr,0,asr-conc-016,True,609.907,,482.64,36.684,transcribe_result,,2026-12-29T16:40:56.111Z,2026-12-29T16:40:56.721Z,48026.884,48636.798,,,,1,Please open the settings and check the network status.,,,
+conc,17,ocr,0,ocr-conc-017,True,225.986,200.409,,,ok,,2026-12-29T16:40:56.721Z,2026-12-29T16:40:56.947Z,48637.307,48863.304,5,1.0,5,,,400.96,436.0,110.96
+conc,17,asr,0,asr-conc-017,True,635.058,,490.294,39.087,transcribe_result,,2026-12-29T16:40:56.721Z,2026-12-29T16:40:57.356Z,48637.254,49272.323,,,,1,Please open the settings and check the network status.,,,
+conc,18,ocr,0,ocr-conc-018,True,264.282,214.561,,,ok,,2026-12-29T16:40:57.357Z,2026-12-29T16:40:57.621Z,49273.062,49537.354,5,1.0,5,,,400.99,436.0,110.96
+conc,18,asr,0,asr-conc-018,True,655.117,,491.149,36.368,transcribe_result,,2026-12-29T16:40:57.357Z,2026-12-29T16:40:58.012Z,49272.98,49928.11,,,,1,Please open the settings and check the network status.,,,
+conc,19,ocr,0,ocr-conc-019,True,233.699,208.717,,,ok,,2026-12-29T16:40:58.016Z,2026-12-29T16:40:58.250Z,49932.271,50165.98,5,1.0,5,,,400.99,436.0,110.96
+conc,19,asr,0,asr-conc-019,True,636.522,,493.092,36.442,transcribe_result,,2026-12-29T16:40:58.016Z,2026-12-29T16:40:58.653Z,49932.196,50568.725,,,,1,Please open the settings and check the network status.,,,
+conc,20,ocr,0,ocr-conc-020,True,235.762,210.847,,,ok,,2026-12-29T16:40:58.653Z,2026-12-29T16:40:58.889Z,50569.469,50805.245,5,1.0,5,,,400.96,436.0,110.96
+conc,20,asr,0,asr-conc-020,True,596.927,,484.209,36.41,transcribe_result,,2026-12-29T16:40:58.653Z,2026-12-29T16:40:59.250Z,50569.395,51166.33,,,,1,Please open the settings and check the network status.,,,
+conc,21,ocr,0,ocr-conc-021,True,229.126,203.646,,,ok,,2026-12-29T16:40:59.251Z,2026-12-29T16:40:59.480Z,51166.834,51395.971,5,1.0,5,,,400.99,436.0,110.96
+conc,21,asr,0,asr-conc-021,True,622.56,,492.057,36.379,transcribe_result,,2026-12-29T16:40:59.251Z,2026-12-29T16:40:59.873Z,51166.787,51789.355,,,,1,Please open the settings and check the network status.,,,
+conc,22,ocr,0,ocr-conc-022,True,235.102,209.314,,,ok,,2026-12-29T16:40:59.874Z,2026-12-29T16:41:00.109Z,51789.901,52025.014,5,1.0,5,,,400.99,436.0,110.96
+conc,22,asr,0,asr-conc-022,True,618.197,,483.955,36.398,transcribe_result,,2026-12-29T16:40:59.874Z,2026-12-29T16:41:00.492Z,51789.854,52408.059,,,,1,Please open the settings and check the network status.,,,
+conc,23,ocr,0,ocr-conc-023,True,216.832,193.391,,,ok,,2026-12-29T16:41:00.492Z,2026-12-29T16:41:00.709Z,52408.585,52625.432,5,1.0,5,,,400.96,436.0,110.96
+conc,23,asr,0,asr-conc-023,True,660.99,,507.276,39.691,transcribe_result,,2026-12-29T16:41:00.492Z,2026-12-29T16:41:01.153Z,52408.524,53069.522,,,,1,Please open the settings and check the network status.,,,
+conc,24,ocr,0,ocr-conc-024,True,223.276,201.548,,,ok,,2026-12-29T16:41:01.154Z,2026-12-29T16:41:01.377Z,53070.038,53293.329,5,1.0,5,,,400.99,436.0,110.96
+conc,24,asr,0,asr-conc-024,True,596.213,,485.624,37.451,transcribe_result,,2026-12-29T16:41:01.154Z,2026-12-29T16:41:01.750Z,53069.975,53666.196,,,,1,Please open the settings and check the network status.,,,
+conc,25,ocr,0,ocr-conc-025,True,225.067,198.96,,,ok,,2026-12-29T16:41:01.751Z,2026-12-29T16:41:01.976Z,53666.757,53891.836,5,1.0,5,,,400.99,436.0,110.96
+conc,25,asr,0,asr-conc-025,True,692.286,,522.129,45.008,transcribe_result,,2026-12-29T16:41:01.750Z,2026-12-29T16:41:02.443Z,53666.66,54358.959,,,,1,Please open the settings and check the network status.,,,
+conc,26,ocr,0,ocr-conc-026,True,234.618,211.029,,,ok,,2026-12-29T16:41:02.444Z,2026-12-29T16:41:02.678Z,54359.809,54594.438,5,1.0,5,,,400.96,436.0,110.96
+conc,26,asr,0,asr-conc-026,True,616.908,,502.241,38.791,transcribe_result,,2026-12-29T16:41:02.444Z,2026-12-29T16:41:03.060Z,54359.727,54976.644,,,,1,Please open the settings and check the network status.,,,
+conc,27,ocr,0,ocr-conc-027,True,230.566,203.666,,,ok,,2026-12-29T16:41:03.061Z,2026-12-29T16:41:03.292Z,54977.226,55207.802,5,1.0,5,,,400.99,436.0,110.96
+conc,27,asr,0,asr-conc-027,True,680.882,,521.906,44.061,transcribe_result,,2026-12-29T16:41:03.061Z,2026-12-29T16:41:03.742Z,54977.154,55658.045,,,,1,Please open the settings and check the network status.,,,
+conc,28,ocr,0,ocr-conc-028,True,242.787,205.512,,,ok,,2026-12-29T16:41:03.742Z,2026-12-29T16:41:03.985Z,55658.659,55901.457,5,1.0,5,,,400.99,436.0,110.96
+conc,28,asr,0,asr-conc-028,True,645.345,,494.399,36.842,transcribe_result,,2026-12-29T16:41:03.742Z,2026-12-29T16:41:04.388Z,55658.603,56303.955,,,,1,Please open the settings and check the network status.,,,
+conc,29,ocr,0,ocr-conc-029,True,231.614,208.529,,,ok,,2026-12-29T16:41:04.389Z,2026-12-29T16:41:04.620Z,56304.738,56536.361,5,1.0,5,,,400.96,436.0,110.96
+conc,29,asr,0,asr-conc-029,True,624.599,,497.815,40.151,transcribe_result,,2026-12-29T16:41:04.388Z,2026-12-29T16:41:05.013Z,56304.658,56929.27,,,,1,Please open the settings and check the network status.,,,
+conc,30,ocr,0,ocr-conc-030,True,236.616,208.871,,,ok,,2026-12-29T16:41:05.014Z,2026-12-29T16:41:05.250Z,56929.972,57166.6,5,1.0,5,,,400.99,436.0,110.96
+conc,30,asr,0,asr-conc-030,True,650.779,,505.459,43.87,transcribe_result,,2026-12-29T16:41:05.014Z,2026-12-29T16:41:05.664Z,56929.869,57580.661,,,,1,Please open the settings and check the network status.,,,

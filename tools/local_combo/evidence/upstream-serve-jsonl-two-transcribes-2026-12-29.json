@@ -1,0 +1,645 @@
+{
+ "evidence": "upstream_serve_jsonl_two_transcribe_counterexample",
+ "schema": "hyperreactor.local_combo.upstream_probe/1",
+ "argv_display": [
+  "<HR_LOCAL_AUDIO_CACHE>\\venv\\Scripts\\python.exe",
+  "-m",
+  "local_audio",
+  "serve-jsonl",
+  "--asr",
+  "faster-whisper",
+  "--device",
+  "cuda",
+  "--model",
+  "tiny",
+  "--cache-dir",
+  "<HR_LOCAL_AUDIO_CACHE>",
+  "--cuda-libs-dir",
+  "<HR_AUDIO_CUDA_LIBS_DIR>",
+  "--language",
+  "en",
+  "--gpu-budget-mib",
+  "3072"
+ ],
+ "cwd_display": "tools/local_audio",
+ "note": "unmodified upstream CLI; same process, two consecutive transcribe ops; the first succeeds, the second fails because the pipeline was closed by the first finish()",
+ "stdout_responses": [
+  {
+   "event": "ready",
+   "schema": "hyperreactor.local_audio.jsonl_worker/1",
+   "stats": {
+    "schema": "hyperreactor.local_audio.worker_stats/1",
+    "worker": "local-audio-python-prototype",
+    "worker_uptime_s": 0.113,
+    "source": {
+     "kind": "wav_file_chunks",
+     "id": "pending",
+     "sample_rate_hz": 16000,
+     "channels": 1,
+     "clock": "monotonic_us",
+     "paced": false
+    },
+    "barge_in_mode": "none",
+    "auto_drain": true,
+    "asr": "faster-whisper",
+    "model": "tiny",
+    "device": "cuda",
+    "compute_type": "float16",
+    "device_policy": "explicit_selection_no_fallback",
+    "gpu_budget_mib": 3072,
+    "gpu_required_min_mib": 512,
+    "gpu_preflight": {
+     "gpu_checked": true,
+     "device": "cuda",
+     "model": "tiny",
+     "required_min_mib": 512,
+     "gpu_budget_mib": 3072,
+     "measurement": "conservative pre-load threshold; not a measured footprint for larger models",
+     "used_mib": 1063,
+     "total_mib": 8188,
+     "free_mib": 7125,
+     "refused": false,
+     "baseline_used_mib": 1063,
+     "free_before_load_mib": 7125
+    },
+    "vram": {
+     "applicable": true,
+     "total_mib": 8188,
+     "system_used_mib": 1242,
+     "free_mib": 6946,
+     "baseline_used_mib": 1063,
+     "after_load_used_mib": 1242,
+     "delta_load_mib": 179,
+     "delta_now_mib": 179,
+     "delta_peak_observed_mib": 179,
+     "measurement": "whole-GPU nvidia-smi used delta vs before-load baseline; not isolated per-process accounting"
+    },
+    "load_ms": 8632.319,
+    "latency_ms": {
+     "partial": {
+      "count": 0,
+      "last_ms": null,
+      "mean_ms": null,
+      "p50_ms": null,
+      "p95_ms": null,
+      "max_ms": null
+     },
+     "final": {
+      "count": 0,
+      "last_ms": null,
+      "mean_ms": null,
+      "p50_ms": null,
+      "p95_ms": null,
+      "max_ms": null
+     }
+    },
+    "process": {
+     "pid": 30836,
+     "rss_mib": 245.7,
+     "cpu_user_s": 0.438,
+     "cpu_system_s": 0.203,
+     "num_threads": 35,
+     "python_version": "3.14.4"
+    },
+    "versions": {
+     "faster-whisper": "1.2.1",
+     "ctranslate2": "4.9.5",
+     "numpy": "2.6.0"
+    },
+    "backend_snapshot": {
+     "schema": "hyperreactor.local_audio.worker_stats/1",
+     "backend": "faster-whisper",
+     "model": "tiny",
+     "device": "cuda",
+     "compute_type": "float16",
+     "device_policy": "explicit_selection_no_fallback",
+     "gpu_budget_mib": 3072,
+     "gpu_required_min_mib": 512,
+     "gpu_preflight": {
+      "gpu_checked": true,
+      "device": "cuda",
+      "model": "tiny",
+      "required_min_mib": 512,
+      "gpu_budget_mib": 3072,
+      "measurement": "conservative pre-load threshold; not a measured footprint for larger models",
+      "used_mib": 1063,
+      "total_mib": 8188,
+      "free_mib": 7125,
+      "refused": false,
+      "baseline_used_mib": 1063,
+      "free_before_load_mib": 7125
+     },
+     "vram": {
+      "applicable": true,
+      "total_mib": 8188,
+      "system_used_mib": 1242,
+      "free_mib": 6946,
+      "baseline_used_mib": 1063,
+      "after_load_used_mib": 1242,
+      "delta_load_mib": 179,
+      "delta_now_mib": 179,
+      "delta_peak_observed_mib": 179,
+      "measurement": "whole-GPU nvidia-smi used delta vs before-load baseline; not isolated per-process accounting"
+     },
+     "load_ms": 8632.319,
+     "latency_ms": {
+      "partial": {
+       "count": 0,
+       "last_ms": null,
+       "mean_ms": null,
+       "p50_ms": null,
+       "p95_ms": null,
+       "max_ms": null
+      },
+      "final": {
+       "count": 0,
+       "last_ms": null,
+       "mean_ms": null,
+       "p50_ms": null,
+       "p95_ms": null,
+       "max_ms": null
+      }
+     },
+     "inference_failures": 0,
+     "process": {
+      "pid": 30836,
+      "rss_mib": 245.7,
+      "cpu_user_s": 0.438,
+      "cpu_system_s": 0.203,
+      "num_threads": 35,
+      "python_version": "3.14.4"
+     },
+     "versions": {
+      "faster-whisper": "1.2.1",
+      "ctranslate2": "4.9.5",
+      "numpy": "2.6.0"
+     },
+     "language": "en",
+     "beam_size_final": 5,
+     "beam_size_partial": 1
+    },
+    "pipeline": {
+     "chunks_ingested": 0,
+     "samples_ingested": 0,
+     "samples_processed": 0,
+     "frames_processed": 0,
+     "utterances_started": 0,
+     "utterances_finalized": 0,
+     "partial_events": 0,
+     "final_events": 0,
+     "empty_finals": 0,
+     "max_utterance_reached": 0,
+     "dropped_after_max_utterance_samples": 0,
+     "flush_remainder_samples": 0,
+     "ttl_partial_us": 1500000,
+     "ttl_final_us": 10000000,
+     "partial_interval_ms": 300.0,
+     "partial_min_audio_ms": 500.0
+    },
+    "queue": {
+     "max_events": 64,
+     "current_len": 0,
+     "max_len_observed": 64,
+     "counters": {
+      "offered": 0,
+      "queued": 0,
+      "coalesced_partials": 0,
+      "dropped_oldest_partials": 0,
+      "evicted_partials_for_final": 0,
+      "refused_full": 0,
+      "expired_on_drain": 0,
+      "drained": 0
+     }
+    },
+    "bridge": {
+     "next_seq": 0,
+     "submitted_events": 0,
+     "host_rejected": 0,
+     "expired": 0,
+     "late_after_final": 0,
+     "stale_revision": 0,
+     "gate_rejected": 0,
+     "counters": {},
+     "tracked_utterances": 0,
+     "closed_utterances": 0
+    },
+    "host": {
+     "enabled": true,
+     "estopped": null,
+     "pending_ids": [],
+     "active_voice_ids": [],
+     "outstanding_voice_ids": [],
+     "dispatched_requests": 0,
+     "rounds": {},
+     "rights": [
+      "commit",
+      "fire",
+      "inference",
+      "renew"
+     ],
+     "max_pending": 8,
+     "max_utterance_bytes": 8192
+    },
+    "barge_in_events": [],
+    "queue_refusals": 0
+   }
+  },
+  {
+   "event": "transcribe_result",
+   "source_id": "sapi-en-open-settings.wav",
+   "wall_ms": 560.505,
+   "event_counts": {
+    "partial": 7,
+    "final": 1
+   },
+   "finals": [
+    {
+     "utterance_id": 1001,
+     "revision": 8,
+     "text": "Please open the settings and check the network status."
+    }
+   ],
+   "acks": [
+    {
+     "event_kind": "partial",
+     "utterance_id": 1001,
+     "ack_kind": "Accepted",
+     "reason": null,
+     "round": 1
+    },
+    {
+     "event_kind": "partial",
+     "utterance_id": 1001,
+     "ack_kind": "Duplicate",
+     "reason": null,
+     "round": null
+    },
+    {
+     "event_kind": "partial",
+     "utterance_id": 1001,
+     "ack_kind": "Duplicate",
+     "reason": null,
+     "round": null
+    },
+    {
+     "event_kind": "partial",
+     "utterance_id": 1001,
+     "ack_kind": "Duplicate",
+     "reason": null,
+     "round": null
+    },
+    {
+     "event_kind": "partial",
+     "utterance_id": 1001,
+     "ack_kind": "Duplicate",
+     "reason": null,
+     "round": null
+    },
+    {
+     "event_kind": "partial",
+     "utterance_id": 1001,
+     "ack_kind": "Duplicate",
+     "reason": null,
+     "round": null
+    },
+    {
+     "event_kind": "partial",
+     "utterance_id": 1001,
+     "ack_kind": "Duplicate",
+     "reason": null,
+     "round": null
+    },
+    {
+     "event_kind": "final",
+     "utterance_id": 1001,
+     "ack_kind": "Duplicate",
+     "reason": null,
+     "round": null
+    }
+   ],
+   "stats": {
+    "schema": "hyperreactor.local_audio.worker_stats/1",
+    "worker": "local-audio-python-prototype",
+    "worker_uptime_s": 0.788,
+    "source": {
+     "kind": "wav_file_chunks",
+     "id": "sapi-en-open-settings.wav",
+     "sample_rate_hz": 16000,
+     "channels": 1,
+     "clock": "monotonic_us",
+     "paced": false
+    },
+    "barge_in_mode": "none",
+    "auto_drain": true,
+    "asr": "faster-whisper",
+    "model": "tiny",
+    "device": "cuda",
+    "compute_type": "float16",
+    "device_policy": "explicit_selection_no_fallback",
+    "gpu_budget_mib": 3072,
+    "gpu_required_min_mib": 512,
+    "gpu_preflight": {
+     "gpu_checked": true,
+     "device": "cuda",
+     "model": "tiny",
+     "required_min_mib": 512,
+     "gpu_budget_mib": 3072,
+     "measurement": "conservative pre-load threshold; not a measured footprint for larger models",
+     "used_mib": 1063,
+     "total_mib": 8188,
+     "free_mib": 7125,
+     "refused": false,
+     "baseline_used_mib": 1063,
+     "free_before_load_mib": 7125
+    },
+    "vram": {
+     "applicable": true,
+     "total_mib": 8188,
+     "system_used_mib": 1292,
+     "free_mib": 6896,
+     "baseline_used_mib": 1063,
+     "after_load_used_mib": 1242,
+     "delta_load_mib": 179,
+     "delta_now_mib": 229,
+     "delta_peak_observed_mib": 229,
+     "measurement": "whole-GPU nvidia-smi used delta vs before-load baseline; not isolated per-process accounting"
+    },
+    "load_ms": 8632.319,
+    "latency_ms": {
+     "partial": {
+      "count": 8,
+      "last_ms": 29.494,
+      "mean_ms": 52.794,
+      "p50_ms": 27.893,
+      "p95_ms": 237.73,
+      "max_ms": 237.73
+     },
+     "final": {
+      "count": 1,
+      "last_ms": 51.028,
+      "mean_ms": 51.028,
+      "p50_ms": 51.028,
+      "p95_ms": 51.028,
+      "max_ms": 51.028
+     }
+    },
+    "process": {
+     "pid": 30836,
+     "rss_mib": 779.0,
+     "cpu_user_s": 0.766,
+     "cpu_system_s": 0.453,
+     "num_threads": 36,
+     "python_version": "3.14.4"
+    },
+    "versions": {
+     "faster-whisper": "1.2.1",
+     "ctranslate2": "4.9.5",
+     "numpy": "2.6.0"
+    },
+    "backend_snapshot": {
+     "schema": "hyperreactor.local_audio.worker_stats/1",
+     "backend": "faster-whisper",
+     "model": "tiny",
+     "device": "cuda",
+     "compute_type": "float16",
+     "device_policy": "explicit_selection_no_fallback",
+     "gpu_budget_mib": 3072,
+     "gpu_required_min_mib": 512,
+     "gpu_preflight": {
+      "gpu_checked": true,
+      "device": "cuda",
+      "model": "tiny",
+      "required_min_mib": 512,
+      "gpu_budget_mib": 3072,
+      "measurement": "conservative pre-load threshold; not a measured footprint for larger models",
+      "used_mib": 1063,
+      "total_mib": 8188,
+      "free_mib": 7125,
+      "refused": false,
+      "baseline_used_mib": 1063,
+      "free_before_load_mib": 7125
+     },
+     "vram": {
+      "applicable": true,
+      "total_mib": 8188,
+      "system_used_mib": 1292,
+      "free_mib": 6896,
+      "baseline_used_mib": 1063,
+      "after_load_used_mib": 1242,
+      "delta_load_mib": 179,
+      "delta_now_mib": 229,
+      "delta_peak_observed_mib": 229,
+      "measurement": "whole-GPU nvidia-smi used delta vs before-load baseline; not isolated per-process accounting"
+     },
+     "load_ms": 8632.319,
+     "latency_ms": {
+      "partial": {
+       "count": 8,
+       "last_ms": 29.494,
+       "mean_ms": 52.794,
+       "p50_ms": 27.893,
+       "p95_ms": 237.73,
+       "max_ms": 237.73
+      },
+      "final": {
+       "count": 1,
+       "last_ms": 51.028,
+       "mean_ms": 51.028,
+       "p50_ms": 51.028,
+       "p95_ms": 51.028,
+       "max_ms": 51.028
+      }
+     },
+     "inference_failures": 0,
+     "process": {
+      "pid": 30836,
+      "rss_mib": 779.0,
+      "cpu_user_s": 0.766,
+      "cpu_system_s": 0.453,
+      "num_threads": 36,
+      "python_version": "3.14.4"
+     },
+     "versions": {
+      "faster-whisper": "1.2.1",
+      "ctranslate2": "4.9.5",
+      "numpy": "2.6.0"
+     },
+     "language": "en",
+     "beam_size_final": 5,
+     "beam_size_partial": 1
+    },
+    "pipeline": {
+     "chunks_ingested": 36,
+     "samples_ingested": 56560,
+     "samples_processed": 56832,
+     "frames_processed": 111,
+     "utterances_started": 1,
+     "utterances_finalized": 1,
+     "partial_events": 7,
+     "final_events": 1,
+     "empty_finals": 0,
+     "max_utterance_reached": 0,
+     "dropped_after_max_utterance_samples": 0,
+     "flush_remainder_samples": 0,
+     "ttl_partial_us": 1500000,
+     "ttl_final_us": 10000000,
+     "partial_interval_ms": 300.0,
+     "partial_min_audio_ms": 500.0
+    },
+    "queue": {
+     "max_events": 64,
+     "current_len": 0,
+     "max_len_observed": 64,
+     "counters": {
+      "offered": 8,
+      "queued": 8,
+      "coalesced_partials": 0,
+      "dropped_oldest_partials": 0,
+      "evicted_partials_for_final": 0,
+      "refused_full": 0,
+      "expired_on_drain": 0,
+      "drained": 8
+     }
+    },
+    "bridge": {
+     "next_seq": 8,
+     "submitted_events": 8,
+     "host_rejected": 0,
+     "expired": 0,
+     "late_after_final": 0,
+     "stale_revision": 0,
+     "gate_rejected": 0,
+     "counters": {
+      "submitted": 8
+     },
+     "tracked_utterances": 1,
+     "closed_utterances": 1
+    },
+    "host": {
+     "enabled": true,
+     "estopped": null,
+     "pending_ids": [],
+     "active_voice_ids": [
+      1001
+     ],
+     "outstanding_voice_ids": [
+      1001
+     ],
+     "dispatched_requests": 1,
+     "rounds": {
+      "1": {
+       "utterance_id": 1001,
+       "seq": 1,
+       "status": "active",
+       "text_bytes": 11
+      }
+     },
+     "rights": [
+      "commit",
+      "fire",
+      "inference",
+      "renew"
+     ],
+     "max_pending": 8,
+     "max_utterance_bytes": 8192
+    },
+    "barge_in_events": [],
+    "queue_refusals": 0
+   }
+  },
+  {
+   "event": "error",
+   "code": "PipelineClosedError",
+   "message": "pipeline_closed"
+  },
+  {
+   "event": "bye"
+  }
+ ],
+ "stdout_summary": [
+  {
+   "event": "ready",
+   "stats_vram": {
+    "applicable": true,
+    "total_mib": 8188,
+    "system_used_mib": 1242,
+    "free_mib": 6946,
+    "baseline_used_mib": 1063,
+    "after_load_used_mib": 1242,
+    "delta_load_mib": 179,
+    "delta_now_mib": 179,
+    "delta_peak_observed_mib": 179,
+    "measurement": "whole-GPU nvidia-smi used delta vs before-load baseline; not isolated per-process accounting"
+   },
+   "stats_process": {
+    "pid": 30836,
+    "rss_mib": 245.7,
+    "cpu_user_s": 0.438,
+    "cpu_system_s": 0.203,
+    "num_threads": 35,
+    "python_version": "3.14.4"
+   }
+  },
+  {
+   "event": "transcribe_result",
+   "wall_ms": 560.505,
+   "finals": [
+    {
+     "utterance_id": 1001,
+     "revision": 8,
+     "text": "Please open the settings and check the network status."
+    }
+   ],
+   "event_counts": {
+    "partial": 7,
+    "final": 1
+   },
+   "stats_vram": {
+    "applicable": true,
+    "total_mib": 8188,
+    "system_used_mib": 1292,
+    "free_mib": 6896,
+    "baseline_used_mib": 1063,
+    "after_load_used_mib": 1242,
+    "delta_load_mib": 179,
+    "delta_now_mib": 229,
+    "delta_peak_observed_mib": 229,
+    "measurement": "whole-GPU nvidia-smi used delta vs before-load baseline; not isolated per-process accounting"
+   },
+   "stats_process": {
+    "pid": 30836,
+    "rss_mib": 779.0,
+    "cpu_user_s": 0.766,
+    "cpu_system_s": 0.453,
+    "num_threads": 36,
+    "python_version": "3.14.4"
+   }
+  },
+  {
+   "event": "error",
+   "code": "PipelineClosedError",
+   "message": "pipeline_closed"
+  },
+  {
+   "event": "bye"
+  }
+ ],
+ "non_json_stdout": [],
+ "stderr_tail": [],
+ "exit_code": 0,
+ "elapsed_ms": 10080.4,
+ "host": {
+  "platform": "Windows-11-10.0.26200-SP0",
+  "python": "3.14.4"
+ },
+ "config_display": {
+  "audio_cache": "<HR_LOCAL_AUDIO_CACHE>",
+  "cuda_libs_dir": "<HR_AUDIO_CUDA_LIBS_DIR>",
+  "ocr_model_dir": "~/.EasyOCR/model",
+  "ocr_python": "python",
+  "audio_python": "<HR_AUDIO_CACHE>/venv/.../python",
+  "wav": "<HR_LOCAL_AUDIO_CACHE>/audio/sapi-en-open-settings.wav",
+  "ocr_budget_mib": 1024,
+  "asr_budget_mib": 3072
+ }
+}

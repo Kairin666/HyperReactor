@@ -1,0 +1,52 @@
+{
+ "note": "Read-only snapshot of the two recommended upstream media-bench encoding rows (raw N=8 and glyph N=8) taken before that branch was merged; one encoded image per encoded request, 1280x720 JPEG q90. Used only to anchor the pure-cloud VLM token-scale estimate; no VLM was called.",
+ "source_worktree": "media-bench (dsh/dynamic-encoding-bench)",
+ "source_file": "kernel/benchmarks/dynamic-media/results/summary_pooled.csv",
+ "source_file_sha256": "91fbffafdb8065b8e44eaebb113b2b5a57084ecf792b565887720a150ad36cbb",
+ "source_file_mtime_utc": "2026-12-29T15:28:27Z",
+ "snapshot_utc": "2026-12-29T16:44:46Z",
+ "encoded_width": 1280,
+ "encoded_height": 720,
+ "rows": [
+  {
+   "encoding": "raw",
+   "frames": 8,
+   "status": "ok",
+   "scenes_ok": 6,
+   "scenes_rejected": 0,
+   "runs": 30,
+   "mean_image_part_json_bytes": 133599.3,
+   "mean_jpeg_bytes": 100152.7,
+   "mean_data_url_bytes": 133562.3,
+   "mean_encoded_rgba_bytes": 3686400.0,
+   "total_p50_ms": 8.056,
+   "total_p95_ms": 8.683,
+   "total_max_ms": 8.748,
+   "ocr_cases": 6,
+   "ocr_strict_recall_mean": 1.0,
+   "ocr_strict_recall_min": 1.0,
+   "ocr_fuzzy_recall_mean": 1.0,
+   "ocr_fuzzy_recall_min": 1.0
+  },
+  {
+   "encoding": "glyph",
+   "frames": 8,
+   "status": "ok",
+   "scenes_ok": 6,
+   "scenes_rejected": 0,
+   "runs": 30,
+   "mean_image_part_json_bytes": 134132.7,
+   "mean_jpeg_bytes": 100552.8,
+   "mean_data_url_bytes": 134095.7,
+   "mean_encoded_rgba_bytes": 3686400.0,
+   "total_p50_ms": 7.98,
+   "total_p95_ms": 8.817,
+   "total_max_ms": 9.666,
+   "ocr_cases": 6,
+   "ocr_strict_recall_mean": 1.0,
+   "ocr_strict_recall_min": 1.0,
+   "ocr_fuzzy_recall_mean": 1.0,
+   "ocr_fuzzy_recall_min": 1.0
+  }
+ ]
+}
