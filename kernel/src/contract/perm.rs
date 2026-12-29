@@ -792,6 +792,17 @@ impl PermStore {
             .map(|grant| grant.id)
     }
 
+    /// Initial grants only. A withdrawn use right is part of the history
+    /// of this generation. Authorization still requires a live grant.
+    pub(crate) fn never_granted_use(&self, holder: &Principal, target: &str, right: &Right) -> bool {
+        !self.grants.iter().any(|grant| {
+            &grant.holder == holder
+                && grant.target == target
+                && grant.level == Level::Use
+                && grant.right.covers(right)
+        })
+    }
+
     /// The first live grant of the holder on the target at exactly `level`
     /// that covers the right.
     pub fn holds(

@@ -2101,6 +2101,84 @@ fn adopting_an_instance_reports_the_rights_it_gets_on_itself() {
 }
 
 #[test]
+fn the_first_management_command_respects_prior_self_grant_withdrawal() {
+    let mut w = World::new();
+    let root = w.root;
+    assert!(w.h.has(root, root, "pause"));
+    w.h.withdraw(root, root, "pause");
+    assert!(!w.h.has(root, root, "pause"));
+    assert_eq!(w.tg(root, "pause T1"), Err(Error::Denied));
+    assert_eq!(w.h.kernel().state(root).unwrap().status(), Status::Running);
+    assert!(w.h.has(root, root, "fire"));
+    assert!(!w.h.has(root, root, "resume"));
+    w.h.allow(root, root, "pause").unwrap();
+    w.tg(root, "pause T1").unwrap();
+    assert_eq!(w.h.kernel().state(root).unwrap().status(), Status::Paused);
+}
+
+#[test]
+fn a_restored_host_revision_keeps_withdrawals_until_the_generation_changes() {
+    use hyperreactor_kernel::checkpoint::resume_restored_trigger;
+
+    let mut w = World::new();
+    let root = w.root;
+    let extra =
+        w.h.kernel_mut()
+            .register_config(
+                4,
+                Ring::Reactor,
+                Rights::ALL,
+                Arc::new(instance("extra", "extra")),
+                0,
+            )
+            .unwrap();
+    w.tg(root, "list").unwrap();
+    assert!(w.h.has(extra, extra, "new"));
+    w.h.withdraw(extra, extra, "new");
+    let mut edited = (**w.h.kernel().config(extra).unwrap()).clone();
+    edited.limits.max_fires = Some(7);
+    w.h.kernel_mut()
+        .replace_config(
+            extra,
+            Arc::new(edited),
+            ConfigVersion::new(2).unwrap(),
+            w.clock,
+        )
+        .unwrap();
+
+    // Save before the next management command has observed the host revision.
+    w.h = checkpoint_copy(&w, "host edit");
+    assert!(resume_restored_trigger(w.h.kernel_mut(), root));
+    assert!(resume_restored_trigger(w.h.kernel_mut(), extra));
+    assert!(w.h.kernel_mut().bind_config_prompt(root, point("root")));
+    w.h.drain_events();
+    w.tg(root, "list").unwrap();
+    assert!(!w.h.has(extra, extra, "new"));
+    assert!(w.h.has(extra, extra, "stop"));
+    assert!(!w.h.drain_events().iter().any(|e| matches!(e,
+        HarnessEvent::GrantChanged { holder, granted: true, .. } if holder == "T5"
+    )));
+    assert!(
+        w.h.kernel_mut()
+            .revoke(None, extra, Rights::FIRE, |_, _, _| true)
+    );
+    let replacement =
+        w.h.kernel_mut()
+            .register_config(
+                4,
+                Ring::Reactor,
+                Rights::ALL,
+                Arc::new(instance("extra", "extra")),
+                w.clock,
+            )
+            .unwrap();
+    assert_ne!(replacement, extra);
+    w.tg(root, "list").unwrap();
+    assert!(w.h.has(replacement, replacement, "new"));
+    assert!(!w.h.has(extra, extra, "new"));
+}
+
+#[test]
 fn a_capture_feed_id_that_collides_with_block_positions_is_refused() {
     let mut k = kernel();
     let feed = |id: u32| FeedSpec {

@@ -21,7 +21,7 @@
 
 1. 时钟只能前进。调用者必须可执行，并持有 FIRE 位；被 `stop fire` 停掉发射的实例，它**在途的那一轮**仍可执行命令。
 2. **暴露判定最先做**，按原始行（不论多长）：Ring 2 只认 `+` / `Tn+`，未开管理的旧 Ring 1 同样；其余一律 ring 错误。旧写法（`grant … @text`、`macro` / `policy`、`ms` / `text` / `effort` 键）也受这一条约束。之后才是行长上限：超长返回 `Error::TooLong`。
-3. **收编**（adopt）：每个在役实例在 `Harness` 里有一份版本化配置（`ConfigStore`）和对自身的基础权限。宿主绕过 `Harness` 直接 `replace_config` 改过内核配置时，下一次 tg 以内核为准重新收编。收编补发的基础自权会产生 `GrantChanged` 事件。
+3. **收编**（adopt）时，`Harness` 为在役实例建立版本化配置（`ConfigStore`）。首次接入一个代次时，只为从未授予的基础自身权限发放 `use` 授权并报告 `GrantChanged`。首次命令前已收回的授权也保持撤销。宿主直接调用 `replace_config` 后，下一次 tg 以内核为准更新配置，保留该代次的授权和撤权记录。宿主仍可显式重新授权。
 4. 旧写法映射 → `contract::tg::parse` → **创建类命令的预检**（见 §2.1）→ `contract::manage::apply` → 执行返回的效果 → 回执。
 5. **版本以内核为准**：`get` 报告内核的最新版本（含挂起的替换）；`"v"` 按内核版本比较，命中后翻译成归约器存储的版本；安装用内核的下一个版本；事件里的版本也改写成内核版本，实例已消失时（`delete`、`stop`、`reincarnate` 的旧代）用命令到达时的内核版本。
 6. **失败不留痕**：调用归约器之前对权限存储做快照（`PermStore::snapshot`）。效果分两段执行：先全部校验（内核 `can_adopt` / `can_reincarnate` / `check_replacement`、配方绑定），后统一提交；提交段只调用不会失败的入口（`install_instance`、`commit_reincarnate`、`commit_replacement`），没有任何可失败的步骤。任何一步失败都恢复配置表与权限快照，内核侧此时还没有被改动，事件也还没有入队。

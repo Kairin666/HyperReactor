@@ -1548,6 +1548,57 @@ fn system_manager(mut admin: Value) -> Value {
     admin
 }
 
+#[test]
+fn refreshing_a_live_definition_preserves_withdrawn_self_permissions() {
+    let transport = Arc::new(ManualTransport::default());
+    let doc = json!({
+        "model": model_section(),
+        "triggers": [system_manager(external_trigger("admin", Value::Null))]
+    });
+    let (mut host, handles) = boot(doc, transport.clone());
+    let actor = handles[0];
+    let label = host.trigger_label(actor);
+    let read = format!("get {label}");
+    let pause = format!("pause {label}");
+    host.allow_root(actor, actor, "read").unwrap();
+    run_tg_probe(&mut host, actor, "admin", &read, NOW).unwrap();
+    assert!(host.harness().has(actor, actor, "pause"));
+    assert!(host.harness().has(actor, actor, "new"));
+    host.withdraw_root(actor, actor, "pause");
+    host.withdraw_root(actor, actor, "new");
+    assert!(run_tg_probe(&mut host, actor, "admin", &pause, NOW).is_err());
+
+    // A trusted host edits the effective definition outside the command store.
+    let mut next = (**host.kernel().config(actor).unwrap()).clone();
+    next.limits.max_fires = Some(500);
+    host.kernel_mut()
+        .replace_config(actor, Arc::new(next), ConfigVersion::new(2).unwrap(), NOW)
+        .unwrap();
+    let got = run_tg_probe(&mut host, actor, "admin", &read, NOW).unwrap();
+    assert_eq!(got["version"], 2);
+    assert_eq!(got["config"]["limits"]["max_fires"], 500);
+    let result = run_tg_probe(&mut host, actor, "admin", &pause, NOW);
+    assert!(
+        result.is_err(),
+        "withdrawn permission unexpectedly returned: {result:?}"
+    );
+    assert!(!host.harness().has(actor, actor, "pause"));
+    assert!(!host.harness().has(actor, actor, "new"));
+    assert!(host.harness().has(actor, actor, "read"));
+    assert_eq!(host.kernel().config_version(actor), Some(2));
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("admin"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    transport.complete(0);
+    pump(&mut host, &mut now, |host| host.rounds().is_empty());
+
+    host.allow_root(actor, actor, "pause").unwrap();
+    run_tg_probe(&mut host, actor, "admin", &pause, now).unwrap();
+    assert_eq!(host.kernel().state(actor).unwrap().status(), Status::Paused);
+    assert_eq!(host.deliver(channel_event("admin"), now), 0);
+    assert_eq!(transport.streams(), 1);
+}
+
 fn edit_renewal_in_flight(from: &str, to: &str) -> (Host, Arc<ManualTransport>, Handle, u64) {
     let transport = Arc::new(ManualTransport::default());
     let mut worker = external_trigger("go", Value::Null);
