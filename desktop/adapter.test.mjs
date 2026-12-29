@@ -9,7 +9,7 @@ const protocol = "hyperreactor-adapter/1";
 function session(options) {
   const target = new SyntheticWindow();
   const messages = [];
-  const { receive, focus } = adapter(target, msg => messages.push(msg), options);
+  const { receive, focus, observe } = adapter(target, msg => messages.push(msg), options);
   let id = 0;
   function send(type, fields = {}) {
     const start = messages.length;
@@ -26,7 +26,7 @@ function session(options) {
     return reply;
   }
   const hello = send("hello", { protocol });
-  return { target, messages, receive, focus, send, act, hello };
+  return { target, messages, receive, focus, observe, send, act, hello };
 }
 
 test("only this window, epoch and viewport can receive a move", () => {
@@ -88,6 +88,100 @@ test("selective releases report only actual transitions, malformed requests chan
   assert.deepEqual(send("release", { keys: [], buttons: ["left", "left"] }).released, ["button:left"]);
   assert.deepEqual(send("release").released, ["key:Shift"]);
   assert.deepEqual(send("release").released, []);
+});
+
+const measured = {
+  id: 1, x: -1024, y: 80, width: 960, height: 600, dpi: 144, visible: true, foreground: true,
+};
+
+test("injected DPI and negative origins map the last physical pixel without admitting padding", () => {
+  for (const dpi of [24, 72, 96, 120, 144, 168, 192]) {
+    const { target, send, observe, act } = session();
+    const sample = { ...measured, x: -1600, y: -900, width: 961, height: 601, dpi };
+    observe(sample);
+    observe(sample);
+    const { epoch, revision, viewport } = send("scene");
+    assert.equal(epoch, 2);
+    const dpr = dpi / 96;
+    assert.deepEqual(viewport, { w: Math.ceil(961 / dpr), h: Math.ceil(601 / dpr), dpr });
+    const move = (x, y) => act("move", { epoch, revision, at: { x, y } });
+    assert.equal(move(960 / dpr, 600 / dpr).status, "applied");
+    assert.equal(move(961 / dpr, 0).code, "out_of_viewport");
+    assert.equal(move(0, 601 / dpr).code, "out_of_viewport");
+    assert.deepEqual(target.pointer, { x: -640, y: -300 });
+  }
+});
+
+test("a one-pixel resize invalidates old moves even when the CSS viewport stays the same", () => {
+  const { observe, send, act } = session();
+  observe(measured);
+  const old = send("scene");
+  const move = ({ epoch, revision }, x) => act("move", { epoch, revision, at: { x: x / 1.5, y: 0 } });
+  assert.equal(move(old, 959).status, "applied");
+  observe({ ...measured, width: 959 });
+  const next = send("scene");
+  assert.deepEqual(next.viewport, old.viewport);
+  assert.equal(next.epoch, old.epoch + 1);
+  assert.equal(move(old, 959).code, "epoch_mismatch");
+  assert.equal(move(next, 959).code, "out_of_viewport");
+  assert.equal(move(next, 958).detail, "pointer=-66,80");
+});
+
+test("injected window switch, geometry change or invalid observation retires held inputs", () => {
+  for (const change of [{ id: 2 }, { x: -900 }, { dpi: 120 }, { dpi: 0 }, { visible: false }]) {
+    const { target, send, observe, act, messages } = session();
+    observe(measured);
+    const hold = (epoch, text, op = "hold_key") => act(op, { epoch, revision: epoch, text });
+    assert.equal(hold(2, "Shift").status, "applied");
+    assert.equal(hold(2, "left", "hold_button").status, "applied");
+    observe({ ...measured, ...change });
+    assert.equal(target.keys.size + target.buttons.size, 0);
+    assert.equal(hold(2, "A").code, "epoch_mismatch");
+    assert.equal(send("scene").epoch, 3);
+    if (change.id || change.dpi === 0 || change.visible === false) {
+      assert.equal(send("scene").foreground, false);
+      assert.equal(hold(3, "A").code, "not_foreground");
+    }
+    observe(measured);
+    assert.deepEqual(messages.filter(m => m.type === "event").map(m => m.epoch), [2, 3, 4]);
+    assert.equal(hold(4, "B").status, "applied");
+    assert.deepEqual(send("release").released, ["key:B"]);
+  }
+});
+
+test("wire fields cannot override the observation or unlock an observer", () => {
+  const { observe, send, act, hello } = session({ readOnly: true });
+  assert.deepEqual(hello.caps.ops, ["scene"]);
+  observe({ ...measured, visible: false, foreground: false });
+  const forged = { foreground: true, visible: true, sample: { id: 1, foreground: true } };
+  assert.equal(send("scene", forged).foreground, false);
+  assert.equal(act("hold_key", { ...forged, text: "A", epoch: 2, revision: 2 }).code, "unsupported_op");
+  assert.deepEqual(send("release").released, []);
+});
+
+test("destroyed owner retires even a hidden viewport and cannot be rebound", () => {
+  for (const hidden of [false, true]) {
+    const { target, messages, send, act, observe } = session();
+    if (hidden) {
+      observe({ ...measured, foreground: false, visible: false });
+    } else {
+      assert.equal(act("hold_key", { text: "Shift" }).status, "applied");
+      assert.equal(act("hold_button", { text: "left" }).status, "applied");
+    }
+    const epoch = send("scene").epoch + 1;
+    const start = messages.length;
+    observe(null);
+    observe(null);
+    observe(measured);
+    assert.deepEqual(messages.slice(start).map(m => m.type), ["event", "estop"]);
+    assert.equal(messages[start].epoch, epoch);
+    assert.equal(messages[start].viewport, undefined);
+    assert.equal(target.keys.size + target.buttons.size, 0);
+    assert.equal(send("hello", { protocol }).error.code, "target_detached");
+    assert.equal(send("scene").error.code, "target_detached");
+    assert.equal(act("hold_key", { text: "A", epoch, revision: epoch }).code, "target_detached");
+    assert.deepEqual(send("release").released, []);
+  }
 });
 
 test("losing focus during a held move releases the owner before any fresh scene", () => {
