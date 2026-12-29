@@ -2590,6 +2590,9 @@ impl ProgramRunner for InProcRunner {
 
     fn next_deadline_us(&self) -> Option<u64> {
         self.running.iter().filter_map(|running| match running.cancelled {
+            // Only a live pool ticket needs a detach timer. An invocation
+            // waiting solely for a device receipt must not mask other timers.
+            Some(_) if running.ticket.is_none() => None,
             Some(_) => running.detach_at_us.or(running.deadline_us),
             None => running.deadline_us,
         }).min()

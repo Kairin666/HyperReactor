@@ -5115,6 +5115,85 @@ fn local_program_config() -> TriggerConfig {
 }
 
 #[test]
+fn an_older_device_receipt_cannot_hide_the_timeout_of_a_model_signalled_program() {
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let worker = Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+        if ctx.sender().is_none() {
+            // Return without waiting for the device. The pool ticket retires
+            // but the invocation still owns the in-flight effect.
+            ctx.submit(Action::Move { x: 3, y: 4, restore: false }).unwrap();
+        } else {
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+        Ok(())
+    }));
+    let mut config = HostConfig::default();
+    config.tools.enabled = false;
+    config.programs.call_timeout_ms = 5_000;
+    let clock = Arc::new(ManualClock::new(NOW));
+    let transport = ManualTransport::default();
+    let programs = local_program_registry(worker);
+    let mut f = manual_with_programs(transport.clone(), clock.clone(), config, programs);
+    let mut model = model(Protocol::Functions);
+    model.source.external = Some(ExternalSpec { channel: "local".into() });
+    model.input.tools.core = false;
+    model.input.tools.tail = vec!["signal".into()];
+    let sender = f.register(0, Ring::Supervisor, model);
+    let first = f.register(1, Ring::Reactor, local_program_config());
+    let mut child = local_program_config();
+    child.source.kind = SourceKind::Signal;
+    child.source.external = None;
+    child.source.signal = Some(SignalSpec { name: "second".into() });
+    let second = f.register(2, Ring::Reactor, child);
+    f.host.harness_mut().allow(sender, second, "signal").unwrap();
+    let entry = f.host.kernel().resolve(LOCAL_PROGRAM, "noop").unwrap();
+    assert!(f.host.kernel_mut().set_call_grant(sender, entry, true));
+    f.device.hold_acts(true);
+    let start = f.now;
+    clock.set(start);
+    assert_eq!(f.host.deliver(Event::ExternalChannel { channel: "local".into() }, start), 2);
+    let drive_at = |f: &mut Fixture, at, done: fn(&Fixture) -> bool| {
+        let limit = Instant::now() + Duration::from_secs(5);
+        f.now = at;
+        clock.set(at);
+        loop {
+            f.host.step(at);
+            if done(f) { break; }
+            assert!(Instant::now() < limit);
+            std::thread::yield_now();
+        }
+    };
+    drive_at(&mut f, start, |f| {
+        !f.device.held_tickets().is_empty() && f.host.program_pool_metrics().unwrap().finished == 1
+    });
+    let ticket = f.device.held_tickets()[0];
+    assert!(f.device.start_held(ticket));
+    assert!(transport.sink(0).send(TransportEvent::FunctionArgsDone {
+        call_id: "send".into(), name: "signal".into(),
+        arguments: json!({"to":"second","payload":{}}).to_string(),
+    }));
+    let first_due = start + 5_000_000;
+    let second_due = first_due + 200_000;
+    drive_at(&mut f, start + 200_000, |f| f.host.program_pool_metrics().unwrap().started == 2);
+    assert_eq!(f.host.next_wake_us(), Some(first_due));
+    drive_at(&mut f, first_due, |_| true);
+    assert_eq!(f.events(&EventKind::ProgramCancelled)[0].trigger, Some(first));
+    // Even after the first worker's grace, its effect still awaits a real reply.
+    drive_at(&mut f, first_due + 100_000, |_| true);
+    assert_eq!(f.host.next_wake_us(), Some(second_due));
+    drive_at(&mut f, second_due, |_| true);
+    assert_eq!(f.events(&EventKind::ProgramCancelled)[1].trigger, Some(second));
+    // The second worker is still running and does need its cancellation grace.
+    assert_eq!(f.host.next_wake_us(), Some(second_due + 100_000));
+    release.send(()).unwrap();
+    assert!(f.device.answer_held(ticket, ActScript::uncertain("late")));
+    cancel_all_manual_rounds(&mut f);
+    assert_eq!(f.events(&EventKind::EffectUncertain).len(), 1);
+    assert_eq!(f.events(&EventKind::ProgramFinished).len(), 2);
+}
+
+#[test]
 fn reserved_periodic_voice_borrow_burst_and_local_program_keep_their_lanes() {
     // W1.5: base 3 (1 reserved for voice, 2 for periodic/shared), hard 4,
     // one voice slot, five concurrency slots (four for normal/extra work).
