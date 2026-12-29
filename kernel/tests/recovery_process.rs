@@ -348,3 +348,5 @@ mod device_dispatch;
 mod combined_winner_late;
 #[path = "recovery_process/combined_late_applied.rs"]
 mod combined_late_applied;
+#[path = "recovery_process/combined_conflict_commit.rs"]
+mod combined_conflict_commit;
