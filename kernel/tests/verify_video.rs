@@ -4603,8 +4603,8 @@ fn w46_user_input(fx: &mut Fixture, now: u64, mut payload: Value) -> bool {
     let before = fx.host.preroll().recorded_interactions();
     fx.dev.push(DeviceMessage::Event(adapter::Event {
         kind: adapter::EventKind::UserInput,
-        epoch: Some(1),
-        revision: Some(1),
+        epoch: Some(fx.host.scene().epoch),
+        revision: Some(fx.host.scene().revision),
         data: payload,
     }));
     for _ in 0..100 {
@@ -5129,7 +5129,19 @@ fn w46_interactions_do_not_cross_a_scene_change_and_new_scene_events_do() {
     // the 11.60 s round and must be drawn at its new-scene coordinates.
     let new_click = NOW + 1_300 * MS;
     fx.step_until(new_click);
+    assert_eq!((fx.host.scene().epoch, fx.host.scene().revision), (2, 2));
+    let generation = fx.host.scene().generation;
+    // A delayed event from the first document arrives in the same glyph
+    // window. The following fresh event is also a fence for the device queue.
+    fx.dev.push(DeviceMessage::Event(adapter::Event {
+        kind: adapter::EventKind::UserInput,
+        epoch: Some(1),
+        revision: Some(1),
+        data: json!({"type":"event", "kind":"user_input", "input":"pointerdown", "button":0, "x":20, "y":12}),
+    }));
     assert!(w46_user_input(&mut fx, new_click, json!({"input": "pointerdown", "button": 0, "x": 25, "y": 15})));
+    assert_eq!(fx.host.scene().generation, generation);
+    assert_eq!(fx.host.preroll().recorded_interactions(), 1);
 
     let block = fx.wait_block(second_due, 1_200).unwrap_or_else(|| {
         panic!(
