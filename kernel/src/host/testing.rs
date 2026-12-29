@@ -139,6 +139,12 @@ impl RecordingDevice {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Declare the operations reported by this fixture's device handshake.
+    pub fn with_ops(self, ops: &[&str]) -> Self {
+        self.lock().caps.ops = ops.iter().map(|op| (*op).to_owned()).collect();
+        self
+    }
+
     /// Queue the replies of the next acts, in order.
     pub fn script(&self, replies: impl IntoIterator<Item = ActScript>) {
         self.lock().script.extend(replies);
