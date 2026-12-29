@@ -2934,6 +2934,12 @@ impl Kernel {
         }
         let s = &mut self.slots[slot];
         if before.source != next.source {
+            // An earlier completion may already have queued a confirmation.
+            // Retire it only when the watcher becomes effective. A parked edit
+            // can still be withdrawn while another round owns a permit.
+            if next.source.kind == SourceKind::FrameChange && s.state == State::PendingGrace {
+                s.state = State::Running;
+            }
             arm(&next, now, &mut s.runtime);
         }
         let mut missing_run = false;
@@ -3017,32 +3023,27 @@ impl Kernel {
         }
         let s = &mut self.slots[slot];
         s.latest_decision = turn.sequence;
-        let auto = s
-            .config
-            .as_ref()
-            .is_some_and(|c| c.lifecycle.renew_mode == RenewMode::Auto);
-        let change_driven = s
-            .config
-            .as_ref()
-            .is_some_and(|c| c.source.kind == SourceKind::FrameChange);
         match decision {
             Some(Decision::Renew) if s.rights.contains(Rights::RENEW) => {
                 s.state = State::Running;
                 Outcome::Continued
             }
-            // A normal completion of an auto-renewing instance keeps it running.
-            // A frame_change round is already a complete, change-driven
-            // observation: its silent model completion must not schedule an
-            // automatic Grace confirmation for the same frame/epoch (that would
-            // charge one settled change twice without a new change or anchor).
-            // It stays Running and waits for the next ChangeDecision::Emit.
-            Some(Decision::Silent) if !turn.grace && (auto || change_driven) => {
-                s.state = State::Running;
-                Outcome::Continued
-            }
             Some(Decision::Silent) if !turn.grace => {
-                s.state = State::PendingGrace;
-                Outcome::ScheduleGrace
+                // Interpret silence under the policy the round actually saw.
+                // A hot edit or the last permit returned during drain may
+                // already have installed a different configuration.
+                let continues = turn.config().is_some_and(|fired| {
+                    fired.lifecycle.renew_mode == RenewMode::Auto
+                        || fired.source.kind == SourceKind::FrameChange
+                });
+                // A completed change needs no confirmation. A newly installed
+                // watcher must likewise wait for a real change or anchor.
+                if continues || s.config.as_ref().is_some_and(|c| c.source.kind == SourceKind::FrameChange) {
+                    Outcome::Continued
+                } else {
+                    s.state = State::PendingGrace;
+                    Outcome::ScheduleGrace
+                }
             }
             // Renewal was asked for without the right to renew.
             Some(Decision::Renew) => {

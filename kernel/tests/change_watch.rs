@@ -1361,6 +1361,244 @@ fn program_target_frame_change_delivers_one_sample_block_without_a_model() {
     assert_eq!(world.transport.requests().len(), 0, "Program target does not call the model transport");
 }
 
+fn inspect_source(change: &TriggerConfig) -> TriggerConfig {
+    use hyperreactor_kernel::contract::config::ExternalSpec;
+
+    let mut external = change.clone();
+    external.source.kind = SourceKind::External;
+    external.source.frame_change = None;
+    external.source.external = Some(ExternalSpec {
+        channel: "inspect".into(),
+    });
+    external
+}
+
+fn changed_button_after(samples: usize) -> Vec<CaptureReply> {
+    let mut replies = vec![reply(&canvas()); samples];
+    let changed = paint(canvas(), 8, 8, 12, 12, [240, 20, 20, 255]);
+    replies.extend(vec![reply(&changed); 50]);
+    replies
+}
+
+#[test]
+fn a_queued_confirmation_cannot_dispatch_a_new_watcher_without_a_change() {
+    use hyperreactor_kernel::{
+        Decision, Outcome,
+        contract::{ConfigVersion, state::Status},
+    };
+
+    let mut world = World::new(changed_button_after(10));
+    let change = config(1, 0, 600, 0, NoiseFilter::Standard);
+    let trigger = world.register(inspect_source(&change));
+    let now = world.clock.now();
+    let kernel = world.host.kernel_mut();
+    let event = Event::ExternalChannel {
+        channel: "inspect".into(),
+    };
+    let old = kernel.trigger(trigger, event, now, || true).unwrap();
+    assert_eq!(kernel.finish(old, Decision::Silent), Outcome::ScheduleGrace);
+    assert_eq!(
+        kernel.state(trigger).unwrap().status(),
+        Status::PendingGrace
+    );
+    kernel
+        .replace_config(
+            trigger,
+            Arc::new(change),
+            ConfigVersion::new(2).unwrap(),
+            now,
+        )
+        .unwrap();
+
+    world.advance_ms(250);
+    assert!(world.changes().is_empty());
+    assert_eq!(
+        world.transport.requests().len(),
+        0,
+        "no change or anchor yet"
+    );
+    assert_eq!(
+        world.host.kernel().state(trigger).unwrap().status(),
+        Status::Running
+    );
+    world.advance_ms(900);
+    assert_eq!(world.changes().len(), 1);
+    assert_eq!(world.transport.requests().len(), 1);
+    assert_eq!(world.host.kernel().state(trigger).unwrap().fires(), 2);
+}
+
+#[test]
+fn a_queued_confirmation_follows_the_effective_source_across_two_draining_rounds() {
+    use hyperreactor_kernel::{
+        Decision, Outcome,
+        contract::{ConfigVersion, state::Status},
+    };
+
+    for newest_first in [false, true] {
+        for rollback in [false, true] {
+            let mut world = World::new(vec![]);
+            let mut change = config(1, 0, 600, 0, NoiseFilter::Standard);
+            change.schedule.max_inflight = Some(2);
+            let trigger = world.register(inspect_source(&change));
+            let now = world.clock.now();
+            let kernel = world.host.kernel_mut();
+            let original = kernel.config(trigger).unwrap().clone();
+            let event = || Event::ExternalChannel {
+                channel: "inspect".into(),
+            };
+            let first = kernel.trigger(trigger, event(), now, || true).unwrap();
+            let second = kernel.trigger(trigger, event(), now, || true).unwrap();
+            let (early, late) = if newest_first {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            kernel
+                .replace_config(
+                    trigger,
+                    Arc::new(change),
+                    ConfigVersion::new(2).unwrap(),
+                    now,
+                )
+                .unwrap();
+            assert_eq!(kernel.state(trigger).unwrap().status(), Status::Draining);
+            assert_eq!(
+                kernel.finish(early, Decision::Silent),
+                Outcome::ScheduleGrace
+            );
+            assert!(kernel.ready(now, |_| true).is_empty());
+
+            if rollback {
+                kernel
+                    .replace_config(trigger, original, ConfigVersion::new(3).unwrap(), now)
+                    .unwrap();
+            }
+            kernel.finish(late, Decision::Silent);
+            let mut ready = kernel.ready(now, |_| true);
+            if rollback {
+                assert_eq!(kernel.config_version(trigger), Some(3));
+                assert_eq!(
+                    ready.len(),
+                    1,
+                    "the original source still owns its confirmation"
+                );
+                let grace = ready.pop().unwrap();
+                assert!(grace.is_grace());
+                kernel.finish(grace, Decision::Renew);
+            } else {
+                assert_eq!(kernel.config_version(trigger), Some(2));
+                assert!(
+                    ready.is_empty(),
+                    "a watcher must wait for a change or anchor"
+                );
+            }
+            assert_eq!(kernel.state(trigger).unwrap().status(), Status::Running);
+            assert_eq!(kernel.state(trigger).unwrap().fires(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_silent_change_round_does_not_fire_its_new_external_source_on_drain() {
+    switch_change_source_during_program(true);
+}
+
+#[test]
+fn a_silent_external_round_cannot_start_a_new_watcher_without_a_change() {
+    switch_change_source_during_program(false);
+}
+
+fn switch_change_source_during_program(start_on_change: bool) {
+    use hyperreactor_kernel::contract::{ConfigVersion, state::Status};
+    use std::sync::mpsc;
+
+    let replies = changed_button_after(5);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = calls.clone();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(wait);
+    let registry = registry_for_test(Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+        let change = ctx.change_frame().is_some();
+        observed.lock().unwrap().push((change, ctx.is_grace()));
+        if change == start_on_change && !ctx.is_grace() {
+            gate.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|_| "the original round was never released")?;
+        }
+        Ok(())
+    })));
+    let mut world = World::with_programs(replies, registry);
+    let change = program_config(1, NoiseFilter::Standard);
+    let external = inspect_source(&change);
+    let (initial, next) = if start_on_change {
+        (change, external)
+    } else {
+        (external, change)
+    };
+    let trigger = world.register(initial);
+    let event = || Event::ExternalChannel {
+        channel: "inspect".into(),
+    };
+    if !start_on_change {
+        assert_eq!(world.host.deliver(event(), world.clock.now()), 1);
+    }
+    for _ in 0..200 {
+        world.steps(1);
+        if !calls.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(*calls.lock().unwrap(), [(start_on_change, false)]);
+    world
+        .host
+        .kernel_mut()
+        .replace_config(
+            trigger,
+            Arc::new(next),
+            ConfigVersion::new(2).unwrap(),
+            world.clock.now(),
+        )
+        .unwrap();
+    assert_eq!(
+        world.host.kernel().state(trigger).unwrap().status(),
+        Status::Draining
+    );
+    release.send(()).unwrap();
+    for _ in 0..200 {
+        world.steps(1);
+        if world.host.rounds().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [(start_on_change, false)],
+        "no synthetic call after the source edit"
+    );
+    assert_eq!(world.host.kernel().config_version(trigger), Some(2));
+    assert_eq!(
+        world.host.kernel().state(trigger).unwrap().status(),
+        Status::Running
+    );
+
+    if start_on_change {
+        // Only the new external round gets a confirmation, with no stale pixels.
+        assert_eq!(world.host.deliver(event(), world.clock.now()), 1);
+        world.advance_ms(400);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [(true, false), (false, false), (false, true)]
+        );
+    } else {
+        world.advance_ms(1000);
+        assert_eq!(*calls.lock().unwrap(), [(false, false), (true, false)]);
+    }
+    assert_eq!(world.changes().len(), 1);
+    assert!(world.host.rounds().is_empty());
+    assert!(world.transport.requests().is_empty());
+}
+
 #[test]
 fn slow_inflight_round_coalesces_deferred_frame_change_and_retries_it_without_loss() {
     let base = canvas(); let a = paint(canvas(), 8, 8, 12, 12, [240, 20, 20, 255]); let b = paint(canvas(), 34, 22, 14, 14, [20, 220, 90, 255]);
