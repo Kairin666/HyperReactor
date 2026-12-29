@@ -165,6 +165,12 @@ fn measure_wake_latency() -> Vec<(&'static str, Stat)> {
     rows
 }
 
+#[path = "support/bench_cpu.rs"]
+mod bench_cpu;
+
+#[cfg(target_os = "linux")]
+use bench_cpu as sys;
+
 #[cfg(windows)]
 mod sys {
     use std::{ffi::c_void, time::Duration};
@@ -206,29 +212,26 @@ mod sys {
     }
 
     /// Busy and total time of the whole machine.
-    pub fn system_busy() -> (Duration, Duration) {
+    pub fn system_busy() -> super::bench_cpu::Counters {
         let (mut idle, mut kernel, mut user) = (0u64, 0u64, 0u64);
         // SAFETY: every out parameter is valid for the duration of the call.
         let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
         assert_ne!(ok, 0, "bench_wait: GetSystemTimes failed");
-        (
-            ticks(kernel.saturating_sub(idle) + user),
-            ticks(kernel + user),
-        )
+        Some((kernel.saturating_sub(idle) + user, kernel + user))
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod sys {
     use std::time::Duration;
 
-    /// Not available without Win32: the report then carries no CPU numbers.
+    /// No CPU clock implementation for this platform.
     pub fn process_cpu() -> Duration {
         Duration::ZERO
     }
 
-    pub fn system_busy() -> (Duration, Duration) {
-        (Duration::ZERO, Duration::ZERO)
+    pub fn system_busy() -> super::bench_cpu::Counters {
+        None
     }
 }
 
@@ -265,7 +268,7 @@ fn main() {
         .collect();
 
     let cpu_before = sys::process_cpu();
-    let (busy_before, total_before) = sys::system_busy();
+    let before = sys::system_busy();
     let wall_before = Instant::now();
 
     let overshoot = measure_overshoot(args.scale);
@@ -273,9 +276,7 @@ fn main() {
 
     let wall = wall_before.elapsed();
     let cpu = sys::process_cpu().saturating_sub(cpu_before);
-    let (busy_after, total_after) = sys::system_busy();
-    let busy = busy_after.saturating_sub(busy_before);
-    let total = total_after.saturating_sub(total_before);
+    let after = sys::system_busy();
 
     stop.store(true, Ordering::Relaxed);
     for thread in load {
@@ -302,14 +303,11 @@ fn main() {
         }
     };
     println!(
-        "\nwall {:.2} s, process CPU {:.3} s ({:.2} % of wall, {:.2} % of one processor)",
+        "\nwall {:.2} s, process CPU {:.3} s ({:.2} % of one processor, {:.2} % of available processors)",
         wall.as_secs_f64(),
         cpu.as_secs_f64(),
         percent(cpu, wall),
         percent(cpu, wall) / processors.max(1) as f64,
     );
-    println!(
-        "machine busy {:.1} % over the measurement (whole system, other processes included)",
-        percent(busy, total)
-    );
+    bench_cpu::report_busy(before, after);
 }

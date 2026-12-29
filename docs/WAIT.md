@@ -117,6 +117,10 @@ let w = DeadlineWait::with_options(WaitOptions::portable());
 
 基准 `bench_wait` 会打印测量期间本进程 CPU 时间与整机忙碌率，可用来核对功耗影响（第 8 节）。
 
+在 Linux 上，进程 CPU 时间取自 `CLOCK_PROCESS_CPUTIME_ID`。用它除以墙钟时间得到相对单个处理器的用量，再除以可用的并行度得到相对进程可用处理器的用量。
+
+`bench_wait` 与 `bench_pool` 都从 `/proc/stat` 首行取两次整机计数。忙碌率为 user、nice、system、irq、softirq 增量之和占总增量的比例。总量还包括 idle、iowait 和 steal，guest 和 guest_nice 已分别计入 user 和 nice。容器中该读数可能覆盖宿主机的所有处理器。文件不可读、总量或忙碌计数回退、间隔内没有计时刻度时显示 `machine busy unavailable`。
+
 ## 7. 接入指南（`StopHandle`）
 
 现状（`kernel/src/host/mod.rs`，按当前 main `32d809b` 的行号）：

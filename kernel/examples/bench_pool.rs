@@ -162,6 +162,34 @@ fn thread_sample() -> (Instant, Sample, u64) {
     (submitted, sample, caller_cpu_ns)
 }
 
+#[path = "support/bench_cpu.rs"]
+mod bench_cpu;
+
+#[cfg(target_os = "linux")]
+mod sys {
+    pub use super::bench_cpu::{process_cpu, system_busy};
+    use rustix::time::{ClockId, clock_gettime};
+    use std::time::Duration;
+
+    pub fn thread_cpu() -> u64 {
+        let time: Duration = clock_gettime(ClockId::ThreadCPUTime)
+            .try_into()
+            .expect("valid thread CPU time");
+        time.as_nanos().try_into().expect("thread CPU time fits in u64")
+    }
+
+    #[test]
+    fn linux_benchmark_reads_both_cpu_clocks() {
+        let process_before = process_cpu();
+        let thread_before = thread_cpu();
+        for i in 0..100_000 {
+            std::hint::black_box(i);
+        }
+        assert!(thread_cpu() > thread_before);
+        assert!(process_cpu() > process_before);
+    }
+}
+
 #[cfg(windows)]
 mod sys {
     use std::{ffi::c_void, time::Duration};
@@ -229,23 +257,20 @@ mod sys {
     }
 
     /// Busy and total time of the whole machine.
-    pub fn system_busy() -> (Duration, Duration) {
+    pub fn system_busy() -> super::bench_cpu::Counters {
         let (mut idle, mut kernel, mut user) = (0u64, 0u64, 0u64);
         // SAFETY: every out parameter is valid for the duration of the call.
         let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
         assert_ne!(ok, 0, "bench_pool: GetSystemTimes failed");
-        (
-            ticks(kernel.saturating_sub(idle) + user),
-            ticks(kernel + user),
-        )
+        Some((kernel.saturating_sub(idle) + user, kernel + user))
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod sys {
     use std::time::Duration;
 
-    /// Not available without Win32: the report then carries no CPU numbers.
+    /// No CPU clock implementation for this platform.
     pub fn thread_cpu() -> u64 {
         0
     }
@@ -254,8 +279,8 @@ mod sys {
         Duration::ZERO
     }
 
-    pub fn system_busy() -> (Duration, Duration) {
-        (Duration::ZERO, Duration::ZERO)
+    pub fn system_busy() -> super::bench_cpu::Counters {
+        None
     }
 }
 
@@ -294,7 +319,7 @@ fn main() {
         pool_sample(&pool);
     }
 
-    let (busy_before, total_before) = sys::system_busy();
+    let before = sys::system_busy();
     let wall_before = Instant::now();
     let mut pool_acc = Accum::default();
     let mut thread_acc = Accum::default();
@@ -316,9 +341,7 @@ fn main() {
         thread_acc.threads += BLOCK as u64;
     }
     let wall = wall_before.elapsed();
-    let (busy_after, total_after) = sys::system_busy();
-    let busy = busy_after.saturating_sub(busy_before);
-    let total = total_after.saturating_sub(total_before);
+    let after = sys::system_busy();
 
     let metrics = pool.metrics();
     pool_acc.threads = metrics.threads_created;
@@ -351,16 +374,6 @@ fn main() {
         metrics.queue_high_water,
         micros(metrics.queue_wait_max_ns),
     );
-    let percent = |part: Duration, whole: Duration| {
-        if whole.is_zero() {
-            f64::NAN
-        } else {
-            part.as_secs_f64() / whole.as_secs_f64() * 100.0
-        }
-    };
     println!("wall {:.2} s", wall.as_secs_f64());
-    println!(
-        "machine busy {:.1} % over the measurement (whole system, other processes included)",
-        percent(busy, total)
-    );
+    bench_cpu::report_busy(before, after);
 }
