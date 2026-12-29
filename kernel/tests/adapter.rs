@@ -970,6 +970,70 @@ fn a_device_that_never_answers_hello_is_gone_when_spawn_returns() {
 }
 
 #[test]
+#[cfg(windows)]
+fn descendants_started_before_hello_leave_with_the_device() {
+    use std::fs::{self, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+    // The helper keeps the marker and both output pipes open. It never reads
+    // the adapter's stdin, so closing that pipe cannot make this test pass.
+    let peer = Harness::start(&[]);
+    for mode in ["shutdown", "exit", "fail"] {
+        let marker = std::env::temp_dir().join(format!(
+            "hr-echo-helper-{}-{}-{mode}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut args = vec![fixture(), "--linger-file".into(), marker.to_string_lossy().into_owned()];
+        if mode == "fail" { args.push("--fail-start".into()); }
+        let opened = || OpenOptions::new().read(true).share_mode(0).open(&marker).is_ok();
+        let result = StdioAdapter::spawn(node(), &args, 0);
+        if mode == "fail" {
+            assert!(matches!(result, Err(SpawnError::Closed(_))), "{result:?}");
+        } else {
+            let adapter = result.unwrap();
+            assert!(marker.is_file() && !opened(), "helper did not retain the marker");
+            if mode == "exit" {
+                // The reader must drain the last response before publishing
+                // Closed, without requiring an explicit shutdown from us.
+                let scene = adapter.send(DeviceRequest::Scene, 0);
+                let exit = adapter.send(DeviceRequest::Eval {
+                    expr: "exit-after-flush".into(), args: vec![],
+                }, 1);
+                let limit = Instant::now() + Duration::from_secs(3);
+                while !adapter.is_closed() && Instant::now() < limit {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(adapter.is_closed(), "helper kept the dead device session open");
+                let messages = adapter.poll();
+                assert!(matches!(response(&messages, scene).body, ResponseBody::Scene(_)));
+                assert!(matches!(response(&messages, exit).body, ResponseBody::Failed(_)));
+                let terminal: Vec<_> = messages.iter().filter_map(|message| match message {
+                    DeviceMessage::Response(r) => Some(Some(r.ticket)),
+                    DeviceMessage::Closed { .. } => Some(None),
+                    _ => None,
+                }).collect();
+                assert_eq!(terminal, [Some(scene), Some(exit), None]);
+            }
+            adapter.shutdown();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !opened() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let released = opened();
+        let contents = fs::read_to_string(&marker).unwrap();
+        let _ = fs::remove_file(&marker);
+        assert!(released, "helper still owns its marker after device exit, mode={mode}");
+        assert_eq!(contents, "ready", "helper survived until its own timer, mode={mode}");
+        // This independent session has the very same executable name.
+        let scene = peer.send(DeviceRequest::Scene);
+        let seen = peer.wait(|messages| answered(messages, scene));
+        assert!(matches!(response(&seen, scene).body, ResponseBody::Scene(_)));
+    }
+    peer.adapter.shutdown();
+}
+
+#[test]
 fn stderr_is_forwarded_across_invalid_utf8_and_long_lines() {
     let h = Harness::start(&[]);
     let lines: Vec<Vec<u8>> = vec![
