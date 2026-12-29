@@ -9,9 +9,11 @@
 | | 契约实例 | 旧实例 |
 |---|---|---|
 | 配置 | `Arc<TriggerConfig>`（`Kernel::config`） | `ScheduleState` + `Trigger` |
-| 注册 | `register_config` / `adopt_instance` | `register_trigger` / `register_in_ring` / `register_executor` |
+| 注册 | `Host::register` / `Kernel::register_config` | `register_trigger` / `register_in_ring` / `register_executor` |
 | 发射 | `Kernel::ready` + `trigger` | `Harness::ready` 的旧循环 |
 | 状态 | `Kernel::state`（`TriggerState`） | 由 `ScheduleState` 推导 |
+
+运行中通过 `Host::register` 加载模型 Trigger 时，内核先检查槽位、权限和准入条件。若已接入归档，宿主在发布实例前保存初始前缀。保存失败返回 `RegisterError::Archive`，不占用槽位、订阅或保留通道，也不发出创建事件。修复归档后可在同一槽位重试。用 `cargo test --offline --locked --manifest-path kernel/Cargo.toml --features sqlite --test trigger_wiring -- a_failed_live_mount_` 验证长任务仍在输出时的加载失败、重试及两轮完成顺序。
 
 `Harness::ready` 先跑旧槽位，再跑 `Kernel::ready`，所以旧测试里 `pop()` 的顺序不变。`Harness::deadline` 两类槽位都算；契约槽位在 `awaiting`（暂存）时只报到期时间，不报下一时隙；被 `stop fire` 停掉发射的实例只报到期时间。
 
