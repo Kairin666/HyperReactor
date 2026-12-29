@@ -2,7 +2,7 @@
 
 `kernel/src/archive_host.rs` 是把 `history::Archive`（不可变检查点归档）、`history::Writer`（异步落盘）、`sql_source::SqlSource`（SQL 输入块文本）接到模型轮上的独立模块。它不持有 `Host` / `ModelRound` 的内部状态，只依赖 `history` / `sql_source` / `prompt` / `host::intent::EditOp` / `Harness` 的公开接口；`host/**` 的接入由宿主负责人完成，步骤见第 9 节（本次修订了同轮 `Edit` 的在途前缀、`Harness` 共享归档、`sql:` 块配置来源与接线顺序）。
 
-测试在 `kernel/tests/archive_host.rs`（19 个用例）。模块整体受 `#[cfg(feature = "sqlite")]` 保护；`kernel/src/lib.rs` 只在 `pub mod` 声明区末尾加了一行 `pub mod archive_host;`。本任务没有改 `host/**`、`history.rs`、`sql_source.rs`、`harness.rs`、契约或依赖。
+模块受 `#[cfg(feature = "sqlite")]` 保护。宿主集成测试见 `kernel/tests/archive_host.rs`。写入进度还涉及 `history::Writer` 的队列票号和 `sql_source::SqlSource` 对每个队列的确认记录。
 
 ## 1. 构造与所有权
 
@@ -14,7 +14,7 @@
 | `is_wired() -> bool`、`key() -> Option<[u8;16]>`、`location() -> Option<&str>` | 是否已接、归档标识、磁盘路径或 host 私有临时文件路径。 |
 | `open_connection() -> Result<Archive, Error>` | 对同一 `location` 再开一条连接（磁盘/私有临时文件都是同一文件的另一个 WAL 连接；临时文件连接同样持有清理 guard）。 |
 | `attach_harness(&self, harness: &mut Harness) -> Result<(), Error>` | 把同一归档挂进 `Harness`：内部 `open_connection()` 后调 `harness.set_archive(Some(archive))`。见第 6 节。 |
-| `close(self) -> Result<(), Error>` | 关闭写入线程（有界等待单槽等待者松手）并返回写入线程结果。 |
+| `close(self) -> Result<(), Error>` | 停止写入线程，等待它退出并返回结果。若仍有共享引用，最多等 5 秒尝试取得独占所有权。 |
 
 `ArchiveHost` 内部持有：
 
@@ -25,7 +25,6 @@
 - `heads`：`Option<Handle>`（`None` 是宿主根）→ 当前检查点映射（`Node(id)` 或尚未落盘的 `Pending(point)`）；
 - `events`：成功编辑的事件日志；
 - `location`：磁盘路径或内存 URI，供 `open_connection` / `attach_harness` 使用；
-- `wait_slot`：单槽等待者状态（第 7 节）。
 
 ## 2. 身份、权限与映射
 
@@ -122,18 +121,18 @@ pub fn turn_prefix(turn: &Turn) -> Option<Arc<CachePoint>>
 |---|---|
 | `commit(trigger, point) -> Result<(), Error>` | 把内核提交的分支点经 `SqlSource::enqueue` 交给 `Writer` 并记该 Trigger 的 Pending 头。立即返回；队列满（`WRITE_QUEUE = 256`）返回 `Rejected`，写入线程已停返回 `QueryFailed`（低层调用方必须显式处理，不静默丢点）。正式 Host 的模型轮遇 alive-but-full writer 不走本拒绝：`commit_backpressure()` 让整轮保留 Committed 待重试，见 §14.2 Round91。 |
 | `save(trigger, &point) -> Result<i64, Error>` | 同步保存点并设置头（初始前缀 / 宿主根）。常规轮次提交用 `commit`。 |
-| `await_writes(deadline: Duration) -> bool` | 有界读己之写屏障。已追平立即 `true`；否则在主机的单槽里至多起一个 `archive-host-writes` 辅助线程等 `Writer::wait_visible()`，调用线程至多等 `deadline`；成功后再经 `SqlSource::barrier` 记账，使 `caught_up` 与 `text_for_now` 看到覆盖。超时/写入线程失败/无法启动线程为 `false`。 |
+| `await_writes(deadline: Duration) -> bool` | 已记录覆盖时立即返回 `true`。零预算只检查该记录。正预算在调用线程上等到采样时的写入票号已提交，再确认对应的 SQL 前缀。未接归档、等待超时或写入器提前停止时返回 `false`。 |
 | `caught_up() -> bool` | 不阻塞：本 host 经 `commit` 入队的点是否都已被屏障确认。未接归档或有未追平写入为 `false`。 |
 | `drain_events() -> Vec<ArchiveEvent>` | 取走自上次调用以来保留的事件。只有成功编辑记录 `ArchiveEvent::Edited { trigger, node, branch, source, actor, prefix_items }`；所有失败与拒绝都不记录事件。日志是**有界**的：最多保留最近 `EVENT_LOG_CAPACITY = 256` 条，未被取走就被更新的编辑挤出的事件计入累计的 `dropped_events()`，不是静默丢失。 |
 
-要点：`SqlSource::caught_up` 的 `covered` 只在 `barrier` 或 `text_for_fresh` 成功后更新，因此 `await_writes` 成功后必须调用 `barrier`；仅 `Writer::visible()` 前进不会让 `text_for_now` 改口。`query(..., budget>0)` 走 `text_for_fresh`，成功后同样会把 `caught_up` 置真。
+写入器提交后，`SqlSource` 仍需确认对应的覆盖范围，`text_for_now` 才能读到新数据。`writes_ready` 和 `await_writes` 都通过 `cover_visible_prefix` 确认同一写入器上已可见的前缀。`query(..., budget>0)` 的 `text_for_fresh` 另有独立的等待和记账流程。
 
-`Writer` 是单写者、失败即停（`Unavailable`）：如果写入批次因锁冲突失败（例如 WAL 下另一连接持写锁导致 `save_batch` 先读后写升级立刻 `DatabaseBusy`），之后 `await_writes` 一直 `false`、查询一直 `not yet visible`，不会伪装成旧值。测试用慢插入触发器制造“写入进行中”，不抢写锁。
+写入器发生批次错误后停止。尚未确认的点继续阻止新鲜读取。宿主可通过 `recover_writer` 重建写入器并重新排队未保存的点。
 
 **Phase19 本地候选：新宿主归档的 SQLite 页大小。** `ArchiveHost::open` 新建持久库与 `ArchiveHost::ephemeral` 新建宿主临时库时，在首个 schema 前设置 `PRAGMA page_size=32768`（32 KiB）；`Archive::open` / `Archive::open_temporary` 低层入口和 `ArchiveHost::ephemeral_limited` 测试夹具保留 SQLite 默认 4 KiB，因此以页计数的上限/回滚夹具字节语义不变。SQLite 对已有非空数据库忽略该 pragma，旧持久归档继续使用原有页大小，无需迁移、不改 schema、节点 ID、事务顺序、WAL/同步级别或恢复逻辑；只是新库使用更大的 B-tree/overflow 页，减少首个约4.78 MiB 图像历史 payload 的溢出页和 WAL 账本开销。ad42302 + 临时 Phase17 cache 的零间隔 N1000 ABBA2 实测（每模式2 baseline+2 candidate，各2000行全committed）：ephemeral 32 KiB 新库 mean 429.44→332.38µs（−22.6%）、P99.9 4.091→1.608ms、极端 max 95.433→3.657ms；持久新库 mean 395.98→289.87µs（−26.8%）、P99.9 7.715→1.273ms、max 107.986→3.358ms（新库文件5,025,792→5,636,096B，页面仍32 KiB）；不改 `WRITE_QUEUE=256` / `WRITER_BATCH=32` / 同步设置。旧4 KiB库保持旧页大小，收益仅适用于新库；已打开旧库不会自动迁移。
 
 
-`await_writes` 的单槽与并发边界见 §7 和 §10.2。
+`await_writes` 的等待和覆盖范围见 §7 和 §10.2。
 
 ## 4. 错误分类
 
@@ -203,8 +202,8 @@ pub fn turn_prefix(turn: &Turn) -> Option<Arc<CachePoint>>
 - 单写者：所有同步写入（`save`、`edit`；`sql_query`/`query` 只读）走 `archive` 连接；异步批次走 `Writer` 自己的连接。SQLite WAL + 5 秒 busy timeout 让其它连接在写入时可读。
 - `edit` 非宿主先查 `Archive::authorized(&who, Verb::Edit)`（以及 `into` 的 `Verb::Write`）做授权覆盖预检；只读 grants 与检查点 id，不读内容。无权者（无论节点是否存在）得到 `NotAuthorized`，不泄露存在性。真正的写授权仍在 `edit_as → authorize` 内做（源节点 `edit`、来源链全字段 `read`、目标分支 `write`），在读取内容之前完成。被拒时不写节点/索引/授权/事件。
 - `query` 的 `SqlSource` 身份闭包共享 `identities`；`set_principal` / `set_clearance` 用互斥表，随时可改（下一轮生效）。
-- `await_writes` 的单槽：`ArchiveHost` 内部有 `wait_slot = (Mutex<WaitSlot>, Condvar)`，同一时刻至多一个 `archive-host-writes` 辅助线程。并发调用者在自己的 deadline 内等这个槽，不会各自新建线程；超时留下的那个线程结束后清槽并唤醒等待者。这样高频轮询/超时不会累积线程。
-- **期限边界**：辅助线程 `Writer::wait_visible()` 返回后，主调用线程调用 `SqlSource::barrier(writer)` 记账；`barrier` 会等待它调用时**所有**已入队的点。若另一个线程恰在此窗口调用 `commit` 入队了更慢的点，`barrier` 也会等它，本次 `await_writes` 可能超过 `deadline`。宿主正常用法是在同一个等待/驱动线程上顺序执行 `commit` 与 `await_writes`（或保证 `await_writes` 期间没有并发 `commit`），此时待写集合不会增长，期限严格成立；`SqlSource` 没有公开“只覆盖某目标版本”的入口，无法在 `archive_host` 内消除这个窗口。不要在调度线程上调用 `await_writes`。
+- `await_writes` 先采样 SQL 待确认点数，再采样同一写入器的入队票号。调用线程在写入进度条件变量上等待，批次提交或写入器停止会唤醒它。每次唤醒都从原预算扣除已用时间，超时不会留下辅助线程。
+- 成功只覆盖采样时的 SQL 前缀。后续入队不能延长本次等待的目标，后续点仍需确认。调度线程使用 `writes_ready` 做即时检查。
 - `close` 会等写入线程与仍在等 `wait_visible()` 的辅助线程松手（有界 5 秒）后 `finish`。
 
 ### 严格真实前缀、编辑屏障与并发提交
@@ -438,7 +437,7 @@ if let Some(point) = branch.clone() {
 ```
 
 - 仅当 `commit_branch` 返回 `Some(point)` 时调用 `archive.commit`。`commit_branch` 给新点标 `origin = (source, sequence, ring)`，`Archive::save` 记下 `trigger_id` / `run` / `turn_no` / `ring`。
-- 下一轮组装前，在宿主等待/驱动路径（非内核调度回调）调用 `host.archive().await_writes(timeout)`。返回 `false` 时不要回退旧值：`query(..., ZERO)` 产出 `not yet visible`。若 `Host::next_wake_us` 已为“有提交要写”的轮次排程，可把“归档写入未追平”也视为可再次推进的宿主工作，下次再 `await_writes`；不要高频空转（同一时刻只有一个等待者线程，见 §7）。
+- 在宿主的等待或驱动路径上，可在下一轮组装前调用 `host.archive().await_writes(timeout)`。超时后不得回退到旧值。调度线程通过 `writes_ready()` 检查进度，用写入器通知安排新的检查。写入仍未确认时，`query(..., ZERO)` 返回 `not yet visible`。见 §7。
 - **follow=true 与 follow=false 的最终前缀 / 归档头**（前提：按 §9.3 在 Edit 时做了 `rebase_turn` + `retarget_prompt_from`）：
 
 | `context.follow` | Edit 成功时（本轮） | 本轮 `commit` 后 | 下一轮 `Turn` 前缀 | `await_writes` 后的归档 `head` |
@@ -462,7 +461,7 @@ if let Some(point) = branch.clone() {
 未改 `history.rs`、`sql_source.rs`、`harness.rs`、`host/**`，只用了公开接口；以下是实现与接入中遇到的边界：
 
 1. **没有公开的 `branch_of` / `locate`**：`ArchiveHost::branch_of` 用 `Archive::node(id)`（`edited_into`）与 `Archive::chain(id)[0]` 组合得出，结果与内部 `locate` 一致。
-2. **`await_writes` 的期限窗口与 `Writer` 失败**：`Writer::wait_visible` 无超时参数，用单槽辅助线程 + `recv_timeout` 实现有界等待；单槽保证同一 host 至多一个等待线程，超时不累积。`SqlSource::barrier` 无“只覆盖到目标版本”的参数，若另一个线程在 `barrier` 前并发 `commit`，该次等待可能超过 `deadline`（§7）；宿主单线程顺序调用时严格有界。`Writer` 批次失败即停（如 WAL 下写锁升级 `DatabaseBusy`），之后一直 `await_writes == false`、查询 `not yet visible`；无恢复接口。
+2. **写入可见性**。等待预算限制对写入进度的等待，实际返回还受系统调度影响。写入器在目标票号前停止会使本次等待失败。恢复后应按新写入器的票号重新检查。
 3. **`edit_as` 只返回新节点号**：`edited_into` / `edited_from` 与下一轮前缀需 `node()` + `load()` 再取；`ArchiveHost::edit` 已封装。`Archive` 没有删除节点/任意创建分支的公开入口；`Keep`/`Delete`/`Edit` 都是发布新节点（`history.rs` 没有独立 `keep_as`/`delete_as`，等价于 `edit_as([Keep])` / `edit_as([Delete])`）。`edit_field_as` 未暴露。
 4. **整项替换的字符串 `content` 与预算**：`history::edit_as` 产出 `{"role":"user","content":"<字符串>"}`，当前 `assembly::item_of` 不计其文本 token；必须按 §5 补分支并加宿主级断言。本模块无法改 `assembly.rs`，测试用 `item_of_current_assembly` / `item_of_wired` 两种语义把缺口固定下来。
 5. **`sql_query` 复制了 `sql_source.rs` 的私有渲染与拒绝判定**（约 65 行）：`sql_source.rs::render` / `render_bounded` / `floor_boundary`（约 760–820 行）↔ `archive_host::render_rows` / `render_bounded`；`sql_source.rs::HIDDEN_TABLES` / `denied`（约 743–754、828–838 行）↔ `archive_host::denied_surface`；`SqlSource` 的错误文本常量 `not authorized` / `not yet visible` / `query failed:` ↔ `Error::from_sql_text` 与 `query` 的匹配。当前行为一致，测试 `model_sql_rendering_matches_block_rendering_under_truncation_and_hidden_tables` 对照了 90 行截断、5000 字节单行截断与隐藏表 `payloads`；以后改 `sql_source` 的渲染/限额/措辞必须同步 `archive_host`（最好由 `sql_source` 公开 `render`/错误归类后删重复）。`query` 对 `Failed("not yet visible")` 的预算等待也靠该字符串匹配（`SqlSource` 常量私有）。
@@ -495,10 +494,11 @@ cargo test --offline --all-features
 cargo clippy --offline --all-features --all-targets
 ```
 
-`kernel/tests/archive_host.rs` 共 19 个用例（原 12 个 + 本次 7 个）：
+`kernel/tests/archive_host.rs` 共 20 个用例。
 
 - 原 12：六类结果、Keep/Delete/Edit 不可变新节点与旧前缀不变、未授权世界不变、跨分支 write、读己之写/未追平/有界等待、`sql_query` 身份与 ACL、预算、内存归档；
 - 新增 7：`an_edit_rebases_the_in_flight_round_and_follow_true_advances_to_it`、`follow_false_keeps_the_edit_as_fork_base_while_the_head_is_the_last_commit`、`a_turn_without_a_recipe_cannot_be_rebased`、`harness_shares_the_same_archive_including_in_memory`、`sql_text_classifies_into_the_error_taxonomy`、`model_sql_rendering_matches_block_rendering_under_truncation_and_hidden_tables`、`the_budget_assertion_pins_the_required_string_content_item_rule`。
+- `another_writer_on_the_same_archive_cannot_confirm_a_pending_host_commit` 在同一份归档上启动两个写入器。宿主队列暂停时，另一队列的确认不会推进宿主进度。此时查询返回 `not yet visible`，待宿主写入成功后才返回新行。
 
 ## 13. W6-r2 纠偏：临时磁盘契约、水位、动态 tg ACL、SQL 唤醒与授权压缩
 

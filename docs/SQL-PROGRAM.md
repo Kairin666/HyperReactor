@@ -312,6 +312,8 @@ pub fn signal(
 
 `text_for` 读的是查询连接此刻能看到的内容：写入线程还没提交的提交不在其中。要让一轮读到刚提交的提交，宿主把入队交给本模块：`SqlSource::enqueue(&writer, point)`，它就是 `Writer::enqueue` 加记账。绕过它直接 `writer.enqueue` 的提交，本模块的追平判断看不到。
 
+进度按写入队列分别确认。即使两个 `Writer` 打开同一份归档，等待其中一个也不能确认另一个的写入。`Writer::key()` 仍标识归档，用于检查节点归属。恢复写入器后，重新入队的点由新队列确认。
+
 | 入口 | 阻塞 | 辅助线程 | 语义 |
 |---|---|---|---|
 | `caught_up(&writer) -> bool` | 否 | 不启动 | 经 `enqueue` 交给该写入线程的提交是否全部已提交 |
@@ -322,7 +324,7 @@ pub fn signal(
 - `max_wait` 默认 `DEFAULT_MAX_WAIT`（50 ms），`with_options` 可配，硬上限 `MAX_WAIT`（3600 秒）。实际等待是 `min(budget, max_wait, 3600 秒)`。
 - 预算为零不等待、不启动辅助线程，结果恒为 `Failed("not yet visible")`。
 - 接线检查和授权检查先于等待：未接线或未授权的轮次不会等写入线程。
-- 辅助线程：同一来源同一时刻至多一个，在 `Writer::wait_visible()` 上等待。每个调用有自己的应答通道，答案不与别的调用、别的写入线程共享；追平进度按 `Writer::key()` 分别记账。预算用完的调用留下的辅助线程在写入线程追上或停下后自行退出。它持有 `Arc<Writer>` 的一个克隆，从不被 join，`SqlSource` 析构立即返回；宿主若要 `Arc::try_unwrap(writer)`，先 `writer.wait_visible()` 再取。
+- 辅助线程：同一来源同一时刻至多一个，在 `Writer::wait_visible()` 上等待。每个调用有自己的应答通道，只确认该写入队列在等待前已采样的进度。预算用完的调用留下的辅助线程在写入线程追上或停下后自行退出。它持有 `Arc<Writer>` 的一个克隆，从不被 join，`SqlSource` 析构立即返回；宿主若要 `Arc::try_unwrap(writer)`，先 `writer.wait_visible()` 再取。
 - `Writer` 在归档被别的连接锁住时会直接失败并停止，此后 `barrier` 与 `text_for_fresh` 都报未追平。
 - 调度线程只用 `text_for_now`。`text_for_fresh` 只给调度线程之外的调用者。
 

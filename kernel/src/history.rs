@@ -10,9 +10,10 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock, PoisonError,
+        Arc, Condvar, Mutex, OnceLock, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 #[derive(Debug)]
@@ -3244,9 +3245,36 @@ pub type WriterNotifier = Arc<dyn Fn() + Send + Sync>;
 /// after a failed batch (`WRITE_QUEUE + WRITER_BATCH`).
 pub const WRITER_BATCH: usize = 32;
 
+/// A queue has its own ticket sequence even when several writers share an
+/// archive. A weak reference keeps the address unique while it is indexed,
+/// without retaining a writer thread, connection or progress state.
+#[derive(Clone)]
+pub(crate) struct WriterQueue(Weak<(Mutex<Progress>, Condvar)>);
+
+impl WriterQueue {
+    pub(crate) fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+impl PartialEq for WriterQueue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for WriterQueue {}
+
+impl Hash for WriterQueue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_ptr().hash(state);
+    }
+}
+
 /// Bounded handoff. The host decides how to handle an unqueued or failed save.
 pub struct Writer {
     key: [u8; 16],
+    queue: WriterQueue,
     sender: Option<std::sync::mpsc::SyncSender<Arc<CachePoint>>>,
     thread: Option<std::thread::JoinHandle<Result<usize>>>,
     capacity: usize,
@@ -3333,6 +3361,7 @@ impl Writer {
         });
         Self {
             key,
+            queue: WriterQueue(Arc::downgrade(&progress)),
             sender: Some(sender),
             capacity,
             thread: Some(thread),
@@ -3349,6 +3378,9 @@ impl Writer {
     /// the ids stamped on a committed point to confirm that point is visible.
     pub fn key(&self) -> [u8; 16] {
         self.key
+    }
+    pub(crate) fn queue(&self) -> &WriterQueue {
+        &self.queue
     }
     pub fn enqueue(
         &self,
@@ -3432,6 +3464,26 @@ impl Writer {
         }
         Ok(g.version)
     }
+    /// Wait for a previously sampled enqueue ticket. A later enqueue
+    /// cannot extend the target or restart the caller's budget.
+    pub(crate) fn wait_for_ticket(&self, target: u64, start: Instant, budget: Duration) -> bool {
+        let mut g = self.lock();
+        while g.done < target && !g.stopped {
+            let left = budget.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            // Bound each OS timeout even for a budget beyond Instant's range.
+            g = self
+                .progress
+                .1
+                .wait_timeout(g, left.min(Duration::from_secs(3600)))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        g.done >= target
+    }
+
     pub fn finish(mut self) -> Result<usize> {
         drop(self.sender.take());
         let Some(thread) = self.thread.take() else {
