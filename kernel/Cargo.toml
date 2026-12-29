@@ -36,6 +36,10 @@ name = "history_probe"
 required-features = ["sqlite"]
 
 [[example]]
+name = "compare_context_policies"
+required-features = ["sqlite"]
+
+[[example]]
 name = "resident"
 required-features = ["ureq"]
 
@@ -54,3 +58,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Pre-roll workers encode full-size JPEGs inside the same deadline in debug builds.
+[profile.dev.package.jpeg-encoder]
+opt-level = 2

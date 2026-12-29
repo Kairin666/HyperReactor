@@ -229,7 +229,9 @@ Functions 的 `key_down` 与 `hold_key` 共用内核入口，输出白名单仍�
 
 ## 7. 时延与事件
 
-`timing::RoundTimeline` 的阶段由本执行器填：`input_ready_us`、`sent_us`、`first_byte_us`、`first_token_us`、`first_intent_us`、`first_action_us`（首个 `effect.dispatched` / `effect.applied`）、`commit_start_us`（首个设备提交）、`commit_end_us` 与 `receipt_us`（首个回执）、`round_end_us`；`capture_start_us` / `capture_end_us` 取本轮所用采集块的就绪窗口。`connected_us`（传输层不报告新连接）与 `observed_us`（宿主不观测效果）保持未知。成功轮次写入 `TimelineStore`（按模型 / 供应端 / 思考档位 / 协议 / 图片负载分桶），中止轮次不写。
+`timing::RoundTimeline` 记录本轮的 `input_ready_us`、`sent_us`、`first_byte_us`、`first_token_us`、`first_intent_us`、`first_action_us` 与 `round_end_us`。`capture_start_us` / `capture_end_us` 取本轮所用采集块的就绪窗口。`connected_us`（传输层不报告新连接）与 `observed_us`（宿主不观测效果）保持未知。成功轮次写入 `TimelineStore`（按模型 / 供应端 / 思考档位 / 协议 / 图片负载分桶），中止轮次不写。
+
+设备桥实际派发本轮首张票据时记录 `commit_start_us`，这张票据终结时记录 `receipt_us`。已应用或结果不确定时，同时记录 `commit_end_us`。明确拒绝时 `commit_end_us` 留空。后续票据即使先返回也不会替代首票。纯宿主输出或无票的 `effect.dispatched` / `effect.applied` 事件可以确定 `first_action_us`，不会填入设备时间。
 
 事件（`docs/OBSERVABILITY.md` 第 2 节的字段名）：`round.assembled`（含降级原因）、`round.first_token`、`round.first_action`、`effect.queued`（含 `seq` 与 `resources`，带额外类时另有 `extra_resources`）、`round.committed`、`round.finished` / `round.aborted`、`frame.missing`、`intent.refused`、`round.cancelling`、`round.timeline`。
 

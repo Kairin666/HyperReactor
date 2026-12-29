@@ -2792,6 +2792,16 @@ impl Archive {
         }
         Ok((classes, clearance))
     }
+    /// Recovery compares the entire committed archive, including nodes with
+    /// no live Trigger head. A scoped projection with no nodes is empty.
+    pub(crate) fn durable_node_max_from_db(db: &Connection) -> Result<i64> {
+        Ok(db.query_row("SELECT COALESCE(MAX(id),0) FROM checkpoints", [], |r| r.get(0))?)
+    }
+
+    pub(crate) fn durable_node_max(&self) -> Result<i64> {
+        Self::durable_node_max_from_db(&self.db)
+    }
+
     /// The record of one node. `None` when the archive has no such node.
     pub fn node(&self, id: i64) -> Result<Option<NodeInfo>> {
         self.db
@@ -2939,33 +2949,9 @@ impl Archive {
 }
 
 fn validate_pairs(items: &[Value]) -> Result<()> {
-    let mut open = HashSet::new();
-    let mut seen = HashSet::new();
-    for item in items {
-        let Some(kind) = item["type"].as_str() else {
-            continue;
-        };
-        let (family, reply) = match kind {
-            "function_call" | "custom_tool_call" | "tool_search_call" => (kind, false),
-            "function_call_output" => ("function_call", true),
-            "custom_tool_call_output" => ("custom_tool_call", true),
-            "tool_search_output" => ("tool_search_call", true),
-            _ => continue,
-        };
-        let key = (family, item["call_id"].as_str().ok_or(Error::Unpaired)?);
-        if reply {
-            if !open.remove(&key) {
-                return Err(Error::Unpaired);
-            }
-        } else if !seen.insert(key) || !open.insert(key) {
-            return Err(Error::Unpaired);
-        }
-    }
-    if open.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::Unpaired)
-    }
+    crate::prompt::has_complete_tool_pairs(items)
+        .then_some(())
+        .ok_or(Error::Unpaired)
 }
 
 /// A read capability is scoped to the exact *deltas* selected by the host.

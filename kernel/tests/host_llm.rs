@@ -1656,6 +1656,11 @@ fn direct_function_receipts_preserve_dependencies_when_the_stream_reopens() {
         let input = &requests[1].input;
         let created = direct_function_result(input, "create");
         assert!(created.get("error").is_none(), "{created}");
+        let dispatched = fixture.events(&EventKind::EffectDispatched);
+        let first_action = fixture.events(&EventKind::RoundFirstAction);
+        assert_eq!(first_action.len(), 1);
+        assert_eq!(first_action[0].at_us, dispatched[0].at_us);
+        assert!(fixture.events(&EventKind::EffectRejected).is_empty());
         assert_eq!(
             direct_function_result(input, "initial"),
             json!({"status":first})
@@ -2228,6 +2233,13 @@ fn a_vetoed_final_check_sends_nothing() {
     assert!(fixture.events(&EventKind::EffectDispatched).is_empty());
     // A vetoed final check settles in the kernel, not on the device.
     assert!(fixture.receipts(handle).is_empty());
+    let rejected = fixture.events(&EventKind::EffectRejected);
+    assert_eq!(rejected.len(), 1);
+    assert!(rejected[0].data.get("ticket").is_none());
+    assert!(fixture.events(&EventKind::RoundFirstAction).is_empty());
+    let timeline = &fixture.events(&EventKind::Other("round.timeline".into()))[0].data;
+    assert_eq!(timeline["first_action_us"], json!(null));
+    assert_eq!(timeline.get("receipt_us"), Some(&json!(null)));
 }
 
 #[test]
@@ -4977,7 +4989,7 @@ fn manual_with_programs(
     fixture
 }
 
-fn local_program_registry() -> ProgramRegistry {
+fn local_program_registry(body: Body) -> ProgramRegistry {
     let mut registry = ProgramRegistry::new();
     registry.install(
         ProgramSpec::new(
@@ -4994,7 +5006,7 @@ fn local_program_registry() -> ProgramRegistry {
             access: Access::Concurrent(NonZeroUsize::new(4).unwrap()),
             default: ProgramPolicy::Ordered,
             rights: Rights::ALL,
-            body: Body::Thread(Arc::new(|_ctx: &mut ProgramCtx| Ok(()))),
+            body,
         }),
     );
     registry
@@ -5066,7 +5078,7 @@ fn reserved_periodic_voice_borrow_burst_and_local_program_keep_their_lanes() {
         transport.clone(),
         Arc::new(ManualClock::new(NOW)),
         config,
-        local_program_registry(),
+        local_program_registry(Body::Thread(Arc::new(|_ctx: &mut ProgramCtx| Ok(())))),
     );
     let t0 = fixture.now;
     let first_ms = t0 / 1_000 + 50;
@@ -5833,6 +5845,181 @@ fn a_round_emits_its_stages_and_enters_a_latency_bucket() {
         1,
         "the round is bucketed"
     );
+}
+
+#[test]
+fn model_device_timeline_keeps_a_local_action_out_of_device_times() {
+    let mut f = Fixture::new(vec![vec![call("a", "display", r#"{"text":"local"}"#), completed()]]);
+    let mut config = model(Protocol::Functions);
+    single_round(&mut config);
+    f.register(0, Ring::Reactor, config);
+    assert_eq!(fire(&mut f.host, f.now), 1);
+    f.settle();
+    let applied = f.events(&EventKind::EffectApplied);
+    assert_eq!(applied.len(), 1);
+    assert!(f.events(&EventKind::EffectDispatched).is_empty());
+    let timeline = &f.events(&EventKind::Other("round.timeline".into()))[0].data;
+    assert_eq!(timeline["first_action_us"], applied[0].at_us);
+    for field in ["commit_start_us", "commit_end_us", "receipt_us"] {
+        assert_eq!(timeline.get(field), Some(&json!(null)), "{field}");
+    }
+}
+
+#[test]
+fn model_device_timeline_keeps_first_action_when_a_program_evicts_its_dispatch() {
+    use hyperreactor_kernel::{checkpoint::DeviceOutcome, obs::bus::EventObserver};
+
+    for capacity in [hyperreactor_kernel::obs::DEFAULT_CAPACITY, 1] {
+        let (tx, receipts) = std::sync::mpsc::channel();
+        let programs = local_program_registry(Body::Thread(Arc::new(move |ctx| {
+            let action = if ctx.source().slot() == 0 {
+                Action::Focus {
+                    window: 1,
+                    restore: false,
+                }
+            } else {
+                Action::Press { code: 65 }
+            };
+            let result = ctx.act_receipt(action).map_err(|err| format!("{err:?}"))?;
+            let _ = tx.send(result.device);
+            Ok(())
+        })));
+        let transport = ManualTransport::default();
+        let mut config = HostConfig::default();
+        config.observability.bus_capacity = capacity;
+        let mut f = manual_with_programs(
+            transport.clone(),
+            Arc::new(ManualClock::new(NOW)),
+            config,
+            programs,
+        );
+        assert_eq!(f.host.bus().capacity(), capacity);
+        // Observe the original timestamps independently of ring eviction.
+        let (tx, events) = std::sync::mpsc::channel();
+        f.host.bus().add_observer(EventObserver::new(move |e| {
+            let _ = tx.send(e.clone());
+        }));
+        f.device.hold_acts(true);
+        let fire = |f: &mut Fixture, slot, channel: &str, mut config: TriggerConfig| {
+            single_round(&mut config);
+            config.source.external = Some(ExternalSpec {
+                channel: channel.into(),
+            });
+            let handle = f.register(slot, Ring::Reactor, config);
+            let input = Event::ExternalChannel {
+                channel: channel.into(),
+            };
+            assert_eq!(f.host.deliver(input, f.now), 1);
+            handle
+        };
+        // Focus blocks both actions. Its release dispatches them in one pass.
+        fire(&mut f, 0, "hold", local_program_config());
+        assert!(f.until(|f| f.device.held_tickets().len() == 1));
+        let hold = f.device.held_tickets()[0];
+        let model = fire(&mut f, 1, "click", model(Protocol::Functions));
+        let sink = transport.sink(0);
+        assert!(sink.send(sealed_click("a", 11)));
+        let queued = |handle| {
+            events
+                .try_iter()
+                .any(|e| e.trigger == Some(handle) && e.kind == EventKind::EffectQueued)
+        };
+        assert!(f.until(|_| queued(model)));
+        let program = fire(&mut f, 2, "press", local_program_config());
+        assert!(f.until(|_| queued(program)));
+        assert_eq!(f.host.llm_rounds()[0].timeline.first_action_us, None);
+        assert!(f.device.answer_held(hold, ActScript::applied()));
+        assert!(f.until(|f| f.device.held_tickets().len() == 2));
+        let [click, press] = f.device.held_tickets()[..] else {
+            unreachable!()
+        };
+        assert!(f.device.answer_held(press, ActScript::uncertain("program")));
+        assert!(f.until(|_| {
+            receipts
+                .try_iter()
+                .any(|d| d == Some(DeviceOutcome::Uncertain))
+        }));
+        assert_eq!(f.host.llm_rounds()[0].timeline.receipt_us, None);
+        assert!(sink.send(TransportEvent::Completed { usage: None }));
+        assert!(f.device.answer_held(click, ActScript::rejected("click")));
+        f.settle();
+
+        let events: Vec<_> = events.try_iter().collect();
+        let unique = |handle, kind| {
+            let mut found = events
+                .iter()
+                .filter(|e| e.trigger == Some(handle) && e.kind == kind);
+            let event = found.next().expect("the round emitted this stage");
+            assert!(found.next().is_none(), "duplicate {kind:?}");
+            event
+        };
+        let sent = unique(model, EventKind::EffectDispatched);
+        let other = unique(program, EventKind::EffectDispatched);
+        let receipt = unique(model, EventKind::EffectRejected);
+        assert_eq!(sent.at_us, other.at_us);
+        assert!(sent.seq < other.seq);
+        assert_eq!(sent.data["ticket"], click.get());
+        assert_eq!(other.data["ticket"], press.get());
+        assert_eq!(receipt.data["ticket"], click.get());
+        assert!(sent.at_us < receipt.at_us);
+        let timeline = &unique(model, EventKind::Other("round.timeline".into())).data;
+        assert_eq!(timeline["commit_start_us"], sent.at_us);
+        assert_eq!(timeline["receipt_us"], receipt.at_us);
+        assert_eq!(timeline["commit_end_us"], json!(null));
+        assert_eq!(timeline["first_action_us"], sent.at_us);
+        assert_eq!(unique(model, EventKind::RoundFirstAction).at_us, sent.at_us);
+    }
+}
+
+#[test]
+fn model_device_timeline_pairs_the_first_dispatch_with_its_own_late_receipt() {
+    for (reply, terminal) in [
+        (ActScript::applied(), EventKind::EffectApplied),
+        (ActScript::rejected("refused"), EventKind::EffectRejected),
+        (ActScript::uncertain("unknown"), EventKind::EffectUncertain),
+    ] {
+        let (mut f, transport) = manual_fixture();
+        f.device.hold_acts(true);
+        let mut config = model(Protocol::Functions);
+        single_round(&mut config);
+        f.register(0, Ring::Reactor, config);
+        assert_eq!(fire(&mut f.host, f.now), 1);
+        let sink = transport.sink(0);
+        assert!(sink.send(TransportEvent::FunctionArgsDone {
+            call_id: "a".into(), name: "display".into(), arguments: r#"{"text":"local"}"#.into(),
+        }));
+        assert!(f.until(|f| !f.events(&EventKind::EffectApplied).is_empty()));
+        let local = f.events(&EventKind::EffectApplied)[0].at_us;
+        assert!(sink.send(sealed_click("b", 11)));
+        assert!(f.until(|f| !f.device.held_tickets().is_empty()));
+        let ticket = f.device.held_tickets()[0];
+        let sent = &f.events(&EventKind::EffectDispatched)[0];
+        assert_eq!(sent.data["ticket"], ticket.get());
+        assert!(local < sent.at_us);
+        // A concurrent capture on another resource completes before the click.
+        assert!(sink.send(TransportEvent::FunctionArgsDone {
+            call_id: "c".into(), name: "capture".into(), arguments: "{}".into(),
+        }));
+        assert!(sink.send(TransportEvent::Completed { usage: None }));
+        assert!(f.until(|f| f.events(&EventKind::EffectApplied).len() == 2));
+        let other = &f.events(&EventKind::EffectApplied)[1];
+        assert!(other.data["ticket"].is_u64());
+        assert_ne!(other.data["ticket"], ticket.get());
+        let pending = &f.host.llm_rounds()[0].timeline;
+        assert_eq!(pending.commit_start_us, Some(sent.at_us));
+        assert_eq!(pending.receipt_us, None);
+        assert_eq!(pending.commit_end_us, None);
+        assert!(f.device.answer_held(ticket, reply));
+        f.settle();
+        let end = f.events(&terminal).into_iter().find(|e| e.data["ticket"] == ticket.get()).unwrap();
+        assert!(other.at_us < end.at_us);
+        let timeline = &f.events(&EventKind::Other("round.timeline".into()))[0].data;
+        assert_eq!(timeline["first_action_us"], local);
+        assert_eq!(timeline["commit_start_us"], sent.at_us);
+        assert_eq!(timeline["receipt_us"], end.at_us);
+        let committed = (terminal != EventKind::EffectRejected).then_some(end.at_us);
+        assert_eq!(timeline["commit_end_us"], json!(committed));
+    }
 }
 
 #[test]
