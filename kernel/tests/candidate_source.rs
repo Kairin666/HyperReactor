@@ -472,8 +472,7 @@ fn frame_jpeg(cx: Option<(i32, i32)>) -> CaptureReply {
     }
 }
 
-#[test]
-fn the_adapter_view_producer_publishes_frames_binds_track_and_clicks_once() {
+fn tracked_world() -> World {
     let device = RecordingDevice::new(scene_at(1, 1, 1.0));
     device.set_candidate_items(vec![item(1, "Go", 80, 60, 40, 20, 1)]);
     for _ in 0..4 { device.script_capture(frame_jpeg(Some((100, 70)))); }
@@ -492,7 +491,149 @@ fn the_adapter_view_producer_publishes_frames_binds_track_and_clicks_once() {
             max_error_px: 48,
         }],
     };
-    let mut world = World::with_device_and_vision(device, feed(true), vision);
+    World::with_device_and_vision(device, feed(true), vision)
+}
+
+#[test]
+fn final_tool_call_uses_the_published_candidate_without_starting_another_refresh() {
+    check_final_tool_call("any", false, None);
+}
+
+#[test]
+fn final_tool_call_uses_the_bound_track_without_another_capture() {
+    check_final_tool_call("track", false, None);
+}
+
+#[test]
+fn once_tool_call_stops_candidate_refreshes_during_the_device_wait() {
+    check_final_tool_call("any", true, None);
+}
+
+#[test]
+fn once_tool_call_stops_track_captures_during_the_device_wait() {
+    check_final_tool_call("track", true, None);
+}
+
+#[test]
+fn final_tool_call_loses_its_observation_on_revocation_even_while_waiting() {
+    check_final_tool_call("any", false, Some(Rights::VIEW));
+    check_final_tool_call("track", true, Some(Rights::HID));
+}
+
+fn check_final_tool_call(name: &str, once: bool, revoke: Option<Rights>) {
+    use hyperreactor_kernel::contract::{ConfigVersion, Status, config::RenewMode};
+    let mut world = tracked_world();
+    let h = world.host.tool_handle(name).unwrap();
+    let mut config = (**world.host.kernel().config(h).unwrap()).clone();
+    if once {
+        config.lifecycle.renew_mode = RenewMode::Once;
+    } else {
+        config.limits.max_fires = Some(1);
+    }
+    world
+        .host
+        .kernel_mut()
+        .replace_config(
+            h,
+            Arc::new(config),
+            ConfigVersion::new(2).unwrap(),
+            world.clock.now(),
+        )
+        .unwrap();
+    let candidates = world.host.candidate_stats().published;
+    let frames = world.host.vision_stats().published;
+    assert!(
+        world.pump_until(|w| w.host.candidate_stats().published > candidates
+            && w.host.vision_stats().published > frames
+            && w.host.tools().track("go").is_some())
+    );
+    let counts = |host: &Host| {
+        (
+            host.candidate_stats().requests,
+            host.vision_stats().requests,
+        )
+    };
+    let before = counts(&world.host);
+    world.device.hold_acts(true);
+    let turn = world.turn();
+    let args = if name == "any" {
+        json!({"task":"last","count":1})
+    } else {
+        json!({"track":"go"})
+    };
+    let (round, reply) = world
+        .host
+        .signal_tool(name, &turn, args, world.clock.now())
+        .expect("last tool call admitted");
+    assert!(
+        world.pump_until(|w| !w.device.acts().is_empty() || w.host.rounds().get(round).is_none())
+    );
+    assert_eq!(
+        world.device.acts().len(),
+        1,
+        "the last admitted {name} uses its live observation"
+    );
+    assert!(world.host.rounds().get(round).is_some());
+    // Cross multiple refresh intervals and the candidate request timeout
+    // even if a previous sample was already in flight.
+    for _ in 0..5 {
+        world.tick(30_000);
+    }
+    assert!(world.host.rounds().get(round).is_some());
+    let after = counts(&world.host);
+    if name == "any" {
+        assert_eq!(
+            after.0, before.0,
+            "no new candidate requests during the last call"
+        );
+    } else {
+        assert_eq!(after.1, before.1, "no new captures during the last call");
+        assert!(
+            after.0 > before.0,
+            "the other candidate producer remains live"
+        );
+    }
+    let has_observation = |host: &Host| match name {
+        "any" => host.tools().candidates().is_some(),
+        "track" => host.tools().track("go").is_some(),
+        _ => unreachable!(),
+    };
+    assert!(has_observation(&world.host));
+    if let Some(rights) = revoke {
+        assert!(
+            world
+                .host
+                .kernel_mut()
+                .revoke(None, h, rights, |_, _, _| true)
+        );
+        world.tick(1_000);
+        assert!(!has_observation(&world.host));
+        assert!(world.host.rounds().get(round).is_some());
+    }
+    world.device.start_acts();
+    assert!(world.pump_until(|w| w.host.rounds().get(round).is_none()));
+    assert!(matches!(
+        reply.poll(world.host.kernel(), &turn),
+        hyperreactor_kernel::signals::Poll::Returned(_)
+    ));
+    world.host.kernel_mut().fail(turn);
+    world.tick(30_000);
+    assert_eq!(world.device.acts().len(), 1);
+    assert!(!has_observation(&world.host));
+    if once {
+        assert!(world.host.kernel().state(h).is_none());
+    } else {
+        let state = world.host.kernel().state(h).unwrap();
+        assert_eq!(state.status(), Status::Exhausted);
+        assert_eq!(state.fires(), 1);
+        assert_eq!(state.remaining_fires(), Some(0));
+        assert_eq!(state.inflight(), 0);
+    }
+}
+
+#[test]
+fn the_adapter_view_producer_publishes_frames_binds_track_and_clicks_once() {
+    let mut world = tracked_world();
     assert!(world.pump_until(|w| w.host.tools().track("go").is_some()), "the production view producer bound the track");
     let vs = world.host.vision_stats().clone();
     assert!(vs.published >= 1 && vs.track_bound >= 1, "{vs:?}");
