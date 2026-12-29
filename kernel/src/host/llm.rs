@@ -2046,9 +2046,8 @@ fn apply_context_edits(
 /// point; the source point is never modified. With an archive wired the edit is
 /// published as an immutable archive node for the host root on the node the
 /// prefix was archived under, and the Trigger's mapped head moves to it; the
-/// source node and its parent stay unchanged. Without an archive (or when the
-/// edit does not fit the prefix, which is reported) nothing is changed and the
-/// caller keeps the unedited prefix.
+/// source node and its parent stay unchanged. Without an archive only the
+/// in-memory prefix changes. A refused edit leaves the prefix intact.
 fn edited_context_point(
     host: &mut Host,
     source: Handle,
@@ -2057,7 +2056,7 @@ fn edited_context_point(
     now: u64,
 ) -> Option<(Arc<crate::prompt::CachePoint>, Option<i64>)> {
     let items: Vec<Value> = point.items().cloned().collect();
-    if apply_context_edits(&items, ops).is_none() {
+    let Some(edited) = apply_context_edits(&items, ops) else {
         host.bus.emit(
             now,
             EventKind::Other("context.edit.refused".to_owned()),
@@ -2066,10 +2065,11 @@ fn edited_context_point(
             json!({"reason": "the edit runs past the end of the committed prefix"}),
         );
         return None;
-    }
+    };
     #[cfg(feature = "sqlite")]
     if host.archive().is_wired() {
         use crate::archive_host::{EditOp as ArchiveEditOp, RoundRef};
+        drop(edited); // The archive validates its own splice against the stored prefix.
         // The round's commit is handed to the archive writer asynchronously;
         // a bounded wait lets the new branch node become visible so the edit
         // can hang under it. A writer that is slow or failed is reported, not
@@ -2114,7 +2114,16 @@ fn edited_context_point(
     }
     // Without an archive the edit is a purely derived immutable point: the
     // committed prefix it was derived from stays untouched.
-    let edited = apply_context_edits(&items, ops)?;
+    if !crate::prompt::has_complete_tool_pairs(&edited) {
+        host.bus.emit(
+            now,
+            EventKind::Other("context.edit.refused".to_owned()),
+            Some(source),
+            None,
+            json!({"reason": "the edited prefix contains an unpaired tool call or result"}),
+        );
+        return None;
+    }
     crate::prompt::CachePoint::committed(edited, point.core.as_ref().clone(), point.protocol)
         .map(|point| (point, None))
 }
