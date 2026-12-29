@@ -136,8 +136,8 @@ Preparing → Executing → Draining → Committing → Finished
 | `Press{code}` | `act press`，`text` 为键名 |
 | `KeyUp{code}` | `act key_up` |
 | `HoldKey{code}` | `act hold_key` |
-| `HoldButton{button}` | `act hold_button`，`text` 为按钮名 |
-| `ButtonUp{button}` | `release`（不是 act） |
+| `HoldButton{button}` | `act hold_button`，`text` 只支持 `left`、`right` 和 `middle` |
+| `ButtonUp{button}` | `release`，只释放指定的左、右或中键。两种按钮动作的 `x1`、`x2` 都在派发前拒绝，不影响已按住的中键 |
 | `Move` | `act move`（`restore`） |
 | `Drag` | `act drag`（`from` 起点 + `at` 终点） |
 | `DragObject` | `act drag`（`object_id` 源 + `at` 终点）。声明 `target_visible` 时，来源对象和放置坐标都必须可见。 |
