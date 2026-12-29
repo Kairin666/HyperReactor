@@ -1512,9 +1512,11 @@ impl Host {
     /// Preserve the current observation for that turn, subject to the same
     /// authority and freshness checks. A final turn cannot request more data.
     fn tool_feed_access(&self, name: &str, now: u64) -> Option<ToolFeedAccess> {
+        Self::tool_feed_access_for(self.harness.kernel(), self.tool_handle(name)?, now)
+    }
+
+    fn tool_feed_access_for(kernel: &Kernel, handle: Handle, now: u64) -> Option<ToolFeedAccess> {
         use crate::Rights;
-        let handle = self.tool_handle(name)?;
-        let kernel = self.harness.kernel();
         let slot = kernel.lookup(handle)?;
         if slot.state != crate::State::Running || slot.stopped || slot.run_revoked
             || crate::triggers::halted(slot)
@@ -4023,17 +4025,23 @@ impl Host {
                 BridgeEvent::Scene(info) => {
                     let initial = !self.scene.observed;
                     let previous_epoch = self.scene.epoch;
+                    let previous_revision = self.scene.revision;
                     if self.scene.observe(info, now) {
                         let epoch_changed = !initial && previous_epoch != self.scene.epoch;
                         self.on_scene_changed(now, initial, epoch_changed);
+                    } else if previous_revision != self.scene.revision {
+                        self.reset_tool_observations(now, "scene or revision changed");
                     }
                 }
                 BridgeEvent::Event(adapter_event) => {
                     let initial = !self.scene.observed;
                     let previous_epoch = self.scene.epoch;
+                    let previous_revision = self.scene.revision;
                     if self.scene.observe_event(adapter_event, now) {
                         let epoch_changed = !initial && previous_epoch != self.scene.epoch;
                         self.on_scene_changed(now, initial, epoch_changed);
+                    } else if previous_revision != self.scene.revision {
+                        self.reset_tool_observations(now, "scene or revision changed");
                     }
                     // Real user input from the trusted device link feeds the
                     // glyph overlay of later captures. Recorded after the
@@ -5989,6 +5997,18 @@ impl Host {
         self.runners = runners;
     }
 
+    // poll_device can be followed directly by dispatch_effects. Withdraw
+    // observations here even when only the revision moved, without sealing
+    // same-epoch tasks or discarding unrelated events and program inputs.
+    fn reset_tool_observations(&mut self, now: u64, reason: &str) {
+        self.bridge.clear_candidate_metadata();
+        self.withdraw_candidates(now, reason);
+        self.abandon_candidate_pending();
+        self.candidate_feed.last_scene_key = None;
+        self.candidate_feed.next_due_us = now;
+        self.reset_vision_scene(now, reason);
+    }
+
     fn on_scene_changed(&mut self, now: u64, initial_observation: bool, epoch_changed: bool) {
         if !initial_observation {
             self.harness.kernel_mut().expire_program_inputs(None, now);
@@ -5999,15 +6019,13 @@ impl Host {
             // captures are published only through the generation-bound path.
             self.frames.clear();
         }
-        self.bridge.invalidate_candidates(self.scene.epoch);
         self.preroll.invalidate(self.scene.generation, now, &self.bus);
         self.expire_views(now);
         // A different scene identity makes any published candidate snapshot
         // unusable at once: an in-flight lease is refused at final validation
         // and a new call finds no observation. A fresh listing is requested on
         // the next pump pass.
-        self.withdraw_candidates(now, "scene changed");
-        self.abandon_candidate_pending();
+        self.reset_tool_observations(now, "scene changed");
         // A real epoch change closes the dynamic scene before the candidate
         // source becomes None. Old-scene leases then time out as stale (never
         // as current-scene quarantine) and old tasks do not pin this gap.
@@ -6028,8 +6046,6 @@ impl Host {
         // so this cannot accept stale members. A fresh new-scene observation is
         // refreshed at publication (and in the next host pass).
         self.advance_any_lifecycle(now);
-        self.candidate_feed.next_due_us = now;
-        self.reset_vision(now, "scene changed");
         self.reset_change_watch_scene(now, !initial_observation);
         self.harness
             .kernel_mut()
@@ -6060,6 +6076,7 @@ impl Host {
             .tools
             .invalidate_candidates(reason, self.scene.generation);
         if removed {
+            self.bridge.clear_candidate_metadata();
             self.candidate_feed.stats.invalidated += 1;
             self.candidate_feed.stats.last_invalidated = Some(reason.to_owned());
             self.bus.emit(
@@ -6308,7 +6325,7 @@ impl Host {
         };
         self.candidate_feed.request_seq = self.candidate_feed.request_seq.saturating_add(1);
         let request = self.candidate_feed.request_seq;
-        let ticket = self.bridge.request_candidates(roi_request, now);
+        let ticket = self.bridge.request_candidate_feed(roi_request, now);
         self.candidate_feed.pending = Some(PendingCandidateRequest {
             ticket,
             request,
@@ -6498,6 +6515,7 @@ impl Host {
         };
         match self.tools.publish_candidates(&observation) {
             Ok(version) => {
+                self.bridge.cache_candidate_metadata(meta.epoch, &observation.items);
                 self.candidate_feed.stats.published += 1;
                 self.candidate_feed.stats.last_version = Some(version);
                 self.candidate_feed.stats.last_publish_us = Some(now);

@@ -27,6 +27,12 @@ pub struct Identity {
 /// Trusted, frame-synchronized host metadata only. Never supplied by a predictor.
 pub type IdentitySource = Arc<dyn Fn(&Frame, Roi) -> Option<Identity> + Send + Sync>;
 
+/// A host binding can require a second, independently refreshed observation.
+/// Check the measured center immediately before submission and return the
+/// inclusive deadline through which that evidence remains valid.
+pub(crate) type ClickEvidence =
+    Arc<dyn Fn(&crate::Kernel, u64, (i32, i32)) -> Option<u64> + Send + Sync>;
+
 #[derive(Clone, Copy)]
 pub struct Policy {
     /// Physical upper bound per axis, including measurement uncertainty.
@@ -96,6 +102,7 @@ pub struct TrackRef {
     /// Physical action pixels per measured image pixel. Kernel and manual
     /// trackers already use physical pixels. CSS views bind their own DPR.
     action_scale: f64,
+    click_evidence: Option<ClickEvidence>,
     /// Host-published algorithm chosen for this binding (P04). None is a
     /// legacy/manual reference created before algorithm metadata existed.
     algorithm: Option<TrackAlgorithmId>,
@@ -191,6 +198,7 @@ impl Click {
     /// Keep publication serialized with the short inline device submission.
     pub(crate) fn submit(
         &self,
+        kernel: &crate::Kernel,
         resolved: ResolvedClick,
         now: u64,
         start: impl FnOnce(u64) -> bool,
@@ -213,7 +221,11 @@ impl Click {
         self.target
             .icon
             .recheck(hit, &frame, now, self.target.age)?;
-        Some(start(hit.captured_us.saturating_add(self.target.age)))
+        let mut until = hit.captured_us.saturating_add(self.target.age);
+        if let Some(check) = &self.target.click_evidence {
+            until = until.min(check(kernel, now, hit.center())?);
+        }
+        Some(start(until))
     }
 }
 
@@ -281,6 +293,7 @@ impl Tracker {
             age: policy.max_age_us,
             identity: identity.as_ref().map(|(_, key)| *key),
             action_scale: 1.0,
+            click_evidence: None,
             algorithm: None,
             algorithm_live: None,
         };
@@ -332,8 +345,15 @@ impl Tracker {
     /// tracker and its live registry token. Unlike mutating a clone returned
     /// by reference(), this updates the tracker's own reference so vision_feed
     /// can observe revocation on the next frame and unbind the right variant.
-    pub(crate) fn assign_css_view(&mut self, algorithm: TrackAlgorithmId, live: Arc<AtomicBool>, dpr: f64) {
+    pub(crate) fn assign_css_view(
+        &mut self,
+        algorithm: TrackAlgorithmId,
+        live: Arc<AtomicBool>,
+        dpr: f64,
+        evidence: ClickEvidence,
+    ) {
         self.reference.action_scale = dpr;
+        self.reference.click_evidence = Some(evidence);
         self.reference.assign_algorithm(algorithm, live);
     }
     pub fn state(&self) -> State {
@@ -738,6 +758,7 @@ pub mod continuous {
                 age: policy.max_age_us,
                 identity: identity.as_ref().map(|(_, key)| *key),
                 action_scale: 1.0,
+                click_evidence: None,
                 algorithm: None,
                 algorithm_live: None,
             };

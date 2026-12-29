@@ -8,7 +8,7 @@ use crate::{
     frames::Frame,
     host::{program::tools, tracking::TrackAlgorithmId},
     roi::Roi,
-    tracking::{Identity, IdentitySource, Policy as TrackPolicy, Tracker},
+    tracking::{ClickEvidence, Identity, IdentitySource, Policy as TrackPolicy, Tracker},
     vision::Icon,
 };
 use serde_json::json;
@@ -19,6 +19,39 @@ use std::time::Instant;
 // Follow the change watcher: embedded devices supply tightly packed RGBA8
 // when the browser JPEG codec is not compiled into the host.
 const VIEW_FORMAT: &str = if cfg!(feature = "browser-host") { "jpeg" } else { "raw" };
+
+fn listing_deadline(
+    kernel: &crate::Kernel,
+    snapshot: &tools::CandidateSnapshot,
+    now: u64,
+    max_age_us: u64,
+) -> Option<u64> {
+    let mut until = snapshot.captured_us.saturating_add(max_age_us);
+    if snapshot.origin == tools::CandidateOrigin::AdapterDom {
+        let issuer = snapshot.issuer?;
+        Host::tool_feed_access_for(kernel, issuer, now)?;
+        if let Some(expiry) = kernel.config(issuer)?.limits.expires_at_us {
+            until = until.min(expiry.saturating_sub(1));
+        }
+    }
+    if let Some(issuer) = snapshot.issuer
+        && !kernel.permits(issuer, snapshot.required)
+    {
+        return None;
+    }
+    (snapshot.captured_us <= now && now <= until).then_some(until)
+}
+
+fn confirms_center(snapshot: &tools::CandidateSnapshot, identity: Identity, center: (i32, i32)) -> bool {
+    snapshot.scene.namespace == identity.namespace
+        && snapshot.scene.epoch == identity.generation
+        && snapshot.items.iter().any(|item| {
+            item.object_id == identity.object
+                && item.generation == identity.generation
+                && i64::from(item.x) + i64::from(item.w / 2) == i64::from(center.0)
+                && i64::from(item.y) + i64::from(item.h / 2) == i64::from(center.1)
+        })
+}
 
 /// Observable accounting of the adapter-view producer.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -82,6 +115,7 @@ struct TrackTemplate {
     dpr: f64,
     policy: TrackPolicy,
     source: Option<IdentitySource>,
+    evidence: ClickEvidence,
     handle: crate::Handle,
     identity: Identity,
 }
@@ -156,6 +190,12 @@ impl Host {
             self.tools.unbind_track(&track.name);
         }
         self.vision.active.clear();
+    }
+
+    pub(super) fn reset_vision_scene(&mut self, now: u64, reason: &str) {
+        self.reset_vision(now, reason);
+        self.vision.scene_key = None;
+        self.vision.next_due_us = now;
     }
 
     /// Drop every view-derived track because its scene, authority or device is
@@ -529,7 +569,10 @@ impl Host {
                 guard.clone()
             };
             let Some(snapshot) = snapshot else { return; };
-            if snapshot.scene.epoch != self.scene.epoch || snapshot.items.is_empty() {
+            let candidate_age = self.candidate_max_age_us();
+            if snapshot.scene.epoch != self.scene.epoch || snapshot.items.is_empty()
+                || listing_deadline(self.kernel(), &snapshot, publish_now, candidate_age).is_none()
+            {
                 return;
             }
             let default_chosen = self.tracking.default_resolved().ok().map(|resolved| resolved.id);
@@ -572,14 +615,24 @@ impl Host {
                 let Some(icon) = Icon::bgra(binding.icon_px, binding.icon_px, patch_pixels, 18).map(Arc::new) else { continue; };
                 let identity = Identity { namespace: snapshot.scene.namespace, object: item.object_id, generation: item.generation };
                 let source_cell = cell.clone();
-                let source_identity = identity;
-                let source = Arc::new(move |_frame: &Frame, hit: Roi| -> Option<Identity> {
+                let source = Arc::new(move |frame: &Frame, hit: Roi| -> Option<Identity> {
                     let guard = source_cell.try_lock().ok()?;
                     let snapshot = guard.as_ref()?;
-                    let item = snapshot.items.iter().find(|item| item.object_id == source_identity.object && item.generation == source_identity.generation && snapshot.scene.namespace == source_identity.namespace)?;
-                    let expected_center = (item.x + (item.w / 2) as i32, item.y + (item.h / 2) as i32);
+                    if frame.captured_us() > snapshot.captured_us.saturating_add(candidate_age) {
+                        return None;
+                    }
                     let center = hit.desktop(hit.dimensions().0 / 2, hit.dimensions().1 / 2)?;
-                    (center == expected_center).then_some(source_identity)
+                    confirms_center(snapshot, identity, center).then_some(identity)
+                });
+                // The listing can change between image observations, including
+                // while a click waits for the pointer. A newer observation of
+                // the same object at the measured center is still sufficient.
+                let evidence_cell = cell.clone();
+                let evidence: ClickEvidence = Arc::new(move |kernel, now, center| {
+                    let guard = evidence_cell.try_lock().ok()?;
+                    let snapshot = guard.as_ref()?;
+                    let until = listing_deadline(kernel, snapshot, now, candidate_age)?;
+                    confirms_center(snapshot, identity, center).then_some(until)
                 });
                 let policy = TrackPolicy {
                     speed_px_s: binding.speed_px_s,
@@ -603,7 +656,7 @@ impl Host {
                 // Write chosen + live token into the tracker's OWN reference
                 // (not a clone), then publish a clone. active observes the
                 // internal token to detect disable/remove on the next frame.
-                tracker.assign_css_view(chosen.clone(), live, pending.dpr);
+                tracker.assign_css_view(chosen.clone(), live, pending.dpr, evidence.clone());
                 let reference = tracker.reference();
                 self.tools.bind_track(binding.name.clone(), reference);
                 self.bus.emit(
@@ -624,6 +677,7 @@ impl Host {
                     dpr: pending.dpr,
                     policy,
                     source: Some(source),
+                    evidence,
                     handle: track_handle,
                     identity,
                 });
@@ -661,7 +715,7 @@ impl Host {
         // Same rule as proactive bindings: store chosen/live inside the
         // ActiveTrack's tracker so its next-frame live check can revoke only
         // this algorithm variant, never another binding for the name.
-        tracker.assign_css_view(algorithm.clone(), live, template.dpr);
+        tracker.assign_css_view(algorithm.clone(), live, template.dpr, template.evidence.clone());
         let reference = tracker.reference();
         let use_primary = *algorithm == self.tracking.default_id
             && self.tools.track(name).is_none_or(|track| !track.algorithm_is_live());

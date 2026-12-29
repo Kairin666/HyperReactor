@@ -379,6 +379,8 @@ let (round, reply) = host.signal_tool("any", &caller_turn, payload, now)?;
 - **冷启动保护。** 候选 feed 启用且尚无快照时，宿主不能假定启动/适配器就绪比首个周期 `first_ms` 快。首个满足候选 feed 条件的 `step` 记下 `cold_start_since_us`；只要尚无快照且签发 Trigger 仍有 VIEW|HID、设备在线未紧停，契约配置的 **Periodic LLM Trigger** 在该步起 `tools.candidates.timeout_ms` 内被调度器跳过：due 保留、不消耗次数、不做 admission/fire，也不让 `next_wake_us` 空转；`next_wake_us` 同时给出该有界宽限到期时刻。同一 drive 仍照常拉取场景并发出第一个 candidates 请求；首个合法快照一旦发布（下一 step 的 poll_device 可见），下一 step 立即按原 due 触发模型轮，任何/track 已有真实观测。若宽限到期仍无快照，则恢复原调度语义：逾期周期轮照常触发并由 any/track fail-closed 拒绝（有界等待，不永久饿死）。首次快照发布、feed 关闭、失权、紧停或断开都会清除锚点；场景失效后重新拉取期间再次适用本轮宽限。该保护只影响显式开启 `tools.candidates` 时的契约 Periodic LLM 实例，不改外部/信号/Condition/Once 或其他程序 Trigger，也不改变 candidate 回包校验。
 - **观测与性能。** 宿主线程只做有界本地校验与一次整值交换，不等待网络、截图或锁外推理；设备泵因候选/采集 ticket 保持在途而继续轮询。`candidate.requested / candidate.published / candidate.rejected / candidate.invalidated` 事件与 `Host::candidate_stats()` 记录 `requests, answers, published, rejected, invalidated, abandoned, last_request_us, last_answer_us, last_fetch_us, last_publish_us, last_captured_us, last_age_us, last_version, last_count, last_epoch, last_revision, last_dpr, last_roi, last_request, last_reject_code, last_reject, last_invalidated`。预约时的快照年龄由 `tools.candidates.max_age_ms` 约束（`Host::candidate_max_age_us`），超龄拒绝。
 
+**场景修订与对象信息。** `Host::poll_device` 收到新修订号时立即撤回候选和追踪绑定、放弃在途采样，并清除设备桥用于对象安全检查的旧信息。即使随后直接调用 `dispatch_effects`，旧观测也不能用于新修订。仅修订号变化时保留当前代次、任务账本和无关事件。宿主采样经过完整校验并发布后才更新设备桥的对象信息。直接调用 `DeviceBridge::request_candidates` 仍可查询对象信息，回包必须匹配在途票号、当前页面代次与修订号。
+
 **适配器视图生产者（track）。** 启用 `tools.vision.enabled` 后，`Host::pump_vision` 按 `scale=css` 采集 `tools.vision.roi` 指定的区域，未指定时采集整视口。等待上限为 `timeout_ms`。两种构建都要求回包格式和尺寸与请求一致，最多 4,000,000 像素。
 
 - 启用 `browser-host` 的宿主请求 JPEG，压缩数据上限为 4 MiB。
@@ -389,6 +391,8 @@ let (round, reply) = host.signal_tool("any", &caller_turn, payload, now)?;
 `Host::ingest_vision_capture` 将转换后的 BGRA 写入 `ToolState::view` 帧池。格式或尺寸不符会返回 `bad_frame`，解码失败或原始像素长度不符会返回 `decode_failed`，超限返回 `frame_too_large`。拒绝时不发布视图。`Host::vision_stats()` 记录采集、年龄、锁等待和拒绝原因。
 
 视图中的图标复核、`TrackRef::position` 和 `vision.track_bound` 事件都使用视口 CSS 像素。宿主绑定的追踪动作在入队和最终预约时分别用最新测量中心乘以该视图的设备像素比，四舍五入到物理像素，供内核检查和派发。设备桥再按场景像素比换回 CSS 坐标。直接用物理像素帧创建的追踪器保持原有单位。
+
+候选列表和图像各有时限。使用候选身份绑定的追踪器在提交点击前，还会核对当前列表的签发权限、采样年龄、命名空间、对象、代次和中心。等待指针期间若同一对象在原位刷新，点击仍可继续。若候选被撤回、对象被替换或位置已变，旧测量不能发出点击。候选年龄等于 `tools.candidates.max_age_ms` 时仍可用，超出即拒绝，即使图像仍然有效。此检查只尝试读取一次本地快照，读取失败也会拒绝。
 
 已绑定的 tracker 在同一帧上调用 `observe`。未绑定的 `tools.vision.tracks[]` 按精确 `label` 从最近候选快照取得对象身份（namespace/object/generation）与中心，提取 `icon_px` 方形图标。`tracking::Tracker::start` 要求图标命中中心与当前候选中心一致，成功后通过 `ToolState::bind_track(name, reference)` 绑定。点击使用跟踪到的测量位置。场景变化、签发 `track` 的 Trigger 失去 VIEW/HID、断开或急停都会解除绑定并清空在途采集。可查看 `vision.requested`、`vision.frame`、`vision.track_bound`、`vision.track_lost`、`vision.rejected` 和 `vision.reset` 事件。
 
