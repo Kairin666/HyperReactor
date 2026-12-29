@@ -206,7 +206,7 @@ impl Source {
 
 在 Linux 上，`bench_pool` 用线程和进程 CPU 时钟分别测量提交方与整个进程的耗时。使用 `--load` 时，进程 CPU 包含额外负载线程。整机忙碌率的计算口径见[等待基准](WAIT.md#6-cpu-与功耗)。
 
-`cargo run --offline --release --all-features --example bench_pool`：两种方法跑同一个空任务，一次一个，量"提交调用前 → 任务体第一行"的延迟；两种方法按 2000 个样本一块交替，避免某一方独占机器状态。
+`cargo run --offline --release --all-features --example bench_pool`：两种方法跑同一个空任务，一次一个，量"提交调用前 → 任务体第一行"的延迟；两种方法每 2000 个样本交替一次，末块只跑剩余的样本。`--samples N` 指每种方法各测 N 次，另有 4000 次线程池预热。例如 `--samples 2500` 会让两种方法各跑一块 2000 次和一块 500 次。
 
 机器：骁龙 X Elite X1E78100，12 逻辑处理器，Windows 11 26300，`aarch64-pc-windows-gnullvm`，Release。样本：每种方法 20000（另有 4000 次预热）。
 

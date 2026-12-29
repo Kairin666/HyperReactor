@@ -66,6 +66,25 @@ fn parse_args() -> Args {
     args
 }
 
+/// Interleave both methods on the same blocks, including the partial last one.
+fn sample_blocks(samples: usize) -> impl Iterator<Item = usize> {
+    (0..samples).step_by(BLOCK).map(move |start| (samples - start).min(BLOCK))
+}
+
+#[test]
+fn sample_budget_includes_only_the_requested_tail() {
+    for (requested, expected) in [
+        (0, vec![]),
+        (1, vec![1]),
+        (BLOCK - 1, vec![BLOCK - 1]),
+        (BLOCK, vec![BLOCK]),
+        (BLOCK + 1, vec![BLOCK, 1]),
+        (2 * BLOCK + 7, vec![BLOCK, BLOCK, 7]),
+    ] {
+        assert_eq!(sample_blocks(requested).collect::<Vec<_>>(), expected);
+    }
+}
+
 /// What one task reports back.
 struct Sample {
     at_start: Instant,
@@ -323,22 +342,21 @@ fn main() {
     let wall_before = Instant::now();
     let mut pool_acc = Accum::default();
     let mut thread_acc = Accum::default();
-    let blocks = args.samples.div_ceil(BLOCK);
-    for _ in 0..blocks {
+    for count in sample_blocks(args.samples) {
         let cpu = sys::process_cpu();
-        for _ in 0..BLOCK {
+        for _ in 0..count {
             let (submitted, sample, caller_cpu_ns) = pool_sample(&pool);
             pool_acc.push(submitted, sample, caller_cpu_ns);
         }
         pool_acc.process_cpu_ns += sys::process_cpu().saturating_sub(cpu).as_nanos() as u64;
 
         let cpu = sys::process_cpu();
-        for _ in 0..BLOCK {
+        for _ in 0..count {
             let (submitted, sample, caller_cpu_ns) = thread_sample();
             thread_acc.push(submitted, sample, caller_cpu_ns);
         }
         thread_acc.process_cpu_ns += sys::process_cpu().saturating_sub(cpu).as_nanos() as u64;
-        thread_acc.threads += BLOCK as u64;
+        thread_acc.threads += count as u64;
     }
     let wall = wall_before.elapsed();
     let after = sys::system_busy();
