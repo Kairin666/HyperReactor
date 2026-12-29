@@ -2,6 +2,7 @@
 use crate::{Handle, Kernel, Rights, Turn};
 use crate::{
     frames::{Frame, FramePool},
+    host::round::ManagedInputEvidence,
     programs::Cancellation,
     roi::Roi,
     triggers::Target,
@@ -267,6 +268,36 @@ impl Reply {
         }
     }
 }
+
+/// Carry a caller's earliest frame observation, absolute action deadline and
+/// issuance generation onto a Program child. Every value only tightens: a
+/// child that already holds earlier evidence keeps it, and a later read can
+/// never re-arm or upgrade the inherited provenance.
+pub(crate) fn propagate_caller_evidence(
+    caller: &Turn,
+    child: &mut Turn,
+    issued_generation: Option<u64>,
+) {
+    if let Some(deadline) = caller.action_deadline_us() {
+        let at = caller.evidence_us().unwrap_or(caller.opportunity_us());
+        let oldest = child.evidence_us().map_or(at, |old| old.min(at));
+        let until = child
+            .evidence_deadline_us()
+            .map_or(deadline, |old| old.min(deadline));
+        child.set_evidence(Some(oldest), Some(until));
+    } else if let Some(at) = caller.evidence_us() {
+        let oldest = child.evidence_us().map_or(at, |old| old.min(at));
+        let until = child.evidence_deadline_us();
+        child.set_evidence(Some(oldest), until);
+    }
+    if let Some(generation) = issued_generation {
+        let held = child
+            .evidence_generation()
+            .map_or(generation, |old| old.min(generation));
+        child.set_evidence_generation(Some(held));
+    }
+}
+
 impl Kernel {
     /// Pin the exact snapshot now. Caller authority is rechecked at send time.
     pub fn frame_ref(&self, caller: &Turn, pool: &FramePool) -> Option<ResourceRef> {
@@ -314,7 +345,7 @@ impl Kernel {
         scene_epoch: u64,
         scene_generation: u64,
         now: u64,
-    ) -> Option<()> {
+    ) -> Option<ManagedInputEvidence> {
         let frame = store.latest_in_scene(scene_epoch, scene_generation)?;
         if !self.can_execute(turn) || !self.permits(turn.source, Rights::VIEW)
             || turn.has_frame_argument() || frame.scene != scene_epoch
@@ -348,6 +379,7 @@ impl Kernel {
         let generation = turn.evidence_generation().map_or(scene_generation, |old| old.min(scene_generation));
         turn.set_evidence(Some(oldest), Some(deadline));
         turn.set_evidence_generation(Some(generation));
+        let adopted = ManagedInputEvidence { oldest_us: oldest, deadline_us: deadline, generation };
         let deadline_us = turn.action_deadline_us();
         let message = turn.signal.get_or_insert_with(|| Box::new(Message {
             from: None, args: Value::Null, resource: None, tiles: Vec::new(), tx: None,
@@ -358,10 +390,13 @@ impl Kernel {
             frame: FrameBody::Program(frame),
             region: Some(region),
             origin: ResourceOrigin::Pinned,
-            generation: Some(scene_generation),
+            // The adopted generation is already the minimum against prior
+            // evidence. Tag the resource with it, not the newer scene into
+            // which a tainted invocation happens to have attached.
+            generation: Some(generation),
             deadline_us,
         });
-        Some(())
+        Some(adopted)
     }
 
     /// The program runner verifies that this immutable snapshot was
@@ -597,7 +632,15 @@ impl Kernel {
         // just its capture-age deadline: validity and inherited deadlines from
         // an upstream call are both already folded into action_deadline_us.
         let effective_deadline = caller.action_deadline_us();
-        if resource.is_some() && effective_deadline.is_some_and(|deadline| now >= deadline) {
+        // Any invocation that carries frame evidence is tainted, whichever
+        // target kind owns its current turn (Program, Function, Kernel, Macro
+        // or LLM). It cannot evade the inherited hard deadline by issuing a
+        // plain call with no frame resource. Evidence-free RPC/model paths do
+        // not enter this branch.
+        let tainted_caller = caller.has_frame_evidence();
+        if (resource.is_some() || tainted_caller)
+            && effective_deadline.is_some_and(|deadline| now >= deadline)
+        {
             return None;
         }
         let issued_generation = resource
@@ -647,28 +690,16 @@ impl Kernel {
             return None;
         }
         let mut child = deliver(self)?;
+        // A delegated frame carries the caller's evidence. So does any plain
+        // call issued by a tainted invocation, including Macro/LLM turns that
+        // relay an inherited Program capability: the child inherits the
+        // earliest capture anchor, absolute action deadline and issuance
+        // generation, never a later or weaker value. Evidence-free callers do
+        // not enter this propagation path.
+        if resource.is_some() || tainted_caller {
+            propagate_caller_evidence(caller, &mut child, issued_generation);
+        }
         if resource.is_some() {
-            // A delegated frame carries the caller's evidence: the oldest
-            // capture anchor and the absolute action deadline (evidence age
-            // and validity combined). The child cannot outlive either, and
-            // its own actions become Stale at that deadline.
-            if let Some(deadline) = effective_deadline {
-                let at = caller.evidence_us().unwrap_or(caller.opportunity_us());
-                let oldest = child.evidence_us().map_or(at, |old| old.min(at));
-                let until = child
-                    .evidence_deadline_us()
-                    .map_or(deadline, |old| old.min(deadline));
-                child.set_evidence(Some(oldest), Some(until));
-            }
-            // Keep the issuance generation explicit. An old-scene reference
-            // can never be laundered into the scene current at dispatch time;
-            // later fresh reads keep the earliest generation (min).
-            if let Some(generation) = issued_generation {
-                let held = child
-                    .evidence_generation()
-                    .map_or(generation, |old| old.min(generation));
-                child.set_evidence_generation(Some(held));
-            }
             // One root per source generation. Revocation sets a flag without
             // walking queues. The child keeps its own trigger and route guards.
             let root = self.slots[caller.source.slot]
@@ -950,10 +981,12 @@ mod tests {
         assert!(exact.evidence_generation().is_none());
 
         let mut fresh = turn(source, Some(Arc::new(feed_config(400))), T, None, None, None, None);
-        assert!(
-            kernel
-                .attach_managed_input(&mut fresh, &store, 1, 1, T + 400 * MS - 1)
-                .is_some()
+        let fresh_evidence = kernel
+            .attach_managed_input(&mut fresh, &store, 1, 1, T + 400 * MS - 1)
+            .expect("fresh auto-attach");
+        assert_eq!(
+            fresh_evidence,
+            ManagedInputEvidence { oldest_us: T, deadline_us: T + 400 * MS, generation: 1 }
         );
         assert_eq!(fresh.evidence_generation(), Some(1));
         assert_eq!(fresh.evidence_deadline_us(), Some(T + 400 * MS));
@@ -1018,19 +1051,86 @@ mod tests {
             Some(1),
             None,
         );
-        assert!(
-            kernel
-                .attach_managed_input(&mut tainted, &store, 1, 2, T)
-                .is_some()
-        );
+        let tainted_evidence = kernel
+            .attach_managed_input(&mut tainted, &store, 1, 2, T)
+            .expect("tainted auto-attach");
         assert_eq!(
-            tainted.evidence_generation(),
+            tainted_evidence.generation, 1,
+            "the returned adopted generation is the earliest, never the current scene's G2"
+        );
+        assert_eq!(tainted.evidence_generation(), Some(1), "the earliest issuance generation must not be overwritten upward");
+        let attached = tainted.signal.as_ref().unwrap().resource.as_ref().unwrap();
+        assert_eq!(
+            attached.generation,
             Some(1),
-            "the earliest issuance generation must not be overwritten upward"
+            "the resource carries the adopted generation rather than re-signing as G2"
         );
-        assert!(
-            !kernel.frame_argument_live(&tainted, T, Some(2)),
-            "fresh attach cannot re-arm a round tainted by old-scene evidence"
+        assert!(!kernel.frame_argument_live(&tainted, T, Some(2)), "fresh attach cannot re-arm a round tainted by old-scene evidence");
+
+        // Generation zero is a real valid generation, not an absent marker.
+        let mut zero = turn(source, Some(Arc::new(feed_config(400))), T, None, None, Some(0), None);
+        let zero_evidence = kernel
+            .attach_managed_input(&mut zero, &store, 1, 2, T)
+            .expect("generation zero remains valid evidence");
+        assert_eq!(zero_evidence.generation, 0);
+        assert_eq!(zero.evidence_generation(), Some(0));
+        let attached = zero.signal.as_ref().unwrap().resource.as_ref().unwrap();
+        assert_eq!(attached.generation, Some(0));
+    }
+
+    #[test]
+    fn inherited_evidence_uses_minima_and_never_clears_a_childs_earlier_evidence() {
+        let mut kernel = Kernel::new(1);
+        let source = kernel.register(0, Rights::ALL).unwrap();
+        let parent = turn(
+            source,
+            None,
+            T + 20 * MS,
+            Some(T + 20 * MS),
+            Some(T + 900 * MS),
+            Some(2),
+            None,
         );
+        let mut fresh = turn(source, None, T + 20 * MS, None, None, None, None);
+        propagate_caller_evidence(&parent, &mut fresh, parent.evidence_generation());
+        assert_eq!(fresh.evidence_us(), Some(T + 20 * MS));
+        assert_eq!(fresh.evidence_deadline_us(), Some(T + 900 * MS));
+        assert_eq!(fresh.evidence_generation(), Some(2));
+
+        let mut earlier = turn(
+            source,
+            None,
+            T,
+            Some(T),
+            Some(T + 400 * MS),
+            Some(1),
+            None,
+        );
+        let parent_late = turn(
+            source,
+            None,
+            T + 20 * MS,
+            Some(T + 20 * MS),
+            Some(T + 900 * MS),
+            Some(2),
+            None,
+        );
+        propagate_caller_evidence(&parent_late, &mut earlier, parent_late.evidence_generation());
+        assert_eq!(earlier.evidence_us(), Some(T), "a later parent never replaces an earlier anchor");
+        assert_eq!(earlier.evidence_deadline_us(), Some(T + 400 * MS), "a later parent never extends the child deadline");
+        assert_eq!(earlier.evidence_generation(), Some(1), "a later parent never raises an earlier generation");
+
+        let mut child_only = turn(
+            source,
+            None,
+            T + 20 * MS,
+            Some(T + 10 * MS),
+            Some(T + 300 * MS),
+            Some(1),
+            None,
+        );
+        propagate_caller_evidence(&parent_late, &mut child_only, parent_late.evidence_generation());
+        assert_eq!(child_only.evidence_deadline_us(), Some(T + 300 * MS));
+        assert_eq!(child_only.evidence_generation(), Some(1));
     }
 }

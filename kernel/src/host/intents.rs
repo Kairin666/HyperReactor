@@ -469,6 +469,40 @@ fn effect_intent(
     effect: &Effect,
     now: u64,
 ) {
+    // Plain raw device effects from model protocols (Functions tool chunks and
+    // Compact/Symbol deltas) are outbound actions. The refreshed caller twin
+    // carries the model's own image evidence and any inherited minima.
+    // If it records an evidence generation Some(g) that differs from the
+    // current scene.generation, refuse before action allow-checks, dependency
+    // parking or kernel enqueue: the effect cannot enter a successor scene.
+    // Evidence whose evidence_generation() is None does not trigger this top
+    // gate, even after the scene moves; the ordinary checks below still apply.
+    // A plainly time-expired raw effect that passes the ordinary preceding
+    // checks and is admitted at the kernel enqueue path below stays on the
+    // normal kernel path: it is queued and, when reserve/final dispatch sees
+    // now >= its deadline, settles as Stale with the round's rejection event
+    // and stale-action accounting. Other earlier refusals, dependency parking,
+    // cancellation or existing settlement paths can still decide it first.
+    // Selector effects instead leave through with_turn, tool_effect and
+    // start_call, whose live-evidence gate still refuses them before a call is
+    // created when time or generation has expired. Model macro/define/publish
+    // intents do not use start_call: macro_host::handle_intent has its own
+    // live-evidence gate that refuses them before publication or invocation.
+    // Output-only delivery and explicit KeyUp cleanup keep their own existing
+    // checks, as in the kernel expiry rule; validity alone on an evidence-free
+    // model round keeps its prior path.
+    let cleanup = matches!(effect.op, Op::Speak | Op::Display | Op::Announce | Op::Capture | Op::KeyUp);
+    let generation_moved = round
+        .caller_twin
+        .evidence_generation()
+        .is_some_and(|generation| generation != host.scene().generation);
+    if !cleanup
+        && round.caller_twin.has_frame_evidence()
+        && generation_moved
+    {
+        round.refuse(queued, "stale_frame_evidence");
+        return;
+    }
     let config = round.config.clone();
     if let Some(config) = config.as_deref() {
         if !allowed_action(&config.output.actions, effect) {
@@ -808,6 +842,15 @@ fn signal(
     payload: Value,
     now: u64,
 ) {
+    // A model turn can carry frame evidence: either its own assembled image
+    // bounds or minima inherited from a frame-reading Program/Macro parent.
+    // Signals are outbound relays, so an expired deadline or a generation move
+    // refuses them before route lookup or named fan-out. Validity alone on a
+    // turn with no frame evidence is not taint and keeps the prior path.
+    if turn.has_frame_evidence() && !host.turn_frame_evidence_live(turn, now) {
+        round.refuse(queued, "stale_frame_evidence");
+        return;
+    }
     let model = host.model.is_some();
     let source = turn.source();
     let handle = route_of(turn, to).or_else(|| host.harness().resolve(to).ok());
@@ -974,6 +1017,14 @@ fn start_call(
         args,
         tool_binding,
     } = request;
+    // Model calls are outbound too. Once frame evidence is stale by deadline
+    // or observed generation movement, refuse before permission resolution,
+    // kernel child delivery or pending-call bookkeeping. Validity alone on a
+    // turn with no frame evidence is not taint and keeps the prior path.
+    if turn.has_frame_evidence() && !host.turn_frame_evidence_live(turn, now) {
+        round.refuse(queued, "stale_frame_evidence");
+        return;
+    }
     let model = host.model.is_some();
     let source = turn.source();
     // A tool the host bound is authorized by the binding, but the caller still

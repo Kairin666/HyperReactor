@@ -231,7 +231,7 @@ struct MacroEffectState {
 
 /// Write the attribution fields of a macro effect into one event payload.
 /// Values are only added when present; direct round effects never call this.
-fn add_macro_fields(data: &mut Value, origin: &MacroEffectOrigin, stream: Stream) {
+pub(super) fn add_macro_fields(data: &mut Value, origin: &MacroEffectOrigin, stream: Stream) {
     let (kernel, sequence) = stream.parts();
     let Some(map) = data.as_object_mut() else {
         return;
@@ -676,6 +676,14 @@ impl DeviceBridge {
     pub fn forget_macro_effects(&mut self, invocation: u64) {
         self.macro_effects
             .retain(|entry| entry.origin.invocation != invocation);
+    }
+
+    /// The stable attribution a macro step registered for its kernel stream.
+    pub(super) fn macro_effect_origin(&self, stream: Stream) -> Option<MacroEffectOrigin> {
+        self.macro_effects
+            .iter()
+            .find(|entry| entry.origin.stream == stream)
+            .map(|entry| entry.origin.clone())
     }
 
     /// How a macro effect actually ended; `None` while pending or untracked.

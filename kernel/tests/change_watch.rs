@@ -3209,3 +3209,116 @@ fn jpeg_watcher_rejects_overbudget_wire_and_decoded_frames_without_decoding_or_e
     }), "audit reports decoded RGBA budget rejection before JPEG decode");
     assert!(world.changes().is_empty() && world.transport.requests().is_empty());
 }
+
+#[test]
+fn tainted_change_frame_program_refuses_plain_egress_after_the_sample_deadline() {
+    use hyperreactor_kernel::contract::config::{RenewMode, SignalSpec};
+
+    let base = canvas();
+    let changed = paint(canvas(), 8, 8, 12, 12, [240, 20, 20, 255]);
+    let mut replies = vec![reply(&base); 6];
+    replies.extend(vec![reply(&changed); 120]);
+    let gate = Arc::new(AtomicBool::new(false));
+    let root_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured = Arc::new(Mutex::new(None::<u64>));
+    let subscriber_runs = Arc::new(Mutex::new(0usize));
+    let root_gate = gate.clone();
+    let root_log_body = root_log.clone();
+    let root_captured = captured.clone();
+    let root_runs = subscriber_runs.clone();
+    let root_peer_cell = Arc::new(Mutex::new(None::<Handle>));
+    let root_peer = root_peer_cell.clone();
+    let body = move |ctx: &mut ProgramCtx| {
+        if ctx.source().slot() != 0 {
+            *root_runs.lock().unwrap() += 1;
+            let _ = ctx.reply(json!({"unexpected": true}));
+            return Ok(());
+        }
+        let frame = ctx.change_frame().ok_or("the parent could not read the fresh change sample")?;
+        *root_captured.lock().unwrap() = Some(frame.captured_us);
+        root_log_body.lock().unwrap().push("read".to_owned());
+        while !root_gate.load(Ordering::SeqCst) && !ctx.cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let signal_result = match ctx.signal("tainted", json!({"secret": "CHANGE_SIGNAL_PAYLOAD_MUST_NOT_REACH_AUDIT"})) {
+            Ok(delivered) => format!("signal:{delivered}"),
+            Err(error) => format!("signal-refused:{error:?}"),
+        };
+        root_log_body.lock().unwrap().push(signal_result);
+        let peer = root_peer.lock().unwrap().expect("call peer register was stored");
+        match ctx.call(peer, json!({"secret": "CHANGE_CALL_ARGUMENT_MUST_NOT_REACH_AUDIT"})) {
+            Ok(ticket) => {
+                let answer = ctx.wait_call(ticket);
+                root_log_body.lock().unwrap().push(format!("call-started:{answer:?}"));
+            }
+            Err(error) => root_log_body.lock().unwrap().push(format!("call-refused:{error:?}")),
+        }
+        root_log_body.lock().unwrap().push("done".to_owned());
+        Ok(())
+    };
+    let reg = registry_for_test(Body::Thread(Arc::new(body)));
+    let mut world = World::with_programs(replies, reg);
+    let mut cfg = program_config(1, NoiseFilter::Standard);
+    cfg.lifecycle.renew_mode = RenewMode::Auto;
+    cfg.validity.max_age_ms = None;
+    cfg.capture.feeds[0].window.latest.as_mut().unwrap().max_age_ms = 1000;
+    let mut peer_signal = cfg.clone();
+    peer_signal.source.kind = SourceKind::Signal;
+    peer_signal.source.frame_change = None;
+    peer_signal.source.signal = Some(SignalSpec { name: "tainted".to_owned() });
+    peer_signal.capture.feeds.clear();
+    let mut peer_call_config = peer_signal.clone();
+    peer_call_config.source.signal = Some(SignalSpec { name: "*".to_owned() });
+    peer_call_config.source.call_only = Some(true);
+    let registered_at = world.clock.now();
+    let _observed = world.host.register(1, Ring::Reactor, Rights::ALL, Arc::new(peer_signal), registered_at).expect("Program signal subscriber registers");
+    let peer_call = world.host.register(2, Ring::Reactor, Rights::ALL, Arc::new(peer_call_config), registered_at).expect("Program call peer registers");
+    *root_peer_cell.lock().unwrap() = Some(peer_call);
+    let source = world.register(cfg);
+    let entry = world.host.kernel().resolve(TEST_PROGRAM, "noop").expect("Program entry exists");
+    assert!(world.host.kernel_mut().set_call_grant(source, entry, true));
+    let wall = std::time::Instant::now() + Duration::from_secs(20);
+    while captured.lock().unwrap().is_none() {
+        assert!(std::time::Instant::now() < wall, "the FrameChange Program did not read its triggering sample");
+        let now = world.clock.advance(10 * MS);
+        world.host.step(now);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let captured_us = captured.lock().unwrap().expect("capture time recorded");
+    let deadline = captured_us + 1_000 * MS;
+    assert!(world.clock.now() < deadline, "the change-frame read happened before its 1000ms evidence deadline");
+    let baseline = world.host.bus().snapshot(0).last().map_or(0, |event| event.seq);
+    world.clock.set(deadline);
+    gate.store(true, Ordering::SeqCst);
+    let wall = std::time::Instant::now() + Duration::from_secs(20);
+    while !root_log.lock().unwrap().iter().any(|line| line == "done") {
+        assert!(std::time::Instant::now() < wall, "the tainted change_frame Program did not finish its stale egress attempts");
+        world.host.step(deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let log = root_log.lock().unwrap().clone();
+    assert!(log.iter().any(|line| line == "signal:0"), "stale ordinary signal delivered no child: {log:?}");
+    assert!(log.iter().any(|line| line.starts_with("call-refused:") && line.contains("stale_frame_evidence")), "stale ordinary call returned CallFailed(stale_frame_evidence): {log:?}");
+    assert!(!log.iter().any(|line| line.starts_with("call-started:")), "no call ticket started through the taint: {log:?}");
+    assert_eq!(*subscriber_runs.lock().unwrap(), 0, "neither the signal subscriber nor the granted call peer ran");
+    let after = world.host.bus().snapshot(baseline);
+    assert_eq!(after.iter().filter(|event| event.kind == EventKind::RoundStarted).count(), 0, "change-frame taint started no child round");
+    assert_eq!(after.iter().filter(|event| event.kind == EventKind::EffectQueued).count(), 0, "change-frame taint queued no effect");
+    let refusals: Vec<_> = after.iter().filter(|event| event.kind == EventKind::Other("intent.refused".to_owned())).collect();
+    assert_eq!(refusals.len(), 2, "one audit for each refused change_frame Program egress: {refusals:?}");
+    let mut ops: Vec<&str> = refusals.iter().map(|event| event.data["op"].as_str().unwrap_or_default()).collect();
+    ops.sort_unstable();
+    assert_eq!(ops, ["call", "signal"]);
+    for event in &refusals {
+        assert_eq!(event.trigger, Some(source));
+        assert_eq!(event.data["reason"], "stale_frame_evidence");
+        let serialized = event.data.to_string();
+        assert!(!serialized.contains("MUST_NOT_REACH_AUDIT") && !serialized.contains("secret"), "change_frame egress payload leaked into audit: {serialized}");
+    }
+    for event in &after {
+        let serialized = event.data.to_string();
+        assert!(!serialized.contains("CHANGE_SIGNAL_PAYLOAD_MUST_NOT_REACH_AUDIT") && !serialized.contains("CHANGE_CALL_ARGUMENT_MUST_NOT_REACH_AUDIT"), "refused payload leaked into another event: {serialized}");
+    }
+    assert!(world.device.acts().is_empty(), "no stale change_frame egress reached a device action");
+    world.host.shutdown();
+}

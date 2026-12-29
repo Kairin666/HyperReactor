@@ -3677,6 +3677,12 @@ fn managed_exclusive_refusal_returns_one_cancellation_before_copying_roi() {
 
 #[cfg(windows)]
 #[test]
+fn managed_auto_roi_evidence_wakes_stale_effect() {
+    managed_roi_case("auto_roi_stale");
+}
+
+#[cfg(windows)]
+#[test]
 fn managed_roi_tiles_and_relay() {
     for mode in [
         "forward",
@@ -3696,8 +3702,13 @@ fn managed_roi_tiles_and_relay() {
 #[cfg(windows)]
 fn managed_roi_case(mode: &'static str) {
     let denied = mode == "exclusive_denied";
+    // `auto_roi_stale` is a host-level liveness/evidence case, not part of the
+    // legacy explicit-ROI relay matrix. Its target receives only the frame the
+    // deployer adopts for its configured feed; the caller passes no frame.
+    let auto_stale = mode == "auto_roi_stale";
     let tiled = !denied && mode != "single";
     use hyperreactor_kernel::{
+        contract::config::{FeedSpec, FeedWindow, LatestWindow, Roi as FeedRoi},
         entries::Entry,
         host::program::{ManagedRunner, ProgramRunner},
         managed::{Deployer, Phase, Runtime, TrustLevel},
@@ -3705,24 +3716,76 @@ fn managed_roi_case(mode: &'static str) {
         roi::Roi,
     };
     use std::{cell::RefCell, rc::Rc};
-    struct Driver(Rc<RefCell<ManagedRunner>>);
+
+    /// Actual Host-owned program-round evidence seen between `ManagedRunner::poll`
+    /// (which mirrors a successful auto-attach) and `ManagedRunner::pump` (which
+    /// may immediately complete a fast managed call in the same Host step).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct ObservedRoundEvidence {
+        round: u64,
+        program: u64,
+        evidence_us: Option<u64>,
+        evidence_deadline_us: Option<u64>,
+        validity_deadline_us: Option<u64>,
+        action_deadline_us: Option<u64>,
+    }
+
+    struct Driver {
+        runner: Rc<RefCell<ManagedRunner>>,
+        observed: Option<Arc<Mutex<Vec<ObservedRoundEvidence>>>>,
+        polls: Option<Arc<AtomicU64>>,
+    }
     impl ProgramRunner for Driver {
         fn programs(&self) -> Vec<u64> {
-            self.0.borrow().programs()
+            self.runner.borrow().programs()
         }
         fn poll(&mut self, host: &mut Host, now: u64) {
-            let mut runner = self.0.borrow_mut();
+            let mut runner = self.runner.borrow_mut();
             runner.poll(host, now);
+            if let Some(observed) = &self.observed {
+                let poll = self.polls.as_ref().expect("poll count is installed with observation")
+                    .fetch_add(1, Ordering::SeqCst) + 1;
+                let mut seen = observed.lock().unwrap();
+                let before = seen.len();
+                for round in host.rounds().iter() {
+                    // A configured entry named `run` resolves to
+                    // `Target::Function { program, .. }`, not `Target::Program`.
+                    // The program id is the common identity for both forms.
+                    let Some(program) = round.target.program_id() else {
+                        continue;
+                    };
+                    let snapshot = ObservedRoundEvidence {
+                        round: round.id.get(),
+                        program,
+                        evidence_us: round.evidence_us,
+                        evidence_deadline_us: round.evidence_deadline_us,
+                        validity_deadline_us: round.validity_deadline_us(),
+                        action_deadline_us: round.action_deadline_us(),
+                    };
+                    if !seen.contains(&snapshot) {
+                        seen.push(snapshot);
+                    }
+                }
+                let changed = seen.len() != before;
+                if poll <= 8 || changed {
+                    let all: Vec<_> = host.rounds().iter().map(|round| (
+                        round.id.get(), format!("{:?}", round.target), round.evidence_us,
+                        round.evidence_deadline_us, round.action_deadline_us(),
+                    )).collect();
+                    let added: &[ObservedRoundEvidence] = if changed { &seen[before..] } else { &[] };
+                    eprintln!("W5-2 auto ROI Driver poll #{poll} now={now}: host_rounds={} snapshots={} added={added:?} all_rounds={all:?}", host.rounds().len(), seen.len());
+                }
+            }
             runner.pump(host);
         }
         fn cancel_all(&mut self, host: &mut Host, why: &str) {
-            self.0.borrow_mut().cancel_all(host, why);
+            self.runner.borrow_mut().cancel_all(host, why);
         }
         fn busy(&self) -> bool {
-            self.0.borrow().busy()
+            self.runner.borrow().busy()
         }
         fn shutdown(&mut self, host: &mut Host) {
-            self.0.borrow_mut().shutdown(host);
+            self.runner.borrow_mut().shutdown(host);
         }
     }
     let root = std::env::temp_dir().join(format!(
@@ -3814,13 +3877,23 @@ fn main() {
     let to = recipient.clone();
     let done = Arc::new(Mutex::new(None));
     let result = done.clone();
+    let stale_gate = Arc::new(AtomicBool::new(false));
+    let stale_gate_for_sink = stale_gate.clone();
+    let stale_receipt = Arc::new(Mutex::new(None::<String>));
+    let stale_receipt_for_sink = stale_receipt.clone();
     let device = Arc::new(RecordingDevice::new(scene(
         "https://example.com",
         1,
         1,
     )));
+    let auto_round_evidence = Arc::new(Mutex::new(Vec::<ObservedRoundEvidence>::new()));
+    let auto_polls = Arc::new(AtomicU64::new(0));
     let mut deps = HostDeps::new(device.clone());
-    deps.runners.push(Box::new(Driver(runner.clone())));
+    deps.runners.push(Box::new(Driver {
+        runner: runner.clone(),
+        observed: auto_stale.then(|| auto_round_evidence.clone()),
+        polls: auto_stale.then(|| auto_polls.clone()),
+    }));
     let mut sink_id = 19;
     // A fresh, exactly sized probe would be consumed if the downstream
     // deployment copied the already mapped second tile again.
@@ -3842,7 +3915,11 @@ fn main() {
         let status = d.wait(id, Duration::from_secs(60)).unwrap();
         assert_eq!(status.phase, Phase::Ready, "{status:?}");
         let downstream = Rc::new(RefCell::new(ManagedRunner::new(d)));
-        deps.runners.push(Box::new(Driver(downstream.clone())));
+        deps.runners.push(Box::new(Driver {
+            runner: downstream.clone(),
+            observed: None,
+            polls: None,
+        }));
         sink_id = id.0;
         (id, downstream)
     });
@@ -3856,13 +3933,18 @@ fn main() {
             rights: Rights::ALL,
             body: Body::Thread(Arc::new(move |ctx| {
                 let next = to.lock().unwrap().unwrap();
-                let pin = ctx
-                    .pin_frame(Roi::new(11, 20, if tiled { 2 } else { 1 }, 1))
-                    .ok_or("no pin")?;
-                pin_ready.store(true, Ordering::SeqCst);
-                let answer = ctx
-                    .call_with_frame(next, json!(mode), &pin)
-                    .and_then(|t| ctx.wait_call(t));
+                let answer = if auto_stale {
+                    // No frame argument from the caller: the managed target's
+                    // evidence comes solely from the deployer auto-attach.
+                    ctx.call(next, json!(mode)).and_then(|t| ctx.wait_call(t))
+                } else {
+                    let pin = ctx
+                        .pin_frame(Roi::new(11, 20, if tiled { 2 } else { 1 }, 1))
+                        .ok_or("no pin")?;
+                    pin_ready.store(true, Ordering::SeqCst);
+                    ctx.call_with_frame(next, json!(mode), &pin)
+                        .and_then(|t| ctx.wait_call(t))
+                };
                 *result.lock().unwrap() = Some(answer);
                 Ok(())
             })),
@@ -3886,6 +3968,21 @@ fn main() {
                     if ctx.cancelled() {
                         count.store(2, Ordering::SeqCst);
                     }
+                    return Ok(());
+                }
+                if auto_stale {
+                    // The test opens this gate only once the host clock reaches
+                    // the deadline that next_wake announced. Submitting at that
+                    // instant must produce a Stale receipt, never a device act.
+                    while !stale_gate_for_sink.load(Ordering::SeqCst) && !ctx.cancelled() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    if ctx.cancelled() {
+                        return Err("thread sink cancelled before its stale effect".into());
+                    }
+                    let receipt = ctx.act(Action::HoldKey { code: 0x10 });
+                    *stale_receipt_for_sink.lock().unwrap() = Some(format!("{receipt:?}"));
+                    ctx.reply(json!(true));
                     return Ok(());
                 }
                 let frame = ctx.received_frame().ok_or("no delegated pixels")?;
@@ -3917,6 +4014,18 @@ fn main() {
         .unwrap();
     let register = |host: &mut Host, i, source, program, rights| {
         let mut c = to_function(source, program, "run");
+        if auto_stale && program == id.0 {
+            // One explicit ROI feed with a 400 ms latest window. No frame
+            // travels in the call arguments; only auto-attach supplies it.
+            c.capture.feeds.push(FeedSpec {
+                roi: Some(FeedRoi { x: 11, y: 20, w: 2, h: 1 }),
+                window: FeedWindow {
+                    latest: Some(LatestWindow { count: 1, max_age_ms: 400 }),
+                    ..FeedWindow::default()
+                },
+                ..FeedSpec::default()
+            });
+        }
         c.target.exclusive_instance = denied && i == 1;
         c.target.policy = QueuePolicy::Ordered;
         host.register(i, Ring::Reactor, rights, Arc::new(c), NOW)
@@ -3937,7 +4046,8 @@ fn main() {
                 Rights::DELEGATE_FRAME
             } else {
                 Rights::RUN
-            },
+            }
+            | if auto_stale { Rights::VIEW } else { Rights::RUN },
     ));
     if let Some((id, downstream)) = &downstream {
         downstream
@@ -3964,14 +4074,17 @@ fn main() {
     }
     let mut next = to_function(callable_signal(), sink_id, "read");
     next.target.policy = QueuePolicy::Ordered;
-    host.register(
-        2,
-        Ring::Reactor,
-        Rights::FIRE | Rights::RUN | Rights::SIGNAL | Rights::COMMIT | Rights::RENEW,
-        Arc::new(next),
-        NOW,
-    )
-    .unwrap();
+    let sink_rights = if auto_stale {
+        // The stale sink tries a HID action at the inherited deadline. HID is
+        // authorized up front so refusal can only come from the expired
+        // evidence gate, before any device request is sent.
+        Rights::ALL
+    } else {
+        Rights::FIRE | Rights::RUN | Rights::SIGNAL | Rights::COMMIT | Rights::RENEW
+    };
+    // FWD1 routes address the registered Trigger's Handle, while call grants
+    // address the resolved Target entry of that same Trigger.
+    let sink_trigger = host.register(2, Ring::Reactor, sink_rights, Arc::new(next), NOW).unwrap();
     let sink = host.kernel().resolve(sink_id, "read").unwrap();
     if mode != "no_grant" {
         assert!(
@@ -3980,6 +4093,15 @@ fn main() {
         );
     }
     assert!(host.kernel_mut().set_call_grant(caller, entry, true));
+    if auto_stale {
+        // Only the exact managed target is configured for automatic input;
+        // its relay destination stays explicit for the FWD1 in the worker.
+        let target = recipient.lock().unwrap().unwrap();
+        runner.borrow_mut().deployer_mut().configure_roi_routes(
+            vec![target],
+            vec![(target, "T3".to_owned(), sink_trigger)],
+        );
+    }
     // The device reports its first scene asynchronously. A pin requested
     // while the host still sees epoch zero must refuse this epoch-one frame.
     wait_condition("managed ROI scene", || {
@@ -4018,9 +4140,77 @@ fn main() {
     // reply wait could only report its wall-clock timeout. Only the expiry
     // modes below move this clock, after the first ROI grant is observed.
     host.step(clock.advance(100));
+    let mut auto_parent_round = None;
+    let mut auto_sink_round = None;
+    if auto_stale {
+        let deadline = NOW + 400 * MS;
+        wait_condition("managed auto ROI mirrors its evidence onto RoundState", || {
+            host.step(clock.now());
+            auto_round_evidence.lock().unwrap().iter().any(|round| {
+                round.program == id.0
+                    && round.evidence_us == Some(NOW)
+                    && round.evidence_deadline_us == Some(deadline)
+                    && round.action_deadline_us == Some(deadline)
+            })
+        });
+        // Observe the real RoundState between runner.poll (the mirror) and
+        // runner.pump (which may complete a fast managed call in that same
+        // Host step). The snapshot is copied from host.rounds(), never
+        // synthesized from the expected deadline.
+        let parent = auto_round_evidence.lock().unwrap().iter().copied().find(|round| {
+            round.program == id.0 && round.evidence_deadline_us == Some(deadline)
+        }).expect("managed round carries adopted evidence");
+        assert_eq!(parent.evidence_us, Some(NOW), "attach adopted the exact frame anchor");
+        assert_eq!(parent.evidence_deadline_us, Some(deadline), "the round exposes the adopted hard age deadline");
+        assert_eq!(parent.action_deadline_us, Some(deadline), "round action gate matches the live Turn");
+        auto_parent_round = Some(parent.round);
+        wait_condition("auto ROI relay reaches the thread sink", || {
+            host.step(clock.now());
+            seen.load(Ordering::SeqCst) == 1
+        });
+        let sink_round = host.rounds().iter().find(|round| {
+            round.target.program_id() == Some(sink_id)
+        }).expect("relay child round is registered");
+        assert_eq!(sink_round.action_deadline_us(), Some(deadline), "the delegated child keeps the same deadline");
+        auto_sink_round = Some(sink_round.id.get());
+        // A target carrying a `latest` capture feed also runs the Host's live
+        // pre-roll sampler at a fixed 10 ms sampling period
+        // (`plan_live_feed` / `live_step`). That real timer was due at NOW+10ms,
+        // while the evidence deadline is NOW+400ms, so the earliest wake here
+        // is legitimately the sampler rather than the RoundState deadline.
+        let first_wake = host.next_wake_us().expect("a future Host timer remains");
+        assert_eq!(first_wake, NOW + 10_000, "the first wake is the live-feed pre-roll sample tick");
+        assert_eq!(host.preroll().next_wake_us(&host), Some(first_wake), "the earlier wake belongs to pre-roll capture");
+        // Drive only Host's own announced timers, without any new external
+        // input. The parent and delegated sink both carry the adopted action
+        // deadline, which must bound every announced wake and make the exact
+        // deadline itself host-visible as the timer chain reaches it. The
+        // 10 ms pre-roll ticks are finite, so cap the chain rather than ever
+        // running toward a distant idle/grace deadline.
+        let mut wake_steps = 0usize;
+        let mut saw_deadline_wake = false;
+        while host.now() < deadline {
+            let next = host.next_wake_us().expect("the adopted round deadlines keep a future wake pending");
+            assert!(next > host.now(), "next_wake_us must announce a strictly future instant");
+            assert!(next <= deadline, "the before-deadline timer chain must not jump past the adopted evidence deadline ({next} > {deadline})");
+            wake_steps += 1;
+            assert!(wake_steps <= 256, "timer chain did not reach the evidence deadline within 256 bounded wakes");
+            clock.set(next);
+            host.step(next);
+            if next == deadline {
+                saw_deadline_wake = true;
+                break;
+            }
+        }
+        assert!(saw_deadline_wake, "the bounded timer chain must expose the exact evidence deadline as a Host wake");
+        assert_eq!(host.now(), deadline);
+        // The sink's submission is still held until this deadline has elapsed;
+        // releasing it now exercises the real stale-observation rejection.
+        stale_gate.store(true, Ordering::SeqCst);
+    }
     wait_condition(&format!("managed ROI reply ({mode})"), || {
         host.step(clock.now());
-        if !pinned.load(Ordering::SeqCst) {
+        if !pinned.load(Ordering::SeqCst) && !auto_stale {
             return false;
         }
         // The worker pauses before its terminal FWD1. Once the first ROI2
@@ -4070,17 +4260,34 @@ fn main() {
         assert!(!events.iter().any(|e| e.kind == EventKind::ProgramStarted && e.data["program"] == id.0));
         assert_eq!(events.iter().filter(|e|
             e.kind == EventKind::RoundAborted && e.round == refusal.round).count(), 1);
-    } else if !tiled || mode == "forward" {
+    } else if !tiled || mode == "forward" || auto_stale {
         assert_eq!(answer.unwrap(), json!(true), "{mode}");
     } else {
         assert!(answer.is_err(), "{mode}: {answer:?}");
+    }
+    if auto_stale {
+        assert_eq!(stale_receipt.lock().unwrap().as_deref(), Some("Ok(Stale)"));
+        let events = host.bus().snapshot(0);
+        let queued: Vec<_> = events.iter().filter(|event| event.kind == EventKind::EffectQueued).collect();
+        assert_eq!(queued.len(), 1, "the sink's action was accepted into the queued state once: {events:?}");
+        let parent_id = auto_parent_round.expect("managed parent round id");
+        let sink_round_id = auto_sink_round.expect("thread sink round id");
+        assert_ne!(parent_id, sink_round_id);
+        assert_eq!(queued[0].round, Some(sink_round_id), "the action belongs to the relay sink round");
+        let rejected: Vec<_> = events.iter().filter(|event| event.kind == EventKind::EffectRejected).collect();
+        assert_eq!(rejected.len(), 1, "one Stale receipt for the queued effect: {events:?}");
+        assert_eq!(rejected[0].data["reason"], json!("stale before dispatch"));
+        assert_eq!(rejected[0].data["op"], json!("program"));
+        assert_eq!(rejected[0].round, queued[0].round);
+        assert!(events.iter().all(|event| event.kind != EventKind::EffectApplied), "expired evidence never applies an effect: {events:?}");
+        assert!(device.acts().is_empty(), "expired auto-attached evidence must not reach the device");
     }
     assert_eq!(
         seen.load(Ordering::SeqCst),
         if mode == "revoke" {
             2
         } else {
-            u64::from(mode == "forward")
+            u64::from(mode == "forward" || auto_stale)
         }
     );
     if mode == "second_worker" {

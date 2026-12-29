@@ -154,6 +154,14 @@ impl Turn {
     pub(crate) fn evidence_generation(&self) -> Option<u64> {
         self.evidence_generation
     }
+    /// Whether this invocation has used frame evidence (pixels, a pin, a
+    /// delegated frame or managed auto-input). Such evidence taints every
+    /// outbound side effect of the Program invocation, not only Frame requests.
+    pub(crate) fn has_frame_evidence(&self) -> bool {
+        self.evidence_us.is_some()
+            || self.evidence_deadline_us.is_some()
+            || self.evidence_generation.is_some()
+    }
     /// Bind frame evidence to the scene generation in which it was issued.
     /// Callers keep the earliest generation: a later fresh read never
     /// re-arms a capability issued for an older scene.
