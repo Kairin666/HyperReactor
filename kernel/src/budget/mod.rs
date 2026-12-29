@@ -25,6 +25,9 @@ pub use compaction::{
     Authorization, Blocker, CompactionPlan, CompactionPolicy, Failure, Op, Outcome, Privilege,
     Step, StepKind, plan_compaction,
 };
+pub(crate) use estimate::{
+    CachedSegmentCost, assemble_report, score_segment_items, score_tool_values,
+};
 pub use estimate::{
     BlockCost, BranchCost, BudgetReport, ImageCost, ItemCost, Section, SectionKind, SegmentCost,
     ToolCost, estimate,

@@ -2199,6 +2199,47 @@ pub(crate) fn checkpoint_fresh_point(cp: &crate::checkpoint::RecipeCheckpoint) -
 }
 
 #[cfg(test)]
+impl CachePoint {
+    pub(crate) fn for_test_branch(parent: &Arc<CachePoint>, delta: Vec<Arc<Value>>) -> Arc<CachePoint> {
+        Arc::new(CachePoint {
+            mentions: OnceLock::new(),
+            #[cfg(feature = "sqlite")]
+            storage: Default::default(),
+            #[cfg(feature = "sqlite")]
+            provenance: Default::default(),
+            #[cfg(feature = "sqlite")]
+            origin: parent.origin,
+            parent: Some(Arc::clone(parent)),
+            delta,
+            core: Arc::clone(&parent.core),
+            protocol: parent.protocol,
+        })
+    }
+}
+
+#[cfg(test)]
+impl Recipe {
+    pub(crate) fn for_test(point: Arc<CachePoint>) -> Recipe {
+        Recipe {
+            routes: vec![],
+            advanced_tg: false,
+            macro_only: false,
+            tg_grammar: TgGrammar::RenewOnly,
+            tg_base: TgGrammar::RenewOnly,
+            search_enabled: false,
+            point,
+            blocks: vec![],
+            core_tools: true,
+            core_allowed: None,
+            track_algorithms: None,
+            menu_actions: vec![],
+            anchor_node: None,
+            pending_anchor: None,
+        }
+    }
+}
+
+#[cfg(test)]
 mod staged_commit_tests {
     use super::*;
     use crate::{Carried, State, Target, Turn};

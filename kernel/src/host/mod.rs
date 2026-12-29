@@ -991,6 +991,9 @@ pub struct Host {
     /// Opt-in shadow validation of request_cache inside production assembly:
     /// a candidate is compared with the authoritative request and never sent.
     request_cache_shadow: assembly_cache::RequestCacheShadow,
+    /// Bounded host-local memoization of immutable CachePoint and tool-catalog
+    /// token/overhead scores for budget estimation.
+    budget_cache: assembly::BudgetEstimateCache,
     /// Trusted embedding staging bound to one Trigger incarnation and its
     /// current configuration version. Key = (kernel, slot, generation, version).
     staged: HashMap<(Handle, u64), assembly::PreparedInputs>,
@@ -1386,6 +1389,7 @@ impl Host {
             prepared: assembly::PreparedInputs::new(),
             suffix_cache: assembly::CommitSuffixCache::default(),
             request_cache_shadow: assembly_cache::RequestCacheShadow::default(),
+            budget_cache: assembly::BudgetEstimateCache::default(),
             staged: HashMap::new(),
             image_evidence: HashMap::new(),
             program_output: HashMap::new(),
