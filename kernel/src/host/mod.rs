@@ -5032,11 +5032,22 @@ impl Host {
             // consumes it: a round that starts in this pass was emitted for
             // that deadline, and pre-roll prepared its blocks for it.
             self.due.clear();
-            for handle in self.live_handles() {
-                if let Some(due) = self.harness.kernel().next_due_us(handle)
-                    .or_else(|| self.harness.kernel().pending_event_opportunity_us(handle))
-                {
-                    self.due.insert(handle, due);
+            {
+                let kernel = self.harness.kernel();
+                for (index, slot) in kernel.slots.iter().enumerate() {
+                    if slot.state != crate::State::Vacant && slot.config.is_some() {
+                        let handle = Handle {
+                            kernel: kernel.id,
+                            slot: index,
+                            generation: slot.generation,
+                        };
+                        if let Some(due) = kernel
+                            .next_due_us(handle)
+                            .or_else(|| kernel.pending_event_opportunity_us(handle))
+                        {
+                            self.due.insert(handle, due);
+                        }
+                    }
                 }
             }
             let model = self.model_configured();
@@ -5046,20 +5057,17 @@ impl Host {
             // refuse it once more, and a due instant it keeps offering is a
             // due instant it keeps refusing.
             let mut sources = Vec::new();
-            let waiting: Vec<Handle> = self
-                .deferred
-                .iter()
-                .filter(|wait| wait.at.is_none_or(|at| at > now))
-                .map(|wait| wait.handle)
-                .collect();
-            if let Ok(turns) = self
-                .harness
-                .ready_skipping(
-                    now,
-                    |handle| waiting.contains(&handle) || cold_handles.contains(&handle),
-                    |_handle| model,
-                )
-            {
+            let deferred = &self.deferred;
+            if let Ok(turns) = self.harness.ready_skipping(
+                now,
+                |handle| {
+                    deferred
+                        .iter()
+                        .any(|wait| wait.handle == handle && wait.at.is_none_or(|at| at > now))
+                        || cold_handles.contains(&handle)
+                },
+                |_handle| model,
+            ) {
                 self.drain_tick_events();
                 self.drain_event_notices();
                 for turn in turns {
@@ -5557,7 +5565,33 @@ impl Host {
     }
 
     fn has_startable_due_item_skipping(&self, now: u64, skipped: &[Handle]) -> bool {
-        !self.startable_due_handles(now, skipped).is_empty()
+        if self.estopped.is_some() {
+            return false;
+        }
+        let kernel = self.harness.kernel();
+        if now < kernel.clock {
+            return false;
+        }
+        let release_epoch = kernel.admission_release_epoch();
+        for (index, slot) in kernel.slots.iter().enumerate() {
+            let handle = Handle {
+                kernel: kernel.id,
+                slot: index,
+                generation: slot.generation,
+            };
+            if skipped.contains(&handle) {
+                continue;
+            }
+            if self.startable_now(slot, handle, now)
+                && !self
+                    .deferred
+                    .iter()
+                    .any(|wait| wait.handle == handle && self.wait_holds(wait, now, release_epoch))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Everything a step does after the scheduler produced its turns.
