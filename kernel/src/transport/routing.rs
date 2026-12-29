@@ -261,12 +261,16 @@ impl ModelRouter {
 /// items: message `content` as an array or a single object, `output` arrays or
 /// objects of tool/computer result items, and any deeper nesting. Strings are
 /// never parsed, so a JSON-encoded text receipt is text rather than a hidden
-/// media container. Only an object whose own `type` is a media part counts
-/// (`input_image` or Chat-shaped `image_url` for image; `input_audio` for
-/// audio); ordinary `type` fields such as `message`, `output_text`, `function`
-/// or a JSON-schema type are not mistaken for media. The explicit stack keeps
-/// the walk independent of input nesting depth (no recursion on untrusted
-/// shapes).
+/// media container. Only an object whose own `type` is a listed media part
+/// counts: `input_image`, Chat-shaped `image_url`, `computer_screenshot`
+/// (Responses ComputerScreenshotImage) and code-interpreter output `image`
+/// (CodeInterpreterOutputImage) are image; `input_audio` is audio. Ordinary
+/// `type` fields such as `message`, `output_text`, `function`, `object`,
+/// `string`, `array`, `number` or `boolean` are not mistaken for media. Other
+/// carriers (for example `input_file`, generated-image result payloads, or a
+/// URL/base64 hidden in a plain string) are not classified here; docs list the
+/// covered carriers explicitly. The explicit stack keeps the walk independent
+/// of input nesting depth (no recursion on untrusted shapes).
 fn declared_modalities(route: &ModelRoute, request: &ModelRequest) -> Result<(), TransportError> {
     let mut images = 0usize;
     let mut audio = 0usize;
@@ -275,7 +279,7 @@ fn declared_modalities(route: &ModelRoute, request: &ModelRequest) -> Result<(),
         match value {
             Value::Object(object) => {
                 match object.get("type").and_then(Value::as_str) {
-                    Some("input_image" | "image_url") => images += 1,
+                    Some("input_image" | "image_url" | "computer_screenshot" | "image") => images += 1,
                     Some("input_audio") => audio += 1,
                     _ => {}
                 }
@@ -342,6 +346,8 @@ mod tests {
             serde_json::json!({"type":"function_call_output","call_id":"c","output":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}),
             serde_json::json!({"role":"user","content":{"type":"input_image","image_url":"data:image/png;base64,AAAA"}}),
             serde_json::json!({"type":"custom_tool_call_output","call_id":"c","output":{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}}),
+            serde_json::json!({"type":"function_call_output","call_id":"c","output":[{"type":"computer_screenshot","image_url":"data:image/png;base64,AAAA"}]}),
+            serde_json::json!({"type":"code_interpreter_call","id":"ci_1","status":"completed","outputs":[{"type":"image","url":"data:image/png;base64,AAAA"}]}),
         ] {
             let mut request = ModelRequest::text("m", "dummy", "hi");
             request.input.push(item);

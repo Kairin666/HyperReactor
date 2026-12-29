@@ -721,6 +721,9 @@ fn nested_media_is_refused_on_a_text_only_route_with_zero_inner_calls() {
         ("computer_call_output.output array image", json!({"type":"computer_call_output","call_id":"c","output":[{"type":"input_text","text":"x"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}), "image"),
         ("chat-shaped image_url nested in output", json!({"type":"function_call_output","call_id":"c","output":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}), "image"),
         ("deeply nested media in object content", json!({"role":"user","content":{"type":"input_text","text":"x","extra":{"parts":[{"nested":[{"kind":"x","type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]}}}), "image"),
+        ("computer_call_output.output object computer_screenshot", json!({"type":"computer_call_output","call_id":"c","output":{"type":"computer_screenshot","image_url":"data:image/png;base64,AAAA"}}), "image"),
+        ("function_call_output.output array computer_screenshot", json!({"type":"function_call_output","call_id":"c","output":[{"type":"computer_screenshot","image_url":"data:image/png;base64,AAAA"}]}), "image"),
+        ("code_interpreter_call.outputs image", json!({"type":"code_interpreter_call","id":"ci_1","status":"completed","outputs":[{"type":"image","url":"data:image/png;base64,AAAA"}]}), "image"),
     ];
     for (name, item, modality) in cases {
         let (http, received, opens) = transport(provider.clone(), simple_stop_sse());
@@ -763,7 +766,7 @@ fn deeply_nested_modality_shapes_are_scanned_iteratively_without_false_positives
     let mut ok = ModelRequest::text("m", "responses-test", "hi");
     ok.input.push(json!({"type":"function_call_output","call_id":"c","output":plain}));
     ok.input.push(json!({"role":"user","content":"plain"}));
-    ok.input.push(json!({"role":"user","content":"with schema","extra":{"tools":[{"type":"function","name":"click","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}]}}));
+    ok.input.push(json!({"role":"user","content":"with schema","extra":{"tools":[{"type":"function","name":"click","parameters":{"type":"object","properties":{"x":{"type":"string"},"y":{"type":"array","items":{"type":"number"}},"z":{"type":"boolean"}}}}]}}));
     router.check_request(&ok).expect("plain text and non-media type fields are allowed");
     assert_eq!(opens.load(Ordering::SeqCst), 0);
     assert!(received.try_recv().is_err());
@@ -778,6 +781,9 @@ fn declared_image_and_audio_capabilities_accept_nested_media() {
         ("image in object content", json!({"role":"user","content":{"type":"input_image","image_url":"data:image/png;base64,AAAA"}})),
         ("nested audio in output", json!({"type":"function_call_output","call_id":"c","output":[{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}]})),
         ("chat-shaped image nested in computer output", json!({"type":"computer_call_output","call_id":"c","output":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]})),
+        ("computer_screenshot nested in computer output", json!({"type":"computer_call_output","call_id":"c","output":{"type":"computer_screenshot","image_url":"data:image/png;base64,AAAA"}})),
+        ("computer_screenshot nested in function output", json!({"type":"function_call_output","call_id":"c","output":[{"type":"computer_screenshot","image_url":"data:image/png;base64,AAAA"}]})),
+        ("code_interpreter_call.outputs image", json!({"type":"code_interpreter_call","id":"ci_1","status":"completed","outputs":[{"type":"image","url":"data:image/png;base64,AAAA"}]})),
     ];
     for (name, item) in cases {
         let (http, received, opens) = transport(provider.clone(), responses_completed_sse());
@@ -809,7 +815,7 @@ fn a_text_only_route_still_allows_plain_text_and_textual_receipts() {
     edited_history.input.push(json!({"role":"assistant","content":[{"type":"output_text","text":"previous","annotations":[]}]}));
     requests.push(("edited output_text history", edited_history));
     let mut ordinary_types = ModelRequest::text("m", "responses-test", "hi");
-    ordinary_types.input.push(json!({"role":"user","content":"hi","extra":{"tools":[{"type":"function","name":"click","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}]}}));
+    ordinary_types.input.push(json!({"role":"user","content":"hi","extra":{"tools":[{"type":"function","name":"click","parameters":{"type":"object","properties":{"x":{"type":"string"},"y":{"type":"array","items":{"type":"number"}},"z":{"type":"boolean"}}}}]}}));
     requests.push(("ordinary nested type fields", ordinary_types));
     for (name, request) in requests {
         router.check_request(&request).unwrap_or_else(|error| panic!("{name}: {error}"));
