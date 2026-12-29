@@ -210,7 +210,9 @@ cargo run   --offline --release --all-features --example bench_wait -- --load 4 
 
 三个变异都已被这些用例抓住（实测）：`release` 每次只放 1 个单位 → `concurrent_waiters_are_all_woken` 失败（等待者 5.01 s 后才返回）；每轮不重算剩余 → `an_early_pass_does_not_extend_the_deadline` 失败（等待被延长到 500.9 ms）；降级路径在失败处直接阻塞 → `a_wake_in_the_window_of_a_failed_pass_is_not_slept_through` 失败（唤醒被睡过 30.01 s）。
 
-`kernel/examples/bench_wait.rs` 在同一进程、同一机器上交替测量“当前 `StopHandle::wait`”与“`DeadlineWait::wait_until`”的额外等待（1 / 20 / 100 ms，P50 / P95 / P99 / 最大值与样本数），第二张表是唤醒到返回的延迟，另外打印进程 CPU 时间与整机忙碌率；`--scale N` 放大样本数，`--load N` 起 N 个忙线程模拟满载。
+`kernel/examples/bench_wait.rs` 在同一进程、同一机器上交替测量“当前 `StopHandle::wait`”与“`DeadlineWait::wait_until`”的额外等待（1 / 20 / 100 ms，P50 / P95 / P99 / 最大值与样本数）。第二张表是唤醒到返回的延迟，另外打印进程 CPU 时间与整机忙碌率。
+
+`--scale N` 用正整数 N 同时放大两张表的样本数。默认每种方法分别测量 400、200、100 次额外等待和 100 次唤醒，预热不计入样本。`--scale 2` 时分别为 800、400、200 次和 200 次。`--load N` 独立控制忙线程数，默认 0。
 
 ## 8.1 实测快照
 
