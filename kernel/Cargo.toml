@@ -44,6 +44,10 @@ name = "live_probe"
 required-features = ["sqlite"]
 
 [[example]]
+name = "w6_r2_bench"
+required-features = ["sqlite"]
+
+[[example]]
 name = "browser"
 required-features = ["browser-host"]
 
