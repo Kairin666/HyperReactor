@@ -4,6 +4,8 @@
 
 **证据等级。** 本报告先在 `main` `3ec81e0d` 上做只读盘点，再把五条已存在的 `origin/codex/linux-*` 分支合入本地 `dsh/linux-portability`，在 Windows 11 的 WSL2 Ubuntu 22.04.5 上做 Linux 用户态的编译和测试。它是 WSL2 实测，不是 Linux 真机、Debian 净室或 GitHub CI 的通过声明。所有实测均为本地合成输入，不使用账号、密钥或付费端点。
 
+**2026-12-30 更新。** 本报告 §1–§7 保留对旧基线 `3ec81e0d` 的盘点；随后 `origin/main` 前进到 `4bea9c9d`，本分支已将其合入（merge commit `18cebd379d37a0040c012dff29c1631adff93afa`）。新基线计数、冲突解决与合并后验证见 §8。
+
 ## 结论
 
 - **没有找到这五条分支的 PR 或 CI 证据。** `gh api repos/s772Au/HyperReactor/pulls?state=all&head=s772Au:<branch>` 五条均返回 `[]`；每个 head 的 `commits/<sha>/check-runs` 与 `actions/runs?head_sha=<sha>` 的 `total_count` 均为 0，`gh run list --branch <branch>` 也为空。当时的 `Core checks` 只由 push `main`、`pull_request` 和 `workflow_dispatch` 触发；只推分支不会产生运行。`main` `3ec81e0d` 自己的 push 运行成功（[run 52538518379](https://github.com/s772Au/HyperReactor/actions/runs/52538518379)），但它当时只有 `windows-latest`。
@@ -14,7 +16,7 @@
 
 - **建议采用已有五条分支的组合，而不是重写。** 五条分别可干净 merge 到 main；按 core-support → local-page-urls → frame-probe → browser-fixtures → w0-process-checks 的顺序五次 merge 也全部干净（本地 merge commits `ed613270`、`075301c6`、`561d9fb3`、`6354a515`、`4c293127`）。本分支已包含这些合并，并新增本报告、单命令验证脚本与一小段 Linux CI 接线。未 push、未创建 PR。
 
-- **合并后的 WSL2 结果：** `cargo check --all-features --all-targets` 通过；`npm test` 30 个测试结果行合计 1201 passed / 0 failed；`contract_slots` 15/15、`w0_process` 8/8、`w7_program_frames` 3/3。**缺口：** 没有 `/usr/bin/chromium`，浏览器适配器与 7 个 Chromium host-process 检查没有运行；`acceptance_strict`、`acceptance_wave2` 与 release 的 resident 用例没有运行；Windows 回归没有运行；WSL2 的 Node 是 22.23.1 而不是文档要求的 24。
+- **合并后的 WSL2 结果：** `cargo check --all-features --all-targets` 通过；`npm test` 30 个测试结果行合计 1201 passed / 0 failed / 1 ignored；`contract_slots` 15/15、`w0_process` 8/8、`w7_program_frames` 3/3。**缺口：** 没有 `/usr/bin/chromium`，浏览器适配器与 7 个 Chromium host-process 检查没有运行；`acceptance_strict`、`acceptance_wave2` 与 release 的 resident 用例没有运行；Windows 回归没有运行；WSL2 的 Node 是 22.23.1 而不是文档要求的 24。
 
 ## 1 · 分支、PR 与 CI 记录
 
@@ -119,7 +121,7 @@ git grep -n -E 'cfg.*windows' 3ec81e0d -- kernel/src kernel/tests
 
 ### 3.3 `codex/linux-frame-probe`（a9c9bd29，merge-base fb70c797，1 提交 / 1 文件）
 
-- `w7_program_frames.rs` 的 `probe_once` 改为先循环 `host.step(NOW)`（最多 500 次、每次 sleep 1ms）直到 `host.scene().observed`，断言场景已观察且 epoch 与 frame 的一致，再 `publish_in_scene(frame, generation)`；后续 500 步用同一个 frame 与 generation。它修的是 Linux 上程序可能在第一次 device scene reply 前运行、旧 epoch 帧被正确拒绝的时序。
+- `w7_program_frames.rs` 的 `probe_once` 改为先循环 `host.step(NOW)`（最多 500 次、每次 sleep 1ms）直到 `host.scene().observed`，断言场景已观察且 epoch 与 frame 的一致，再 `publish_in_scene(frame, generation)`；随后 `for _ in steps` 消费同一个 `steps = 0..500` 迭代器的剩余步数（两段合计不超过 500 步，不是再加 500 步），每一步用同一个 frame 与 generation。它修的是 Linux 上程序可能在第一次 device scene reply 前运行、旧 epoch 帧被正确拒绝的时序。
 - **实测：** main 上该 suite 2 passed / 1 failed（`a_program_with_view_and_no_capture_feed_reads_the_whole_latest_frame` panel `VIEW reads the latest published frame`）；合并后 3/3 通过。
 - **缺口：** 仅改了测试夹具，没有业务代码变化；未在 Windows 重跑（它保留 `.scene` 与 generation 的语义断言）。
 
@@ -154,7 +156,7 @@ git grep -n -E 'cfg.*windows' 3ec81e0d -- kernel/src kernel/tests
 | `cargo test … --all-features --lib file_url` | 2 passed |
 | `cargo test … --all-features --test host_process local_page_url_preserves_unix_file_names_at_the_adapter_boundary` | 1 passed |
 | `cargo test … --all-features --test w0_process -- --test-threads=1` | 8 passed / 0 failed（32.33s） |
-| `npm ci --ignore-scripts --no-audit --no-fund && npm test` | 30 个 `test result: ok` 行，合计 1201 passed / 0 failed，退出 0 |
+| `npm ci --ignore-scripts --no-audit --no-fund && npm test` | 30 个 `test result: ok` 行，合计 1201 passed / 0 failed / 1 ignored，退出 0 |
 
 **没有运行 / 不能算通过的部分：** 任何需要 `/usr/bin/chromium` 的适配器或 host-process 测试；`acceptance_strict` 与 `acceptance_wave2`；`npm run test:resident`；`npm run test:browser` / `npm run test:ring2`；Windows 测试套件；任何 GitHub Actions 运行；任何 Debian 机器。WSL2 的 Node 版本低于文档要求的 24。
 
@@ -184,7 +186,7 @@ bash scripts/verify-linux-portability.sh
 
 **报告期望：** 最后一行 `All non-skipped checks finished. SKIPPED lines, if any, are not passes.`；若没有 Chromium，必须把 `SKIPPED: /usr/bin/chromium is not executable` 原样带入结论。若任一步失败，`set -euo pipefail` 会让脚本非零退出并保留失败命令的日志。
 
-**本次 WSL2 预演：** 已在合并后的副本上用同一脚本从 step 0 执行到 `done`，`SCRIPT_EXIT=0`；日志有 38 个 `test result: ok` 行、合计 1233 passed / 0 failed（含前面逐项与 `npm test` 的重复计数），唯一跳过的是 `/usr/bin/chromium` 的浏览器步骤。仍是 WSL2，不是 Debian 机器或 CI。
+**本次 WSL2 预演：** 已在合并后的副本上用同一脚本从 step 0 执行到 `done`，`SCRIPT_EXIT=0`；日志有 38 个 `test result: ok` 行、合计 1233 passed / 0 failed / 1 ignored（含前面逐项与 `npm test` 的重复计数；ignored 为既存 `phase12_microbench_materialize_owned_vs_shared`），唯一跳过的是 `/usr/bin/chromium` 的浏览器步骤。仍是 WSL2，不是 Debian 机器或 CI。
 
 ## 7 · 阻塞项与建议
 
@@ -193,3 +195,27 @@ bash scripts/verify-linux-portability.sh
 3. **未运行的重型 Linux 用例：** `acceptance_strict` 与 `acceptance_wave2` 的进程清理改动（W0 分支）只做了编译和 `w0_process` 的等价路径验证；`cargo test --release --test acceptance_strict -- --test-threads=1`（resident）应作为下一轮 Linux 验证。
 4. **环境限制：** 所有实测是 WSL2 Ubuntu 22.04.5，不是 Linux 真机/Debian；Node 22.23.1 而非文档的 24；Windows 回归没有在合并后重跑（CI 的 windows-latest 会覆盖 `cargo check` + `npm test` 等，但仍需 PR 运行）。
 5. **后续可选补丁：** 把 Linux 浏览器夹具接到 CI（需要先解决 runner 的 system Chromium 路径），或把 Windows/Linux 都格式化的 `acceptance_strict` 重型用例加入定期运行。当前不扩大范围。
+
+## 8 · 2026-12-30 追加：合入新 main 4bea9c9d（15 提交，#206–#220）
+
+**基线变化。** 盘点完成后 `origin/main` 从 `3ec81e0d` 前进 15 个提交到 `4bea9c9d479dd590a033a0747749193acfada88d`（#206–#220）。本地 `dsh/linux-portability` 已用 `--no-ff` 合入该 main：merge commit `18cebd379d37a0040c012dff29c1631adff93afa`（第一父 `f6adafa508ff71b7a0fb2c2c9fecce3a8443497d`，第二父 `4bea9c9d`）。冲突只有两个文件；其余改动自动合并，最终树保留 main #206–#220 与五条 codex Linux 分支双方的内容。
+
+**冲突解决（保留双方语义）：**
+
+- `kernel/src/bin/hr-host.rs`（顶部 `use`）：采用 main 的新结构，去掉顶层 `DeviceRequest` / `ReleaseRequest`（生产路径已改为 `host.bridge_mut().release_all_for_shutdown(...)` 等 bridge API；`DeviceRequest` 仅在 main 新增的 `#[cfg(test)] mod stop_receipts` 内局部导入）；保留 codex 的 `local_file_url`，最终为 `adapter::{StdioAdapter, StdioOptions, local_file_url}`。main 的 `prepared.device` / `StdioAdapter::spawn_command` 等全部保留。
+- `browser/adapter.test.mjs`：
+  - 头部注释合并 main 的 `HRT_TEST_CHANNEL=msedge` 说明与 codex 的 loopback fixtures 说明。
+  - 保留 main 的 `CHANNEL`、`BROWSER_IMAGE`、`browserPids()`、`adapterArgs()` 结构与 engine 断言；codex 的 `channel` 数组并入 `adapterArgs()`：`server ? ["--channel", "system-chromium"] : CHANNEL ? ["--channel", CHANNEL] : []`。`Adapter.start` 与失败启动测试都统一调用 `adapterArgs(...)`。
+  - 新增 `EXPECTED_CHANNEL = server ? "system-chromium" : CHANNEL || "chrome"`。`hello.caps.engine.channel` 按它断言；`/^Edg\//` 只在期望 msedge 时断言、`/^Chrome\//` 只在默认 `chrome` 时断言；system-Chromium 模式只保留通用的 `product`/`version` 格式断言（本地无 Chromium 可证实际 product 名称，未把未验证的字符串写死）。
+  - 失败启动用例保留 codex 的 `missing = server ? "http://127.0.0.1:0/" : new URL("./no-such-page.html", import.meta.url).href`（404 在 loopback 不算导航失败），并把值传给 `adapterArgs(missing)`，同时保留 main 新增的 `--channel` 逻辑；`Adapter.start` 仍期望启动错误以 estop/诊断呈现。
+  - 保留 main 的 Edge 通道、engine 上报、viewport/scale 测试，以及 codex 的启动失败/退出拒绝、拖拽目标布局、loopback fixture server 与新增键盘历史测试。
+
+**计数漂移（旧 vs 新）。** §2 的 77/102 是任务指定的旧基线 `3ec81e0d` 口径。对 `4bea9c9d` 重新 `git grep -n -E 'cfg.*windows' origin/main -- kernel/src kernel/tests`：`kernel/src` 91 行（+14）、`kernel/tests` 103 行（+1，`kernel/tests/adapter.rs`）。当前合并树：`kernel/src` 91 行、`kernel/tests` 129 行（新 main 的 103 + 本分支 Linux 门控补齐的 26）。此后引用 77/102 必须注明旧基线；新 main 请用 91/103。
+
+**合并后的 WSL2 验证（同为 Ubuntu 22.04.5、Rust 1.99.1、Node 22.23.1；非真机、非 Debian、非 CI）：**
+
+- `cargo check --locked --all-features --all-targets --manifest-path kernel/Cargo.toml`：0 error，43.52s。
+- 完整 `bash scripts/verify-linux-portability.sh` 在合并后的树上重新执行，**第二次运行 `SCRIPT_EXIT=0`**：38 个 `test result: ok` 行，**1249 passed / 0 failed / 1 ignored**；唯一 skipped 仍是 `/usr/bin/chromium`。其中 step 8 `npm test`：30 个结果行，**1217 passed / 0 failed / 1 ignored**。
+- **第一次完整运行**在 step 8 的 `recovery_process` 中 `device_dispatch::program_second` 超时失败（该 suite 42.16s；同快照单独重跑 `recovery_process` 是 21/21 passed、3.38s；单测单独 1 passed、0.30s；第二次完整运行通过）。保留为 WSL2 重负载下的既存时序型 flake 记录：不修改断言/超时来掩盖，也不把它计为通过。
+- **1 个既存 ignored：** `host::assembly::tests::phase12_microbench_materialize_owned_vs_shared`（`3ec81e0d` 已存在；日志：`Phase12 profiling microbench: run explicitly with --ignored --nocapture`）。报告 §4 的 1201（`npm test`）与 1233（旧脚本）以及本节的 1217、1249 均是 passed 数，均不含这一条；0 failed 不等于所有用例全部执行。
+- 仍未验证：依赖 system Chromium 的浏览器适配器与 7 个 host-process 检查（本环境没有 `/usr/bin/chromium`）；`acceptance_strict` 与 `acceptance_wave2` 未运行；Windows 回归未在合并后重跑；任何 CI/PR 运行、Debian 机器。
