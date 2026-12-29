@@ -201,6 +201,64 @@ fn open_durable_host(config: HostConfig) -> Result<Host, String> {
 }
 
 #[test]
+#[cfg(feature = "sqlite")]
+fn archive_watermark_includes_commits_without_a_live_trigger_head() {
+    use hyperreactor_kernel::{
+        host::recovery::inspect_recovery_checkpoint, inference::Protocol, prompt::CachePoint,
+    };
+    let dir = temp_dir("archive-watermark");
+    let mut host = reopen(&dir);
+    assert_eq!(host.archive().durable_node_max().unwrap(), 0);
+    let point = |mark| CachePoint::committed(vec![json!({"mark":mark})], vec![], Protocol::Functions).unwrap();
+    let first = host.archive_mut().save(None, &point(1)).unwrap();
+    host.checkpoint_now().unwrap();
+    drop(host);
+    let archive = dir.join("archive.sqlite");
+    assert!(!dir.join("archive.sqlite-wal").exists());
+    let earlier = std::fs::read(&archive).unwrap();
+    let mut host = reopen(&dir);
+    let last = host.archive_mut().save(None, &point(2)).unwrap();
+    assert!(last > first);
+    host.checkpoint_now().unwrap();
+    let bytes = std::fs::read(dir.join("state.json")).unwrap();
+    let state: Value = serde_json::from_slice(&bytes).unwrap();
+    let saved = &state["payload"]["archive"];
+    assert_eq!(saved["heads"], json!([]));
+    assert_eq!(saved["visible_version"], last);
+    drop(host);
+    let check = inspect_recovery_checkpoint(&durable_config(&dir), &[]).unwrap().unwrap();
+    assert_eq!(check.report.archive_visible_version, last);
+    let host = reopen(&dir);
+    assert_eq!(host.archive().durable_node_max().unwrap(), last);
+    drop(host);
+    // Every save advances the item-label revision too. Simulate the older
+    // checkpoint format without that optional evidence so only the watermark
+    // can distinguish these two files. Neither has a mapped Trigger head.
+    assert!(!dir.join("archive.sqlite-wal").exists());
+    std::fs::write(&archive, earlier).unwrap();
+    let mut legacy = hyperreactor_kernel::checkpoint::decode_envelope(&bytes).unwrap().payload;
+    legacy.archive.item_labels = None;
+    let write_state = |payload: hyperreactor_kernel::checkpoint::CheckpointPayload| {
+        let bytes = serde_json::to_vec(&payload.seal().unwrap()).unwrap();
+        std::fs::write(dir.join("state.json"), bytes).unwrap();
+    };
+    write_state(legacy.clone());
+    for error in [
+        inspect_recovery_checkpoint(&durable_config(&dir), &[]).err().unwrap(),
+        open_durable_host(durable_config(&dir)).err().unwrap(),
+    ] {
+        assert!(error.contains("archive durable node max"), "{error}");
+    }
+    // Older checkpoints recorded zero even for a nonempty archive.
+    legacy.archive.visible_version = 0;
+    write_state(legacy);
+    let check = inspect_recovery_checkpoint(&durable_config(&dir), &[]).unwrap().unwrap();
+    assert_eq!(check.report.archive_visible_version, first);
+    drop(reopen(&dir));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn builtin_tool_check_and_restart_agree_on_binding_identity_and_legacy_snapshots() {
     use hyperreactor_kernel::{checkpoint::CheckpointEnvelope, host::recovery::inspect_recovery_checkpoint};
     let dir = temp_dir("tool-bindings");

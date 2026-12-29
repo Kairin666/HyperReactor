@@ -1789,9 +1789,7 @@ impl ArchiveHost {
     /// visibility counter, which starts at zero on a reopened Host).
     pub fn durable_node_max(&self) -> Result<i64, Error> {
         let Some(archive) = self.archive.as_ref() else { return Ok(0); };
-        let rows = archive.select(&[], "SELECT COALESCE(MAX(id),0) AS v FROM checkpoints", &[])
-            .map_err(|e| Error::Rejected(format!("archive evidence query failed: {e:?}")))?;
-        Ok(rows.first().and_then(|row| row.first()).and_then(serde_json::Value::as_i64).unwrap_or(0))
+        archive.durable_node_max().map_err(history_error)
     }
 
     /// Whether the Trigger principal derived from `handle` and `ring` still

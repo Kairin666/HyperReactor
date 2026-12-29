@@ -276,7 +276,8 @@ fn archive_ref(host: &Host) -> Result<ArchiveRef, String> {
         }
     }
     #[cfg(feature = "sqlite")]
-    let visible_version = if host.archive.is_wired() { host.archive.durable_node_max().unwrap_or(0) } else { 0 };
+    let visible_version = host.archive.durable_node_max()
+        .map_err(|e| format!("checkpoint archive evidence cannot be read: {e:?}"))?;
     #[cfg(feature = "sqlite")]
     if host.archive.is_wired() {
         // PHASE49: durable archive rows stay in SQLite; the checkpoint stores
@@ -383,7 +384,6 @@ fn check_archive(host: &Host, saved: &ArchiveRef) -> Result<i64, String> {
     let visible = if host.archive.is_wired() { host.archive.durable_node_max().map_err(|e| format!("checkpoint archive mismatch: archive evidence cannot be read: {e:?}"))? } else { 0 };
     #[cfg(not(feature = "sqlite"))]
     let visible = 0;
-    if visible < saved.visible_version { return Err(format!("checkpoint archive mismatch: archive durable node max {visible} is older than checkpoint evidence {}", saved.visible_version)); }
     #[cfg(feature = "sqlite")]
     for expected in &saved.heads {
         // Verify the saved committed node is still materializable from the
@@ -409,6 +409,15 @@ fn check_archive(host: &Host, saved: &ArchiveRef) -> Result<i64, String> {
     }
     #[cfg(not(feature = "sqlite"))]
     let _ = &saved.item_labels;
+    check_archive_watermark(visible, saved)
+}
+
+// Keep the more specific head and item-label diagnostics when a rollback
+// invalidates both that evidence and the overall archive watermark.
+fn check_archive_watermark(visible: i64, saved: &ArchiveRef) -> Result<i64, String> {
+    if visible < saved.visible_version {
+        return Err(format!("checkpoint archive mismatch: archive durable node max {visible} is older than checkpoint evidence {}", saved.visible_version));
+    }
     Ok(visible)
 }
 
@@ -1026,11 +1035,8 @@ fn inspect_archive_readonly(configured: Option<&str>, saved: &ArchiveRef) -> Res
         }
         return Ok(0);
     }
-    let visible: i64 = db.query_row("SELECT COALESCE(MAX(id),0) FROM checkpoints", [], |r| r.get(0))
-        .map_err(|e| format!("checkpoint archive mismatch: archive evidence cannot be read: {e}"))?;
-    if visible < saved.visible_version {
-        return Err(format!("checkpoint archive mismatch: archive durable node max {visible} is older than checkpoint evidence {}", saved.visible_version));
-    }
+    let visible = crate::history::Archive::durable_node_max_from_db(&db)
+        .map_err(|e| format!("checkpoint archive mismatch: archive evidence cannot be read: {e:?}"))?;
     for expected in &saved.heads {
         let present: i64 = db.query_row("SELECT COUNT(*) FROM checkpoints WHERE id=?1", rusqlite::params![expected.node], |r| r.get(0))
             .map_err(|e| format!("checkpoint archive mismatch: saved head node {} cannot be read: {e}", expected.node))?;
@@ -1053,7 +1059,7 @@ fn inspect_archive_readonly(configured: Option<&str>, saved: &ArchiveRef) -> Res
             return Err(format!("checkpoint archive mismatch: archive item-label state at revision {} differs from checkpoint evidence", current.revision));
         }
     }
-    Ok(visible)
+    check_archive_watermark(visible, saved)
 }
 
 #[cfg(not(feature = "sqlite"))]
