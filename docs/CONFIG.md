@@ -73,6 +73,8 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 | `device.headless` | bool | `true` | 无窗口运行浏览器 |
 | `device.user_data_dir` | string|null | `null` | 持久化浏览器配置目录 |
 | `device.channel` | string|null | `null` | 适配器启动的浏览器通道（`chrome`、`msedge` 等） |
+| `device.viewport` | string|null | `null` | 适配器请求的视口：`native` 或 `WxH`（两边为正整数）；`null` 表示适配器默认 1280x720 |
+| `device.device_scale_factor` | number|null | `null` | 适配器请求的设备像素比（显示缩放）；`null` 表示适配器默认 1，必须是正的有限数 |
 | `device.capture_format` | string | `"jpeg"` | `capture` 请求的图像格式 |
 | `device.capture_quality` | uint | `90` | `capture` 请求的 JPEG 质量 |
 | `device.scene_max_age_us` | uint | `0` | 场景观测可用于规划效果的最长微秒数；0 表示总是用最近一次观测 |
