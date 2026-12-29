@@ -1,0 +1,506 @@
+{
+  "schema": "hyperreactor.local_audio.run_summary/1",
+  "ok": true,
+  "source": {
+    "id": "sapi-en-open-settings.wav",
+    "sha256": "024d99d994f4d64d9925c20d6cc3d1a2b2f581a303a0acc5cfc18c154c8a6fcd",
+    "bytes": 113166,
+    "source_rate_hz": 16000,
+    "source_channels": 1,
+    "source_frames": 56560,
+    "processed_rate_hz": 16000,
+    "processed_samples": 56560,
+    "duration_us": 3535000,
+    "kind": "wav_file_chunks",
+    "paced": false,
+    "provenance": "synthetic local SAPI TTS or public-domain sample; never a real microphone recording"
+  },
+  "run": {
+    "asr": "sherpa",
+    "model": "sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16/int8",
+    "device": "cpu",
+    "language": "en",
+    "chunk_ms": 100,
+    "pace": false,
+    "partial_interval_ms": 300,
+    "partial_min_audio_ms": 300,
+    "ttl_partial_ms": 1500,
+    "ttl_final_ms": 10000,
+    "max_queue": 64,
+    "max_pending": 8,
+    "admission": "closed",
+    "barge_in_mode": "none",
+    "vad": "silero"
+  },
+  "wall_ms": 183.788,
+  "event_counts": {
+    "partial": 8,
+    "final": 1
+  },
+  "result_counts": {
+    "submitted": 9,
+    "host_rejected": 0,
+    "expired": 0,
+    "late_after_final": 0,
+    "stale_revision": 0,
+    "gate_rejected": 0
+  },
+  "partials": [
+    {
+      "utterance_id": 1001,
+      "revision": 1,
+      "text": "PLEAS",
+      "confidence": null,
+      "audio_start_us": 138000,
+      "audio_end_us": 767937,
+      "created_at_us": 291511213692,
+      "valid_until_us": 291512713692
+    },
+    {
+      "utterance_id": 1001,
+      "revision": 2,
+      "text": "PLEASE OP",
+      "confidence": null,
+      "audio_start_us": 138000,
+      "audio_end_us": 1087937,
+      "created_at_us": 291511227021,
+      "valid_until_us": 291512727021
+    },
+    {
+      "utterance_id": 1001,
+      "revision": 3,
+      "text": "PLEASE OPEN THE SE",
+      "confidence": null,
+      "audio_start_us": 138000,
+      "audio_end_us": 1407937,
+      "created_at_us": 291511242024,
+      "valid_until_us": 291512742024
+    },
+    {
+      "utterance_id": 1001,
+      "revision": 4,
+      "text": "PLEASE OPEN THE SETTINGS",
+      "confidence": null,
+      "audio_start_us": 138000,
+      "audio_end_us": 1727937,
+      "created_at_us": 291511259566,
+      "valid_until_us": 291512759566
+    },
+    {
+      "utterance_id": 1001,
+      "revision": 5,
+      "text": "PLEASE OPEN THE SETTINGS AND CHE",
+      "confidence": null,
+      "audio_start_us": 138000,
+      "audio_end_us": 2047937,
+      "created_at_us": 291511279020,
+      "valid_until_us": 291512779020
+    },
+    {
+      "utterance_id": 1001,
+      "revision": 6,
+      "text": "PLEASE OPEN THE SETTINGS AND CHECK THE NE",
+      "confidence": null,
+      "audio_start_us": 138000,
+      "audio_end_us": 2367937,
+      "created_at_us": 291511300446,
+      "valid_until_us": 291512800446
+    },
+    {
+      "utterance_id": 1001,
+      "revision": 7,
+      "text": "PLEASE OPEN THE SETTINGS AND CHECK THE NETWORK",
+      "confidence": null,
+      "audio_start_us": 138000,
+      "audio_end_us": 2687937,
+      "created_at_us": 291511323616,
+      "valid_until_us": 291512823616
+    },
+    {
+      "utterance_id": 1001,
+      "revision": 8,
+      "text": "PLEASE OPEN THE SETTINGS AND CHECK THE NETWORK STA",
+      "confidence": null,
+      "audio_start_us": 138000,
+      "audio_end_us": 3007937,
+      "created_at_us": 291511348312,
+      "valid_until_us": 291512848312
+    }
+  ],
+  "finals": [
+    {
+      "utterance_id": 1001,
+      "revision": 9,
+      "text": "PLEASE OPEN THE SETTINGS AND CHECK THE NETWORK STATUS",
+      "confidence": null,
+      "audio_start_us": 138000,
+      "audio_end_us": 3039937,
+      "created_at_us": 291511358861,
+      "valid_until_us": 291521358861
+    }
+  ],
+  "results": [
+    {
+      "event_kind": "partial",
+      "utterance_id": 1001,
+      "revision": 1,
+      "indication_kind": "query",
+      "is_final": false,
+      "seq": 1,
+      "ack_kind": "Queued",
+      "ack_reason": "voice_slots",
+      "round": null,
+      "queue_len": 1,
+      "superseded": [],
+      "ignored": [],
+      "cancelled_rounds": [],
+      "status": "submitted",
+      "reason": "voice_slots"
+    },
+    {
+      "event_kind": "partial",
+      "utterance_id": 1001,
+      "revision": 2,
+      "indication_kind": "query",
+      "is_final": false,
+      "seq": 2,
+      "ack_kind": "Updated",
+      "ack_reason": null,
+      "round": null,
+      "queue_len": 1,
+      "superseded": [],
+      "ignored": [],
+      "cancelled_rounds": [],
+      "status": "submitted",
+      "reason": null
+    },
+    {
+      "event_kind": "partial",
+      "utterance_id": 1001,
+      "revision": 3,
+      "indication_kind": "query",
+      "is_final": false,
+      "seq": 3,
+      "ack_kind": "Updated",
+      "ack_reason": null,
+      "round": null,
+      "queue_len": 1,
+      "superseded": [],
+      "ignored": [],
+      "cancelled_rounds": [],
+      "status": "submitted",
+      "reason": null
+    },
+    {
+      "event_kind": "partial",
+      "utterance_id": 1001,
+      "revision": 4,
+      "indication_kind": "query",
+      "is_final": false,
+      "seq": 4,
+      "ack_kind": "Updated",
+      "ack_reason": null,
+      "round": null,
+      "queue_len": 1,
+      "superseded": [],
+      "ignored": [],
+      "cancelled_rounds": [],
+      "status": "submitted",
+      "reason": null
+    },
+    {
+      "event_kind": "partial",
+      "utterance_id": 1001,
+      "revision": 5,
+      "indication_kind": "query",
+      "is_final": false,
+      "seq": 5,
+      "ack_kind": "Updated",
+      "ack_reason": null,
+      "round": null,
+      "queue_len": 1,
+      "superseded": [],
+      "ignored": [],
+      "cancelled_rounds": [],
+      "status": "submitted",
+      "reason": null
+    },
+    {
+      "event_kind": "partial",
+      "utterance_id": 1001,
+      "revision": 6,
+      "indication_kind": "query",
+      "is_final": false,
+      "seq": 6,
+      "ack_kind": "Updated",
+      "ack_reason": null,
+      "round": null,
+      "queue_len": 1,
+      "superseded": [],
+      "ignored": [],
+      "cancelled_rounds": [],
+      "status": "submitted",
+      "reason": null
+    },
+    {
+      "event_kind": "partial",
+      "utterance_id": 1001,
+      "revision": 7,
+      "indication_kind": "query",
+      "is_final": false,
+      "seq": 7,
+      "ack_kind": "Updated",
+      "ack_reason": null,
+      "round": null,
+      "queue_len": 1,
+      "superseded": [],
+      "ignored": [],
+      "cancelled_rounds": [],
+      "status": "submitted",
+      "reason": null
+    },
+    {
+      "event_kind": "partial",
+      "utterance_id": 1001,
+      "revision": 8,
+      "indication_kind": "query",
+      "is_final": false,
+      "seq": 8,
+      "ack_kind": "Updated",
+      "ack_reason": null,
+      "round": null,
+      "queue_len": 1,
+      "superseded": [],
+      "ignored": [],
+      "cancelled_rounds": [],
+      "status": "submitted",
+      "reason": null
+    },
+    {
+      "event_kind": "final",
+      "utterance_id": 1001,
+      "revision": 9,
+      "indication_kind": "query",
+      "is_final": true,
+      "seq": 9,
+      "ack_kind": "Finalized",
+      "ack_reason": null,
+      "round": null,
+      "queue_len": 1,
+      "superseded": [],
+      "ignored": [],
+      "cancelled_rounds": [],
+      "status": "submitted",
+      "reason": null
+    }
+  ],
+  "stats": {
+    "schema": "hyperreactor.local_audio.worker_stats/1",
+    "worker": "local-audio-python-prototype",
+    "worker_uptime_s": 0.252,
+    "source": {
+      "kind": "wav_file_chunks",
+      "id": "sapi-en-open-settings.wav",
+      "sample_rate_hz": 16000,
+      "channels": 1,
+      "clock": "monotonic_us",
+      "paced": false
+    },
+    "barge_in_mode": "none",
+    "auto_drain": true,
+    "asr": "sherpa-onnx",
+    "model": "streaming-zipformer-small-bilingual-zh-en-2023-02-16/int8",
+    "device": "cpu",
+    "compute_type": "int8",
+    "device_policy": "explicit_selection_no_fallback",
+    "gpu_budget_mib": null,
+    "gpu_required_min_mib": null,
+    "gpu_preflight": {
+      "gpu_checked": false,
+      "reason": "explicit_cpu"
+    },
+    "vram": {
+      "applicable": false,
+      "reason": "explicit_cpu"
+    },
+    "load_ms": 894.158,
+    "latency_ms": {
+      "partial": {
+        "count": 85,
+        "last_ms": 0.065,
+        "mean_ms": 0.891,
+        "p50_ms": 0.051,
+        "p95_ms": 6.831,
+        "max_ms": 22.268
+      },
+      "final": {
+        "count": 1,
+        "last_ms": 7.072,
+        "mean_ms": 7.072,
+        "p50_ms": 7.072,
+        "p95_ms": 7.072,
+        "max_ms": 7.072
+      }
+    },
+    "process": {
+      "pid": 43848,
+      "rss_mib": 145.4,
+      "cpu_user_s": 1.531,
+      "cpu_system_s": 0.328,
+      "num_threads": 30,
+      "python_version": "3.14.4"
+    },
+    "versions": {
+      "sherpa-onnx": "2.0.4",
+      "numpy": "2.6.0"
+    },
+    "backend_snapshot": {
+      "schema": "hyperreactor.local_audio.worker_stats/1",
+      "backend": "sherpa-onnx",
+      "model": "streaming-zipformer-small-bilingual-zh-en-2023-02-16/int8",
+      "device": "cpu",
+      "compute_type": "int8",
+      "device_policy": "explicit_selection_no_fallback",
+      "gpu_budget_mib": null,
+      "gpu_required_min_mib": null,
+      "gpu_preflight": {
+        "gpu_checked": false,
+        "reason": "explicit_cpu"
+      },
+      "vram": {
+        "applicable": false,
+        "reason": "explicit_cpu"
+      },
+      "load_ms": 894.158,
+      "latency_ms": {
+        "partial": {
+          "count": 85,
+          "last_ms": 0.065,
+          "mean_ms": 0.891,
+          "p50_ms": 0.051,
+          "p95_ms": 6.831,
+          "max_ms": 22.268
+        },
+        "final": {
+          "count": 1,
+          "last_ms": 7.072,
+          "mean_ms": 7.072,
+          "p50_ms": 7.072,
+          "p95_ms": 7.072,
+          "max_ms": 7.072
+        }
+      },
+      "inference_failures": 0,
+      "process": {
+        "pid": 43848,
+        "rss_mib": 145.4,
+        "cpu_user_s": 1.531,
+        "cpu_system_s": 0.328,
+        "num_threads": 30,
+        "python_version": "3.14.4"
+      },
+      "versions": {
+        "sherpa-onnx": "2.0.4",
+        "numpy": "2.6.0"
+      },
+      "num_threads": 2
+    },
+    "pipeline": {
+      "chunks_ingested": 36,
+      "samples_ingested": 56560,
+      "samples_processed": 56832,
+      "frames_processed": 111,
+      "utterances_started": 1,
+      "utterances_finalized": 1,
+      "partial_events": 8,
+      "final_events": 1,
+      "empty_finals": 0,
+      "max_utterance_reached": 0,
+      "dropped_after_max_utterance_samples": 0,
+      "flush_remainder_samples": 0,
+      "ttl_partial_us": 1500000,
+      "ttl_final_us": 10000000,
+      "partial_interval_ms": 300.0,
+      "partial_min_audio_ms": 300.0
+    },
+    "queue": {
+      "max_events": 64,
+      "current_len": 0,
+      "max_len_observed": 64,
+      "counters": {
+        "offered": 9,
+        "queued": 9,
+        "coalesced_partials": 0,
+        "dropped_oldest_partials": 0,
+        "evicted_partials_for_final": 0,
+        "refused_full": 0,
+        "expired_on_drain": 0,
+        "drained": 9
+      }
+    },
+    "bridge": {
+      "next_seq": 9,
+      "submitted_events": 9,
+      "host_rejected": 0,
+      "expired": 0,
+      "late_after_final": 0,
+      "stale_revision": 0,
+      "gate_rejected": 0,
+      "counters": {
+        "submitted": 9
+      },
+      "tracked_utterances": 1,
+      "closed_utterances": 1
+    },
+    "host": {
+      "enabled": true,
+      "estopped": null,
+      "pending_ids": [],
+      "active_voice_ids": [
+        1001
+      ],
+      "outstanding_voice_ids": [
+        1001
+      ],
+      "dispatched_requests": 1,
+      "rounds": {
+        "1": {
+          "utterance_id": 1001,
+          "seq": 9,
+          "status": "active",
+          "text_bytes": 53
+        }
+      },
+      "rights": [
+        "commit",
+        "fire",
+        "inference",
+        "renew"
+      ],
+      "max_pending": 8,
+      "max_utterance_bytes": 8192
+    },
+    "barge_in_events": [],
+    "queue_refusals": 0
+  },
+  "admission_after_run": [
+    {
+      "outcome": "started",
+      "round": 1,
+      "reason": null
+    }
+  ],
+  "dispatched": [
+    {
+      "round": 1,
+      "seq": 9,
+      "utterance_id": 1001,
+      "text": "PLEASE OPEN THE SETTINGS AND CHECK THE NETWORK STATUS",
+      "confidence": null,
+      "bytes_utf8": 53,
+      "original_bytes": 53,
+      "truncated": false,
+      "at_us": 291511358861
+    }
+  ]
+}

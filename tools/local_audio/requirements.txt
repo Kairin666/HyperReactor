@@ -1,0 +1,12 @@
+# Runtime pins exercised with CPython 3.14.4 on Windows 11 x64 (2026-12-29).
+# Install into an EXTERNAL cache venv, not into the repository.
+# CUDA (optional) additionally needs CUDA 12 cuBLAS + cuDNN 9 DLLs on PATH
+# for CTranslate2; pass their directory with --cuda-libs-dir / HR_AUDIO_CUDA_LIBS_DIR.
+sherpa-onnx==2.0.4
+onnxruntime==1.32.0
+faster-whisper==1.2.1
+ctranslate2==4.9.5
+numpy==2.6.0
+sounddevice==0.5.6
+psutil==7.2.2
+pytest==9.1.1

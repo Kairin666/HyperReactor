@@ -1,0 +1,159 @@
+{
+  "schema": "hyperreactor.local_audio.model_manifest/1",
+  "recorded_for": "external model cache (never committed)",
+  "runtime": {
+    "python": "3.14.4",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "packages": {
+      "sherpa-onnx": "2.0.4",
+      "onnxruntime": "1.32.0",
+      "faster-whisper": "1.2.1",
+      "ctranslate2": "4.9.5",
+      "sounddevice": "0.5.6",
+      "numpy": "2.6.0",
+      "av": "19.1.0",
+      "psutil": "7.2.2",
+      "pytest": "9.1.1"
+    }
+  },
+  "models": {
+    "silero_vad": {
+      "source": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+      "license_note": "Silero VAD model via sherpa-onnx release (MIT); used only from external cache",
+      "files": [
+        {
+          "rel": "models/silero/silero_vad.onnx",
+          "bytes": 643854,
+          "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+        }
+      ]
+    },
+    "sherpa_streaming_zipformer_small_bilingual_zh_en": {
+      "source": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2",
+      "archive": {
+        "name": "sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2",
+        "bytes": 458187351,
+        "sha256": "2b7c63322b32e5e0f2526043a1103366119ca58dd615cd7105a37c01db9553d7"
+      },
+      "extracted_int8_files": [
+        {
+          "rel": "models/sherpa/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16/encoder-epoch-99-avg-1.int8.onnx",
+          "bytes": 42980793,
+          "sha256": "db6f51551762e40e549166fe041ea3e45464370b595e9ad23f06478ec3794fbb"
+        },
+        {
+          "rel": "models/sherpa/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16/decoder-epoch-99-avg-1.int8.onnx",
+          "bytes": 3486740,
+          "sha256": "4b618d383af304cfae281dbf0a53e8bf442c2f0502256cd5694bd6567ebdd834"
+        },
+        {
+          "rel": "models/sherpa/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16/joiner-epoch-99-avg-1.int8.onnx",
+          "bytes": 3228485,
+          "sha256": "bdda356d6f9b8c2d7cee9ee0e26075fa537490f7fd06520be408d287073667b9"
+        },
+        {
+          "rel": "models/sherpa/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16/tokens.txt",
+          "bytes": 56317,
+          "sha256": "a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3"
+        }
+      ],
+      "extracted_int8_total_bytes": 49752335,
+      "note": "archive includes fp32 and alternate encoder variants; only listed int8 files are used; not committed"
+    },
+    "faster_whisper_tiny": {
+      "source": "https://huggingface.co/Systran/faster-whisper-tiny",
+      "revision": "d90ca5fe260221311c53c58e660288d3deb8d356",
+      "snapshot_dir": "models/faster-whisper/models--Systran--faster-whisper-tiny/snapshots/d90ca5fe260221311c53c58e660288d3deb8d356",
+      "files": [
+        {
+          "name": "model.bin",
+          "bytes": 75538270,
+          "sha256": "dcb76c6586fc06cbdac6dd21f14cfd129cc4cdd9dce19bf4ffa62e59cbe6e6d1",
+          "symlink_or_copy": false
+        },
+        {
+          "name": "config.json",
+          "bytes": 2249,
+          "sha256": "a73a28cdfe1c43ccc7202fa333d1f89c202477271407ae9a7f19afa52039cac8",
+          "symlink_or_copy": false
+        },
+        {
+          "name": "tokenizer.json",
+          "bytes": 2203239,
+          "sha256": "fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab",
+          "symlink_or_copy": false
+        },
+        {
+          "name": "vocabulary.txt",
+          "bytes": 459861,
+          "sha256": "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913",
+          "symlink_or_copy": false
+        }
+      ]
+    },
+    "faster_whisper_tiny.en": {
+      "source": "https://huggingface.co/Systran/faster-whisper-tiny.en",
+      "revision": "0d3d19a32d3338f10357c0889762bd8d64bbdeba",
+      "snapshot_dir": "models/faster-whisper/models--Systran--faster-whisper-tiny.en/snapshots/0d3d19a32d3338f10357c0889762bd8d64bbdeba",
+      "files": [
+        {
+          "name": "model.bin",
+          "bytes": 75537502,
+          "sha256": "1a5afae06a4db91c975c9a9d78be5cc110ee4ea022ad57d55492e4550e936b2a",
+          "symlink_or_copy": false
+        },
+        {
+          "name": "config.json",
+          "bytes": 2317,
+          "sha256": "14b1b421a90349bc551b881461426b561a874049cb9e4c4864f2ca384f6a7cc5",
+          "symlink_or_copy": false
+        },
+        {
+          "name": "tokenizer.json",
+          "bytes": 2128466,
+          "sha256": "929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df",
+          "symlink_or_copy": false
+        },
+        {
+          "name": "vocabulary.txt",
+          "bytes": 422309,
+          "sha256": "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf",
+          "symlink_or_copy": false
+        }
+      ]
+    }
+  },
+  "samples": {
+    "jfk.wav": {
+      "bytes": 352078,
+      "sha256": "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e",
+      "kind": "public-domain human speech sample",
+      "source": "https://raw.githubusercontent.com/ggerganov/whisper.cpp/master/samples/jfk.wav",
+      "ground_truth_hint": "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country."
+    },
+    "sapi-en-open-settings.wav": {
+      "bytes": 113166,
+      "sha256": "024d99d994f4d64d9925c20d6cc3d1a2b2f581a303a0acc5cfc18c154c8a6fcd",
+      "kind": "synthetic local SAPI TTS (Microsoft Huihui/Zira), concatenated where noted",
+      "ground_truth_text": "Please open the settings and check the network status."
+    },
+    "sapi-en-turn-off-bluetooth.wav": {
+      "bytes": 90446,
+      "sha256": "d37f65c2e009a745f6ad7ec22bdc8cd27ffcf2f21b8b917345761cc8dda5fba5",
+      "kind": "synthetic local SAPI TTS (Microsoft Huihui/Zira), concatenated where noted",
+      "ground_truth_text": "Please turn off the Bluetooth adapter."
+    },
+    "sapi-en-two-turns.wav": {
+      "bytes": 235564,
+      "sha256": "1011b1575dcb4825886099b94d36d9bb3b187b6916d4a6ae4a10d428e57b09f0",
+      "kind": "synthetic local SAPI TTS (Microsoft Huihui/Zira), concatenated where noted",
+      "construction": "sapi-en-open-settings.wav + 1.0 s silence + sapi-en-turn-off-bluetooth.wav, PCM16LE mono 16 kHz"
+    },
+    "sapi-zh-open-settings.wav": {
+      "bytes": 152366,
+      "sha256": "042d2f6b50367ea666c9bd68e11474354534fb5187c7612eb1834f42ba5d0905",
+      "kind": "synthetic local SAPI TTS (Microsoft Huihui/Zira), concatenated where noted",
+      "ground_truth_text": "请帮我打开设置，然后查看网络状态。"
+    }
+  }
+}

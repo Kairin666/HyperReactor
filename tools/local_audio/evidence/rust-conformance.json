@@ -1,0 +1,10 @@
+{
+  "ok": true,
+  "schema": "hyperreactor.local_audio.rust_conformance/1",
+  "probe": "kernel/examples/local_audio_voice_probe.rs (real VoiceGate + VoiceState)",
+  "commands_sent": 125,
+  "gate_checks": 18,
+  "state_checks": 107,
+  "mismatches": [],
+  "mismatch_count": 0
+}
