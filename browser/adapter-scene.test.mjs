@@ -15,8 +15,8 @@ async function fixture(t) {
   const lines = new EventEmitter();
   const wire = [];
   let contextId = 0;
-  const signal = (kind, payload, id = contextId) => cdp.emit("Runtime.bindingCalled", {
-    name: "__hrIsolatedSignal", executionContextId: id, payload: JSON.stringify({ kind, payload, url: scene.url }),
+  const signal = (kind, payload, id = contextId, layout = 1) => cdp.emit("Runtime.bindingCalled", {
+    name: "__hrIsolatedSignal", executionContextId: id, payload: JSON.stringify({ kind, payload, url: scene.url, layout }),
   });
   const click = (x, id) => signal("user_input", { input: "pointerdown", button: 0, x, y: 10 }, id);
   function reload() {
@@ -26,7 +26,7 @@ async function fixture(t) {
     });
     signal("document");
   }
-  const scene = { url: "about:blank", title: "test", w: 800, h: 600, dpr: 1, domEpoch: 0, visible: true, mapped: true };
+  const scene = { url: "about:blank", title: "test", w: 800, h: 600, dpr: 1, layout: 1, domEpoch: 0, visible: true, mapped: true };
   cdp.read = () => scene;
   cdp.send = async (op, args) => {
     if (op === "Page.getFrameTree") return { frameTree: { frame: { id: "main" } } };
@@ -143,7 +143,9 @@ function isolatedWorld(cdp, notify) {
     __hrIsolatedSignal: line => {
       const message = JSON.parse(line);
       messages.push(message);
-      if (message.kind === "scene") notify?.(message.kind, message.payload);
+      if (message.kind === "scene" || message.kind === "user_input") {
+        notify?.(message.kind, message.payload, undefined, message.layout);
+      }
     },
   };
   world.top = world;
@@ -155,7 +157,7 @@ test("the isolated script samples the URL at both input and scene observation", 
   const { cdp } = await fixture(t);
   const { world, listeners, messages } = isolatedWorld(cdp);
   world.document.URL = "about:blank#first";
-  listeners.pointerdown({ isTrusted: true });
+  listeners.pointerdown({ isTrusted: true, clientX: 1, clientY: 2 });
   world.document.URL = "about:blank#second";
   assert.equal(messages.at(-1).url, "about:blank#first");
   assert.equal(world.__hrReadScene().url, "about:blank#second");
@@ -199,8 +201,66 @@ test("pinch, visual offsets and empty viewports invalidate geometry without bloc
   assert.deepEqual(actions, ["move", "down", "up", "move"]);
 });
 
+test("input sampled during a zoom never uses the old geometry or delays steady input", async t => {
+  const { cdp, request, signal, wire } = await fixture(t);
+  const { world, listeners } = isolatedWorld(cdp, signal);
+  const click = x => listeners.pointerdown({ isTrusted: true, button: 0, clientX: x, clientY: 10 });
+  const inputs = () => wire.filter(m => m.kind === "user_input").map(m => [m.x, m.epoch]);
+  cdp.read = world.__hrReadScene;
+  await request("scene");
+  const blocked = Promise.withResolvers();
+  cdp.read = () => blocked.promise;
+  Object.assign(world, { innerWidth: 600, innerHeight: 450, devicePixelRatio: 1.33 });
+  listeners.resize();
+  await settle();
+  click(390);
+  assert.deepEqual(inputs(), []);
+  let reads = 0;
+  cdp.read = () => { reads++; return world.__hrReadScene(); };
+  blocked.resolve(cdp.read());
+  await settle();
+  const before = reads;
+  click(599);
+  for (const outside of [600, -1, null, NaN]) click(outside);
+  listeners.pointerdown({ isTrusted: true, clientX: 10, clientY: 450 });
+  assert.deepEqual(inputs(), [[599, 2]]);
+  for (let x = 0; x < 64; x++) click(x);
+  assert.equal(inputs().length, 65);
+  await settle();
+  assert.equal(reads, before);
+  assert.ok(wire.every(m => !("layout" in m)));
+  wire.length = 0;
+  // A DPR change alone can precede the resize notification.
+  world.devicePixelRatio = 1.5;
+  click(42);
+  await settle();
+  click(43);
+  assert.deepEqual(inputs(), [[43, 3]]);
+});
+
+test("a pending document cannot replay input across an intervening resize", async t => {
+  const { cdp, reload, signal, wire } = await fixture(t);
+  const { world, listeners } = isolatedWorld(cdp, signal);
+  const blocked = Promise.withResolvers();
+  cdp.read = () => blocked.promise;
+  reload();
+  const click = x => listeners.pointerdown({ isTrusted: true, button: 0, clientX: x, clientY: 10 });
+  click(40);
+  await settle();
+  const frozen = world.__hrReadScene();
+  world.innerWidth = 500;
+  listeners.resize();
+  world.innerWidth = 800;
+  listeners.resize();
+  click(41);
+  cdp.read = world.__hrReadScene;
+  blocked.resolve(frozen);
+  await settle();
+  assert.deepEqual(wire.filter(m => m.kind === "user_input").map(m => [m.x, m.epoch]), [[41, 2]]);
+});
+
 test("visual scrolling announces loss and recovery without a poll or ordinary scroll noise", async t => {
-  const { cdp, click, request, signal, wire } = await fixture(t);
+  const { cdp, request, signal, wire } = await fixture(t);
   const { world, listeners, messages } = isolatedWorld(cdp, signal);
   cdp.read = world.__hrReadScene;
   await request("scene");
@@ -208,9 +268,8 @@ test("visual scrolling announces loss and recovery without a poll or ordinary sc
     world.visualViewport.pageTop += 30;
     world.visualViewport.offsetTop = offset;
     listeners.scroll();
-    listeners.pointerdown({ isTrusted: true, clientY: offset });
     await settle();
-    click(offset);
+    listeners.pointerdown({ isTrusted: true, clientX: 10, clientY: offset });
   }
   const events = wire.filter(m => m.kind === "scene").map(m => [m.epoch, m.visible]);
   assert.deepEqual(events, [[2, false], [3, true]]);
@@ -219,7 +278,7 @@ test("visual scrolling announces loss and recovery without a poll or ordinary sc
 });
 
 test("a frozen scene read cannot hide a brief loss or relabel a pointer after recovery", async t => {
-  const { cdp, click, page, request, signal, wire } = await fixture(t);
+  const { cdp, page, request, signal, wire } = await fixture(t);
   const { world, listeners } = isolatedWorld(cdp, signal);
   cdp.read = world.__hrReadScene;
   const initial = await request("scene");
@@ -233,7 +292,7 @@ test("a frozen scene read cannot hide a brief loss or relabel a pointer after re
   await settle();
   world.visualViewport.offsetTop = 0;
   listeners.scroll();
-  click(90);
+  listeners.pointerdown({ isTrusted: true, clientX: 90, clientY: 10 });
   await settle();
   const scenes = () => wire.filter(m => m.kind === "scene").map(m => [m.epoch, m.visible]);
   assert.deepEqual(scenes(), [[2, false]]);
@@ -250,8 +309,105 @@ test("a frozen scene read cannot hide a brief loss or relabel a pointer after re
   const move = epoch => request("act", { op: "move", epoch, at: { x: 20, y: 20 } });
   assert.equal((await move(initial.epoch)).code, "epoch_mismatch");
   assert.equal((await move(3)).status, "applied");
-  click(91);
+  listeners.pointerdown({ isTrusted: true, clientX: 91, clientY: 10 });
   assert.deepEqual(wire.filter(m => m.kind === "user_input").map(m => [m.epoch, m.x]), [[3, 91]]);
+});
+
+test("move restores only a pointer observed in the current viewport mapping", async t => {
+  const { page, request, scene } = await fixture(t);
+  const moves = [];
+  page.mouse = { move: (x, y) => moves.push([x, y]) };
+  const move = (epoch, x, y) => request("act", { op: "move", epoch, at: { x, y }, restore: true });
+  assert.equal((await move(1, 750, 550)).status, "applied");
+  Object.assign(scene, { w: 600, h: 450, dpr: 1.33 });
+  const resized = await move(2, 20, 20);
+  assert.equal(resized.status, "applied");
+  assert.match(resized.detail, /no known pointer position/);
+  scene.title = "same geometry";
+  assert.match((await move(3, 40, 40)).detail, /pointer restored to 20,20/);
+  scene.dpr = 1.5;
+  assert.match((await move(4, 50, 50)).detail, /no known pointer position/);
+  assert.deepEqual(moves, [[750, 550], [20, 20], [40, 40], [20, 20], [50, 50]]);
+});
+
+test("a completed move stays applied when restoration can no longer be verified", async t => {
+  const { cdp, page, request, scene } = await fixture(t);
+  const moves = [];
+  page.mouse = { move(x) {
+    moves.push(x);
+    if (x === 20) scene.w = 600;
+    if (x === 40) cdp.read = () => null;
+  } };
+  const move = (epoch, x) => request("act", { op: "move", epoch, at: { x, y: 10 }, restore: true });
+  await move(1, 750);
+  const resized = await move(1, 20);
+  assert.equal(resized.status, "applied");
+  assert.match(resized.detail, /restore skipped: viewport changed/);
+  await move(2, 30);
+  const failed = await move(2, 40);
+  assert.equal(failed.status, "applied");
+  assert.match(failed.detail, /restore skipped: viewport unavailable/);
+  cdp.read = () => scene;
+  assert.match((await move(2, 50)).detail, /no known pointer position/);
+  assert.deepEqual(moves, [750, 20, 30, 40, 50]);
+});
+
+test("a same-URL reload or a history navigation retires the previous restore point", async t => {
+  const { page, reload, request, scene } = await fixture(t);
+  const moves = [];
+  page.mouse = { move(x) {
+    moves.push(x);
+    if (x === 20) reload();
+  } };
+  const move = (epoch, x) => request("act", { op: "move", epoch, at: { x, y: 10 }, restore: true });
+  await move(1, 10);
+  const reloaded = await move(1, 20);
+  assert.equal(reloaded.status, "applied");
+  assert.match(reloaded.detail, /restore skipped/);
+  assert.match((await move(2, 30)).detail, /no known pointer position/);
+  scene.url += "#section";
+  page.url = () => scene.url;
+  page.emit("framenavigated", page);
+  assert.match((await move(3, 40)).detail, /no known pointer position/);
+  assert.deepEqual(moves, [10, 20, 30, 40]);
+});
+
+test("a late move completion cannot seed a new viewport's restore point", async t => {
+  const { page, request, scene, wire } = await fixture(t);
+  const held = Promise.withResolvers();
+  const moves = [];
+  page.mouse = { move(x) { moves.push(x); if (x === 750) return held.promise; } };
+  await request("act", { op: "move", epoch: 1, at: { x: 750, y: 10 } });
+  scene.w = 600;
+  assert.equal((await request("scene")).epoch, 2);
+  held.resolve();
+  await settle();
+  assert.equal(wire.find(m => m.type === "act").status, "applied");
+  const next = await request("act", { op: "move", epoch: 2, at: { x: 20, y: 10 }, restore: true });
+  assert.match(next.detail, /no known pointer position/);
+  assert.deepEqual(moves, [750, 20]);
+});
+
+test("an unanswered restore check cannot lose the move receipt or return late", async t => {
+  const { cdp, page, request, scene, wire } = await fixture(t);
+  const blocked = Promise.withResolvers();
+  const moves = [];
+  page.mouse = { move(x) {
+    moves.push(x);
+    if (x === 20) cdp.read = () => blocked.promise;
+  } };
+  await request("act", { op: "move", epoch: 1, at: { x: 10, y: 10 } });
+  await request("act", { op: "move", epoch: 1, at: { x: 20, y: 10 }, restore: true });
+  const replies = () => wire.filter(m => m.type === "act" && m.id === 2);
+  assert.equal(replies().length, 0);
+  t.mock.timers.tick(2500);
+  await settle();
+  assert.equal(replies()[0]?.status, "applied");
+  assert.match(replies()[0].detail, /restore skipped: viewport unavailable/);
+  blocked.resolve(scene);
+  await settle();
+  assert.equal(replies().length, 1);
+  assert.deepEqual(moves, [10, 20]);
 });
 
 test("loss during capture discards the result and leaves emergency release available", async t => {

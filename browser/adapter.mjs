@@ -81,7 +81,7 @@ const INIT_SCRIPT = `(() => {
   // main-world window.__hrSignal/__hrDomPending/__hrDomEpoch no longer exist.
   const binding = globalThis.__hrIsolatedSignal;
   const defer = globalThis.setTimeout.bind(globalThis);
-  const signal = (kind, payload, url) => { try { binding(JSON.stringify({ kind, payload, url })); } catch (error) {} };
+  const signal = (kind, payload, url, layout) => { try { binding(JSON.stringify({ kind, payload, url, layout })); } catch (error) {} };
   let own = 0;
   let dirty = false;
   let title = document.title;
@@ -99,33 +99,43 @@ const INIT_SCRIPT = `(() => {
   // Scrollbars can shrink the visual viewport. Only a nonidentity mapping
   // or an empty area makes the layout coordinates unusable by this adapter.
   const visual = globalThis.visualViewport;
-  const mapped = () => Math.round(innerWidth * devicePixelRatio) > 0 &&
-    Math.round(innerHeight * devicePixelRatio) > 0 &&
-    (!visual || (visual.width > 0 && visual.height > 0 &&
-      visual.scale === 1 && visual.offsetLeft === 0 && visual.offsetTop === 0));
+  // A layout number is private to this isolated world. Sampling at input
+  // time also catches a DPR change before the resize event reaches us.
+  let viewport;
+  const sample = () => {
+    const w = innerWidth, h = innerHeight, dpr = devicePixelRatio;
+    const mapped = Math.round(w * dpr) > 0 && Math.round(h * dpr) > 0 &&
+      (!visual || (visual.width > 0 && visual.height > 0 &&
+        visual.scale === 1 && visual.offsetLeft === 0 && visual.offsetTop === 0));
+    if (!viewport || w !== viewport.w || h !== viewport.h || dpr !== viewport.dpr || mapped !== viewport.mapped) {
+      viewport = { w, h, dpr, mapped, layout: (viewport?.layout ?? 0) + 1 };
+    }
+    return viewport;
+  };
   let lastMapped;
   const checkVisual = (resize = false) => {
-    const next = mapped();
-    if (resize || next !== lastMapped) {
-      lastMapped = next;
-      signal("scene", { mapped: next });
+    const view = sample();
+    if (resize || view.mapped !== lastMapped) {
+      lastMapped = view.mapped;
+      signal("scene", { mapped: view.mapped }, undefined, view.layout);
     }
   };
   visual?.addEventListener("resize", () => checkVisual());
   visual?.addEventListener("scroll", () => checkVisual());
   globalThis.addEventListener("resize", () => checkVisual(true));
-  globalThis.__hrReadScene = () => ({
-    url: document.URL,
-    title: document.title,
-    foreground: document.hasFocus(),
-    visible: document.visibilityState === "visible",
-    w: innerWidth,
-    h: innerHeight,
-    dpr: devicePixelRatio,
-    mapped: (lastMapped = mapped()),
-    domPending: dirty,
-    domEpoch,
-  });
+  globalThis.__hrReadScene = () => {
+    const view = sample();
+    lastMapped = view.mapped;
+    return {
+      url: document.URL,
+      title: document.title,
+      foreground: document.hasFocus(),
+      visible: document.visibilityState === "visible",
+      ...view,
+      domPending: dirty,
+      domEpoch,
+    };
+  };
   globalThis.__hrSetOwn = (n) => { own = n | 0; };
   signal("document", null);
   globalThis.addEventListener("focus", () => signal("scene", "focus"));
@@ -134,14 +144,16 @@ const INIT_SCRIPT = `(() => {
   const user = (input) => (event) => {
     if (!event.isTrusted) return;
     if (own > 0) { own -= 1; return; }
-    if (input !== "keydown" && !mapped()) return;
+    const view = sample();
+    if (input !== "keydown" && (!view.mapped || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY) ||
+        event.clientX < 0 || event.clientX >= view.w || event.clientY < 0 || event.clientY >= view.h)) return;
     signal("user_input", {
       input,
       key: event.key ?? null,
       button: event.button ?? null,
       x: event.clientX ?? null,
       y: event.clientY ?? null,
-    }, document.URL);
+    }, document.URL, view.layout);
   };
   for (const input of ["pointerdown", "keydown", "wheel"]) {
     globalThis.addEventListener(input, user(input), true);
@@ -237,6 +249,9 @@ const scene = {
 // reload). The next syncScene still starts a new scene generation.
 let pendingDocument = null;
 let mappingLoss = 0;
+let inputContext = null;
+let inputLayout = 0;
+let observedLayout = 0;
 let pendingNavigation = null;
 let lastDomEpoch = 0;
 // Batch keyed credit: the exact debounced DOM epoch whose revision was already
@@ -334,6 +349,7 @@ async function setupIsolatedWorld(cdp) {
   cdp.on("Runtime.executionContextCreated", ({ context }) => {
     if (context.name === "hr-isolated" && context.auxData?.frameId === mainFrameId) {
       isolatedContext = context;
+      observedLayout = 0;
     }
   });
   cdp.on("Runtime.executionContextDestroyed", ({ executionContextId }) => {
@@ -345,7 +361,9 @@ async function setupIsolatedWorld(cdp) {
     if (event.name !== "__hrIsolatedSignal" || !isolatedContext || event.executionContextId !== isolatedContext.id) return;
     let message;
     try { message = JSON.parse(event.payload); } catch (error) { return; }
-    if (message && typeof message.kind === "string") onSignal(message.kind, message.payload, message.url);
+    if (!message || typeof message.kind !== "string") return;
+    if (Number.isSafeInteger(message.layout) && message.layout > observedLayout) observedLayout = message.layout;
+    onSignal(message.kind, message.payload, message.url, message.layout);
   });
   // Binding is exposed ONLY to the hr-isolated world; page / main-world
   // scripts have no __hrSignal function and cannot forge batches or focus.
@@ -389,6 +407,7 @@ async function readScene() {
     foreground: !!info.foreground,
     visible: !!info.visible && mapped,
     mapped,
+    layout: info.layout,
     w: Number(info.w),
     h: Number(info.h),
     dpr: Number(info.dpr),
@@ -402,22 +421,21 @@ async function readScene() {
 // replacement/navigation forces a new epoch even when all those fields are
 // identical (same-URL reload is still a new document with new script state).
 function applyScene(now, force = false) {
+  const mappingChanged = now.mapped !== scene.mapped ||
+    now.w !== scene.viewport.w || now.h !== scene.viewport.h || now.dpr !== scene.viewport.dpr;
   const changed =
     force ||
     now.url !== scene.url ||
     now.title !== scene.title ||
     now.foreground !== scene.foreground ||
     now.visible !== scene.visible ||
-    now.mapped !== scene.mapped ||
-    now.w !== scene.viewport.w ||
-    now.h !== scene.viewport.h ||
-    now.dpr !== scene.viewport.dpr;
+    mappingChanged;
   if (!changed) return false;
   scene.url = now.url;
   scene.title = now.title;
   scene.foreground = now.foreground;
   scene.visible = now.visible;
-  if (scene.mapped !== now.mapped) pointer.x = pointer.y = null;
+  if (mappingChanged) forgetPointer();
   scene.mapped = now.mapped;
   scene.viewport = { w: now.w, h: now.h, dpr: now.dpr };
   scene.epoch += 1;
@@ -434,6 +452,9 @@ function flushNavigation() {
 }
 
 function documentChanged() {
+  // Retire the return point immediately, even if the URL did not change
+  // and the next scene read is still waiting for the isolated world.
+  forgetPointer();
   if (pendingDocument) {
     clearTimeout(pendingDocument.timer);
     pendingDocument.inputs = null;
@@ -442,12 +463,17 @@ function documentChanged() {
   scheduleRefresh();
 }
 
-function reportInput(payload, url) {
+function reportInput(payload, url, layout) {
+  if (!Number.isSafeInteger(layout) || layout < 1) return;
   const pending = pendingDocument;
   if (!pending) {
-    if (url === scene.url && (scene.mapped || payload.input === "keydown")) {
-      emitEvent({ kind: "user_input", ...payload });
+    if (url !== scene.url || inputContext !== isolatedContext) return;
+    if (layout !== inputLayout || layout < observedLayout) {
+      // Never relabel a transitional input when the resize read completes.
+      if (layout > inputLayout) scheduleRefresh();
+      return;
     }
+    if (scene.mapped || payload.input === "keydown") emitEvent({ kind: "user_input", ...payload });
     return;
   }
   // Share the scheduled scene read. Bound both retained input and wait time
@@ -460,7 +486,7 @@ function reportInput(payload, url) {
     pending.timer = setTimeout(() => { pending.inputs = null; }, SCENE_READ_MS);
     pending.timer.unref();
   }
-  if (pending.context === isolatedContext && pending.url === url) pending.inputs.push(payload);
+  if (pending.context === isolatedContext && pending.url === url) pending.inputs.push({ payload, layout });
 }
 
 async function syncSceneOnce() {
@@ -472,11 +498,18 @@ async function syncSceneOnce() {
     const pending = pendingDocument;
     const context = isolatedContext;
     const lossAtStart = mappingLoss;
+    const layoutAtStart = observedLayout;
     let next;
     try {
       next = await readScene();
       // A previous document's reply cannot acknowledge a newer navigation.
       if (pending !== pendingDocument || context !== isolatedContext || mappingLoss !== lossAtStart) continue;
+      // A resize can even return to the same dimensions while this read
+      // is pending. Retry only when a newer observation actually arrived.
+      if (next.layout < observedLayout) {
+        if (layoutAtStart < observedLayout) continue;
+        throw new Error("stale isolated viewport snapshot");
+      }
       // The isolated world and Playwright's frame notifications can arrive
       // in either order. Wait for another signal instead of polling a mismatch.
       if (next.url !== page.url() || (pendingNavigation !== null && pendingNavigation !== next.url)) {
@@ -491,6 +524,9 @@ async function syncSceneOnce() {
     // A consumed mutation newer than the snapshot means the await raced it.
     if (epochAtRead < lastDomEpoch) continue;
     pendingDocument = null;
+    if (inputContext !== context || inputLayout !== next.layout || next.url !== scene.url) forgetPointer();
+    inputContext = context;
+    inputLayout = next.layout;
     const titleChanged = next.title !== scene.title;
     const inFlight = pendingAtRead || epochAtRead !== lastDomEpoch;
     applyScene(next, pending !== null);
@@ -504,7 +540,7 @@ async function syncSceneOnce() {
       clearTimeout(pending.timer);
       if (!closing && pending.context === context && pending.url === next.url &&
           pending.inputs && nowNs() < pending.deadline) {
-        for (const payload of pending.inputs) reportInput(payload, pending.url);
+        for (const { payload, layout } of pending.inputs) reportInput(payload, pending.url, layout);
       }
     }
     return;
@@ -975,12 +1011,37 @@ async function keyUp(key) {
   });
 }
 
-// Where the pointer is, as far as this adapter knows.
-const pointer = { x: null, y: null };
+// A late move can only update the old document or viewport's position.
+let pointer = { x: null, y: null };
+function forgetPointer() {
+  pointer = { x: null, y: null };
+}
 async function movePointer(x, y, options) {
+  const position = pointer;
   await page.mouse.move(x, y, options);
-  pointer.x = x;
-  pointer.y = y;
+  position.x = x;
+  position.y = y;
+}
+
+// An optional return trip must not hold the completed move's receipt
+// indefinitely when a scene read stalls. A late read never moves the mouse.
+async function verifyRestore() {
+  checkpoint();
+  const signal = stopController.signal;
+  let timer, stop;
+  try {
+    return await Promise.race([
+      syncScene().then(() => true, () => false),
+      new Promise(resolve => {
+        stop = () => resolve(false);
+        timer = setTimeout(stop, SCENE_READ_MS);
+        signal.addEventListener("abort", stop, { once: true });
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
+  }
 }
 
 // Everything held goes up at once. Callers enter through releaseAll below,
@@ -1274,14 +1335,26 @@ async function execute(plan, began) {
     case "hover": {
       checkpoint();
       beganNow();
-      const origin = pointer.x === null ? null : { x: pointer.x, y: pointer.y };
+      const position = pointer;
+      const { x, y } = position;
       await movePointer(point.x, point.y);
       if (op === "move" && restore) {
-        if (origin) {
-          await movePointer(origin.x, origin.y);
-          notes.push(`pointer restored to ${origin.x},${origin.y}`);
-        } else {
+        if (x === null) {
           notes.push("restore: no known pointer position");
+          break;
+        }
+        // The requested move succeeded. Confirm its optional return point
+        // against a fresh viewport before another device step.
+        const verified = position === pointer && await verifyRestore();
+        checkpoint();
+        if (position !== pointer || inputContext !== isolatedContext || inputLayout < observedLayout) {
+          notes.push("pointer moved; restore skipped: viewport changed or navigation observed");
+        } else if (!verified) {
+          forgetPointer();
+          notes.push("pointer moved; restore skipped: viewport unavailable");
+        } else {
+          await movePointer(x, y);
+          notes.push(`pointer restored to ${x},${y}`);
         }
       }
       break;
@@ -1655,7 +1728,7 @@ function emergency(reason) {
   shutdown(1);
 }
 
-function onSignal(kind, payload, url) {
+function onSignal(kind, payload, url, layout) {
   if (closing) return;
   switch (kind) {
     case "document":
@@ -1695,7 +1768,7 @@ function onSignal(kind, payload, url) {
       break;
     }
     case "user_input":
-      reportInput(payload, url);
+      reportInput(payload, url, layout);
       break;
     default:
       break;

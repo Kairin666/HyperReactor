@@ -59,7 +59,8 @@ Rust → 适配器：
 **scene**
 
 - `foreground` 取自 `document.hasFocus()`。`visible` 要求文档可见且视口坐标可用。视口为空、手势缩放或可视视口相对布局视口有偏移时，适配器报告不可见并拒绝坐标和对象动作、按住鼠标按钮、截图与候选查询。失效和恢复都会推进代次。普通页面缩放按实际 DPR 处理，滚动条和页面滚动不影响坐标可用性。释放和急停不依赖视口。
-- 浏览器收到主帧导航或新文档信号后，先发新场景的 `scene` 和待发的 `navigation`，再按顺序报告该文档的 `user_input`。过渡期间最多暂存前 64 条输入，从首条起最多等待 2.5 秒。再次收到导航或新文档信号、隔离上下文改变、读场景失败或超时都会丢弃暂存输入，即使两次信号的 URL 相同。隔离快照的 URL 与主帧或待发导航不一致时，本次读场景失败。场景已确认且输入时的文档 URL 一致时直接报告输入。可用 `node --test browser/adapter-scene.test.mjs` 在无浏览器环境复验。
+- 浏览器收到主帧导航或新文档信号后，先发新场景的 `scene` 和待发的 `navigation`，再按顺序报告该文档的 `user_input`。过渡期间最多暂存前 64 条输入，从首条起最多等待 2.5 秒。再次收到导航或新文档信号、隔离上下文改变、读场景失败或超时都会丢弃暂存输入，即使两次信号的 URL 相同。隔离快照的 URL 与主帧或待发导航不一致时，本次读场景失败。
+- 文档 URL 与视口都已确认时直接报告输入。缩放或调整尺寸后，适配器只报告与当前文档、视口宽高、DPR 和映射状态一致的输入，暂存输入也要核对，无法确认归属的输入直接丢弃。可用 `node --test browser/adapter-scene.test.mjs` 在无浏览器环境复验。
 - `epoch`：场景代际。URL、标题、焦点、可见性、视口尺寸任一变化就加一，并发出一条 `event{kind:"scene"}`。**主帧的新文档/导航（包括同 URL reload、同 URL 新文档和同文档 history 导航）也总是加一**，即使 URL、标题、焦点、可见性和视口全部相同：适配器在主帧 `framenavigated` 与每个新文档的 init 信号置一个 forced 标记，下一次 syncScene 强制 `epoch++`/`revision++`，然后才发出带新 epoch/revision 的 `event{kind:"navigation", url}` 和 `scene`。旧文档的 `act.epoch` 因此在新文档上必然 `epoch_mismatch`。
 - `revision`：每次可观察的变化加一，除 epoch 的变化外还包括 DOM 变更（MutationObserver，50 ms 合并）。用来判断"上次取样之后页面动过没有"。DOM 变更只推进 revision，不改变 epoch；适配器随即发一条 `event{kind:"mutation", epoch, revision}`（同一 epoch、新 revision）。**标题也是 DOM mutation 与隔离 world/batch-keyed revision credit**：初始化 observer 与状态只在 CDP 创建的 **`hr-isolated` isolated world** 中运行，闭包私有保存 `dirty`/`domEpoch`/own-counter；通过仅暴露在该 execution context 的 `Runtime.addBinding({name:"__hrIsolatedSignal",executionContextName:"hr-isolated"})` 向主进程发 signal，主进程只在 `executionContextId` 属于主 frame 的 hr-isolated context 时接收。页面 main world **不存在** `window.__hrSignal`、`window.__hrDomPending`、`window.__hrDomEpoch` 或 `__hrOwn`；页面写同名 window 属性/调用伪造 binding 无效。`readScene` 用 CDP `Runtime.evaluate(contextId: hr-isolated)` 原子读取私有 `__hrReadScene()`（真实 `document.title`/`hasFocus`/visibility/viewport + `domPending`/`domEpoch`），不受 main-world `document.title` shadow/getter 或 synthetic focus 影响；synthetic focus 只能触发一个刷新，安全读数未变不会 scene/credit。`syncScene` 串行化；快照若 `domEpoch < lastDomEpoch`（await 期间已有更新 mutation 被消费）即丢弃并重读，不应用旧 title/credit。标题 scene 应用时若同批 `domPending` 或 `domEpoch > lastDomEpoch`，只对这一精确批次 `domEpoch(+1 if pending)` 记 `creditedDomEpoch`；下一个匹配 DOM epoch 的 mutation 只更新 `lastDomEpoch` 并 emit event 不递增 revision，不匹配/更旧/重复批次绝不吃 credit（旧 batch 忽略，新真实批次正常 `revision++`）。正式 act 的严格 `epoch`/`revision` 校验保持不变（仍返回 revision_mismatch）。导航/document/reload 的 `force`/documentChanged、focus/visibility signal 不延后；纯 style/text 变化仍由 debounce 后的 mutation 推进 revision。MutationObserver 与合并计时器在新文档 init 阶段先于页面脚本创建/捕获（保存原生 `setTimeout` 与 `__hrSignal` 引用），页面之后覆盖全局 `setTimeout` 或信号函数不能静默这个通道；`caps.events` 包含 `mutation`。
 
@@ -128,7 +129,7 @@ Rust → 适配器：
 - 不使用目标的 op（`press`、`key_down`、`key_up`、`hold_key`、`hold_button`、`focus`）忽略 `at` 与 `object_id`。
 - `act` 按到达顺序串行执行；`release` **不排队等在途 act 后面**（尤其不等待 `press`/`click`/`drag` 的 `hold_ms` 睡眠），而在单独的释放顺序中立即执行：在途动作已经按住的键或按钮会在 `hold_ms` 尚未结束时抬起，原 act 之后的无跟随步骤不再重复抬起。只读请求各自独立处理，互不阻塞。
 - `focus` 的 `restore` 是尽力而为：适配器只记得自己上次带到前台的页面；只有一个页面时无操作，并在 `detail` 里记 `restore: no other page`。
-- `move` 的 `restore` 依赖适配器记录的指针位置；第一次移动时没有已知位置，在 `detail` 里记 `restore: no known pointer position`。
+- `move` 的 `restore` 依赖适配器记录的指针位置。首次移动、主帧导航（含同 URL 重载与页内导航）、视口尺寸、DPR 或坐标映射变化后，原位置未知，`detail` 记 `restore: no known pointer position`。主移动已完成、回移前位置失效或视口在 2.5 秒内无法确认时，返回 `applied` 并在 `detail` 说明跳过回移。
 
 **release**
 
