@@ -48,6 +48,10 @@ name = "w6_r2_bench"
 required-features = ["sqlite"]
 
 [[example]]
+name = "durable_step"
+required-features = ["sqlite"]
+
+[[example]]
 name = "browser"
 required-features = ["browser-host"]
 

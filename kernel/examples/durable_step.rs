@@ -16,22 +16,47 @@ use hyperreactor_kernel::{
 };
 use std::{sync::Arc, time::Instant};
 
-fn main() {
-    let mut args = std::env::args().skip(1);
+fn parse_workload(mut args: impl Iterator<Item = String>) -> Result<(usize, u32), &'static str> {
+    const USAGE: &str = "usage: durable_step [triggers 1..32] [history 0..256]";
     let count = args
         .next()
-        .unwrap_or_else(|| "1".into())
-        .parse::<usize>()
-        .expect("Trigger count");
+        .as_deref()
+        .unwrap_or("1")
+        .parse()
+        .map_err(|_| USAGE)?;
     let size = args
         .next()
-        .unwrap_or_else(|| "0".into())
-        .parse::<u32>()
-        .expect("history length");
-    assert!(
-        (1..=32).contains(&count) && size <= 256 && args.next().is_none(),
-        "usage: durable_step [triggers 1..32] [history 0..256]"
-    );
+        .as_deref()
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| USAGE)?;
+    if !(1..=32).contains(&count) || size > 256 || args.next().is_some() {
+        return Err(USAGE);
+    }
+    Ok((count, size))
+}
+
+#[test]
+fn workload_defaults_and_bounds_are_checked_before_opening_storage() {
+    let parse = |args: &[&str]| parse_workload(args.iter().map(|arg| arg.to_string()));
+    assert_eq!(parse(&[]), Ok((1, 0)));
+    assert_eq!(parse(&["32"]), Ok((32, 0)));
+    assert_eq!(parse(&["1", "256"]), Ok((1, 256)));
+    assert_eq!(parse(&["32", "256"]), Ok((32, 256)));
+    for invalid in ["", "0", "33", "-1", "1.5", "abc", "18446744073709551616"] {
+        assert!(parse(&[invalid]).is_err(), "{invalid:?}");
+    }
+    for invalid in ["", "-1", "257", "1.5", "abc", "4294967296"] {
+        assert!(parse(&["1", invalid]).is_err(), "{invalid:?}");
+    }
+    assert!(parse(&["1", "0", "1"]).is_err());
+}
+
+fn main() {
+    let (count, size) = parse_workload(std::env::args().skip(1)).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(2);
+    });
     let dir = std::env::temp_dir().join(format!("hr-durable-step-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let mut cfg = HostConfig::default();
