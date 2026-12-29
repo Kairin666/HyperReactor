@@ -1517,20 +1517,16 @@ impl Harness {
                 slot: index,
                 generation: s.generation,
             });
-            // A configuration the host changed behind the harness is adopted
-            // afresh. A replacement parked for the in-flight rounds is the
-            // harness's own and counts as current.
-            let stale = match (self.configs.get(&text), &s.config, &s.pending) {
-                (Some(store), Some(effective), None) => **store.config() != **effective,
-                (Some(store), Some(effective), Some((parked, _))) => {
-                    **store.config() != **effective && **store.config() != **parked
-                }
-                _ => false,
-            };
-            if !stale && self.configs.contains_key(&text) {
+            // Reads and partial edits use the definition named by latest_version,
+            // even when the host parked it outside the Harness. Running turns
+            // and state.version keep the effective revision until drain.
+            let latest = s.pending.as_ref().map(|(config, _)| config).or(s.config.as_ref());
+            if let Some(store) = self.configs.get(&text)
+                && latest.is_none_or(|config| store.config() == config)
+            {
                 continue;
             }
-            let config = match (&s.config, &s.schedule) {
+            let config = match (latest, &s.schedule) {
                 (Some(c), _) => Some((**c).clone()),
                 (None, Some(plan)) => {
                     let (mut c, _) = self.kernel.config_of(&plan.config);

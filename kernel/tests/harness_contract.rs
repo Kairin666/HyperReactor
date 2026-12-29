@@ -1975,6 +1975,56 @@ fn a_deadline_that_has_come_always_makes_progress() {
 }
 
 #[test]
+fn a_limit_only_edit_keeps_the_host_retarget_to_a_program() {
+    let mut w = World::with_leaf(instance("leaf", "leaf"));
+    let (root, leaf) = (w.root, w.leaf);
+    w.h.allow(root, leaf, "write:limits.max_fires").unwrap();
+    w.tg(root, "list").unwrap();
+    let now = w.tick();
+    let old = w.turn(leaf, now);
+    let mut next = (**w.h.kernel().config(leaf).unwrap()).clone();
+    next.target.kind = TargetKind::Program;
+    next.target.program = Some(ProgramRef {
+        id: 17,
+        version: Some(1),
+        function: "predict".into(),
+    });
+    next.limits.budget.rpm_class = RpmClass::Shared;
+    w.h.kernel_mut()
+        .replace_config(leaf, Arc::new(next), ConfigVersion::new(2).unwrap(), now)
+        .unwrap();
+    w.tg(root, r#"set T3 {"v":2,"limits":{"max_fires":12}}"#)
+        .unwrap();
+    assert_eq!(w.h.kernel().state(leaf).unwrap().status(), Status::Draining);
+    assert_eq!(w.h.kernel().target(leaf), Some(Target::Llm));
+    w.h.kernel_mut().fail(old);
+
+    let target = w.h.kernel().resolve(17, "predict").unwrap();
+    let now = w.tick();
+    let k = w.h.kernel_mut();
+    assert_eq!(k.config_version(leaf), Some(3));
+    assert_eq!(k.config(leaf).unwrap().limits.max_fires, Some(12));
+    let turn = k
+        .trigger(
+            leaf,
+            Event::ExternalChannel {
+                channel: "leaf".into(),
+            },
+            now,
+            || panic!("stale model dispatch"),
+        )
+        .unwrap();
+    k.enqueue_program(Invocation { turn, event: 37 }).unwrap();
+    let run = k
+        .next_program(17, now, |_| panic!("unexpected rejection"))
+        .unwrap();
+    assert_eq!(run.turn.target(), target);
+    assert_eq!(run.event, 37);
+    k.fail(run.turn);
+    assert_eq!(k.state(leaf).unwrap().inflight(), 0);
+}
+
+#[test]
 fn stop_fire_keeps_the_replacement_the_host_parked() {
     let mut k = kernel();
     install_program(&mut k, 17);
