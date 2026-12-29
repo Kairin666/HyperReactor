@@ -700,6 +700,24 @@ fn start_at(host: &mut Host, id: RoundId, now: u64, compaction_depth: u8) {
         model,
         provider,
     } = assembled;
+    // An LLM round may have been started by an evidence-bearing caller (for
+    // example a frame-reading Program or Macro). Assembly's own image bounds
+    // may tighten what it inherited, but must never erase or raise the earlier
+    // anchor/deadline that begin_round put on the Turn and RoundState. Keep the
+    // generation already seeded there; it is deliberately not derived from
+    // the current scene here. Ordinary image-free model rounds have no
+    // inherited values and keep the exact previous Some/None result.
+    let inherited = host.round(id).map_or((None, None), |state| {
+        (state.evidence_us, state.evidence_deadline_us)
+    });
+    let evidence_us = match (inherited.0, evidence_us) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let evidence_deadline_us = match (inherited.1, evidence_deadline_us) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     if let Some(state) = host.round_mut(id) {
         state.evidence_us = evidence_us;
         state.evidence_deadline_us = evidence_deadline_us;
@@ -734,7 +752,6 @@ fn start_at(host: &mut Host, id: RoundId, now: u64, compaction_depth: u8) {
     }
     let protocol = turn.profile().protocol;
     let recipe = turn.recipe.clone();
-    let caller_twin = turn.twin();
     let (parser, symbols, unmappable) = match parser_for(protocol, recipe.as_deref()) {
         Ok(parser) => parser,
         Err(error) => {
@@ -805,6 +822,11 @@ fn start_at(host: &mut Host, id: RoundId, now: u64, compaction_depth: u8) {
         return;
     }
     turn.set_evidence(evidence_us, evidence_deadline_us);
+    // Intent dispatch must use the same evidence as the stream Turn: the model's
+    // own assembled images can tighten or add evidence after begin_round, so
+    // capture this twin only after the merged bounds (and inherited generation)
+    // are on the Turn. This includes macros started by a later model intent.
+    let caller_twin = turn.twin();
     let stream = match host.kernel_mut().open_stream(turn, now) {
         Ok(stream) => stream,
         Err(turn) => {

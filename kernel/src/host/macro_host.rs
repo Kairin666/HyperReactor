@@ -296,6 +296,18 @@ impl Host {
 /// Drive the macro side of one model intent. `define` publishes or binds,
 /// `macro` starts an invocation whose receipt is delivered when it settles.
 pub fn handle_intent(host: &mut Host, round: &mut ModelRound, queued: &Queued, now: u64) {
+    // A model's own assembled image evidence (or the tighter of it and
+    // inherited evidence) must fence the management intent too. llm::start
+    // refreshes caller_twin after merging so this is the same live evidence as
+    // the stream Turn. Refuse before define/publish side effects or invocation
+    // creation: otherwise a stale image could start an otherwise ungated
+    // Macro model/effect step. Validity on an evidence-free round is not taint.
+    if round.caller_twin.has_frame_evidence()
+        && !host.turn_frame_evidence_live(&round.caller_twin, now)
+    {
+        round.refuse(queued, "stale_frame_evidence");
+        return;
+    }
     match queued.intent.kind.clone() {
         crate::host::intent::IntentKind::Publish { spec } => publish_spec(host, round, queued, &spec, now),
         crate::host::intent::IntentKind::Define {
@@ -2004,6 +2016,24 @@ fn poll_pending_models(
             ));
             continue;
         }
+        // A model step accepted while live may wait for shared model quota.
+        // If inherited frame evidence expires or its generation moves before
+        // the transport is actually started, refuse it here without sending a
+        // request. A stream already started before the move is an in-flight
+        // receipt: drain it, but later Macro steps still face the same gates.
+        if model.stream.is_none()
+            && caller.has_frame_evidence()
+            && !host.turn_frame_evidence_live(&caller, now)
+        {
+            dispose_pending_model(host, &mut model, true);
+            terminal.push((
+                model,
+                Err(StepError::Rejected {
+                    detail: "stale_frame_evidence: the inherited frame evidence expired before the Macro model step started".to_owned(),
+                }),
+            ));
+            continue;
+        }
         if model.stream.is_none()
             && !admit_pending_model(host, &mut model, now, caller_source, caller_round)
         {
@@ -2919,6 +2949,26 @@ impl StepHost for MacroStepHost<'_> {
                 detail: "the macro invocation was cancelled before the effect".to_owned(),
             });
         }
+        // Scene-bound inherited evidence fences a new Macro physical effect
+        // just as it fences its program/signal relays. Output-only delivery
+        // (speak/display/announce/capture) and explicit key_up/button_up
+        // release are cleanup, not fresh authority for a physical action: skip
+        // only this new evidence refusal so the existing ticket, rights, scope,
+        // time and kernel/receipt checks below settle them as before. Kernel
+        // expiry/enqueue and the model effect_intent gate use the same cleanup
+        // classes. A caller with no frame evidence keeps its prior path too.
+        let cleanup = matches!(
+            request.op.as_str(),
+            "speak" | "display" | "announce" | "capture" | "key_up" | "button_up"
+        );
+        if !cleanup
+            && self.caller.has_frame_evidence()
+            && !self.host.turn_frame_evidence_live(&self.caller, self.now)
+        {
+            return Err(StepError::Rejected {
+                detail: "stale_frame_evidence: the inherited frame evidence is no longer live".to_owned(),
+            });
+        }
         self.record_ticket(&request.step, request.ticket);
         self.ensure_live(request.rights)?;
         if !self.def.required_rights.covers(&rights_spec(request.rights)) {
@@ -3048,6 +3098,19 @@ impl StepHost for MacroStepHost<'_> {
                 detail: "the macro invocation was cancelled before the program call".to_owned(),
             });
         }
+        // A Macro turn may carry frame evidence inherited from the Program
+        // that started it (or from model assembly). Its program step is an
+        // outbound relay, not a fresh authority: enforce the inherited absolute
+        // deadline and scene generation at the Host boundary before selecting
+        // an endpoint or calling the kernel. Validity alone on an evidence-free
+        // Macro turn is not frame taint and keeps its prior path.
+        if self.caller.has_frame_evidence()
+            && !self.host.turn_frame_evidence_live(&self.caller, self.now)
+        {
+            return Err(StepError::Rejected {
+                detail: "stale_frame_evidence: the inherited frame evidence is no longer live".to_owned(),
+            });
+        }
         self.record_ticket(&request.step, request.ticket);
         self.ensure_live(request.rights | Rights::SIGNAL)?;
         let function = if request.function.is_empty() {
@@ -3120,6 +3183,18 @@ impl StepHost for MacroStepHost<'_> {
         if request.cancellation.cancelled() {
             return Err(StepError::Rejected {
                 detail: "the macro invocation was cancelled before the signal".to_owned(),
+            });
+        }
+        // Same inherited-evidence boundary as the macro program step: directed
+        // handle signals and named broadcasts must both be refused before any
+        // kernel lookup, admission or child dispatch once the inherited hard
+        // deadline or scene generation is stale. No frame evidence means no
+        // change, including a validity-only round whose configured age elapsed.
+        if self.caller.has_frame_evidence()
+            && !self.host.turn_frame_evidence_live(&self.caller, self.now)
+        {
+            return Err(StepError::Rejected {
+                detail: "stale_frame_evidence: the inherited frame evidence is no longer live".to_owned(),
             });
         }
         self.record_ticket(&request.step, request.ticket);
@@ -3237,6 +3312,19 @@ impl StepHost for MacroStepHost<'_> {
         if request.cancellation.cancelled() {
             return Err(StepError::Rejected {
                 detail: "the macro invocation was cancelled before the model step".to_owned(),
+            });
+        }
+        // Inference is outbound too. A Macro carrying inherited/own frame
+        // evidence cannot start a new external model request after the
+        // absolute evidence deadline or an observed generation move. The
+        // generated text/tool events are not executed by this step; only text
+        // returns to the runner, and all later physical steps remain gated.
+        // Validity alone on a frame-evidence-free Macro keeps its prior path.
+        if self.caller.has_frame_evidence()
+            && !self.host.turn_frame_evidence_live(&self.caller, self.now)
+        {
+            return Err(StepError::Rejected {
+                detail: "stale_frame_evidence: the inherited frame evidence is no longer live".to_owned(),
             });
         }
         self.record_ticket(&request.step, request.ticket);

@@ -1951,7 +1951,7 @@ impl Kernel {
         {
             return Vec::new();
         }
-        self.signal_subscribers(name).into_iter().filter_map(|to| {
+        let mut children: Vec<Turn> = self.signal_subscribers(name).into_iter().filter_map(|to| {
             // A builtin consumes the arguments as a device operation. Require
             // the same live device rights and revocable grant as a direct send.
             // Let fire_config diagnose unavailable targets, including stale pins.
@@ -1963,7 +1963,19 @@ impl Kernel {
             let mut child = self.fire_config(to, event, now, caller.depth + 1, || model, false, None)?;
             Self::record_sender(&mut child, caller.source, Some(payload));
             Some(child)
-        }).collect()
+        }).collect();
+        // A signal fans out to Programs, Functions and Kernel builtins alike.
+        // Once the sending Program has consumed frame evidence, every child
+        // (and through its own sends, every grandchild) inherits the caller's
+        // earliest anchor, absolute deadline and issuance generation. An
+        // evidence-free Program keeps its ordinary signal path unchanged.
+        if caller.has_frame_evidence() {
+            let issued_generation = caller.evidence_generation();
+            for child in &mut children {
+                crate::signals::propagate_caller_evidence(caller, child, issued_generation);
+            }
+        }
+        children
     }
 
     /// A turn emits a named signal. Every contract instance subscribed to the
@@ -2379,6 +2391,11 @@ impl Kernel {
         allow: &mut A,
         admit: &mut D,
     ) -> Result<Turn, String> {
+        if caller.has_frame_evidence()
+            && caller.action_deadline_us().is_some_and(|deadline| now >= deadline)
+        {
+            return Err("stale_frame_evidence".to_owned());
+        }
         let allowed = std::cell::Cell::new(true);
         let refused_before = self.admission_charges().1;
         let turn = self.deliver_checked(
@@ -2495,6 +2512,14 @@ impl Kernel {
         {
             return None;
         }
+        // Every delivered signal from an evidence-bearing caller carries the
+        // inherited absolute deadline. This is the shared gate for directed,
+        // named and Macro/LLM host-routed sends, whichever Target they reach.
+        if caller.has_frame_evidence()
+            && caller.action_deadline_us().is_some_and(|deadline| now >= deadline)
+        {
+            return None;
+        }
         let (named, payload) = match delivery {
             Delivery::Named(name, payload) => (Some(name), payload),
             Delivery::Directed(payload) | Delivery::HostRoute(payload) => (None, payload),
@@ -2541,6 +2566,18 @@ impl Kernel {
             token
         };
         Self::record_sender(&mut child, caller.source, payload);
+        // A signal child starts from the same inherited minimum evidence as a
+        // plain call child. This covers Macro and LLM senders too: if they
+        // carry Program-origin evidence, their builtin/Program descendants
+        // receive it before any dispatch, and never regain authority through
+        // this hop. Evidence-free signals are untouched.
+        if caller.has_frame_evidence() {
+            crate::signals::propagate_caller_evidence(
+                caller,
+                &mut child,
+                caller.evidence_generation(),
+            );
+        }
         Some(child)
     }
 

@@ -343,6 +343,10 @@ struct Call {
     deps: u128,
     rights: Rights,
     fenced: bool,
+    /// A generation-bound inherited evidence scene moved before this waiting
+    /// model-stream call could start. Checked at reserve exactly like a time
+    /// deadline, but per call so an LLM round's other receipts stay intact.
+    scene_expired: bool,
     method: crate::entries::Builtin,
     resources: Claim,
     extra_resources: Vec<Resource>,
@@ -390,6 +394,12 @@ struct Round {
     invalid: bool,
     local: bool,
     effect: bool,
+    /// The host observed a scene generation move while this non-effect LLM
+    /// stream carried inherited generation-bound evidence. Existing waiting
+    /// device calls expire individually; calls enqueued later inherit the flag
+    /// (except Output/release cleanup). The round's time deadline and open
+    /// stream lifecycle are deliberately not rewritten by that per-call rule.
+    scene_expired: bool,
     calls: Vec<Call>,
     succeeded: u128,
     failed: u128,
@@ -652,6 +662,7 @@ impl Kernel {
             invalid: false,
             local: false,
             effect: false,
+            scene_expired: false,
             calls: Vec::new(),
             succeeded: 0,
             failed: 0,
@@ -740,14 +751,43 @@ impl Kernel {
     }
 
     /// An input already waiting when the scene changed, or a new input still
-    /// based on an old change sample, must not start in the new scene. Keep
-    /// reservations and receipts of in-flight jobs intact. A release is
-    /// cleanup, and output-only jobs do not target the document.
+    /// based on an old change sample, must not start in the new scene. A Macro
+    /// effect's local tools round inherits its scene generation but targets
+    /// Macro/Llm (program_id is None); it must expire on a generation move too.
+    /// Keep reservations and receipts of in-flight jobs intact. A release is
+    /// cleanup, and output-only jobs do not target the document. Without an
+    /// inherited generation, a non-program round keeps its prior behavior.
+    ///
+    /// Ordinary LLM model streams are not local effect rounds: their one open
+    /// round can already hold Running/Success receipts while another raw
+    /// device call is still Waiting. Rather than shortening the whole stream's
+    /// deadline, mark only the waiting (and any later) physical call stale. The
+    /// stream and its time deadline stay open, running receipts settle, and
+    /// Output/release cleanup retains its existing exemption.
     pub(crate) fn expire_program_inputs(&mut self, only: Option<Stream>, now: u64) {
         for round in &mut self.tools.rounds {
-            if only.is_some_and(|stream| stream != round.stream)
-                || !round.effect
-                || round.turn.target().program_id().is_none()
+            if only.is_some_and(|stream| stream != round.stream) {
+                continue;
+            }
+            if !round.effect {
+                if round.turn.target() != crate::triggers::Target::Llm
+                    || round.turn.evidence_generation().is_none()
+                {
+                    continue;
+                }
+                round.scene_expired = true;
+                for call in &mut round.calls {
+                    if call.state == Status::Waiting
+                        && !matches!(call.resources, Claim::Output(_))
+                        && !matches!(call.action, Some(Action::KeyUp { .. } | Action::ButtonUp { .. }))
+                    {
+                        call.scene_expired = true;
+                    }
+                }
+                continue;
+            }
+            if round.turn.target().program_id().is_none()
+                && round.turn.evidence_generation().is_none()
             {
                 continue;
             }
@@ -1373,11 +1413,15 @@ impl Kernel {
         }
         let extra_resources = cmd.extra_resources;
         let (rights, resources) = cmd.action.claims();
+        let scene_expired = r.scene_expired
+            && !matches!(resources, Claim::Output(_))
+            && !matches!(&cmd.action, Action::KeyUp { .. } | Action::ButtonUp { .. });
         r.calls.push(Call {
             id,
             deps,
             rights,
             fenced: false,
+            scene_expired,
             method: cmd.action.builtin(),
             resources,
             extra_resources,
@@ -1456,7 +1500,8 @@ impl Kernel {
                     || self.slots[source.slot].blocked & c.method.bit() != 0
                 {
                     Some(Status::Denied)
-                } else if r.deadline.is_some_and(|d| now >= d)
+                } else if c.scene_expired
+                    || r.deadline.is_some_and(|d| now >= d)
                     || self.slots[source.slot]
                         .completed
                         .newer(c.resources, r.origin)

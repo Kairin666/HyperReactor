@@ -469,6 +469,22 @@ fn effect_intent(
     effect: &Effect,
     now: u64,
 ) {
+    // Raw device effects from any model protocol (Functions tool chunks,
+    // Compact/Symbol deltas, including selectors) are outbound actions. The
+    // refreshed caller twin carries the model's own image evidence and any
+    // inherited minima/generation. Once that evidence is stale, refuse before
+    // action allow-checks, dependency parking or kernel enqueue. Output-only
+    // delivery and explicit KeyUp cleanup keep their own existing checks, as
+    // in the kernel expiry rule, and validity alone on a frame-evidence-free
+    // model round keeps its prior path.
+    let cleanup = matches!(effect.op, Op::Speak | Op::Display | Op::Announce | Op::Capture | Op::KeyUp);
+    if !cleanup
+        && round.caller_twin.has_frame_evidence()
+        && !host.turn_frame_evidence_live(&round.caller_twin, now)
+    {
+        round.refuse(queued, "stale_frame_evidence");
+        return;
+    }
     let config = round.config.clone();
     if let Some(config) = config.as_deref() {
         if !allowed_action(&config.output.actions, effect) {
@@ -808,6 +824,15 @@ fn signal(
     payload: Value,
     now: u64,
 ) {
+    // A model turn can carry frame evidence: either its own assembled image
+    // bounds or minima inherited from a frame-reading Program/Macro parent.
+    // Signals are outbound relays, so an expired deadline or a generation move
+    // refuses them before route lookup or named fan-out. Validity alone on a
+    // turn with no frame evidence is not taint and keeps the prior path.
+    if turn.has_frame_evidence() && !host.turn_frame_evidence_live(turn, now) {
+        round.refuse(queued, "stale_frame_evidence");
+        return;
+    }
     let model = host.model.is_some();
     let source = turn.source();
     let handle = route_of(turn, to).or_else(|| host.harness().resolve(to).ok());
@@ -974,6 +999,14 @@ fn start_call(
         args,
         tool_binding,
     } = request;
+    // Model calls are outbound too. Once frame evidence is stale by deadline
+    // or observed generation movement, refuse before permission resolution,
+    // kernel child delivery or pending-call bookkeeping. Validity alone on a
+    // turn with no frame evidence is not taint and keeps the prior path.
+    if turn.has_frame_evidence() && !host.turn_frame_evidence_live(turn, now) {
+        round.refuse(queued, "stale_frame_evidence");
+        return;
+    }
     let model = host.model.is_some();
     let source = turn.source();
     // A tool the host bound is authorized by the binding, but the caller still
