@@ -430,6 +430,14 @@ impl Host {
         self.change_watch.watchers[index].frame_report = Some(report);
         let change_frame = change_frame_of(&frame, self.scene.epoch);
         let feed_id = self.change_watch.watchers[index].key.feed;
+        let live_subscribers: Vec<(Handle, u64)> = self.change_watch.watchers[index]
+            .subscribers
+            .iter()
+            .map(|sub| (sub.trigger, sub.version))
+            .collect();
+        for (trigger, version) in live_subscribers {
+            self.preroll.note_live_region(trigger, version, feed_id, report.region);
+        }
         let mut emitted = Vec::new();
         for sub in &mut self.change_watch.watchers[index].subscribers {
             let decision = if sub.anchor_pending {

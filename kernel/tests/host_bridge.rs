@@ -380,6 +380,69 @@ fn an_incomplete_request_is_refused_with_a_reason() {
     assert_eq!(fixture.bridge.stats().refused, 3);
 }
 
+fn scaled_fixture(w: u32, h: u32, dpr: f64) -> Fixture {
+    let mut f = Fixture::new(Policy::default());
+    let mut info = super_scene();
+    info.viewport = hyperreactor_kernel::adapter::Viewport { w, h, dpr };
+    f.scene.observe(&info, NOW);
+    f
+}
+
+#[test]
+fn physical_move_preserves_fractional_css_points() {
+    for (dpr, x, y, expected) in [
+        (0.75, 300, 150, (400.0, 200.0)),
+        (0.75, 479, 299, (479.0 / 0.75, 299.0 / 0.75)),
+        (1.5, 959, 599, (959.0 / 1.5, 599.0 / 1.5)),
+        (2.0, 1279, 799, (639.5, 399.5)),
+    ] {
+        let mut f = scaled_fixture(640, 400, dpr);
+        let (_, stream) = f.begin_round(NOW, &[Action::Move { x, y, restore: false }]);
+        assert_eq!(f.dispatch(NOW), 1, "DPR {dpr}, ({x}, {y})");
+        f.poll(NOW + 1);
+        let acts = f.device.acts();
+        let point = acts[0].at.as_ref().unwrap();
+        assert_eq!((point.x, point.y), expected);
+        assert_eq!(f.kernel.status(stream, 1), Some(Status::Success));
+    }
+}
+
+#[test]
+fn physical_drag_preserves_both_ends_at_the_edge() {
+    let mut f = scaled_fixture(640, 400, 2.0);
+    let (_, stream) = f.begin_round(NOW, &[Action::Drag {
+        from_x: 1279, from_y: 0, to_x: 0, to_y: 799,
+    }]);
+    assert_eq!(f.dispatch(NOW), 1);
+    f.poll(NOW + 1);
+    let acts = f.device.acts();
+    let from = acts[0].from.as_ref().unwrap();
+    let at = acts[0].at.as_ref().unwrap();
+    assert_eq!((from.x, from.y, at.x, at.y), (639.5, 0.0, 0.0, 399.5));
+    assert_eq!(f.kernel.status(stream, 1), Some(Status::Success));
+}
+
+#[test]
+fn physical_viewport_excludes_the_first_outside_pixel_on_either_end() {
+    // 643 * 0.75 = 482.25. Pixel 482 maps below 643 CSS px but the
+    // rounded physical width is 482, so the last valid pixel is 481.
+    for (dpr, x, y) in [(0.75, 482, 1), (0.75, 1, 302), (2.0, -1, 0), (2.0, 1, 806)] {
+        for action in [
+            Action::Move { x, y, restore: false },
+            Action::Drag { from_x: x, from_y: y, to_x: 0, to_y: 0 },
+            Action::Drag { from_x: 0, from_y: 0, to_x: x, to_y: y },
+        ] {
+            let mut f = scaled_fixture(643, 403, dpr);
+            let (round, stream) = f.begin_round(NOW, &[action]);
+            assert_eq!(f.dispatch(NOW), 0, "DPR {dpr}, ({x}, {y})");
+            f.poll(NOW + 1);
+            assert!(f.device.acts().is_empty());
+            assert_eq!(f.rounds.get(round).unwrap().ledger.rejected, 1);
+            assert_ne!(f.kernel.status(stream, 1), Some(Status::Success));
+        }
+    }
+}
+
 #[test]
 fn a_drag_approval_binds_to_the_whole_action() {
     use hyperreactor_kernel::security::{EffectOp, EffectRequest};
@@ -1062,6 +1125,45 @@ fn a_rejected_hold_cannot_release_another_rounds_key() {
     assert_eq!(confirmed[0].data["purpose"], json!("release"));
     assert_eq!(confirmed[0].data["requested"]["keys"], json!(["Shift"]));
     assert_eq!(fixture.bridge.stats().release_failed, 0);
+}
+
+#[test]
+fn side_buttons_neither_touch_the_device_nor_release_another_rounds_middle_button() {
+    use hyperreactor_kernel::{adapter::ReleaseRequest, input::Button};
+    for button in [Button::X1, Button::X2] {
+        for (action, op) in [
+            (Action::HoldButton { button }, "hold_button"),
+            (Action::ButtonUp { button }, "release"),
+        ] {
+            let mut f = Fixture::new(open_policy());
+            let (owner, held) = f.begin_round(NOW, &[Action::HoldButton { button: Button::Middle }]);
+            assert_eq!(f.dispatch(NOW), 1);
+            f.poll(NOW);
+            assert_eq!(f.kernel.status(held, 1), Some(Status::Success));
+            assert_eq!(f.device.acts()[0].text.as_deref(), Some("middle"));
+
+            let (other, side) = f.begin_round(NOW + 1, &[action]);
+            assert_eq!(f.dispatch(NOW + 1), 0, "{op} {button:?}");
+            assert_eq!(f.kernel.status(side, 1), Some(Status::Failed));
+            let rejected = f.events(EventKind::EffectRejected);
+            assert_eq!(rejected.len(), 1);
+            assert_eq!(rejected[0].round, Some(other.get()));
+            assert_eq!(rejected[0].data["op"], op);
+            assert!(rejected[0].data["reason"].as_str().unwrap().contains(&format!("{button:?}")));
+            assert_eq!(f.bridge.release_for(Some(other), NOW + 2), 0);
+            assert_eq!(f.device.requests().len(), 1, "only the middle hold was sent");
+
+            assert_eq!(f.bridge.release_for(Some(owner), NOW + 3), 1);
+            f.poll(NOW + 4);
+            let requests = f.device.requests();
+            assert_eq!(requests.len(), 2);
+            assert!(matches!(&requests[1].1, DeviceRequest::Release(r)
+                if *r == ReleaseRequest::buttons(&[MouseButton::Middle])));
+            let receipts = f.events(EventKind::Other("input.released".into()));
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].round, Some(owner.get()));
+        }
+    }
 }
 
 #[test]

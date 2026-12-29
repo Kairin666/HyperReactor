@@ -39,11 +39,11 @@ mod voice_query_cli;
 
 use hyperreactor_kernel::{
     Handle, Rights,
-    adapter::{DeviceRequest, ReleaseRequest, StdioAdapter, StdioOptions},
+    adapter::{StdioAdapter, StdioOptions},
     host::{
         Clock, Host, HostDeps, StopHandle,
-        config::{ConfigError, HostConfig, KeySource, PlannedTrigger, Resolved, ResolvedModel},
-        device_bridge::{BridgeEvent, NullOutput},
+        config::{ConfigError, DeviceKind, HostConfig, KeySource, PlannedTrigger, Resolved, ResolvedModel},
+        device_bridge::NullOutput,
         program::{ProgramRegistry, ProgramRunner},
     },
     obs::{
@@ -65,7 +65,7 @@ use std::fmt;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, atomic::Ordering};
 use std::time::{Duration, Instant};
 
@@ -362,8 +362,8 @@ enum Outcome {
 enum Drain {
     /// Nothing was in flight, or everything finished.
     Drained,
-    /// The drain budget ran out; what was left is cancelled by the shutdown.
-    TimedOut,
+    /// Work remains or the device did not confirm the final release.
+    Incomplete,
     /// An emergency stop arrived while draining.
     Estopped(String),
     /// The device went away while draining.
@@ -594,8 +594,7 @@ impl ScriptFile {
 
 /// Everything the process must read or resolve before it starts anything.
 struct Prepared {
-    node: String,
-    adapter_args: Vec<String>,
+    device: Command,
     model: Option<Arc<dyn ModelTransport + Send + Sync>>,
     jsonl: Option<PathBuf>,
     managed: Vec<(String, String)>,
@@ -782,9 +781,7 @@ fn prepare_models(resolved: &Resolved, base: &Path) -> Result<Option<SharedModel
     Ok(Some(Arc::new(ModelRouter::new(routes))))
 }
 
-fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prepared, Vec<ConfigError>> {
-    let mut errors = Vec::new();
-
+fn browser_command(config: &HostConfig, base: &Path, errors: &mut Vec<ConfigError>) -> Command {
     let adapter = resolve(base, &config.device.adapter);
     if !adapter.is_file() {
         errors.push(ConfigError::new(
@@ -815,13 +812,87 @@ fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prep
         adapter_args.push("--channel".to_owned());
         adapter_args.push(channel.clone());
     }
+    if let Some(viewport) = &config.device.viewport {
+        adapter_args.push("--viewport".to_owned());
+        adapter_args.push(viewport.clone());
+    }
+    if let Some(scale) = config.device.device_scale_factor {
+        adapter_args.push("--device-scale-factor".to_owned());
+        adapter_args.push(scale.to_string());
+    }
 
+    let mut command = Command::new(&config.device.node);
+    command.args(adapter_args);
+    command
+}
+
+/// A local operator selects a trusted device at startup. Model and Trigger
+/// inputs never participate in command construction.
+fn stdio_command(argv: &[String], base: &Path) -> Result<Command, ConfigError> {
+    let invalid = || ConfigError::new("device.command", "expected an executable file relative to the config or an absolute file path");
+    let (program, args) = argv.split_first().ok_or_else(invalid)?;
+    let path = resolve(base, program);
+    #[cfg(windows)]
+    if !local_device_path(&path) { return Err(invalid()); }
+    let program = path.canonicalize().map_err(|_| invalid())?;
+    if !program.is_file() { return Err(invalid()); }
+    #[cfg(windows)]
+    if !local_device_path(&program) || !program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+        return Err(ConfigError::new("device.command", "a Windows device must be an executable (.exe) file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if program.metadata().map_err(|_| invalid())?.permissions().mode() & 0o111 == 0 {
+            return Err(invalid());
+        }
+    }
+    let mut command = Command::new(program);
+    command.args(args).current_dir(base).env_clear();
+    // Pass runtime directories, locale and display selection only. Read
+    // these after prepare_models has removed configured provider keys.
+    for name in [
+        "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+        "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+        #[cfg(windows)] "SystemRoot",
+        #[cfg(windows)] "WINDIR",
+        // Browser adapters use these directories to locate installed channels.
+        #[cfg(windows)] "ProgramFiles",
+        #[cfg(windows)] "ProgramFiles(x86)",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    Ok(command)
+}
+
+#[cfg(windows)]
+fn local_device_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute() && matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prepared, Vec<ConfigError>> {
+    let mut errors = Vec::new();
     let model = match prepare_models(resolved, base) {
         Ok(model) => model,
         Err(error) => {
             errors.push(error);
             None
         }
+    };
+
+    let device = match config.device.kind {
+        DeviceKind::Browser => Some(browser_command(config, base, &mut errors)),
+        DeviceKind::Stdio => match stdio_command(&config.device.command, base) {
+            Ok(command) => Some(command),
+            Err(error) => {
+                errors.push(error);
+                None
+            }
+        },
     };
 
     let jsonl = match (&config.observability.jsonl, &config.observability.dir) {
@@ -844,10 +915,9 @@ fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prep
         }
     }
 
-    if errors.is_empty() {
+    if let Some(device) = device && errors.is_empty() {
         Ok(Prepared {
-            node: config.device.node.clone(),
-            adapter_args,
+            device,
             model,
             jsonl,
             managed,
@@ -882,6 +952,16 @@ impl Registrar {
             granted: BTreeSet::new(),
             relay_grants,
         }))
+    }
+
+    /// Only managed registrations wait across Host steps. Recovered static
+    /// instances already have their exact handles and need no reservation.
+    fn reserve_pending(&self, host: &mut Host, errors: &mut Vec<ConfigError>) {
+        for trigger in self.plan.iter().filter(|trigger| trigger.managed) {
+            if !host.harness_mut().set_registration_pending(trigger.slot, true) {
+                errors.push(ConfigError::new(format!("triggers[{}].slot", trigger.index), "pending Trigger slot is not vacant"));
+            }
+        }
     }
 
     /// Register one Trigger. Its grants wait until every Trigger they name
@@ -951,6 +1031,142 @@ impl Registrar {
                 }
             }
         }
+    }
+}
+
+/// Consume this deployment's pending work once. Activation keeps exclusive
+/// access to the Host through registration. Cancellation only frees vacancies.
+#[cfg(any(windows, test))]
+fn take_pending(
+    host: &mut Host, pending: &mut BTreeMap<u64, Vec<PlannedTrigger>>, program: u64,
+) -> Vec<PlannedTrigger> {
+    let triggers = pending.remove(&program).unwrap_or_default();
+    for trigger in &triggers {
+        host.harness_mut().set_registration_pending(trigger.slot, false);
+    }
+    triggers
+}
+
+#[cfg(test)]
+mod pending_registration {
+    use super::*;
+    use hyperreactor_kernel::{
+        entries::{Access, Entry},
+        harness::Error,
+        host::testing::RecordingDevice,
+        programs::{Limits, Policy},
+        triggers::Event,
+    };
+    use std::num::NonZeroUsize;
+
+    const NOW: u64 = 1_000_000;
+
+    fn start(slots: usize) -> (Host, SharedRegistrar) {
+        let doc = json!({
+            "kernel": {"slots": slots}, "tools": {"enabled": false},
+            "device": {"url": "page.html"},
+            "model": {"provider": "scripted", "model": "scripted", "kind":"script", "path": "unused.json"},
+            "programs": {"managed": {"id_base": 100, "submissions": [
+                {"source":"unused.rs","language":"rust","trust":"trusted"}
+            ]}},
+            "triggers": [
+                {"ring":"system","identity":{"scope":"shared"},
+                 "source":{"kind":"external","external":{"channel":"admin"}},
+                 "target":{"kind":"llm"},"inference":{"protocol":"functions","effort":"none"},
+                 "input":{"blocks":[{"kind":"text","text":"manage"}],"tools":{"core":true,"tail":[]}},
+                 "limits":{"max_fires":10,"expires_at_us":900000000},
+                 "root_grants":[{"holder":"self","target":"self","right":"new"},
+                                {"holder":"self","target":"self","right":"copy"},
+                                {"holder":"self","target":"self","right":"read"},
+                                {"holder":"self","target":"self","right":"commit"},
+                                {"holder":"self","target":"self","right":"stop"}]},
+                {"source":{"kind":"once","at_ms":0},"limits":{"max_fires":1},
+                 "target":{"kind":"program","program":{"id":100,"function":"run"}},
+                 "rights":["fire","renew","commit","run"]}
+            ]
+        });
+        let config = HostConfig::from_json_str(&doc.to_string()).unwrap();
+        let plan = config.resolve(NOW).unwrap().triggers;
+        assert!(plan[1].managed);
+        let shared = Registrar::new(plan, vec![]);
+        let mut host = Host::new(config, HostDeps::new(Arc::new(RecordingDevice::default())));
+        let mut errors = vec![];
+        let mut plan = registrar(&shared);
+        plan.reserve_pending(&mut host, &mut errors);
+        let admin = plan.plan[0].clone();
+        plan.register(&mut host, &admin, NOW, &mut errors);
+        plan.grants(&mut host, NOW, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        drop(plan);
+        (host, shared)
+    }
+
+    #[test]
+    fn dynamic_children_leave_room_for_the_pending_program() {
+        let child = json!({
+            "source":{"kind":"external","external":{"channel":"child"}},
+            "input":{"blocks":[{"kind":"text","text":"child"}],"tools":{"core":true,"tail":[]}}
+        });
+        let new = format!("new base {child}");
+        for cmd in [new.as_str(), "copy T1", "sleep 50"] {
+            for slots in [3, 2] {
+                let (mut host, shared) = start(slots);
+                let manager = registrar(&shared).handles["T1"];
+                let event = Event::ExternalChannel { channel: "admin".into() };
+                let mut turn = host.kernel_mut().trigger(manager, event, NOW, || true).unwrap();
+                let out = host.harness_mut().tg(&mut turn, cmd, NOW);
+                if slots == 3 {
+                    let value = out.unwrap();
+                    assert_eq!(value.as_str().or(value["id"].as_str()), Some("T3"), "{cmd}");
+                } else {
+                    assert_eq!(out, Err(Error::Capacity), "{cmd}");
+                    assert!(!host.kernel().is_stopped(manager));
+                }
+                assert!(host.harness().resolve("T2").is_err());
+                let one = NonZeroUsize::new(1).unwrap();
+                let limits = Limits { concurrency: one, pending_per_trigger: one, default: Policy::Ordered, rights: Rights::ALL };
+                assert!(host.kernel_mut().install_program_versioned(100, 1, limits));
+                let entry = Entry { access: Access::Concurrent(one), default: Policy::Ordered, rights: Rights::ALL };
+                assert!(host.kernel_mut().export(100, "run", entry).is_some());
+                let mut plan = registrar(&shared);
+                let mut waiting = BTreeMap::from([(100, vec![plan.plan[1].clone()])]);
+                let mut errors = vec![];
+                for trigger in take_pending(&mut host, &mut waiting, 100) {
+                    plan.register(&mut host, &trigger, NOW + 1, &mut errors);
+                }
+                assert!(errors.is_empty(), "{errors:?}");
+                let installed = plan.handles["T2"];
+                assert_eq!(host.harness().resolve("T2"), Ok(installed));
+                if slots == 2 {
+                    assert!(host.kernel_mut().revoke(None, installed, Rights::ALL, |_, _, _| true));
+                    assert_eq!(host.harness_mut().tg(&mut turn, "copy T1", NOW + 2), Ok(json!("T2.2")));
+                    assert!(!host.kernel_mut().revoke(None, installed, Rights::ALL, |_, _, _| true));
+                }
+                host.kernel_mut().fail(turn);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_one_plan_frees_only_its_vacancy_and_never_revokes_a_new_generation() {
+        let (mut host, shared) = start(2);
+        let plan = registrar(&shared);
+        let mut waiting = BTreeMap::from([(100, vec![plan.plan[1].clone()])]);
+        let manager = plan.handles["T1"];
+        let event = Event::ExternalChannel { channel: "admin".into() };
+        let mut turn = host.kernel_mut().trigger(manager, event, NOW, || true).unwrap();
+        assert!(take_pending(&mut host, &mut waiting, 101).is_empty());
+        assert_eq!(host.harness_mut().tg(&mut turn, "copy T1", NOW), Err(Error::Capacity));
+        assert_eq!(take_pending(&mut host, &mut waiting, 100).len(), 1);
+        assert_eq!(host.harness_mut().tg(&mut turn, "copy T1", NOW), Ok(json!("T2")));
+        let first = host.harness().resolve("T2").unwrap();
+        assert!(host.kernel_mut().revoke(None, first, Rights::ALL, |_, _, _| true));
+        assert_eq!(host.harness_mut().tg(&mut turn, "copy T1", NOW), Ok(json!("T2.2")));
+        let second = host.harness().resolve("T2.2").unwrap();
+        assert!(take_pending(&mut host, &mut waiting, 100).is_empty());
+        assert!(!host.kernel_mut().revoke(None, first, Rights::ALL, |_, _, _| true));
+        assert!(host.kernel().permits(second, Rights::FIRE));
+        host.kernel_mut().fail(turn);
     }
 }
 
@@ -1274,6 +1490,7 @@ mod managed_host {
 
     impl ManagedHost {
         fn activate(&mut self, host: &mut Host, id: SubmissionId, now: u64) {
+            let triggers = super::take_pending(host, &mut self.pending, id.0);
             if let Err(error) = self.runner.deployer_mut().switch(host.kernel_mut(), id) {
                 self.state
                     .fail(format!("managed program {} cannot be activated: {error:?}", id.0));
@@ -1281,7 +1498,6 @@ mod managed_host {
             }
             self.activated.insert(id.0);
             self.state.deploying.store(false, Ordering::SeqCst);
-            let triggers = self.pending.remove(&id.0).unwrap_or_default();
             // Explicit tables are closed. Legacy workers keep their
             // existing startup-derived function names and FIFO framing.
             let exports = self.entries.take().unwrap_or_else(|| {
@@ -1518,10 +1734,13 @@ mod managed_host {
             for status in versions {
                 match status.phase {
                     Phase::Ready if !self.activated.contains(&status.id.0) => self.activate(host, status.id, now),
-                    Phase::Failed | Phase::Cancelled => self.state.fail(format!(
-                        "managed program {} did not deploy: {}",
-                        status.id.0, status.detail
-                    )),
+                    Phase::Failed | Phase::Cancelled => {
+                        super::take_pending(host, &mut self.pending, status.id.0);
+                        self.state.fail(format!(
+                            "managed program {} did not deploy: {}",
+                            status.id.0, status.detail
+                        ));
+                    }
                     _ => {}
                 }
             }
@@ -1648,6 +1867,7 @@ mod managed_host {
         }
 
         fn cancel_all(&mut self, host: &mut Host, reason: &str) {
+            super::take_pending(host, &mut self.pending, self.program);
             let now = host.now();
             self.end_all(host, now, reason);
             self.runner.cancel_all(host, reason);
@@ -1686,6 +1906,7 @@ mod managed_host {
         }
 
         fn shutdown(&mut self, host: &mut Host) {
+            super::take_pending(host, &mut self.pending, self.program);
             let now = host.now();
             self.end_all(host, now, "shutdown");
             self.runner.shutdown(host);
@@ -1768,105 +1989,51 @@ mod managed_host {
             assert_eq!(pending_open_round(rounds, 7), Some(1));
             assert_eq!(pending_open_round([(7, true)], 7), None);
         }
-    }
-}
 
-/// The device process tree in a job object that is killed when the host
-/// closes it.
-///
-/// The adapter closes its browser itself. A loaded machine can keep it from
-/// doing so in time, and a killed host cannot do it at all; the job makes
-/// "nothing the device started outlives the host" true in both cases.
-#[cfg(windows)]
-mod device_job {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, SetInformationJobObject,
-    };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
-
-    const TH32CS_SNAPPROCESS: u32 = 2;
-
-    /// `PROCESSENTRY32W` of the Tool Help API.
-    #[repr(C)]
-    struct ProcessEntry32W {
-        dw_size: u32,
-        cnt_usage: u32,
-        th32_process_id: u32,
-        th32_default_heap_id: usize,
-        th32_module_id: u32,
-        cnt_threads: u32,
-        th32_parent_process_id: u32,
-        pc_pri_class_base: i32,
-        dw_flags: u32,
-        sz_exe_file: [u16; 260],
-    }
-
-    unsafe extern "system" {
-        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
-        fn Process32FirstW(h_snapshot: HANDLE, entry: *mut ProcessEntry32W) -> i32;
-        fn Process32NextW(h_snapshot: HANDLE, entry: *mut ProcessEntry32W) -> i32;
-        fn GetCurrentProcessId() -> u32;
-    }
-
-    /// Put the host's child processes whose executable is `name` into one
-    /// job that dies with its handle. Everything they start afterwards
-    /// inherits it. Returns the handle, or `None` when the system refused.
-    pub fn adopt(name: &str) -> Option<isize> {
-        let wanted = name.to_ascii_lowercase();
-        let wanted_exe = format!("{wanted}.exe");
-        // SAFETY: plain calls into kernel32. Every handle is checked, and
-        // each one this function opens is closed before it returns.
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return None;
-            }
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let configured = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                std::mem::size_of_val(&limits) as u32,
+        #[test]
+        fn prepare_passes_viewport_and_device_scale_factor_to_the_adapter() {
+            use crate::prepare;
+            use hyperreactor_kernel::host::config::HostConfig;
+            use serde_json::{Value, json};
+            let adapter = concat!(env!("CARGO_MANIFEST_DIR"), "/../browser/adapter.mjs");
+            let prepared = |extra: Value| {
+                let mut device = json!({"adapter": adapter, "url": adapter});
+                for (key, value) in extra.as_object().unwrap() {
+                    device[key] = value.clone();
+                }
+                let config = HostConfig::from_json_str(&json!({"device": device}).to_string()).unwrap();
+                let resolved = config.resolve(0).unwrap();
+                prepare(&config, &resolved, std::path::Path::new("."))
+                    .unwrap()
+                    .device
+                    .get_args()
+                    .map(|arg| arg.to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let args = prepared(json!({}));
+            assert!(!args.iter().any(|arg| arg == "--viewport" || arg == "--device-scale-factor"), "{args:?}");
+            let args = prepared(json!({"viewport": "1024x768", "device_scale_factor": 1.5}));
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--viewport" && pair[1] == "1024x768"),
+                "{args:?}"
             );
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if configured == 0 || snapshot.is_null() || snapshot as isize == -1 {
-                if snapshot as isize != -1 && !snapshot.is_null() {
-                    CloseHandle(snapshot);
-                }
-                CloseHandle(job);
-                return None;
-            }
-            let me = GetCurrentProcessId();
-            let mut entry: ProcessEntry32W = std::mem::zeroed();
-            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-            let mut more = Process32FirstW(snapshot, &mut entry);
-            while more != 0 {
-                if entry.th32_parent_process_id == me {
-                    let file = String::from_utf16_lossy(&entry.sz_exe_file);
-                    let file = file.trim_end_matches('\0').to_ascii_lowercase();
-                    if file == wanted || file == wanted_exe {
-                        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, entry.th32_process_id);
-                        if !process.is_null() {
-                            AssignProcessToJobObject(job, process);
-                            CloseHandle(process);
-                        }
-                    }
-                }
-                more = Process32NextW(snapshot, &mut entry);
-            }
-            CloseHandle(snapshot);
-            Some(job as isize)
-        }
-    }
-
-    /// Kill whatever is still in the job and close it.
-    pub fn close(job: isize) {
-        // SAFETY: the handle came from `adopt` and is closed exactly once.
-        unsafe {
-            CloseHandle(job as HANDLE);
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--device-scale-factor" && pair[1] == "1.5"),
+                "{args:?}"
+            );
+            let args = prepared(json!({"viewport": "native"}));
+            assert!(args.windows(2).any(|pair| pair[0] == "--viewport" && pair[1] == "native"));
+            assert!(!args.iter().any(|arg| arg == "--device-scale-factor"), "{args:?}");
+            // Custom adapters decide which combinations they can support.
+            let args = prepared(json!({"viewport": "native", "device_scale_factor": 2}));
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--viewport" && pair[1] == "native"),
+                "{args:?}"
+            );
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--device-scale-factor" && pair[1] == "2"),
+                "{args:?}"
+            );
         }
     }
 }
@@ -1881,19 +2048,12 @@ struct Started {
     panel: Option<PanelServer>,
     pump: Option<SinkPump>,
     sink: Option<Arc<JsonlSink>>,
-    /// Job object holding the device process tree, if the system gave one.
-    device_job: Option<isize>,
 }
 
 impl Started {
     fn close(&mut self) {
         if let Some(device) = self.device.take() {
             device.shutdown();
-        }
-        #[cfg(windows)]
-        if let Some(job) = self.device_job.take() {
-            // Whatever the adapter did not manage to close goes with it.
-            device_job::close(job);
         }
         if let Some(mut panel) = self.panel.take() {
             panel.shutdown();
@@ -1953,25 +2113,35 @@ fn drain_and_release(
         }
         std::thread::sleep(Duration::from_millis(2));
     };
-    let ticket = host
-        .bridge()
-        .device()
-        .send(DeviceRequest::Release(ReleaseRequest::all()), clock.now_us());
+    let failures = host.bridge().stats().release_failed;
+    host.bridge_mut().release_all_for_shutdown(clock.now_us());
     let deadline = Instant::now() + RELEASE_TIMEOUT;
     loop {
-        let events = host.poll_device(clock.now_us());
-        if events
-            .iter()
-            .any(|event| matches!(event, BridgeEvent::Unmatched { ticket: seen } if *seen == ticket))
-        {
+        host.poll_device(clock.now_us());
+        let stop = signals.lock().estop.take();
+        if let Some(reason) = stop {
+            host.estop(&reason);
+            return Drain::Estopped(reason);
+        }
+        if host.is_estopped() {
+            return Drain::Estopped(host.estop_reason().unwrap_or("estop").to_owned());
+        }
+        if host.bridge().is_closed() {
+            return Drain::DeviceLost;
+        }
+        if host.bridge().pending_releases() == 0 {
             break;
         }
         if Instant::now() >= deadline {
-            break;
+            return Drain::Incomplete;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    if drained { Drain::Drained } else { Drain::TimedOut }
+    if drained && host.bridge().stats().release_failed == failures {
+        Drain::Drained
+    } else {
+        Drain::Incomplete
+    }
 }
 
 /// Let the device answer an emergency stop before the adapter is closed,
@@ -1986,7 +2156,11 @@ fn settle_estop(host: &mut Host, clock: &ProcessClock) {
     let deadline = Instant::now() + ESTOP_SETTLE;
     loop {
         host.step(clock.now_us());
-        if host.rounds().is_empty() && host.llm_rounds().is_empty() && host.bridge().pending() == 0 {
+        if host.rounds().is_empty()
+            && host.llm_rounds().is_empty()
+            && host.bridge().pending() == 0
+            && host.bridge().pending_releases() == 0
+        {
             break;
         }
         if Instant::now() >= deadline {
@@ -2010,6 +2184,96 @@ fn settle_estop(host: &mut Host, clock: &ProcessClock) {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod stop_receipts {
+    use super::{Arc, Drain, Host, HostConfig, HostDeps, ProcessClock, Signals, drain_and_release};
+    use hyperreactor_kernel::{
+        adapter::{Caps, Device, DeviceMessage, DeviceRequest, Failure, ResponseBody, Ticket},
+        host::{device_bridge::BridgeEvent, testing::RecordingDevice},
+        obs::EventKind,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct DeviceStub {
+        inner: RecordingDevice,
+        paused: AtomicBool,
+        refuse: bool,
+    }
+
+    impl Device for DeviceStub {
+        fn send(&self, request: DeviceRequest, now: u64) -> Ticket {
+            self.inner.send(request, now)
+        }
+        fn poll(&self) -> Vec<DeviceMessage> {
+            if self.paused.load(Ordering::SeqCst) {
+                return Vec::new();
+            }
+            let mut replies = self.inner.poll();
+            if self.refuse {
+                for message in &mut replies {
+                    if let DeviceMessage::Response(reply) = message
+                        && matches!(reply.body, ResponseBody::Release(_))
+                    {
+                        reply.body = ResponseBody::Failed(Failure {
+                            code: "busy".into(),
+                            message: "release declined".into(),
+                        });
+                    }
+                }
+            }
+            replies
+        }
+        fn cancel(&self, tickets: &[Ticket]) { self.inner.cancel(tickets); }
+        fn estop(&self, reason: &str) { self.inner.estop(reason); }
+        fn caps(&self) -> Caps { self.inner.caps() }
+    }
+
+    #[test]
+    fn refused_release_does_not_count_as_drained() {
+        let device = Arc::new(DeviceStub { refuse: true, ..DeviceStub::default() });
+        let mut host = Host::new(HostConfig::default(), HostDeps::new(device));
+        let result = drain_and_release(&mut host, &ProcessClock::new(0), &Signals::new(), &[]);
+        assert!(matches!(result, Drain::Incomplete));
+        assert_eq!(host.bridge().pending_releases(), 0);
+        assert_eq!(host.bridge().stats().release_failed, 1);
+    }
+
+    #[test]
+    fn a_late_confirmation_cannot_reverse_a_terminal_release_failure() {
+        let device = Arc::new(DeviceStub::default());
+        device.paused.store(true, Ordering::SeqCst);
+        let mut host = Host::new(HostConfig::default(), HostDeps::new(device.clone()));
+        host.estop("stop");
+        host.step(1);
+        assert_eq!(host.bridge().pending_releases(), 1);
+        assert_eq!(host.bridge().stats().release_failed, 0);
+        host.shutdown();
+        host.shutdown();
+        assert_eq!(host.bridge().pending_releases(), 0);
+        let events = host.bus().snapshot(0);
+        let failures: Vec<_> = events.iter().filter(|event| {
+            event.kind == EventKind::Other("input.release_failed".into())
+        }).collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].data["purpose"], "estop");
+        let ticket = failures[0].data["ticket"].as_u64().unwrap();
+        device.paused.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !host.poll_device(2).iter().any(|e| {
+            matches!(e, BridgeEvent::Unmatched { ticket: late } if late.get() == ticket)
+        }) {
+            assert!(Instant::now() < deadline, "missing late receipt");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host.bridge().stats().release_failed, 1);
+        assert!(!host.bus().snapshot(0).iter().any(|event| {
+            event.kind == EventKind::Other("input.released".into())
+        }));
     }
 }
 
@@ -2659,6 +2923,11 @@ fn run(args: Args) -> i32 {
         Err(errors) => return config_failure(&errors),
     };
     if let Some(headless) = args.headless {
+        if config.device.kind != DeviceKind::Browser {
+            return config_failure(&[ConfigError::new(
+                "device.headless", "--headless and --headed require device.kind browser",
+            )]);
+        }
         config.device.headless = headless;
     }
     if let Some(port) = args.panel_port {
@@ -2705,7 +2974,7 @@ fn run(args: Args) -> i32 {
     };
     let base = config_path.parent().map(Path::to_path_buf).unwrap_or_default();
     // Still single-threaded: this is where a key leaves the environment.
-    let prepared = match prepare(&config, &resolved, &base) {
+    let mut prepared = match prepare(&config, &resolved, &base) {
         Ok(prepared) => prepared,
         Err(errors) => return config_failure(&errors),
     };
@@ -2789,6 +3058,7 @@ fn run(args: Args) -> i32 {
         }
     }
 
+    let mut device_engine = Value::Null;
     let device: Arc<dyn hyperreactor_kernel::adapter::Device> = if args.recovery_check || args.operator_harness {
         // Diagnostic probes/harness: deterministic in-process recording device;
         // no browser/adapter process is started. The real Host, config, static
@@ -2799,9 +3069,8 @@ fn run(args: Args) -> i32 {
             "https://example.com/recovery-check"
         };
         Arc::new(hyperreactor_kernel::host::testing::RecordingDevice::new(hyperreactor_kernel::host::testing::scene(url, 1, 1)))
-    } else { match StdioAdapter::spawn_with(
-        &prepared.node,
-        &prepared.adapter_args,
+    } else { match StdioAdapter::spawn_command(
+        &mut prepared.device,
         StdioOptions {
             max_pending: config.device.max_pending.max(1),
             // A browser needs a few seconds to start; a loaded machine needs
@@ -2813,13 +3082,25 @@ fn run(args: Args) -> i32 {
         clock.now_us(),
     ) {
         Ok(device) => {
+            let engine = hyperreactor_kernel::adapter::Device::caps(&device)
+                .raw
+                .get("engine")
+                .cloned()
+                .unwrap_or(Value::Null);
             let device = Arc::new(device);
             started.device = Some(device.clone());
-            #[cfg(windows)]
-            if let Some(name) = Path::new(&prepared.node).file_name().and_then(|name| name.to_str()) {
-                started.device_job = device_job::adopt(name);
-            }
+            device_engine = engine;
             device
+        }
+        Err(error) if config.device.kind == DeviceKind::Stdio => {
+            use hyperreactor_kernel::adapter::SpawnError;
+            // An arbitrary adapter may echo its arguments in a diagnostic.
+            return runtime_failure(match error {
+                SpawnError::Io(_) => "cannot start the configured stdio device",
+                SpawnError::Closed(_) => "the stdio device closed during hello",
+                SpawnError::HelloTimeout(_) => "the stdio device did not answer hello in time",
+                SpawnError::Protocol(_) => "the stdio device returned an invalid handshake",
+            });
         }
         Err(error) => {
             // A device that was killed from outside exits without writing
@@ -2894,6 +3175,7 @@ fn run(args: Args) -> i32 {
     let recovered = host.recovery_report().is_some();
     {
         let mut registrar = registrar(&shared);
+        registrar.reserve_pending(&mut host, &mut errors);
         if recovered {
             // Host::try_new restored every contract slot from the checkpoint,
             // including the static Triggers registered by this binary on the
@@ -3078,7 +3360,7 @@ fn run(args: Args) -> i32 {
     let (mut code, label, drained) = match outcome {
         Outcome::Stopped => match drain_and_release(&mut host, &clock, &signals, &managed_state) {
             Drain::Drained => (EXIT_OK, "stopped", true),
-            Drain::TimedOut => (EXIT_OK, "stopped", false),
+            Drain::Incomplete => (EXIT_OK, "stopped", false),
             Drain::Estopped(reason) => {
                 settle_estop(&mut host, &clock);
                 eprintln!("hr-host: emergency stop: {reason}");
@@ -3184,6 +3466,9 @@ fn run(args: Args) -> i32 {
         "rounds_aborted": rounds_aborted,
         "model_rounds": model_rounds,
         "model_requests": model_requests,
+        "device": {
+            "engine": device_engine,
+        },
         "model": {
             "rounds": model_rounds,
             "requests": model_requests,

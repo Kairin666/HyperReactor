@@ -337,6 +337,104 @@ fn direct_voice_query_observes_the_latest_lane_binding_before_a_host_step() {
     booted.host.shutdown();
 }
 
+fn two_voice_subscribers(voice_rpm: u32) -> Booted {
+    boot_doc(doc(
+        Some(json!({"enabled": true, "max_pending": 2})),
+        admission(voice_rpm, 20, 1, 2),
+        vec![
+            voice_trigger(json!({"rpm_class": "voice"}), ALL_RIGHTS, "reactor"),
+            voice_trigger(json!({"rpm_class": "shared"}), ALL_RIGHTS, "reactor"),
+        ],
+    ))
+}
+
+#[test]
+fn queued_recipient_change_does_not_forward_a_transcript_to_another_trigger() {
+    use hyperreactor_kernel::contract::{ConfigVersion, config::RpmClass};
+    let mut booted = two_voice_subscribers(1);
+    let (owner, next) = (booted.handles[0], booted.handles[1]);
+    let gate = VoiceGate::local();
+    let first = gate.query(1, 1, "occupy the lane", None, NOW).unwrap();
+    assert_eq!(booted.host.voice_indication(first, NOW).kind, VoiceAckKind::Accepted);
+    booted.transport.complete(0);
+    let mut now = NOW + 1;
+    pump_until(&mut booted.host, &mut now, |host| {
+        host.rounds().is_empty() && host.llm_rounds().is_empty()
+    });
+    let queued = gate.query_final(2, 2, "only for the first owner", None, now).unwrap();
+    let ack = booted.host.voice_indication(queued, now);
+    assert_eq!(ack.kind, VoiceAckKind::Queued, "{ack:?}");
+    assert_eq!(ack.reason.as_deref(), Some("voice_rpm"));
+
+    // Both Triggers subscribe to the same channel. Transfer the reserved lane
+    // through ordinary versioned edits while the second utterance is waiting.
+    for (trigger, class) in [(owner, RpmClass::Shared), (next, RpmClass::Voice)] {
+        let mut config = (**booted.host.kernel().config(trigger).unwrap()).clone();
+        config.limits.budget.rpm_class = class;
+        booted.host.kernel_mut().replace_config(
+            trigger, Arc::new(config), ConfigVersion::new(2).unwrap(), now,
+        ).unwrap();
+        // Publish each edit before claiming the lane for the next owner.
+        booted.host.step(now);
+        now += 1;
+    }
+    now += 61_000_000;
+    booted.host.step(now);
+    assert_eq!(booted.host.kernel().voice_binding(), Some(next));
+    assert_eq!(booted.transport.len(), 1, "the new owner must not see the queued transcript");
+    let rejected = other_events(&booted.host, "voice.rejected");
+    let stale: Vec<_> = rejected.iter().filter(|e| e.data["utterance_id"] == 2).collect();
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].data["reason"], "voice_owner_changed");
+    assert!(!stale[0].data.to_string().contains("only for the first owner"));
+
+    let fresh = gate.query_final(3, 3, "for the new owner", None, now).unwrap();
+    let ack = booted.host.voice_indication(fresh, now);
+    assert_eq!(ack.kind, VoiceAckKind::Accepted, "{ack:?}");
+    assert_eq!(booted.transport.len(), 2);
+    assert_eq!(booted.transport.payload(1)["voice_query"]["text"], "for the new owner");
+    booted.host.shutdown();
+}
+
+#[test]
+fn queued_recipient_change_before_a_direct_query_frees_capacity_and_preserves_finality() {
+    let mut booted = two_voice_subscribers(10);
+    let gate = VoiceGate::local();
+    let first = gate.query(1, 1, "occupy the slot", None, NOW).unwrap();
+    assert_eq!(booted.host.voice_indication(first, NOW).kind, VoiceAckKind::Accepted);
+    for queued in [
+        gate.query(2, 2, "old partial", None, NOW + 1).unwrap(),
+        gate.query_final(3, 3, "old final", None, NOW + 2).unwrap(),
+    ] {
+        assert_eq!(booted.host.voice_indication(queued, NOW + 2).kind, VoiceAckKind::Queued);
+    }
+
+    let next = booted.handles[1];
+    booted.host.kernel_mut().bind_voice(next).unwrap();
+    let fresh = gate.query(4, 4, "new speech", None, NOW + 3).unwrap();
+    let ack = booted.host.voice_indication(fresh, NOW + 3);
+    assert_eq!(ack.kind, VoiceAckKind::Queued, "{ack:?}");
+    assert_eq!(ack.queue_len, 1);
+    let rejected = other_events(&booted.host, "voice.rejected");
+    let ids: Vec<_> = rejected.iter().filter(|e| e.data["reason"] == "voice_owner_changed")
+        .map(|e| e.data["utterance_id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, [2, 3]);
+    let late = gate.query(5, 2, "late partial", None, NOW + 4).unwrap();
+    assert_eq!(booted.host.voice_indication(late, NOW + 4).kind, VoiceAckKind::Duplicate);
+    let late = gate.query(6, 3, "late final", None, NOW + 5).unwrap();
+    let ack = booted.host.voice_indication(late, NOW + 5);
+    assert_eq!(ack.reason.as_deref(), Some("utterance_finalized"));
+
+    booted.transport.complete(0);
+    let mut now = NOW + 6;
+    pump_until(&mut booted.host, &mut now, |_| booted.transport.len() >= 2);
+    assert_eq!(booted.transport.len(), 2);
+    assert_eq!(booted.transport.payload(1)["voice_query"]["utterance_id"], 4);
+    let started = other_events(&booted.host, "voice.query");
+    assert_eq!(started.last().unwrap().trigger, Some(next));
+    booted.host.shutdown();
+}
+
 #[test]
 fn a_successful_voice_query_preserves_an_unrelated_direct_denial() {
     let mut booted = boot_doc(doc(

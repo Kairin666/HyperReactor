@@ -152,12 +152,18 @@ try {
 if (!options.url) usage("--url is required");
 const headless = options.headless ?? false;
 const channel = options.channel ?? "chrome";
-const deviceScaleFactor = Number(options["device-scale-factor"] ?? 1);
-if (!Number.isFinite(deviceScaleFactor) || deviceScaleFactor <= 0) {
+// Playwright requires deviceScaleFactor to be unset for a native viewport
+// in both temporary and persistent contexts. The scene reports the real DPR.
+const nativeViewport = options.viewport === "native";
+if (nativeViewport && options["device-scale-factor"] !== undefined) {
+  usage("--viewport native uses the browser's scale and cannot be combined with --device-scale-factor");
+}
+const deviceScaleFactor = nativeViewport ? undefined : Number(options["device-scale-factor"] ?? 1);
+if (!nativeViewport && (!Number.isFinite(deviceScaleFactor) || deviceScaleFactor <= 0)) {
   usage("--device-scale-factor must be a positive number");
 }
 let viewport = { width: 1280, height: 720 };
-if (options.viewport === "native") viewport = null;
+if (nativeViewport) viewport = null;
 else if (options.viewport !== undefined) {
   const match = /^(\d+)x(\d+)$/.exec(options.viewport);
   if (!match || Number(match[1]) < 1 || Number(match[2]) < 1) {
@@ -228,6 +234,7 @@ const caps = () => ({
   device: "browser",
   version: VERSION,
   protocol: PROTOCOL,
+  engine: { ...engine },
   ops: OPS,
   formats: ["jpeg", "png"],
   scales: ["css", "device"],
@@ -267,6 +274,27 @@ let browser = null;
 let context = null;
 let page = null;
 let browserPid = null;
+// Filled once the browser is launched, before any request is read: the
+// channel that was requested plus the engine identity it actually started.
+let engine = { channel, product: "", version: "" };
+
+async function describeEngine(started, channel) {
+  const info = { channel, product: "", version: "" };
+  if (!started) return info;
+  try {
+    info.version = started.version();
+    const cdp = await started.newBrowserCDPSession();
+    try {
+      const version = await cdp.send("Browser.getVersion");
+      if (typeof version?.product === "string") info.product = version.product;
+    } finally {
+      await cdp.detach().catch(() => {});
+    }
+  } catch (error) {
+    log("warn", `engine probe failed: ${error?.message ?? error}`);
+  }
+  return info;
+}
 let closing = false;
 let cdpSession = null;
 let mainFrameId = null;
@@ -1646,6 +1674,7 @@ async function main() {
     context = await browser.newContext({ viewport, deviceScaleFactor });
     page = await context.newPage();
   }
+  engine = await describeEngine(browser, channel);
 
   const cdp = await context.newCDPSession(page);
   await setupIsolatedWorld(cdp);

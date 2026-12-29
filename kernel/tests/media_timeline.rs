@@ -1255,6 +1255,53 @@ fn css_scale_accepts_fractional_ratios_and_unity() {
     assert_eq!(ids(&timeline.select(&device_feed, clock.now())), vec![2]);
 }
 
+#[test]
+fn css_scale_below_unity_matches_the_reported_physical_size() {
+    // Each valid CSS image covers 7.5 x 4.5 physical pixels, rounded up to
+    // 8 x 5. At 0.25 the rounding alone spans two CSS pixels.
+    let geometry = roi(0, 0, 8, 5);
+    let window = Window::Latest { count: 1, max_age_ms: 1000 };
+    let css = FeedSpec::new("css", Scale::Css, window);
+    let device = FeedSpec::new("device", Scale::Device, window);
+    for (dpr, w, h, too_wide, too_tall) in [
+        (0.75, 10, 6, 12, 8),
+        (0.5, 15, 9, 17, 11),
+        (0.25, 30, 18, 34, 22),
+    ] {
+        let mut timeline = Timeline::new(1 << 20, 5_000_000);
+        timeline.set_viewport(geometry, dpr);
+        for (id, width, height) in [(1, w, h), (2, too_wide, h), (3, w, too_tall), (4, 8, 5)] {
+            let at = BASE + id;
+            let frame = StoredFrame {
+                width,
+                height,
+                geometry,
+                pixels: tagged(id, at, width as usize * height as usize * 4),
+                ..tiny(id, at, 1)
+            };
+            assert!(matches!(timeline.push(frame), PushOutcome::Stored { .. }));
+        }
+        let now = BASE + 4;
+        assert_eq!(ids(&timeline.select(&css, now)), [1], "DPR {dpr}");
+        assert_eq!(ids(&timeline.select_prepared(&css, now, now)), [1], "DPR {dpr}");
+        assert_eq!(ids(&timeline.select(&device, now)), [4]);
+    }
+}
+
+#[test]
+fn css_scale_rejects_non_positive_and_non_finite_ratios() {
+    let mut timeline = Timeline::new(1 << 20, 5_000_000);
+    timeline.push(tiny(1, BASE, 1));
+    let css = FeedSpec::new("css", Scale::Css, Window::AtMs { at_ms: 0 });
+    for dpr in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        timeline.set_viewport(TINY(), dpr);
+        assert_eq!(timeline.device_pixel_ratio(), None);
+        let selection = timeline.select(&css, BASE);
+        assert!(selection.frames.is_empty());
+        assert_eq!(selection.missing[0].reason, MissingReason::ViewportUnknown);
+    }
+}
+
 // ------------------------------------------------------- preroll and specs
 
 #[test]
@@ -1609,6 +1656,69 @@ fn feed_spec_json_matches_the_architecture_shape() {
 }
 
 // ------------------------------------------------------------------ codec
+
+#[cfg(feature = "browser-host")]
+fn encoded_png(color: png::ColorType, samples: &[u8], animated: bool) -> StoredFrame {
+    let mut pixels = Vec::new();
+    let mut encoder = png::Encoder::new(&mut pixels, 2, 1);
+    encoder.set_color(color);
+    if animated {
+        encoder.set_animated(1, 0).unwrap();
+    }
+    if color == png::ColorType::Indexed {
+        encoder.set_palette(vec![10, 20, 30, 40, 50, 60]);
+        encoder.set_trns(vec![255, 40]);
+    }
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(samples).unwrap();
+    writer.finish().unwrap();
+    StoredFrame {
+        id: 1, width: 2, height: 1, pixels, encoded: true, captured_us: BASE,
+        sequence: 0, scene: 1, geometry: roi(0, 0, 2, 1),
+    }
+}
+
+#[cfg(feature = "browser-host")]
+#[test]
+fn png_samples_normalize_to_rgba_without_losing_alpha_or_reinterpreting_raw_pixels() {
+    use png::ColorType::*;
+
+    for (color, samples, expected) in [
+        (Rgb, &[10, 20, 30, 40, 50, 60][..], [10, 20, 30, 255, 40, 50, 60, 255]),
+        (Rgba, &[10, 20, 30, 0, 40, 50, 60, 7], [10, 20, 30, 0, 40, 50, 60, 7]),
+        (Grayscale, &[12, 34], [12, 12, 12, 255, 34, 34, 34, 255]),
+        (GrayscaleAlpha, &[12, 0, 34, 56], [12, 12, 12, 0, 34, 34, 34, 56]),
+        (Indexed, &[0, 1], [10, 20, 30, 255, 40, 50, 60, 40]),
+    ] {
+        let frame = encoded_png(color, samples, false);
+        assert_eq!(codec::rgba8(&frame).unwrap().as_ref(), expected, "{color:?}");
+        assert!(codec::decode_jpeg(&frame.pixels, 2, 1).is_err());
+        let raw = StoredFrame { pixels: frame.pixels[..8].to_vec(), encoded: false, ..frame };
+        assert!(matches!(codec::rgba8(&raw), Ok(std::borrow::Cow::Borrowed(p)) if p == raw.pixels));
+    }
+}
+
+#[cfg(feature = "browser-host")]
+#[test]
+fn png_rejects_incorrect_dimensions_oversized_output_incomplete_data_and_animation() {
+    let mut frame = encoded_png(png::ColorType::Grayscale, &[12, 34], false);
+    frame.width = 3;
+    assert_eq!(
+        codec::rgba8(&frame),
+        Err(CodecError::Dimensions { declared: (3, 1), decoded: (2, 1) })
+    );
+    for (width, height) in [(8193, 1), (1, 8193), (4096, 4097), (u32::MAX, u32::MAX)] {
+        frame.width = width;
+        frame.height = height;
+        assert_eq!(codec::rgba8(&frame), Err(CodecError::InvalidPixels));
+    }
+    frame.width = 2;
+    frame.height = 1;
+    frame.pixels.truncate(frame.pixels.len() - 12); // Missing IEND after the image data.
+    assert!(matches!(codec::rgba8(&frame), Err(CodecError::Decode(_))));
+    let animated = encoded_png(png::ColorType::Grayscale, &[12, 34], true);
+    assert!(matches!(codec::rgba8(&animated), Err(CodecError::Decode(_))));
+}
 
 #[cfg(feature = "browser-host")]
 #[test]
