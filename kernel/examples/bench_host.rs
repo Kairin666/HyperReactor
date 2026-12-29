@@ -6,7 +6,9 @@
 //! `kernel/src/host/testing.rs` so the smoke test and the optimisation tasks
 //! that follow can reuse the same scaffold. Nothing here opens a network
 //! socket; the cross-process section starts a real `node browser/adapter.mjs`
-//! against headless Chrome and says so when it cannot.
+//! against a headless browser. Set `HRT_TEST_CHANNEL=msedge` to select Edge
+//! instead of the default Chrome. Each cross-process row distinguishes the
+//! requested channel from the adapter's engine report (`?` if unavailable).
 //!
 //! Switches: `--samples N` (light metrics), `--long N` (M1, M2, M3, M4 and the
 //! host-asleep arm), `--heavy N`, `--repeats N`, `--stress N`,
