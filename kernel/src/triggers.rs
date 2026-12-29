@@ -1420,7 +1420,10 @@ impl Kernel {
         now: u64,
     ) -> Result<(), RegisterError> {
         let s = self.lookup(old).ok_or(RegisterError::NoSuchSlot)?;
-        if s.config.is_none() || s.terminal.is_some() || s.state == State::Draining {
+        // A pending child belongs to the creating turn. Retiring it now
+        // would lose that dependency, and transferring it could give a
+        // different owner the parent's future commit.
+        if s.config.is_none() || s.terminal.is_some() || s.state == State::Draining || s.awaiting.is_some() {
             return Err(RegisterError::Occupied);
         }
         self.can_adopt(old.slot, rights, config, now, Some(old.slot))?;

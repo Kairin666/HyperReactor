@@ -439,6 +439,53 @@ fn tg_sleep_stream_failure_retires_the_pending_child_and_leaves_no_ghost_round()
 }
 
 #[test]
+fn reincarnation_cannot_detach_a_sleep_child_from_the_parent_commit() {
+    for commit in [false, true] {
+        let end = if commit {
+            completed()
+        } else {
+            Step::Event(TransportEvent::Failed { error: "parent stream failed".into() })
+        };
+        let mut rig = Rig::new(vec![
+            vec![
+                tg_sleep("c1", 500),
+                tg_line("c2", r#"reincarnate T2 {"input":{"blocks":[{"text":"replacement"}]}}"#),
+                text("PARENT_OUTPUT"),
+                end,
+            ],
+            vec![text("CHILD_OUTPUT"), completed()],
+        ], NOW);
+        let parent = rig.register(0, Ring::System, model(Protocol::Functions));
+        for right in ["reincarnate", "write"] {
+            rig.host.allow_root(parent, parent, right).unwrap();
+        }
+        assert_eq!(rig.host.deliver(Event::ExternalChannel { channel: "*".into() }, NOW), 1);
+        rig.settle_at(NOW);
+        assert_eq!(rig.events(&EventKind::RoundCommitted).len(), usize::from(commit));
+        assert_eq!(rig.events(&EventKind::RoundAborted).len(), usize::from(!commit));
+        // A one-shot is no longer addressable after it exhausts its fire.
+        let child = rig.host.harness().resolve("T2");
+        assert_eq!(child.is_ok(), commit);
+        assert!(rig.host.harness().resolve("T2.2").is_err());
+        let due = NOW + 500_000;
+        rig.host.step(due);
+        rig.settle_at(due);
+        let requests = rig.transport.requests();
+        assert_eq!(requests.len(), if commit { 2 } else { 1 });
+        if commit {
+            let state = rig.host.kernel().state(child.unwrap()).unwrap();
+            assert_eq!(state.fires(), 1);
+            assert_eq!(state.status(), Status::Exhausted);
+            assert!(request_text(&requests[1]).contains("PARENT_OUTPUT"));
+            assert!(requests[1].input.iter().any(|item| {
+                item["type"] == "function_call_output" && item["call_id"] == "c2"
+                    && item["output"].as_str().is_some_and(|s| s.contains("Capacity"))
+            }));
+        }
+    }
+}
+
+#[test]
 fn tg_sleep_commit_fault_is_refused_before_any_effect() {
     let mut rig = Rig::new(vec![vec![tg_sleep("c1", 250), tg_line("renew2", "+"), text("NOT_COMMITTED"), completed()]], NOW);
     let mut config = model(Protocol::Functions);

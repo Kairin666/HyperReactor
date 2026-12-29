@@ -1652,6 +1652,45 @@ fn every_operation_leaves_the_event_it_owes() {
 }
 
 #[test]
+fn staged_child_reincarnation_checks_authority_and_waits_for_the_creating_turn() {
+    for cancel in [false, true] {
+        let mut w = World::new();
+        let now = w.tick();
+        let mut parent = w.turn(w.root, now);
+        let new = format!("new self {}", child_patch("pending", 1000));
+        assert_eq!(w.h.tg(&mut parent, &new, now), Ok(json!("T5")));
+        let child = w.h.resolve("T5").unwrap();
+        let change = format!("reincarnate T5 {}", text_patch("updated"));
+        assert!(w.h.kernel_mut().enable_management(w.sup, true));
+        assert_eq!(w.tg(w.sup, &change), Err(Error::Denied));
+        w.full(w.sup, child);
+        assert_eq!(w.tg(w.sup, &change), Err(Error::Capacity));
+        assert_eq!(w.h.resolve("T5"), Ok(child));
+        assert_eq!(w.h.kernel().config_version(child), Some(1));
+        assert!(w.h.ready(1_500_000, |_| true).unwrap().is_empty());
+        w.clock = 1_500_001;
+        let k = w.h.kernel_mut();
+        if cancel {
+            assert!(k.revoke(None, w.root, Rights::COMMIT, |_, _, _| true));
+        }
+        let stream = k.open_stream(parent, w.clock).unwrap();
+        k.close_stream(stream, w.clock).unwrap();
+        let mut parent = k.collect_stream(stream, &mut Window::new(1)).unwrap().unwrap();
+        let committed = k.commit_branch(&mut parent, vec![json!({"role":"assistant","content":"done"})]);
+        assert_eq!(committed.is_some(), !cancel);
+        k.fail(parent);
+        if cancel {
+            assert_eq!(w.h.resolve("T5"), Err(Error::Denied));
+            assert_eq!(w.tg(w.sup, &change), Err(Error::Denied));
+        } else {
+            assert_eq!(w.tg(w.sup, &change), Ok(json!("T5.2")));
+            assert_eq!(w.h.resolve("T5"), Err(Error::Denied));
+            assert!(w.h.resolve("T5.2").is_ok());
+        }
+    }
+}
+
+#[test]
 fn a_refused_reincarnate_leaves_the_old_generation_exactly_as_it_was() {
     let mut k = kernel();
     install_program(&mut k, 17);
