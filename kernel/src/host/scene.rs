@@ -75,8 +75,12 @@ impl SceneState {
             || self.foreground != info.foreground
             || self.visible != info.visible
             || self.viewport != Some(viewport_of(info));
-        self.url = Some(info.url.clone());
-        self.title = Some(info.title.clone());
+        if self.url.as_deref() != Some(info.url.as_str()) {
+            self.url = Some(info.url.clone());
+        }
+        if self.title.as_deref() != Some(info.title.as_str()) {
+            self.title = Some(info.title.clone());
+        }
         self.foreground = info.foreground;
         self.visible = info.visible;
         self.viewport = Some(viewport_of(info));
@@ -121,7 +125,9 @@ impl SceneState {
                     self.url = Some(url.to_owned());
                     identity = true;
                 }
-                if let Some(title) = event.data.get("title").and_then(|v| v.as_str()) {
+                if let Some(title) = event.data.get("title").and_then(|v| v.as_str())
+                    && self.title.as_deref() != Some(title)
+                {
                     self.title = Some(title.to_owned());
                 }
                 if let Some(foreground) = event.data.get("foreground").and_then(|v| v.as_bool())
