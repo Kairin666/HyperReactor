@@ -28,11 +28,11 @@
 [`bench_dynamic_media.rs`](../../kernel/examples/bench_dynamic_media.rs) 每个条件先 warmup 1 次（丢弃），再测 5 次；每次重复按同一顺序执行四段并分别计时：
 
 1. `encode_ns`：`media::encode::encode(&EncodeRequest)` 的完整调用（RGBA→`EncodedImage`＋annotations），纯编码函数。
-2. `jpeg_ns`：`media::codec::encode_jpeg(pixels, width, height, quality=90)`——与 [`host::image_url`](../../kernel/src/host/mod.rs) 对编码图做 JPEG 时同一入口；quality 90 是 [`device.capture_quality` 默认值](../../kernel/src/host/config.rs#L326)。默认 4:2:0 采样。
+2. `jpeg_ns`：`media::codec::encode_jpeg(pixels, width, height, quality=90)`——与 [`host::image_url`](../../kernel/src/host/mod.rs) 对编码图做 JPEG 时同一入口；quality 90 是 [`device.capture_quality` 默认值](../../kernel/src/host/config.rs)。默认 4:2:0 采样。
 3. `base64_data_url_ns`：`adapter::base64_encode` + `"data:image/jpeg;base64,"` 前缀（即 `host::image_url` 返回的 URL）。
 4. `json_ns`：构造一个 `input_image` 内容部件并 `serde_json::to_vec` 成 UTF-8 JSON：`{"type":"input_image","image_url":"data:image/jpeg;base64,..."}`。
 
-**`total_ns` = 四段之和，边界是“这一张编码图的 `input_image` 部件已可发送”**。**不包含**：采集/调度、prompt 文本、annotations 的文本序列化、整个请求信封（role/messages）、HTTP/TLS、模型推理。annotations 只做字节记账：用与 [`host::assembly::annotation_text`](../../kernel/src/host/assembly.rs#L2416) 同格式的复刻函数（示例代码内注释），字节数记在 `annotation_note_bytes` / `annotation_note_json_bytes`，不计时。以上四段是**单图部件级**主基准：每次条件只产出并序列化一张图，不覆盖完整请求信封、annotations 文本序列化或 `capture.budget.max_images` 的裁剪。**请求级补充见 §2.6**：走真实 Host 组装 + 离线 `HttpBackend` Recorder 读取完整 `req.body`，对 raw/grid 的 2/4/8 张候选图与 Trigger/Host `max_images`=2/4/8（以及两级 min 对照）实测；其边界与数据与本节分开，不混用计时口径。
+**`total_ns` = 四段之和，边界是“这一张编码图的 `input_image` 部件已可发送”**。**不包含**：采集/调度、prompt 文本、annotations 的文本序列化、整个请求信封（role/messages）、HTTP/TLS、模型推理。annotations 只做字节记账：用与 [`host::assembly::annotation_text`](../../kernel/src/host/assembly.rs) 同格式的复刻函数（示例代码内注释），字节数记在 `annotation_note_bytes` / `annotation_note_json_bytes`，不计时。以上四段是**单图部件级**主基准：每次条件只产出并序列化一张图，不覆盖完整请求信封、annotations 文本序列化或 `capture.budget.max_images` 的裁剪。**请求级补充见 §2.6**：走真实 Host 组装 + 离线 `HttpBackend` Recorder 读取完整 `req.body`，对 raw/grid 的 2/4/8 张候选图与 Trigger/Host `max_images`=2/4/8（以及两级 min 对照）实测；其边界与数据与本节分开，不混用计时口径。
 
 **载荷列**（`summary_conditions.csv` 每行都有）：`encoded_width/height`、`encoded_rgba_bytes`（JPEG 前像素）、`jpeg_bytes`、`base64_chars`、`data_url_bytes`（host 字节预算按 URL 长度计的口径）、`image_part_json_bytes`（**表中默认的“载荷”**：on-wire JSON 部件 UTF-8 字节）、`annotation_count`、`annotation_note_bytes`、`annotation_note_json_bytes`、`image_plus_annotation_json_bytes`。
 
@@ -217,7 +217,7 @@
 | grid | 4 | 4/8 | 4 | 1,178,602 | 1.115 / 1.486 | 0.520 / 0.811 | 1.964 | 189.464 | 376.964 |
 | grid | 8 | 8/8 | 0 | 2,342,664 | 1.710 / 1.741 | 1.024 / 1.180 | 2.341 | 439.841 | 627.341 |
 
-**降级事件与裁剪顺序（逐条核对过 160 条实测）**：发生裁剪的 **60 条**实测（12 个裁剪条件 × 5 次）的 `RoundAssembled.data.degraded` 都恰有一条 `the capture budget dropped 2/4/6 oldest unpinned image(s)`，数字等于 `requested−delivered`；其余 **100 条** `degraded=[]`。全部 `missing_feeds=[]`、无 aborted，全部 `image_count+ dropped_count = requested`。交付 URL 按顺序恰为**最后 delivered 张候选**：例如 K=8、`max_images=2` 交付候选下标 6、7（结束帧 14、15），4 张时交付 4..7（结束帧 12..15）——与 [`host/assembly.rs` 的 `trim_images`](../../kernel/src/host/assembly.rs#L2598) 每次移除最前一个未 pinned 的 `SuffixPart::Image` 一致，即**丢最老未 pinned 图，保留最新图**。两条两级对照（Trigger=8+Host=2、Trigger=2+Host=8）都只交付 2/8（raw 349,212 B、grid 593,154 B）并报同样 `dropped 6`，表明有效上限取两级非空值的 **min**。
+**降级事件与裁剪顺序（逐条核对过 160 条实测）**：发生裁剪的 **60 条**实测（12 个裁剪条件 × 5 次）的 `RoundAssembled.data.degraded` 都恰有一条 `the capture budget dropped 2/4/6 oldest unpinned image(s)`，数字等于 `requested−delivered`；其余 **100 条** `degraded=[]`。全部 `missing_feeds=[]`、无 aborted，全部 `image_count+ dropped_count = requested`。交付 URL 按顺序恰为**最后 delivered 张候选**：例如 K=8、`max_images=2` 交付候选下标 6、7（结束帧 14、15），4 张时交付 4..7（结束帧 12..15）——与 [`host/assembly.rs` 的 `trim_images`](../../kernel/src/host/assembly.rs) 每次移除最前一个未 pinned 的 `SuffixPart::Image` 一致，即**丢最老未 pinned 图，保留最新图**。两条两级对照（Trigger=8+Host=2、Trigger=2+Host=8）都只交付 2/8（raw 349,212 B、grid 593,154 B）并报同样 `dropped 6`，表明有效上限取两级非空值的 **min**。
 
 **2/4/8 张 × `max_images` 不限/2/4/8 全矩阵（每格：实际请求体 B；交付/候选）**
 
