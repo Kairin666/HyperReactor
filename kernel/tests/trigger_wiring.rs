@@ -261,6 +261,140 @@ fn budget_fields_without_the_admission_they_need_are_refused_by_the_config() {
 }
 
 #[test]
+fn ordered_program_receipts_progress_while_a_supervisor_holds_the_only_model_slot() {
+    use hyperreactor_kernel::{
+        contract::config::Policy,
+        host::{
+            program::{Body, EntrySpec, ProgramCtx, ProgramSpec},
+            testing::ActScript,
+        },
+        tools::{Action, Status as ActionStatus},
+    };
+
+    let participant = |channel, ring: &str| {
+        let mut trigger = external_trigger(channel, Value::Null);
+        trigger["ring"] = json!(ring);
+        trigger["rights"] = json!(["fire", "inference", "commit", "renew"]);
+        trigger
+    };
+    let config = parse_doc(json!({
+        "model": model_section(),
+        "kernel": {"admission": {"concurrency": 1}},
+        "triggers": [participant("slow", "supervisor"), participant("waiting", "reactor")]
+    }));
+    let planned = config.resolve(NOW).unwrap().triggers;
+    assert_eq!(planned[0].ring, Ring::Supervisor);
+    assert_eq!(planned[1].ring, Ring::Reactor);
+    let transport = Arc::new(ManualTransport::default());
+    let device = Arc::new(RecordingDevice::default());
+    device.hold_acts(true);
+    let mut deps = HostDeps::new(device.clone());
+    deps.clock = Arc::new(ManualClock::new(NOW));
+    deps.model = Some(transport.clone());
+    let rights = Rights::FIRE | Rights::RUN | Rights::HID;
+    assert!(
+        deps.programs
+            .install(ProgramSpec::new(17, program_limits()).entry(EntrySpec {
+                name: "point".into(),
+                access: Access::Exclusive,
+                default: ProgramPolicy::Ordered,
+                rights,
+                body: Body::Thread(Arc::new(|ctx: &mut ProgramCtx| {
+                    match ctx.act(Action::Move {
+                        x: 12,
+                        y: 7,
+                        restore: false,
+                    }) {
+                        Ok(ActionStatus::Success) => Ok(()),
+                        other => Err(format!("unexpected receipt: {other:?}")),
+                    }
+                })),
+            }))
+    );
+    let mut host = Host::new(config, deps);
+    let slow = host.register_planned(&planned[0], NOW).unwrap();
+    let waiting = host.register_planned(&planned[1], NOW).unwrap();
+    let mut local = program_config(17, None, "point", "local");
+    local.target.policy = Policy::Ordered;
+    local.schedule.max_inflight = Some(2);
+    let worker = host
+        .register(2, Ring::Reactor, rights, Arc::new(local), NOW)
+        .unwrap();
+    let mut now = NOW;
+    pump(&mut host, &mut now, |h| h.scene().observed);
+    assert_eq!(host.deliver(channel_event("slow"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    assert!(transport.sinks.lock().unwrap()[0].send(TransportEvent::TextDelta("draft".into())));
+    pump(&mut host, &mut now, |h| {
+        h.bus()
+            .snapshot(0)
+            .iter()
+            .any(|e| e.trigger == Some(slow) && e.kind == EventKind::RoundFirstToken)
+    });
+    assert_eq!(host.deliver(channel_event("waiting"), now), 0);
+    assert_eq!(host.kernel().event_ledger(waiting).unwrap().pending, 1);
+    for _ in 0..2 {
+        assert_eq!(host.deliver(channel_event("local"), now), 1);
+    }
+
+    // Hold each device reply separately. Neither the waiting model nor
+    // the next ordered invocation may borrow its predecessor's receipt.
+    let mut tickets = Vec::new();
+    for _ in 0..2 {
+        pump(&mut host, &mut now, |_| device.held() == 1);
+        let ticket = device.held_tickets()[0];
+        assert!(device.answer_held(ticket, ActScript::applied()));
+        tickets.push(ticket.get());
+    }
+    pump(&mut host, &mut now, |h| !h.programs_busy());
+    let events = host.bus().snapshot(0);
+    let local_events = |kind| {
+        events
+            .iter()
+            .filter(|e| e.trigger == Some(worker) && e.kind == kind)
+            .collect::<Vec<_>>()
+    };
+    let started = local_events(EventKind::ProgramStarted);
+    let applied = local_events(EventKind::EffectApplied);
+    let finished = local_events(EventKind::ProgramFinished);
+    assert_eq!((started.len(), applied.len(), finished.len()), (2, 2, 2));
+    assert_ne!(started[0].round, started[1].round);
+    assert!(finished[0].seq < started[1].seq);
+    for i in 0..2 {
+        assert_eq!(applied[i].data["ticket"], tickets[i]);
+        assert_eq!(applied[i].round, started[i].round);
+        assert_eq!(finished[i].round, started[i].round);
+        assert!(applied[i].seq < finished[i].seq);
+        assert_eq!(finished[i].data["status"], "finished");
+    }
+    assert_eq!(device.acts().len(), 2);
+    assert_eq!(transport.streams(), 1);
+    assert_eq!(host.kernel().admission_charges(), (1, 1));
+    assert_eq!(host.kernel().event_ledger(waiting).unwrap().pending, 1);
+    assert_eq!(host.llm_rounds().len(), 1);
+    assert_eq!(host.llm_rounds()[0].source, slow);
+
+    transport.complete(0);
+    pump(&mut host, &mut now, |_| transport.streams() == 2);
+    assert_eq!(host.llm_rounds()[0].source, waiting);
+    transport.complete(1);
+    pump(&mut host, &mut now, |h| {
+        h.rounds().is_empty() && h.llm_rounds().is_empty()
+    });
+    let committed: Vec<_> = host
+        .bus()
+        .snapshot(0)
+        .into_iter()
+        .filter(|e| e.kind == EventKind::RoundCommitted)
+        .map(|e| e.trigger)
+        .collect();
+    assert_eq!(committed, [Some(slow), Some(waiting)]);
+    assert_eq!(host.kernel().admission_charges(), (2, 1));
+    assert_eq!(host.kernel().event_ledger(waiting).unwrap().pending, 0);
+    host.shutdown();
+}
+
+#[test]
 fn a_voice_trigger_from_config_uses_the_reserved_lane_when_normal_concurrency_is_full() {
     let transport = Arc::new(ManualTransport::default());
     let doc = json!({
@@ -1621,6 +1755,76 @@ fn search_step(id: &str, query: &str) -> Step {
 }
 
 #[test]
+fn context_edit_preserves_tool_pairs_or_keeps_the_unedited_prefix() {
+    let next_input = |follow: bool, edit: Value, refused: bool| {
+        let mut trigger = external_trigger("go", json!(null));
+        trigger["inference"]["tool_search"] = json!("on");
+        trigger["input"]["tools"]["tail"] = json!(["speak"]);
+        trigger["rights"] = json!(["fire", "renew", "commit", "run", "tts", "inference"]);
+        trigger["context"] = json!({"follow": follow, "edit": edit});
+        let done = Step::Event(TransportEvent::Completed { usage: None });
+        let transport = ScriptedTransport::new(vec![
+            vec![
+                search_step("lookup", "speak"),
+                Step::Event(TransportEvent::TextDelta("work log".to_owned())),
+                done.clone(),
+            ],
+            vec![done],
+        ]);
+        let doc = json!({"model": model_section(), "triggers": [trigger]});
+        let (mut host, handles) = boot(doc, Arc::new(transport.clone()));
+        let mut now = NOW;
+        run_round(&mut host, "go", &mut now);
+        let events = host.bus().snapshot(0);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| {
+                    e.kind.as_str() == "context.edit.refused" && e.trigger == Some(handles[0])
+                })
+                .count(),
+            usize::from(refused),
+            "follow={follow}, edit={edit}"
+        );
+        let commit = events
+            .iter()
+            .find(|e| e.kind == EventKind::RoundCommitted)
+            .unwrap();
+        assert_eq!(commit.data["cache_receipt"], false);
+        assert!(commit.data["cache_hit_tokens"].is_null());
+        // Pin the suffix clock across policies regardless of worker timing.
+        now = NOW + 5_000_000;
+        run_round(&mut host, "go", &mut now);
+        host.shutdown();
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].input.len(), 1);
+        requests[1].input.clone()
+    };
+
+    let append = next_input(true, json!([]), false);
+    assert_eq!(append.len(), 5);
+    assert_eq!(append[1]["type"], "tool_search_call");
+    assert_eq!(append[2]["type"], "tool_search_output");
+    assert_eq!(append[1]["call_id"], "lookup");
+    assert_eq!(append[2]["call_id"], "lookup");
+    assert_eq!(append[3]["role"], "assistant");
+    let local = next_input(true, json!([{"Keep":3},{"Edit":[1,"brief"]}]), false);
+    assert_eq!(local[..3], append[..3]);
+    assert_eq!(local[3], json!({"role":"user","content":"brief"}));
+    assert_eq!(local[4..], append[4..]);
+    let folded = next_input(true, json!([{"Keep":1},{"Edit":[2,"searched"]}]), false);
+    assert_eq!(folded[0], append[0]);
+    assert_eq!(folded[1], json!({"role":"user","content":"searched"}));
+    assert_eq!(folded[2..], append[3..]);
+    for keep in [1, 2] {
+        let split = json!([{"Keep":keep},{"Delete":1}]);
+        assert_eq!(next_input(true, split.clone(), true), append);
+        assert_eq!(next_input(false, split, false), append[4..]);
+    }
+}
+
+#[test]
 fn tool_search_pairs_a_client_call_with_only_the_live_tail_and_replays_on_next_fire() {
     let mut on = external_trigger("go", json!(null));
     on["inference"]["tool_search"] = json!("on");
@@ -1953,6 +2157,227 @@ fn system_manager(mut admin: Value) -> Value {
     admin["ring"] = json!("system");
     admin["identity"] = json!({"scope": "shared"});
     admin
+}
+
+#[test]
+fn first_model_after_program_uses_the_effective_target_and_keeps_later_history() {
+    use hyperreactor_kernel::host::program::{Body, EntrySpec, ProgramCtx, ProgramSpec};
+
+    for parked in [false, true] {
+        let mut worker = external_trigger("go", Value::Null);
+        worker["identity"] = json!({"scope": "shared"});
+        worker["rights"] = json!(["fire", "renew", "commit", "run", "inference", "view"]);
+        let doc = parse_doc(json!({
+            "model": model_section(),
+            "triggers": [worker, system_manager(external_trigger("admin", Value::Null))]
+        }));
+        let mut planned = doc.resolve(NOW).unwrap().triggers;
+        // This in-process entry is supplied by the embedding app via HostDeps.
+        Arc::make_mut(&mut planned[0].config).target = program_config(17, None, "go", "go").target;
+        let transport = ScriptedTransport::repeating(vec![
+            Step::Event(TransportEvent::TextDelta("previous answer".into())),
+            Step::Event(TransportEvent::Completed { usage: None }),
+        ]);
+        let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+        deps.clock = Arc::new(ManualClock::new(NOW));
+        deps.model = Some(Arc::new(transport.clone()));
+        let (finish, gate) = std::sync::mpsc::channel();
+        let gate = Mutex::new(gate);
+        assert!(
+            deps.programs
+                .install(ProgramSpec::new(17, program_limits()).entry(EntrySpec {
+                    name: "go".into(),
+                    access: Access::Exclusive,
+                    default: ProgramPolicy::Ordered,
+                    rights: Rights::ALL,
+                    body: Body::Thread(Arc::new(move |_: &mut ProgramCtx| {
+                        gate.lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                        Ok(())
+                    })),
+                }))
+        );
+        let mut host = Host::new(doc, deps);
+        let worker = host.register_planned(&planned[0], NOW).unwrap();
+        let manager = host.register_planned(&planned[1], NOW).unwrap();
+        let label = host.trigger_label(worker);
+        let model = format!(r#"set {label} {{"target":{{"kind":"llm","program":null}}}}"#);
+        let mut now = NOW;
+        host.step(now);
+        host.allow_root(manager, worker, "read").unwrap();
+        assert!(run_tg_probe(&mut host, manager, "admin", &model, now).is_err());
+        assert_eq!(host.kernel().config_version(worker), Some(1));
+        host.allow_root(manager, worker, "write").unwrap();
+        assert!(
+            host.kernel_mut()
+                .revoke(None, worker, Rights::VIEW, |_, _, _| true)
+        );
+        if !parked {
+            finish.send(()).unwrap();
+            run_round(&mut host, "go", &mut now);
+        } else {
+            assert_eq!(host.deliver(channel_event("go"), now), 1);
+            pump(&mut host, &mut now, |host| {
+                host.bus()
+                    .snapshot(0)
+                    .iter()
+                    .any(|e| e.kind == EventKind::ProgramStarted)
+            });
+        }
+        assert!(transport.requests().is_empty());
+        #[cfg(feature = "sqlite")]
+        assert_eq!(host.archive().head(Some(worker)), None);
+        run_tg_probe(&mut host, manager, "admin", &model, now).unwrap();
+        if parked {
+            assert_eq!(host.kernel().config_version(worker), Some(1));
+            assert_eq!(host.deliver(channel_event("go"), now), 0);
+            finish.send(()).unwrap();
+            pump(&mut host, &mut now, |host| {
+                host.kernel().config_version(worker) == Some(2)
+            });
+        }
+        // An immediate edit must affect deliver even without an intervening step.
+        run_round(&mut host, "go", &mut now);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1, "first model request, parked={parked}");
+        assert!(
+            requests[0].input[0]
+                .to_string()
+                .contains("look at the screen go")
+        );
+        assert!(!host.kernel().permits(worker, Rights::VIEW));
+        assert!(!host.kernel().permits(worker, Rights::RUN));
+        #[cfg(feature = "sqlite")]
+        {
+            use hyperreactor_kernel::history::Verb;
+            assert!(host.archive().await_writes(Duration::from_secs(1)));
+            host.step(now);
+            let archive = host.archive();
+            let node = archive.head(Some(worker)).unwrap();
+            let who = archive.principal_for(worker, planned[0].ring).unwrap();
+            assert!(
+                !archive
+                    .authorized(&who, Verb::Edit)
+                    .unwrap()
+                    .contains(&node)
+            );
+        }
+
+        let program = format!(
+            "set {label} {}",
+            json!({"target": planned[0].config.target})
+        );
+        run_tg_probe(&mut host, manager, "admin", &program, now).unwrap();
+        finish.send(()).unwrap();
+        run_round(&mut host, "go", &mut now);
+        assert_eq!(transport.requests().len(), 1);
+        run_tg_probe(&mut host, manager, "admin", &model, now).unwrap();
+        run_round(&mut host, "go", &mut now);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .input
+                .iter()
+                .any(|item| item.to_string().contains("previous answer"))
+        );
+        assert_eq!(host.kernel().config_version(worker), Some(4));
+        assert_eq!(
+            host.bus()
+                .snapshot(0)
+                .iter()
+                .filter(|event| {
+                    event.trigger == Some(worker)
+                        && event.kind == EventKind::ProgramFinished
+                        && event.data["status"] == "finished"
+                })
+                .count(),
+            2
+        );
+        host.shutdown();
+    }
+}
+
+#[test]
+fn first_model_after_program_never_substitutes_a_base_for_an_unresolved_anchor() {
+    for anchor in ["base", "node:42", "self"] {
+        let transport = scripted();
+        let doc = json!({"model": model_section(), "triggers": []});
+        let (mut host, _) = boot(doc, Arc::new(transport.clone()));
+        assert!(host.kernel_mut().install_program(17, program_limits()));
+        host.kernel_mut().export(17, "go", entry(17, "go")).unwrap();
+        let program = program_config(17, None, "go", "go");
+        let worker = host
+            .register(0, Ring::Reactor, Rights::ALL, Arc::new(program), NOW)
+            .unwrap();
+        let mut config = (**host.kernel().config(worker).unwrap()).clone();
+        config.target = Default::default();
+        config.target.kind = TargetKind::Llm;
+        config.input.blocks = vec![BlockSpec {
+            kind: BlockKind::Text,
+            text: "first model input".into(),
+            ..BlockSpec::default()
+        }];
+        // Both edits are queued before the Host sees the first one.
+        for version in [2, 3] {
+            if version == 3 {
+                config.limits.max_fires = Some(900);
+                config.context.anchor = anchor.into();
+            }
+            host.kernel_mut()
+                .replace_config(
+                    worker,
+                    Arc::new(config.clone()),
+                    ConfigVersion::new(version).unwrap(),
+                    NOW,
+                )
+                .unwrap();
+        }
+        let mut now = NOW;
+        run_round(&mut host, "go", &mut now);
+        let events = host.bus().snapshot(0);
+        let aborted = events
+            .iter()
+            .find(|event| event.trigger == Some(worker) && event.kind == EventKind::RoundAborted);
+        assert_eq!(
+            transport.requests().len(),
+            usize::from(anchor == "base"),
+            "{aborted:?}"
+        );
+        assert_eq!(
+            aborted.map(|event| &event.data["reason"]),
+            (anchor != "base").then_some(&json!("input assembly failed: NoRecipe"))
+        );
+        if anchor != "base" {
+            // Repair the same generation, or reuse the slot for a deliberately
+            // unbound model owned by the embedding application.
+            let (target, version) = if anchor == "self" {
+                let kernel = host.kernel_mut();
+                assert!(kernel.revoke(None, worker, Rights::ALL, |_, _, _| true));
+                let fresh = kernel
+                    .register_config(0, Ring::Reactor, Rights::ALL, Arc::new(config.clone()), now)
+                    .unwrap();
+                assert_ne!(fresh, worker);
+                (fresh, 2)
+            } else {
+                (worker, 4)
+            };
+            config.context.anchor = "base".into();
+            host.kernel_mut()
+                .replace_config(
+                    target,
+                    Arc::new(config),
+                    ConfigVersion::new(version).unwrap(),
+                    now,
+                )
+                .unwrap();
+            run_round(&mut host, "go", &mut now);
+            assert_eq!(transport.requests().len(), usize::from(target == worker));
+        }
+        host.shutdown();
+    }
 }
 
 #[test]
@@ -2609,6 +3034,10 @@ fn durable_edit_doc(name: &str) -> (Value, std::path::PathBuf) {
     });
     (doc, dir)
 }
+
+#[cfg(feature = "sqlite")]
+#[path = "trigger_wiring/rewind.rs"]
+mod rewind;
 
 #[cfg(feature = "sqlite")]
 #[test]

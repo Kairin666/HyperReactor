@@ -24,6 +24,58 @@ pub struct ToolMention {
     pub site: ToolSite,
 }
 
+/// An edited prefix may keep or remove an entire tool exchange. Each retained
+/// call needs one later result in the same family, even without an archive.
+pub(crate) fn has_complete_tool_pairs(items: &[Value]) -> bool {
+    let mut open = HashSet::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Some(kind) = item["type"].as_str() else {
+            continue;
+        };
+        let (family, reply) = match kind {
+            "function_call" | "custom_tool_call" | "tool_search_call" => (kind, false),
+            "function_call_output" => ("function_call", true),
+            "custom_tool_call_output" => ("custom_tool_call", true),
+            "tool_search_output" => ("tool_search_call", true),
+            _ => continue,
+        };
+        let Some(id) = item["call_id"].as_str() else {
+            return false;
+        };
+        let key = (family, id);
+        if reply {
+            if !open.remove(&key) {
+                return false;
+            }
+        } else if !seen.insert(key) || !open.insert(key) {
+            return false;
+        }
+    }
+    open.is_empty()
+}
+
+#[test]
+fn edited_tool_pairs_require_ids_unique_within_each_family() {
+    let call = json!({"type":"function_call","call_id":"a"});
+    let result = json!({"type":"function_call_output","call_id":"a"});
+    let custom = json!({"type":"custom_tool_call","call_id":"a"});
+    let output = json!({"type":"custom_tool_call_output","call_id":"a"});
+    assert!(!has_complete_tool_pairs(&[
+        json!({"type":"function_call"}),
+        json!({"type":"function_call_output"}),
+    ]));
+    assert!(!has_complete_tool_pairs(&[call.clone(), output.clone()]));
+    assert!(!has_complete_tool_pairs(&[result.clone(), call.clone()]));
+    assert!(!has_complete_tool_pairs(&[
+        call.clone(),
+        result.clone(),
+        call.clone(),
+        result.clone(),
+    ]));
+    assert!(has_complete_tool_pairs(&[call, custom, output, result]));
+}
+
 /// Content-class provenance carried by a synthesized (budget-trimmed) root.
 /// It is derived from the labeled source lineage before any item is cut, so
 /// the first `save_batch` that persists this self-contained root cannot wash
@@ -2145,10 +2197,12 @@ fn checkpoint_tg_grammar(g: TgGrammar) -> &'static str { match g { TgGrammar::Fu
 fn parse_checkpoint_protocol(s: &str) -> Option<Protocol> { match s { "functions" => Some(Protocol::Functions), "compact" => Some(Protocol::Compact), "symbols" => Some(Protocol::Symbols), _ => None } }
 fn parse_checkpoint_tg_grammar(s: &str) -> Option<TgGrammar> { match s { "full" => Some(TgGrammar::Full), "ring_default" => Some(TgGrammar::RingDefault), "renew_only" => Some(TgGrammar::RenewOnly), _ => None } }
 impl Recipe {
-    pub(crate) fn checkpoint_export(&self) -> crate::checkpoint::RecipeCheckpoint {
-        let anchored = self.anchor_node.is_some();
+    pub(crate) fn checkpoint_export(&self, stored: Option<i64>) -> crate::checkpoint::RecipeCheckpoint {
+        let anchored = stored.is_some() || self.anchor_node.is_some();
         crate::checkpoint::RecipeCheckpoint {
             anchor_node: self.anchor_node,
+            prefix_node: stored.filter(|node| Some(*node) != self.anchor_node),
+            rewind_depth: None,
             routes: self.routes.iter().map(|(name, h)| (name.clone(), crate::checkpoint::HandleCheckpoint { kernel: h.kernel, slot: h.slot, generation: h.generation })).collect(),
             advanced_tg: self.advanced_tg,
             macro_only: self.macro_only,

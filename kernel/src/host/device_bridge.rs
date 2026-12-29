@@ -190,7 +190,9 @@ struct Pending {
     /// Set once this act has been named in a `cancel` request so two cleanup
     /// paths (stream cancel and round release) never withdraw it twice.
     cancelled: bool,
-
+    /// The model's commit interval follows one ticket even if a later
+    /// request settles first or the event log rolls over.
+    first_model_dispatch: bool,
 }
 
 /// Attribution of one effect a macro step submitted on its own kernel stream.
@@ -1503,6 +1505,13 @@ impl DeviceBridge {
             self.unknown_local.push(local_stream);
         }
         if let Some(state) = pending.round.and_then(|id| ctx.rounds.get_mut(id)) {
+            if pending.first_model_dispatch {
+                state.timeline.receipt_us = Some(now);
+                // A rejection is a receipt but not a commit latency sample.
+                if event != EventKind::EffectRejected {
+                    state.timeline.commit_end_us = Some(now);
+                }
+            }
             if let Some(call) = state.function_effects.get_mut(&pending.effect_id) {
                 call.device = Some(outcome);
             }
@@ -1957,6 +1966,9 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
             *state.sent += 1;
             if let Some(r) = round.and_then(|id| state.rounds.get_mut(id)) {
                 r.ledger.applied += 1;
+                if model_round {
+                    r.timeline.first_action_us.get_or_insert(at);
+                }
             }
             if state.local.iter().any(|entry| entry.stream == stream) {
                 state.local_events.push((stream, EventKind::EffectApplied));
@@ -2002,6 +2014,15 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
                 _ => None,
             };
             let ticket = state.device.send(request, at);
+            let mut first_model_dispatch = false;
+            if model_round
+                && let Some(r) = round.and_then(|id| state.rounds.get_mut(id))
+                && r.timeline.commit_start_us.is_none()
+            {
+                r.timeline.first_action_us.get_or_insert(at);
+                r.timeline.commit_start_us = Some(at);
+                first_model_dispatch = true;
+            }
             state.pending.push(Pending {
                 device: ticket,
                 kernel: job.ticket,
@@ -2015,6 +2036,7 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
                 macro_origin: macro_origin.clone(),
                 input,
                 cancelled: false,
+                first_model_dispatch,
             });
             state.stats.dispatched += 1;
             *state.sent += 1;

@@ -352,3 +352,35 @@ mod combined_late_applied;
 mod combined_conflict_commit;
 #[path = "recovery_process/combined_recovery_edges.rs"]
 mod combined_recovery_edges;
+#[path = "recovery_process/combined_program_pending.rs"]
+mod combined_program_pending;
+#[path = "recovery_process/combined_program_applied.rs"]
+mod combined_program_applied;
+#[path = "recovery_process/combined_macro_pending.rs"]
+mod combined_macro_pending;
+#[path = "recovery_process/combined_macro_applied.rs"]
+mod combined_macro_applied;
+#[path = "recovery_process/combined_program_partial.rs"]
+mod combined_program_partial;
+#[path = "recovery_process/combined_macro_partial.rs"]
+mod combined_macro_partial;
+#[path = "recovery_process/combined_program_rejected.rs"]
+mod combined_program_rejected;
+#[path = "recovery_process/combined_model_partial.rs"]
+mod combined_model_partial;
+#[path = "recovery_process/combined_program_possible.rs"]
+mod combined_program_possible;
+#[path = "recovery_process/combined_macro_possible.rs"]
+mod combined_macro_possible;
+#[path = "recovery_process/combined_model_rejected.rs"]
+mod combined_model_rejected;
+#[path = "recovery_process/combined_macro_rejected.rs"]
+mod combined_macro_rejected;
+#[path = "recovery_process/combined_macro_returned.rs"]
+mod combined_macro_returned;
+#[path = "recovery_process/combined_program_rejected_end.rs"]
+mod combined_program_rejected_end;
+#[path = "recovery_process/combined_model_uncertain.rs"]
+mod combined_model_uncertain;
+#[path = "recovery_process/combined_program_uncertain_end.rs"]
+mod combined_program_uncertain_end;

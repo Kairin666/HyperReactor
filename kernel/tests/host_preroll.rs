@@ -920,6 +920,8 @@ fn the_latest_frame_is_shared_not_copied_every_step() {
         .expect("a frame was published");
     let pointer = std::sync::Arc::as_ptr(&first);
     let id = first.id;
+    let stored = world.host.preroll().timeline().get(id).expect("published frame in timeline");
+    assert!(std::ptr::eq(stored, first.as_ref()), "the timeline shares the published frame");
     for _ in 0..10 {
         world.step();
     }

@@ -38,16 +38,32 @@ The [example](kernel/examples/tg_demo.rs) uses a real scheduler and scripted mod
 
 Try changing the child's `"ms":100` to `"ms":500`. The timestamps should spread out while the number of committed branches stays the same.
 
-## See a click before the stream ends
+## Try concurrent input and a rollback
 
-Install Node.js 24 with npm and a local Google Chrome. From the same directory, run:
+Both examples run the Rust Host with synthetic data. Once the locked dependencies are cached, run them offline from the repository root.
 
 ```sh
-npm ci
-npm run test:ring2
+cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness
+cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example evaluate_program_routes
 ```
 
-The test opens a local page in headless Chrome. A loopback model sends `X` and withholds the end of its stream. The host resolves `X` to a bounded action. The test checks the blue pixels sent to the model and verifies the click before allowing the stream to finish. A missing or late frame can fail this test. This is an ordering check, not a latency guarantee.
+- [Concurrent input](kernel/examples/composable_harness.rs) keeps a scripted draft stream open while a separate Trigger answers two messages. Both runs end with `draft=committed`. With the optional layer, expect `deliveries=[1, 0]`. The first notification starts a listener round. The second arrives after the listener is removed.
+- [Program selection](kernel/examples/evaluate_program_routes.rs) scores 16 calls per trial and makes one more to confirm the route. The first candidate causes extra false alarms. Restoring the original program advances the Trigger configuration to version 3. The second candidate passes at version 4. Check `keep` and `active.config` in the two JSON records.
+
+## See a click before the stream ends
+
+Install Node.js 24 with npm and a local copy of Google Chrome (default) or Microsoft Edge. From the same directory, run `npm ci` and choose one command.
+
+```sh
+npm run test:ring2                            # Chrome
+HRT_TEST_CHANNEL=msedge npm run test:ring2    # Edge
+```
+
+In PowerShell, set `$env:HRT_TEST_CHANNEL='msedge'` before running `npm run test:ring2` for Edge. Clear it with `$env:HRT_TEST_CHANNEL=$null` to restore the default. For normal Host runs, set [`device.channel`](docs/CONFIG.md) in the configuration instead. Both choices use Chromium.
+
+Check the `BROWSER` line. The host summary's `device.engine.channel` records the request. The adapter reports `product` and `version` from the running browser. The existing `CHROME` timing label stays the same for both channels.
+
+The test opens a local page in the selected headless browser. A loopback model sends `X` and withholds the end of its stream. The host resolves `X` to a bounded action. The test checks the blue pixels sent to the model and verifies the click before allowing the stream to finish. A missing or late frame can fail this test. This is an ordering check, not a latency guarantee.
 
 The test substitutes a local endpoint for the [fixture configuration](browser/check-reaction.json). Running that configuration directly selects an external provider. Its local-file and coordinate exceptions belong only to the fixture. Read [security and operator guidance](SECURITY.md) before connecting other devices or providers.
 

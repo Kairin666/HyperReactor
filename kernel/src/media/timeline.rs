@@ -14,7 +14,7 @@
 //!   historical windows (`at_ms`, `range_ms`, `preroll_ms`) are bounded by the
 //!   anchor the caller passes: a frame captured after the anchor never enters
 //!   that selection, however late the selection is made.
-use std::{borrow::Cow, collections::VecDeque, str::FromStr};
+use std::{borrow::Cow, collections::VecDeque, str::FromStr, sync::Arc};
 
 use serde::{Deserialize, Serialize, de};
 
@@ -389,9 +389,28 @@ struct Viewport {
     dpr: f64,
 }
 
+/// Standalone timelines own frames inline. The host can instead retain the
+/// same immutable frame as its readers without copying the pixel buffer.
+#[derive(Debug)]
+enum SlotFrame {
+    Owned(StoredFrame),
+    Shared(Arc<StoredFrame>),
+}
+
+impl std::ops::Deref for SlotFrame {
+    type Target = StoredFrame;
+
+    fn deref(&self) -> &StoredFrame {
+        match self {
+            Self::Owned(frame) => frame,
+            Self::Shared(frame) => frame,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Slot {
-    frame: StoredFrame,
+    frame: SlotFrame,
     pins: u32,
 }
 
@@ -479,11 +498,11 @@ impl Timeline {
 
     /// Stored frames in chronological order.
     pub fn frames(&self) -> impl Iterator<Item = &StoredFrame> {
-        self.slots.iter().map(|slot| &slot.frame)
+        self.slots.iter().map(|slot| &*slot.frame)
     }
 
     pub fn get(&self, id: u64) -> Option<&StoredFrame> {
-        self.slots.iter().find(|slot| slot.frame.id == id).map(|slot| &slot.frame)
+        self.slots.iter().find(|slot| slot.frame.id == id).map(|slot| &*slot.frame)
     }
 
     /// RGBA8 pixels of a stored frame; decodes it when `encoded`.
@@ -495,6 +514,15 @@ impl Timeline {
     /// fit. Pinned frames are never evicted; if only pinned frames remain the
     /// new frame is dropped.
     pub fn push(&mut self, frame: StoredFrame) -> PushOutcome {
+        self.insert(SlotFrame::Owned(frame))
+    }
+
+    /// An outside reference keeps the allocation alive, never a timeline pin.
+    pub(crate) fn push_shared(&mut self, frame: Arc<StoredFrame>) -> PushOutcome {
+        self.insert(SlotFrame::Shared(frame))
+    }
+
+    fn insert(&mut self, frame: SlotFrame) -> PushOutcome {
         let size = frame.pixels.len();
         let valid = frame.width > 0
             && frame.height > 0

@@ -106,7 +106,13 @@ fn archive_edit(
         None => RoundRef::mapped(round.source, turn.ring()),
     };
     let ops: Vec<ArchiveEditOp> = ops.iter().map(ArchiveEditOp::from).collect();
-    match host.archive_mut().edit(&round_ref, &ops) {
+    // Apply the commit barrier before publishing: rebasing the turn onto
+    // its own edit would otherwise hide a concurrent head change at commit.
+    let trigger = Some(round.source);
+    let follow = round.config.as_ref().is_none_or(|config| config.context.follow);
+    let require_current = host.archive().edit_epoch(trigger) != round.archive_edit_epoch
+        || (follow && host.archive().head_version(trigger) != round.archive_head_version);
+    match host.archive_mut().edit_with_head_check(&round_ref, &ops, require_current) {
         Ok(outcome) => {
             if let Err(error) = ArchiveHost::rebase_turn(turn, &outcome) {
                 round.refuse(queued, &error.to_string());

@@ -319,11 +319,7 @@ fn boot_planned(doc: Value, transport: Arc<dyn ModelTransport + Send + Sync>) ->
     let mut config = parse_doc(doc);
     config.security.policy = open_policy();
     let planned = config.resolve(NOW).expect("configuration resolves").triggers;
-    let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
-    deps.model = Some(transport);
-    deps.clock = Arc::new(ManualClock::new(NOW));
-    deps.output = Arc::new(RecordingOutput::new());
-    let mut host = Host::new(config, deps);
+    let mut host = scripted_host(config, transport);
     let mut handles = Vec::new();
     for trigger in &planned {
         let handle = host.register_planned(trigger, NOW).unwrap_or_else(|e| panic!("register {}: {e}", trigger.id));
@@ -331,6 +327,13 @@ fn boot_planned(doc: Value, transport: Arc<dyn ModelTransport + Send + Sync>) ->
     }
     host.step(NOW);
     (host, handles)
+}
+fn scripted_host(config: HostConfig, transport: Arc<dyn ModelTransport + Send + Sync>) -> Host {
+    let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+    deps.model = Some(transport);
+    deps.clock = Arc::new(ManualClock::new(NOW));
+    deps.output = Arc::new(RecordingOutput::new());
+    Host::new(config, deps)
 }
 fn grant_all(host: &mut Host, who: Handle, target: Handle) {
     for verb in VERBS {
@@ -766,16 +769,10 @@ fn host_config_validates_and_exposes_clearance_and_content_classes_in_the_plan()
     assert!(errors.iter().any(|e| e.path == "triggers[0]" && e.message.contains("host fields")), "{errors:?}");
 }
 
-#[test]
-fn rewind_gate_trimmed_root_and_children_inherit_classes_and_clearance_without_washing() {
-    let doc = json!({"model": model_section(), "kernel": {"slots": 12}, "tools": {"enabled": false}, "triggers": [external_trigger("m", 0, &[])]});
-    let transport = Arc::new(ManualTransport::default());
-    let (mut host, handles) = boot_planned(doc, transport.clone());
-    let parent = handles[0];
-    let mut now = NOW + 1000;
+fn labeled_anchor(host: &mut Host, transport: &ManualTransport, parent: Handle, now: &mut u64) -> (i64, Vec<i64>) {
     for text in ["old-one", "middle-two", "anchor-three"] {
         let reply = vec![TransportEvent::TextDelta(text.to_owned()), TransportEvent::Completed { usage: None }];
-        assert!(deliver_scripted(&mut host, &transport, "m", &mut now, Some(reply)).is_some(), "parent round {text} sends a request");
+        assert!(deliver_scripted(host, transport, "m", now, Some(reply)).is_some(), "parent round {text} sends a request");
         host.archive_mut().await_writes(std::time::Duration::from_secs(2));
     }
     let c3 = host.archive().head(Some(parent)).expect("parent round 3 head");
@@ -789,6 +786,132 @@ fn rewind_gate_trimmed_root_and_children_inherit_classes_and_clearance_without_w
     host.set_clearance(parent, 1);
     let parent_who = host.archive().principal_for(parent, Ring::System).unwrap();
     assert!(host.archive().prefix_for(&parent_who, c3).is_ok(), "labeled parent with SECURITY+clearance1 may bind its source");
+    (c3, parent_chain)
+}
+
+#[test]
+fn rewind_gate_recovers_the_trimmed_prefix_before_the_first_child_commit() {
+    struct StateDir(PathBuf);
+    impl Drop for StateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = temp("trimmed-prefix").with_extension("state");
+    std::fs::create_dir(&dir).unwrap();
+    let state = StateDir(dir);
+    let doc = json!({
+        "model": model_section(), "kernel": {"slots": 12}, "tools": {"enabled": false},
+        "triggers": [external_trigger("m", 0, &[])],
+        "archive": {"mode": "durable", "path": state.0.join("archive.sqlite")},
+        "checkpoint": {"mode": "durable", "path": state.0.join("state.json")}
+    });
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot_planned(doc, transport.clone());
+    let mut now = NOW + 1000;
+    let (c3, _) = labeled_anchor(&mut host, &transport, handles[0], &mut now);
+    let create = |channel: &str| {
+        let patch = json!({
+            "source": {"kind": "external", "external": {"channel": channel}},
+            "input": {"blocks": [{"kind": "text", "text": channel}]},
+            "lifecycle": {"renew_mode": "auto"},
+            "context": {"follow": false, "rewind_gate": {"turns": 1}}
+        });
+        TransportEvent::FunctionArgsDone {
+            call_id: channel.into(),
+            name: "tg".into(),
+            arguments: json!({"cmd": format!("new C{c3} {patch}")}).to_string(),
+        }
+    };
+    let reply = vec![create("restricted"), create("allowed"), TransportEvent::Completed { usage: None }];
+    assert!(deliver_scripted(&mut host, &transport, "m", &mut now, Some(reply)).is_some());
+    assert_eq!(transport.requests().len(), 4, "only parent requests before restart");
+    let middle = host.archive().node(c3).unwrap().unwrap().parent.unwrap();
+    let bindings = host.harness_mut().drain_anchor_events();
+    let trimmed = bindings.iter().filter(|event| matches!(
+        event,
+        hyperreactor_kernel::harness::AnchorEvent::Bound { node, prefix, trimmed: Some(_), .. }
+            if *node == c3 && prefix.as_slice() == [middle]
+    ));
+    assert_eq!(trimmed.count(), 2, "both children start with just the middle segment");
+    let restricted = host.harness().resolve("T2").unwrap();
+    let allowed = host.harness().resolve("T3").unwrap();
+    let config = host.config().clone();
+    host.checkpoint_now().unwrap();
+    drop(host);
+
+    let transport = Arc::new(ManualTransport::default());
+    let mut host = scripted_host(config, transport.clone());
+    host.resume_recovered(restricted).unwrap();
+    host.resume_recovered(allowed).unwrap();
+    host.step(now);
+    assert!(deliver_and_capture(&mut host, &transport, "restricted", &mut now).is_none());
+    assert!(host.bus().snapshot(0).iter().any(|event| {
+        event.trigger == Some(restricted)
+            && event.kind == hyperreactor_kernel::obs::EventKind::RoundAborted
+            && event.data["reason"].as_str().is_some_and(|r| r.contains("history prefix is not authorized"))
+    }));
+    host.set_content_classes(allowed, ContentClass::SECURITY);
+    host.set_clearance(allowed, 1);
+    let input = deliver_and_capture(&mut host, &transport, "allowed", &mut now).unwrap();
+    assert_eq!(transport.requests().len(), 1);
+    let who = host.archive().principal_for(allowed, Ring::System).unwrap();
+    let can_read_anchor = host.archive().prefix_for(&who, c3).is_ok();
+    // C3 itself was excluded at binding time. The one-turn gate also cut C1.
+    let text = serde_json::to_string(&input).unwrap();
+    let kept = ["old-one", "middle-two", "anchor-three"].map(|marker| text.matches(marker).count());
+    assert_eq!(kept, [0, 1, 0], "only the retained segment reaches the model, anchor read={can_read_anchor}");
+    assert!(!can_read_anchor, "recovery must not grant the child the original anchor");
+
+    // The fixed prefix remains the same across commits. Its one-time Read
+    // grant must not be issued again when that same child is restored.
+    let payload = hyperreactor_kernel::host::recovery::build_payload(&host, now, 1).unwrap();
+    let slot = payload.kernel.slots.iter().find(|slot| slot.slot == allowed.slot()).unwrap();
+    let node = slot.recipe.as_ref().unwrap().prefix_node.unwrap();
+    assert!(host.archive().prefix_for(&who, node).is_ok());
+    host.checkpoint_now().unwrap();
+    let checkpoint_path = state.0.join("state.json");
+    let before_revoke = std::fs::read(&checkpoint_path).unwrap();
+    assert!(host.archive_mut().revoke_reads_for(allowed) > 0);
+    host.step(now);
+    assert!(matches!(host.archive().prefix_for(&who, node), Err(ArchiveError::NotAuthorized)));
+    let config = host.config().clone();
+    host.checkpoint_now().unwrap();
+    drop(host);
+
+    // Try both the current checkpoint and one saved while access was live.
+    // The archive stays at its latest revision in both cases.
+    for older in [false, true] {
+        if older {
+            std::fs::write(&checkpoint_path, &before_revoke).unwrap();
+        }
+        let transport = Arc::new(ManualTransport::default());
+        let mut host = scripted_host(config.clone(), transport.clone());
+        host.resume_recovered(allowed).unwrap();
+        let who = host.archive().principal_for(allowed, Ring::System).unwrap();
+        assert_eq!(who.allowed_classes(), ContentClass::SECURITY);
+        assert_eq!(who.clearance(), 1);
+        assert!(matches!(host.archive().prefix_for(&who, node), Err(ArchiveError::NotAuthorized)));
+        host.step(now);
+        assert!(matches!(host.archive().prefix_for(&who, node), Err(ArchiveError::NotAuthorized)));
+        assert!(deliver_and_capture(&mut host, &transport, "allowed", &mut now).is_none());
+        assert!(transport.requests().is_empty(), "revoked child reached model, older={older}");
+        assert!(host.bus().snapshot(0).iter().any(|event| {
+            event.trigger == Some(allowed)
+                && event.kind == hyperreactor_kernel::obs::EventKind::RoundAborted
+                && event.data["reason"].as_str().is_some_and(|r| r.contains("history prefix is not authorized"))
+        }));
+    }
+}
+
+#[test]
+fn rewind_gate_trimmed_root_and_children_inherit_classes_and_clearance_without_washing() {
+    let doc = json!({"model": model_section(), "kernel": {"slots": 12}, "tools": {"enabled": false}, "triggers": [external_trigger("m", 0, &[])]});
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot_planned(doc, transport.clone());
+    let parent = handles[0];
+    let mut now = NOW + 1000;
+    let (c3, parent_chain) = labeled_anchor(&mut host, &transport, parent, &mut now);
     let patch = |text: &str| {
         json!({
             "source": {"kind": "periodic", "period_ms": 1000},
