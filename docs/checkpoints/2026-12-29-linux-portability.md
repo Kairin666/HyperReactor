@@ -4,7 +4,7 @@
 
 **证据等级。** 本报告先在 `main` `3ec81e0d` 上做只读盘点，再把五条已存在的 `origin/codex/linux-*` 分支合入本地 `dsh/linux-portability`，在 Windows 11 的 WSL2 Ubuntu 22.04.5 上做 Linux 用户态的编译和测试。它是 WSL2 实测，不是 Linux 真机、Debian 净室或 GitHub CI 的通过声明。所有实测均为本地合成输入，不使用账号、密钥或付费端点。
 
-**2026-12-30 更新。** 本报告 §1–§7 保留对旧基线 `3ec81e0d` 的盘点；随后 `origin/main` 前进到 `4bea9c9d`，本分支已将其合入（merge commit `18cebd379d37a0040c012dff29c1631adff93afa`）。新基线计数、冲突解决与合并后验证见 §8。
+**2026-12-30 更新。** 本报告 §1–§7 保留对旧基线 `3ec81e0d` 的盘点；随后 `origin/main` 前进到 `4bea9c9d`，本分支已将其合入（merge commit `18cebd379d37a0040c012dff29c1631adff93afa`）。新基线计数、冲突解决与合并后验证见 §8。此后 lead 推送本分支被 GitHub 拒绝：当前 OAuth App token 没有 `workflow` scope，不能更新 `.github/workflows/ci.yml`。最终的最小重编把 live workflow 恢复为最新 `origin/main` 原样，Linux CI 改动仅作为 `scripts/linux-ci-draft.patch` 草案交付（§5、§9）；本分支不再声称 CI 已接线。
 
 ## 结论
 
@@ -14,7 +14,7 @@
 
 - **77/102 与 `main` `3ec81e0d` 的 grep 行数一致，但严格计数是源码 77 行、测试 101 行 cfg 属性加 1 行文档注释。** 见下一节。
 
-- **建议采用已有五条分支的组合，而不是重写。** 五条分别可干净 merge 到 main；按 core-support → local-page-urls → frame-probe → browser-fixtures → w0-process-checks 的顺序五次 merge 也全部干净（本地 merge commits `ed613270`、`075301c6`、`561d9fb3`、`6354a515`、`4c293127`）。本分支已包含这些合并，并新增本报告、单命令验证脚本与一小段 Linux CI 接线。未 push、未创建 PR。
+- **建议采用已有五条分支的组合，而不是重写。** 五条分别可干净 merge 到 main；按 core-support → local-page-urls → frame-probe → browser-fixtures → w0-process-checks 的顺序五次 merge 也全部干净（本地 merge commits `ed613270`、`075301c6`、`561d9fb3`、`6354a515`、`4c293127`）。本分支已包含这些合并，并新增本报告与单命令验证脚本；原计划的 Linux CI 改动因当前 token 无 `workflow` scope，只作为 `scripts/linux-ci-draft.patch` 草案交付，live `.github/workflows/ci.yml` 保持最新 `origin/main` 原样（§5、§9）。
 
 - **合并后的 WSL2 结果：** `cargo check --all-features --all-targets` 通过；`npm test` 30 个测试结果行合计 1201 passed / 0 failed / 1 ignored；`contract_slots` 15/15、`w0_process` 8/8、`w7_program_frames` 3/3。**缺口：** 没有 `/usr/bin/chromium`，浏览器适配器与 7 个 Chromium host-process 检查没有运行；`acceptance_strict`、`acceptance_wave2` 与 release 的 resident 用例没有运行；Windows 回归没有运行；WSL2 的 Node 是 22.23.1 而不是文档要求的 24。
 
@@ -108,7 +108,7 @@ git grep -n -E 'cfg.*windows' 3ec81e0d -- kernel/src kernel/tests
 - 把 `Slot::routes_to`、`RoutingPlan`、`ContractMove`、`Kernel::{retarget_allowed, retarget_program, prepare_routes, commit_routes, bound_triggers}` 从 `#[cfg(windows)]` 的 `kernel/src/managed.rs` 原样搬到新增的无条件 `kernel/src/routing.rs`，`lib.rs` 加 `mod routing`。这是 `contract_slots` 可在 Linux 编译的关键，不是放宽 managed 隔离。
 - `managed_lifecycle.rs` 给 Windows-only import、fixture、helper、测试逐项加 `#[cfg(windows)]`，把 `Sha256` / `hex` / `sha256` / `sha256_file` 等纯哈希接口留在跨平台区；Linux 上该 suite 只剩 `sha256_matches_known_vectors`。
 - `change_watch.rs` 增加 `advance_with_frames`，两处 `advance_ms` 改为等脚本化帧 `requests == replies` 后再推进（`saturated_shared_watcher…`、`a_waiting_change_coalesces…`）。
-- `.github/workflows/ci.yml` 的 `core` 增加 `windows-latest` + `ubuntu-latest` 矩阵、给 contract 检查加 `--test contract_slots`、Linux 单独跑 `managed_lifecycle`；`docs/TESTING.md` 增加 Linux 段落。
+- `.github/workflows/ci.yml` 的 `core` 增加 `windows-latest` + `ubuntu-latest` 矩阵、给 contract 检查加 `--test contract_slots`、Linux 单独跑 `managed_lifecycle`；`docs/TESTING.md` 增加 Linux 段落。（这是该上游分支自身的提交；整合分支已把 live workflow 还原到 `origin/main`，这些 workflow 改动只保留在 `scripts/linux-ci-draft.patch` 草案中，见 §5、§9。）
 - **实测：** 该 head 单独 `cargo check --all-features --all-targets` 在 WSL2 通过（37.38s）；合并后 `contract_slots` 15/15、`managed_lifecycle` 1/1、两条 `change_watch` 1/1。
 - **缺口：** 分支自身没有 CI 运行。两条 `change_watch` 在我们这里的 main 上也通过，所以在本机没有复现出它们修复的失败，只能确认改动后仍通过。
 
@@ -141,7 +141,7 @@ git grep -n -E 'cfg.*windows' 3ec81e0d -- kernel/src kernel/tests
 
 ## 4 · 本分支的合并与实测记录
 
-本地 `dsh/linux-portability`（从 `main` `3ec81e0d`）的合并先后：`core-support` → `local-page-urls` → `frame-probe` → `browser-fixtures` → `w0-process-checks`（五个 `--no-ff` merge commits，父提交与上游 head 完整保留）。之后本分支追加：本报告、[scripts/verify-linux-portability.sh](../../scripts/verify-linux-portability.sh)、`.github/workflows/ci.yml` 的 Linux 扩展步骤（见下）。
+本地 `dsh/linux-portability`（从 `main` `3ec81e0d`）的合并先后：`core-support` → `local-page-urls` → `frame-probe` → `browser-fixtures` → `w0-process-checks`（五个 `--no-ff` merge commits，父提交与上游 head 完整保留）。之后本分支追加：本报告、[scripts/verify-linux-portability.sh](../../scripts/verify-linux-portability.sh)。原计划的 workflow 改动只保存在 [scripts/linux-ci-draft.patch](../../scripts/linux-ci-draft.patch) 草案；live `.github/workflows/ci.yml` 与最新 `origin/main` 相同（见 §5、§9）。
 
 **环境（WSL2，仅作 Linux 用户态证据）：** Ubuntu 22.04.5 LTS x86_64，Linux 6.6.114.1-microsoft-standard-WSL2，rustc/cargo 1.99.1，gcc 10.5.0，node v22.23.1，npm 10.9.8，pgrep（procps），`/usr/bin/chromium` 不存在。**未使用 Linux 真机或 Debian 机器。**
 
@@ -160,9 +160,18 @@ git grep -n -E 'cfg.*windows' 3ec81e0d -- kernel/src kernel/tests
 
 **没有运行 / 不能算通过的部分：** 任何需要 `/usr/bin/chromium` 的适配器或 host-process 测试；`acceptance_strict` 与 `acceptance_wave2`；`npm run test:resident`；`npm run test:browser` / `npm run test:ring2`；Windows 测试套件；任何 GitHub Actions 运行；任何 Debian 机器。WSL2 的 Node 版本低于文档要求的 24。
 
-## 5 · 本分支追加的最小 CI 接线
+## 5 · CI 草案：当前 token 无 `workflow` scope，需维护者应用后由 Actions 验证
 
-`.github/workflows/ci.yml` 在 core-support 已有的 `ubuntu-latest` 矩阵上新增仅 Linux 的 `Check Linux process shutdown and frame fixtures` 步骤，依次运行：
+lead 尝试推送本分支时被 GitHub 拒绝：当前 OAuth App token 没有 `workflow` scope，不允许更新 `.github/workflows/ci.yml`。因此本分支**不修改 live workflow，也不声称 CI 已接线**：`.github/workflows/ci.yml` 已恢复为最新 `origin/main` 的内容（`origin/main` 现为 `f2325512`；其 ci.yml blob `d36d64315699bf63790a9fddad5ee35423ca1dbf` 与 `4bea9c9d`、`6c44faed` 的相同）。
+
+原先 core-support 分支与本地追加计划对 `.github/workflows/ci.yml` 的全部改动，已完整保存在 [scripts/linux-ci-draft.patch](../../scripts/linux-ci-draft.patch)。它是以最新 `origin/main` 的该文件为基线的统一 diff，不包含其他文件；维护者可在仓库根目录审阅并应用：
+
+```sh
+git apply --check scripts/linux-ci-draft.patch
+git apply scripts/linux-ci-draft.patch
+```
+
+`git apply --check` 已对本分支恢复后的 live 文件验证可应用（exit 0）；**未**把补丁应用到 live 文件或提交 workflow 变更。草案包括：`core` 增加 `windows-latest` + `ubuntu-latest` 矩阵、文档/contract 检查加 `--test contract_slots`、Linux 单独跑 `managed_lifecycle`，以及仅 Linux 的 `Check Linux process shutdown and frame fixtures` 步骤，依次运行：
 
 ```sh
 cargo test --locked --manifest-path kernel/Cargo.toml --all-features --test w7_program_frames
@@ -170,7 +179,7 @@ cargo test --locked --manifest-path kernel/Cargo.toml --all-features --test host
 cargo test --locked --manifest-path kernel/Cargo.toml --all-features --test w0_process -- --test-threads=1
 ```
 
-这三组都在上面的 WSL2 实测中通过，且不需要 Chromium。这样 Linux CI 不只覆盖 `cargo check`、`contract_slots`、`managed_lifecycle` 和 `npm test`，也覆盖了 W7 场景探针、Unix 文件 URL 边界与 W0 进程组关闭检查。**这只是在本地 YAML 中接线，尚未在 GitHub 上执行。** 浏览器夹具仍未接入 CI：它依赖 `/usr/bin/chromium`，本环境没有，无法验证。
+这些命令都在上面的 WSL2 实测中通过，不需要 Chromium。**只有维护者用具备 `workflow` scope 的凭据应用草案并推送后，`Core checks` 才会在 PR / push 上实际运行；目前没有任何 GitHub Actions 结果可引用。** 浏览器夹具仍未接入草案：它依赖 `/usr/bin/chromium`，本环境没有，无法验证。
 
 ## 6 · Debian Codex 的一轮验证
 
@@ -190,7 +199,7 @@ bash scripts/verify-linux-portability.sh
 
 ## 7 · 阻塞项与建议
 
-1. **PR/CI 为空是当前最大阻塞。** 五条分支都没有 PR/CI；建议 lead 复核本分支后由 lead 推送并建 PR（本分支已含五条上游 head 的 merge 与本地追加）。`Core checks` 的自动矩阵（`windows-latest` + `ubuntu-latest`）在 PR 上才会首次运行；Ubuntu 运行结果出来前不要把本报告当作 CI 通过。
+1. **PR/CI 为空与 `workflow` scope 是当前阻塞。** 五条上游分支都没有 PR/CI；lead 推送本整合分支被 GitHub 拒绝，因为当前 OAuth App token 没有 `workflow` scope。已按 §5、§9 把 live `.github/workflows/ci.yml` 恢复为最新 `origin/main`，并把 Linux CI 改动移到 `scripts/linux-ci-draft.patch` 草案。只有维护者用具备 `workflow` scope 的凭据应用草案并推送后，`ubuntu-latest` 矩阵才会首次在 Actions 运行；在那之前不要把本报告当作 CI 通过。
 2. **浏览器夹具未验证。** 这是唯一一个完全没跑的较大改动面；需在安装了 system Chromium（`/usr/bin/chromium`）的 Debian 上运行第 3.4 节的三条命令，或在 CI runner 上安装/指向 system Chromium。
 3. **未运行的重型 Linux 用例：** `acceptance_strict` 与 `acceptance_wave2` 的进程清理改动（W0 分支）只做了编译和 `w0_process` 的等价路径验证；`cargo test --release --test acceptance_strict -- --test-threads=1`（resident）应作为下一轮 Linux 验证。
 4. **环境限制：** 所有实测是 WSL2 Ubuntu 22.04.5，不是 Linux 真机/Debian；Node 22.23.1 而非文档的 24；Windows 回归没有在合并后重跑（CI 的 windows-latest 会覆盖 `cargo check` + `npm test` 等，但仍需 PR 运行）。
@@ -219,3 +228,11 @@ bash scripts/verify-linux-portability.sh
 - **第一次完整运行**在 step 8 的 `recovery_process` 中 `device_dispatch::program_second` 超时失败（该 suite 42.16s；同快照单独重跑 `recovery_process` 是 21/21 passed、3.38s；单测单独 1 passed、0.30s；第二次完整运行通过）。保留为 WSL2 重负载下的既存时序型 flake 记录：不修改断言/超时来掩盖，也不把它计为通过。
 - **1 个既存 ignored：** `host::assembly::tests::phase12_microbench_materialize_owned_vs_shared`（`3ec81e0d` 已存在；日志：`Phase12 profiling microbench: run explicitly with --ignored --nocapture`）。报告 §4 的 1201（`npm test`）与 1233（旧脚本）以及本节的 1217、1249 均是 passed 数，均不含这一条；0 failed 不等于所有用例全部执行。
 - 仍未验证：依赖 system Chromium 的浏览器适配器与 7 个 host-process 检查（本环境没有 `/usr/bin/chromium`）；`acceptance_strict` 与 `acceptance_wave2` 未运行；Windows 回归未在合并后重跑；任何 CI/PR 运行、Debian 机器。
+
+## 9 · 2026-12-30 追加：`workflow` scope 阻塞后的最小重编
+
+- lead 推送本分支时被 GitHub 拒绝：当前 OAuth App token 没有 `workflow` scope，不能更新 `.github/workflows/ci.yml`。为不丢已计划的 Linux CI 改动，本轮只做最小重编。
+- 先 `git fetch origin main`：`origin/main` 已是 `f232551221f136b69d8373bf94e5a527b3a32bd0`（不是 `6c44faed` / `4bea9c9d`）。其 `.github/workflows/ci.yml` 的 blob 为 `d36d64315699bf63790a9fddad5ee35423ca1dbf`，与 `4bea9c9d`、`6c44faed` 的完全一致。本分支把 worktree/index 中该文件恢复为该 blob，`git diff origin/main -- .github/workflows/ci.yml` 为空；本轮不合并 `f2325512` 的其余改动。
+- 本分支相对 `origin/main` 原来对 workflow 的全部 delta 保存为 [scripts/linux-ci-draft.patch](../../scripts/linux-ci-draft.patch)：它是以最新 `origin/main` 的 `.github/workflows/ci.yml` 为基线的统一 diff，可从仓库根直接 apply。在恢复后的 live 文件上 `git apply --check scripts/linux-ci-draft.patch` 退出 0；**没有 apply、没有提交任何 workflow 变更**。
+- 报告 §5、§7 及 §3.1、§4 的 CI 表述已改；凡提原计划 workflow 改动均指向草案，口径为“当前 token 无 `workflow` scope，CI 草案随 PR 交付，需维护者应用后由 Actions 验证”。**CI 并未接线，也没有任何 Actions 运行结果。**
+- 本轮只撤销 live workflow 变更、新增草案、改报告；Rust/JS 源码、依赖与 `scripts/verify-linux-portability.sh` 未变。§8 的 WSL2 结果仍是最后一次完整验证的证据（代码树基于 `18cebd37`），因此未重跑完整 WSL。
