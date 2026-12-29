@@ -1929,6 +1929,351 @@ fn change_evidence_expires_while_waiting_behind_an_ordered_peer() {
     check_change_evidence(SampleRead::Fresh, 410);
 }
 
+fn controlled_change_world(programs: ProgramRegistry, after_edit: &[&str]) -> (World, Handle) {
+    use hyperreactor_kernel::contract::config::{ExternalSpec, RenewMode};
+    let a = paint(canvas(), 8, 8, 12, 12, [240, 20, 20, 255]);
+    let b = paint(canvas(), 34, 22, 14, 14, [20, 220, 90, 255]);
+    let mut frames = vec![reply(&canvas()); 4];
+    frames.extend(vec![reply(&a); 10]);
+    frames.extend(vec![reply(&b); 60]);
+    let mut commands = vec![r#"set T1 {"v":1,"source":{"frame_change":{"settle_ms":150}}}"#.into()];
+    commands.extend(after_edit.iter().map(|cmd| cmd.to_string()));
+    let mut cfg = HostConfig::default();
+    cfg.security.policy = open_policy();
+    cfg.tools.enabled = true;
+    cfg.concurrency.slots = 8;
+    cfg.capture.change.sample_ms = 50;
+    cfg.capture.change.timeout_ms = 250;
+    let mut world = World::before_scene(frames, Some(management_scripts(commands)), Some(programs), cfg);
+    world.advance_ms(50);
+    let mut control = config(1, 0, 600, 100, NoiseFilter::Standard);
+    control.source.kind = SourceKind::External;
+    control.source.frame_change = None;
+    control.source.external = Some(ExternalSpec { channel: "control".into() });
+    control.capture.feeds.clear();
+    control.lifecycle.renew_mode = RenewMode::Auto;
+    control.schedule.priority = 250;
+    let manager = world.host.register(3, Ring::System, Rights::ALL, Arc::new(control), world.clock.now()).unwrap();
+    (world, manager)
+}
+
+// Only one sample source is active here. Do not spend evidence lifetime
+// waiting for the device thread to publish a reply.
+fn advance_to_change(world: &mut World, count: u64) {
+    for _ in 0..30 {
+        world.clock.advance(50 * MS);
+        world.wait_at_now(|w| {
+            let stats = w.host.change_watch_stats();
+            stats.requests == stats.replies
+        });
+        if world.host.change_watch_stats().emits == count {
+            return;
+        }
+    }
+    panic!("missing change {count}: {:?}", world.host.change_watch_stats());
+}
+
+#[test]
+fn priority_management_edits_and_interrupts_a_watcher_while_an_ordered_peer_commits() {
+    use hyperreactor_kernel::{
+        contract::config::{ExternalSpec, Policy as QueuePolicy, RenewMode, SignalSpec},
+        tools::{Action, Status},
+    };
+    #[derive(Default)]
+    struct Trace {
+        samples: Vec<u64>,
+        feedback: Vec<(Option<Handle>, Option<serde_json::Value>)>,
+        outcomes: Option<(Status, Status, usize)>,
+        peer: Vec<(i32, Status)>,
+    }
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let start = ready.clone();
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let audit = trace.clone();
+    let programs = registry_for_test(Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+        let click = |x| Action::Click { x, y: 8 };
+        match ctx.source().slot() {
+            0 => {
+                let frame = ctx.change_frame().ok_or("no change sample")?;
+                let first = {
+                    let mut trace = audit.lock().unwrap();
+                    trace.samples.push(frame.sequence);
+                    trace.samples.len() == 1
+                };
+                if first {
+                    let delivered =
+                        ctx.signal("observed", json!(frame.sequence)).map_err(|e| format!("{e:?}"))?;
+                    if delivered != 1 {
+                        return Err(format!("unexpected delivery count {delivered}"));
+                    }
+                }
+                // The control stream edits the first round's source and
+                // interrupts its successor. Neither wait advances the clock.
+                let until = std::time::Instant::now() + Duration::from_secs(8);
+                while !ctx.cancelled() && !(first && start.load(Ordering::SeqCst)) {
+                    if std::time::Instant::now() >= until {
+                        return Err("management did not arrive".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if ctx.cancelled() {
+                    return Ok(());
+                }
+                let sent = ctx.submit(click(8)).map_err(|e| format!("{e:?}"))?;
+                let queued = ctx.submit(click(9)).map_err(|e| format!("{e:?}"))?;
+                let applied = ctx.wait_effect(sent).map_err(|e| format!("{e:?}"))?;
+                let denied = ctx.wait_effect(queued).map_err(|e| format!("{e:?}"))?;
+                let late = ctx.signal("observed", json!(frame.sequence)).map_err(|e| format!("{e:?}"))?;
+                audit.lock().unwrap().outcomes = Some((applied, denied, late));
+            }
+            1 => {
+                let x = 31 + audit.lock().unwrap().peer.len() as i32;
+                let result = ctx.act(click(x)).map_err(|e| format!("{e:?}"))?;
+                audit.lock().unwrap().peer.push((x, result));
+            }
+            2 => {
+                if ctx.change_frame().is_some() {
+                    return Err("signal leaked the private change frame".into());
+                }
+                audit.lock().unwrap().feedback.push((ctx.sender(), ctx.args().cloned()));
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    })));
+
+    let (mut world, manager) = controlled_change_world(programs, &["revoke T1 hid,signal", "revoke T1 run"]);
+    let mut source = program_config(1, NoiseFilter::Standard);
+    source.lifecycle.renew_mode = RenewMode::Auto;
+    let mut ordered = source.clone();
+    ordered.source.kind = SourceKind::External;
+    ordered.source.frame_change = None;
+    ordered.source.external = Some(ExternalSpec { channel: "control".into() });
+    ordered.capture.feeds.clear();
+    ordered.target.policy = QueuePolicy::Ordered;
+    let mut listener = ordered.clone();
+    listener.source.kind = SourceKind::Signal;
+    listener.source.external = None;
+    listener.source.signal = Some(SignalSpec { name: "observed".into() });
+    let source = world.register(source);
+    let now = world.clock.now();
+    let ordered = world.host.register(1, Ring::Reactor, Rights::ALL, Arc::new(ordered), now).unwrap();
+    let listener = world.host.register(2, Ring::Reactor, Rights::ALL, Arc::new(listener), now).unwrap();
+    for right in ["write:source.frame_change.settle_ms", "hid", "signal", "run", "stop"] {
+        world.host.allow_root(manager, source, right).unwrap();
+    }
+
+    let manage = |world: &mut World, attempt: usize| {
+        let cursor = world.host.bus().snapshot(0).last().unwrap().seq;
+        let event = Event::ExternalChannel { channel: "control".into() };
+        assert_eq!(world.host.deliver(event, world.clock.now()), 2);
+        let fired: Vec<_> = world
+            .host
+            .bus()
+            .snapshot(cursor)
+            .into_iter()
+            .filter(|e| e.kind == EventKind::TriggerFired)
+            .map(|e| e.trigger)
+            .collect();
+        assert_eq!(fired, [Some(manager), Some(ordered)], "priority outranks slot order");
+        world.wait_at_now(|w| w.transport.requests().len() == attempt && w.host.llm_rounds().is_empty());
+    };
+    advance_to_change(&mut world, 1);
+    world.wait_at_now(|w| {
+        !trace.lock().unwrap().feedback.is_empty() && w.host.kernel().state(listener).unwrap().inflight() == 0
+    });
+    let first = world.host.rounds().iter().find(|r| r.source == source).unwrap().id.get();
+    let edited_at = world.clock.now();
+    manage(&mut world, 1);
+    world.wait_at_now(|w| w.host.kernel().state(ordered).unwrap().inflight() == 0);
+    assert_eq!(trace.lock().unwrap().peer, [(31, Status::Success)]);
+    let config = world.host.kernel().config(source).unwrap();
+    assert_eq!(config.source.frame_change.as_ref().unwrap().settle_ms, 150);
+    assert_eq!(world.host.kernel().state(source).unwrap().version().get(), 2);
+
+    // One click reached the bridge. The other still competes for the pointer.
+    world.device.hold_acts(true);
+    ready.store(true, Ordering::SeqCst);
+    world.wait_at_now(|w| {
+        w.device.held() == 1
+            && w.host
+                .bus()
+                .snapshot(0)
+                .iter()
+                .filter(|e| e.round == Some(first) && e.kind == EventKind::EffectQueued)
+                .count()
+                == 2
+    });
+    let sent_ticket = world.device.held_tickets()[0].get();
+    let before = world.host.bus().snapshot(0);
+    assert_eq!(
+        before.iter().filter(|e| e.round == Some(first) && e.kind == EventKind::EffectDispatched).count(),
+        1
+    );
+    assert!(!before.iter().any(|e| e.round == Some(first)
+        && matches!(
+            e.kind,
+            EventKind::EffectApplied | EventKind::EffectRejected | EventKind::EffectUncertain
+        )));
+    manage(&mut world, 2);
+    assert!(world.host.kernel().permits(source, Rights::RUN));
+    for right in [Rights::HID, Rights::SIGNAL] {
+        assert!(!world.host.kernel().permits(source, right));
+    }
+    world.device.hold_acts(false);
+    world.device.start_acts();
+    world.wait_at_now(|w| w.host.rounds().is_empty());
+    assert_eq!(trace.lock().unwrap().outcomes, Some((Status::Success, Status::Denied, 0)));
+    assert_eq!(world.clock.now(), edited_at, "no expiry can account for the refused follow-up");
+    assert_eq!(trace.lock().unwrap().peer.len(), 2);
+
+    // A fresh change uses the installed version. Stop only that active round.
+    advance_to_change(&mut world, 2);
+    world.wait_at_now(|_| trace.lock().unwrap().samples.len() == 2);
+    let second = world.host.rounds().iter().find(|r| r.source == source).unwrap().id.get();
+    assert_ne!(first, second);
+    manage(&mut world, 3);
+    world.wait_at_now(|w| w.host.rounds().is_empty() && !w.host.programs_busy());
+    world.advance_ms(250);
+    let changes = world.changes();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0]["config_version"], 1);
+    assert_eq!(changes[1]["config_version"], 2);
+    assert_eq!(changes[1]["reason"], "settled");
+    let trace = trace.lock().unwrap();
+    let frames = &trace.samples;
+    assert_eq!(frames.len(), 2);
+    assert!(frames[0] < frames[1]);
+    for (frame, event) in frames.iter().zip(&changes) {
+        assert_eq!(*frame, event["frame_seq"].as_u64().unwrap());
+    }
+    assert_eq!(trace.feedback, [(Some(source), Some(json!(frames[0])))]);
+    assert_eq!(world.host.kernel().state(listener).unwrap().fires(), 1);
+    assert_eq!(world.host.kernel().state(ordered).unwrap().fires(), 3);
+    assert_eq!(trace.peer, [(31, Status::Success), (32, Status::Success), (33, Status::Success)]);
+    let clicks: Vec<_> = world.device.acts().iter().map(|a| a.at.unwrap().x).collect();
+    assert_eq!(clicks, [31.0, 8.0, 32.0, 33.0]);
+
+    let events = world.host.bus().snapshot(0);
+    let edits: Vec<_> = events
+        .iter()
+        .filter(|e| e.trigger == Some(source) && e.kind == EventKind::TriggerConfigChanged)
+        .collect();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].data["actor"], world.host.trigger_label(manager));
+    assert_eq!(edits[0].data["version"], 2);
+    let first_events = |kind| {
+        events
+            .iter()
+            .filter(|e| e.round == Some(first) && e.trigger == Some(source) && e.kind == kind)
+            .collect::<Vec<_>>()
+    };
+    let queued = first_events(EventKind::EffectQueued);
+    let applied = first_events(EventKind::EffectApplied);
+    let rejected = first_events(EventKind::EffectRejected);
+    assert_eq!((queued.len(), applied.len(), rejected.len()), (2, 1, 1));
+    assert_ne!(queued[0].data["effect_id"], queued[1].data["effect_id"]);
+    assert_eq!(applied[0].data["effect_id"], queued[0].data["effect_id"]);
+    assert_eq!(applied[0].data["ticket"], sent_ticket);
+    assert_eq!(rejected[0].data["effect_id"], queued[1].data["effect_id"]);
+    assert_eq!(rejected[0].data["reason"], "denied before dispatch");
+    assert!(rejected[0].data.get("ticket").is_none());
+    assert!(first_events(EventKind::EffectUncertain).is_empty());
+    let cancelled: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::ProgramCancelled)
+        .map(|e| (e.trigger, e.round))
+        .collect();
+    assert_eq!(cancelled, [(Some(source), Some(second))]);
+    let aborted: Vec<_> =
+        events.iter().filter(|e| e.kind == EventKind::RoundAborted).map(|e| (e.trigger, e.round)).collect();
+    assert_eq!(aborted, cancelled);
+    let states: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::TriggerStateChanged && e.trigger == Some(source))
+        .collect();
+    assert_eq!(states.len(), 2);
+    assert_eq!(states[0].data["to"], "revoked");
+    assert_eq!(states[0].data["note"], "hid,signal");
+    assert_eq!(states[0].data["scope"], "capabilities");
+    assert_eq!(states[0].data["actor"], world.host.trigger_label(manager));
+    assert_eq!(states[1].data["to"], "stopped");
+    assert_eq!(states[1].data["note"], "all");
+}
+
+#[test]
+fn overlapping_change_rounds_skip_a_late_click_only_after_a_newer_success() {
+    use hyperreactor_kernel::{
+        contract::config::{Policy as QueuePolicy, RenewMode},
+        host::testing::ActScript,
+        tools::{Action, Status},
+    };
+
+    for success in [true, false] {
+        let waiting = Arc::new(AtomicBool::new(false));
+        let first_read = waiting.clone();
+        let release = Arc::new(AtomicBool::new(false));
+        let resume = release.clone();
+        let receipts = Arc::new(Mutex::new(Vec::new()));
+        let results = receipts.clone();
+        let programs = registry_for_test(Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+            let sample = ctx.change_frame().ok_or("missing frame")?;
+            let old = sample.pixels[(8 * 64 + 8) * 4] == 240;
+            if old {
+                first_read.store(true, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                while !resume.load(Ordering::SeqCst) {
+                    if ctx.cancelled() || std::time::Instant::now() >= deadline {
+                        return Err("the newer round did not settle".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let x = if old { 8 } else { 34 };
+            let status = ctx.act(Action::Click { x, y: 8 }).map_err(|err| format!("{err:?}"))?;
+            results.lock().unwrap().push((sample.sequence, x, status));
+            Ok(())
+        })));
+        let (mut world, manager) = controlled_change_world(programs, &[]);
+        let mut source = program_config(1, NoiseFilter::Standard);
+        source.target.policy = QueuePolicy::Parallel;
+        source.schedule.max_inflight = Some(2);
+        source.lifecycle.renew_mode = RenewMode::Auto;
+        source.validity.skip_after_newer_success = true;
+        let source = world.register(source);
+        world.host.allow_root(manager, source, "write:source.frame_change.settle_ms").unwrap();
+        if !success {
+            world.device.script([ActScript::rejected("newer action rejected")]);
+        }
+        advance_to_change(&mut world, 1);
+        world.wait_at_now(|_| waiting.load(Ordering::SeqCst));
+        let first = world.host.rounds().iter().find(|r| r.source == source).unwrap().id;
+        let event = Event::ExternalChannel { channel: "control".into() };
+        assert_eq!(world.host.deliver(event, world.clock.now()), 1);
+        world.wait_at_now(|w| w.transport.requests().len() == 1 && w.host.llm_rounds().is_empty());
+        assert_eq!(world.host.kernel().state(source).unwrap().version().get(), 2);
+        advance_to_change(&mut world, 2);
+        world.wait_at_now(|w| receipts.lock().unwrap().len() == 1 && w.host.rounds().len() == 1);
+        let changes = world.changes();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0]["config_version"], 1);
+        assert_eq!(changes[1]["config_version"], 2);
+        // The old action's evidence must still be usable. The only variable
+        // between the two runs is whether the newer device action succeeded.
+        let old = world.host.rounds().get(first).unwrap();
+        assert!(world.clock.now() < old.action_deadline_us().unwrap());
+        release.store(true, Ordering::SeqCst);
+        world.wait_at_now(|w| w.host.rounds().is_empty());
+        let new_status = if success { Status::Success } else { Status::Failed };
+        let old_status = if success { Status::Stale } else { Status::Success };
+        let seq = |i: usize| changes[i]["frame_seq"].as_u64().unwrap();
+        assert_eq!(*receipts.lock().unwrap(), [(seq(1), 34, new_status), (seq(0), 8, old_status)]);
+        let clicks: Vec<_> = world.device.acts().iter().map(|a| a.at.unwrap().x).collect();
+        assert_eq!(clicks, if success { vec![34.0] } else { vec![34.0, 8.0] });
+    }
+}
+
 #[test]
 fn change_evidence_allows_fresh_actions_and_does_not_age_unread_pixels() {
     check_change_evidence(SampleRead::Fresh, 399);
