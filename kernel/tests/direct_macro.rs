@@ -2152,6 +2152,8 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
     wait_cfg.limits.max_fires = Some(20);
     wait_cfg.limits.expires_at_us = Some(LATE);
     wait_cfg.lifecycle.renew_mode = RenewMode::Auto;
+    // Both Macro invocations make their first host-routed call before either can finish.
+    wait_cfg.schedule.max_inflight = Some(2);
     rig.register_manual("Wait", 3, Ring::Reactor, Rights::ALL, wait_cfg);
     let mut q_call_cfg = TriggerConfig::default();
     q_call_cfg.source.kind = SourceKind::Signal;
