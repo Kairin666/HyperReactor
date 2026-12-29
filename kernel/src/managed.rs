@@ -161,6 +161,33 @@ pub fn prepare_trusted(
         })
 }
 
+impl crate::Slot {
+    /// Only the next accepted route participates in a cutover. The effective
+    /// binding is kept separately for live turns and exclusive ownership.
+    fn routes_to(&self, id: u64) -> bool {
+        if let Some((config, _)) = &self.pending {
+            return self.state != crate::State::Vacant
+                && config.target.program.as_ref().is_some_and(|p| p.id == id);
+        }
+        self.bound_to(id)
+    }
+}
+
+/// Prepared against a single kernel state. Installing a worker can still
+/// fail, but after installation no trigger decision remains outstanding.
+struct RoutingPlan {
+    to: u64,
+    schedules: Vec<usize>,
+    contracts: Vec<ContractMove>,
+}
+
+struct ContractMove {
+    handle: crate::Handle,
+    config: Arc<crate::contract::TriggerConfig>,
+    version: crate::contract::ConfigVersion,
+    plan: crate::triggers::Plan,
+}
+
 impl Kernel {
     /// Opt in only after dequeue, before sending this invocation to the worker.
     /// A shared revision cannot be force-terminated on behalf of one of its
@@ -230,13 +257,11 @@ impl Kernel {
         Ok(())
     }
 
-    /// Whether every trigger bound to `from` may move to revision `to`.
+    /// Whether every trigger routed to `from` may move to revision `to`.
     ///
-    /// Each trigger is re-checked against the revision it would run on, as if
-    /// it were registered now: whole-program targets only, rights within
-    /// `limits`, the installed revision's own rules (not dedicated, no named
-    /// entries) and admission. `to` need not be installed yet, so a host can
-    /// refuse a cutover before it writes anything.
+    /// A parked edit determines the next route. Legacy whole-program routes
+    /// can be checked before installation. A contract needs an installed
+    /// matching entry with compatible rights, version and queue policy.
     pub fn retarget_allowed(&self, from: u64, to: u64, limits: &Limits) -> bool {
         use crate::triggers::{Target, Trigger};
         if from == to || to == crate::entries::KERNEL_ID {
@@ -245,7 +270,7 @@ impl Kernel {
         let installed = self.programs.contains_key(&to);
         self.slots
             .iter()
-            .filter(|s| s.bound_to(from))
+            .filter(|s| s.routes_to(from))
             .all(|s| {
                 if let Some(plan) = s.schedule.as_ref() {
                     if !matches!(plan.config.target, Target::Program(id) if id == from)
@@ -263,7 +288,10 @@ impl Kernel {
                             .as_ref()
                             .is_none_or(|a| a.fits(&self.slots, config));
                 }
-                let Some(c) = s.config.as_ref() else {
+                let Some(c) = s.latest_config() else {
+                    return false;
+                };
+                let Ok(rights) = s.replacement_rights(c.target.kind) else {
                     return false;
                 };
                 let Some(mut next) = c.target.program.clone().filter(|p| p.id == from) else {
@@ -272,78 +300,65 @@ impl Kernel {
                 next.id = to;
                 let mut config = (**c).clone();
                 config.target.program = Some(next);
-                limits.rights.contains(s.rights)
-                    && (!installed || self.check_target(&config, s.rights).is_ok())
+                s.terminal.is_none() && s.state != crate::State::Draining
+                    && s.pending.as_ref().map_or(s.version, |(_, v)| *v).next().is_some()
+                    && limits.rights.contains(rights)
+                    && self.check_target(&config, rights).is_ok()
             })
     }
 
     /// Host-only cutover between two installed revisions of one deployment.
-    /// Every trigger bound to `from` as a whole program is moved to `to` in a
-    /// single pass, so no turn can observe a half-switched state. Turns that
-    /// were already fired keep their old target and drain on the old revision.
+    /// Repoint only the program ID of the latest accepted configuration.
+    /// Already fired turns keep their original target through drain.
     /// Returns the number of moved triggers, or `None` when `to` is not
     /// installed or a bound trigger does not pass [`Kernel::retarget_allowed`].
     pub fn retarget_program(&mut self, from: u64, to: u64) -> Option<usize> {
         let limits = self.programs.get(&to)?.limits;
-        if !self.retarget_allowed(from, to, &limits) {
+        let plan = self.prepare_routes(&[from], to, &limits)?;
+        Some(self.commit_routes(plan))
+    }
+
+    fn prepare_routes(&mut self, from: &[u64], to: u64, limits: &Limits) -> Option<RoutingPlan> {
+        if from.iter().any(|&id| !self.retarget_allowed(id, to, limits)) {
             return None;
         }
-        use crate::triggers::Target;
-        // Every contract slot is checked before the first one is written, and
-        // the checked plans are then committed without a second decision, so
-        // the switch is one pass: no slot can be left on the old revision.
-        let now = self.clock;
-        let mut candidates = Vec::new();
-        for (index, slot) in self.slots.iter().enumerate() {
-            let Some(c) = slot
-                .config
-                .as_ref()
-                .filter(|c| c.target.program.as_ref().is_some_and(|p| p.id == from))
-            else {
+        let mut routes = RoutingPlan { to, schedules: Vec::new(), contracts: Vec::new() };
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            if !from.iter().any(|&id| slot.routes_to(id)) {
+                continue;
+            }
+            let Some(c) = slot.latest_config() else {
+                routes.schedules.push(index);
                 continue;
             };
             let mut config = (**c).clone();
             config.target.program.as_mut()?.id = to;
-            let version = slot
-                .pending
-                .as_ref()
-                .map_or(slot.version, |(_, v)| *v)
-                .next()?;
-            candidates.push((
-                crate::Handle {
-                    kernel: self.id,
-                    slot: index,
-                    generation: slot.generation,
-                },
-                std::sync::Arc::new(config),
-                version,
-            ));
+            let handle = crate::Handle {
+                kernel: self.id,
+                slot: index,
+                generation: slot.generation,
+            };
+            let version = self.latest_version(handle)?.next()?;
+            let (config, plan) = self.check_replacement(handle, &Arc::new(config), version, self.clock).ok()?;
+            routes.contracts.push(ContractMove { handle, config, version, plan });
         }
-        let mut planned = Vec::new();
-        for (h, next, version) in &candidates {
-            let (next, plan) = self.check_replacement(*h, next, *version, now).ok()?;
-            planned.push((*h, next, plan, *version));
-        }
-        let mut moved = 0;
-        for (h, next, plan, version) in planned {
-            self.commit_replacement(h, next, plan, version, now, true);
-            moved += 1;
-        }
-        for slot in &mut self.slots {
-            if slot.state == crate::State::Vacant {
-                continue;
-            }
-            if let Some(plan) = slot.schedule.as_mut()
-                && plan.config.target == Target::Program(from)
-            {
-                plan.config.target = Target::Program(to);
-                moved += 1;
-            }
-        }
-        Some(moved)
+        Some(routes)
     }
 
-    /// Live triggers whose target is this program revision.
+    fn commit_routes(&mut self, routes: RoutingPlan) -> usize {
+        let moved = routes.contracts.len() + routes.schedules.len();
+        for edit in routes.contracts {
+            self.commit_replacement(edit.handle, edit.config, edit.plan, edit.version, self.clock, true);
+        }
+        for index in routes.schedules {
+            let schedule = self.slots[index].schedule.as_mut().expect("checked legacy route");
+            schedule.config.target = crate::triggers::Target::Program(routes.to);
+        }
+        moved
+    }
+
+    /// Effective bindings, including those still draining on this revision.
     pub fn bound_triggers(&self, id: u64) -> usize {
         self.slots.iter().filter(|s| s.bound_to(id)).count()
     }
@@ -1977,7 +1992,12 @@ impl Deployer {
         }
     }
 
+    fn accepts_kernel(&self, k: &Kernel) -> bool {
+        self.kernel_id.is_none_or(|owner| owner == k.id)
+    }
+
     /// Atomically make a healthy version the one that serves new calls.
+    /// The first successful installation binds this deployment to one kernel.
     ///
     /// The target must be `Ready` or a `Draining` version whose worker is
     /// alive: its artifact was hashed after the worker started and its
@@ -1985,6 +2005,9 @@ impl Deployer {
     /// triggers; in-flight and queued calls of the previous version keep
     /// running on its worker until they finish.
     pub fn switch(&mut self, k: &mut Kernel, id: SubmissionId) -> Result<(), SwitchError> {
+        if !self.accepts_kernel(k) {
+            return Err(SwitchError::KernelRejected);
+        }
         let v = self.versions.get_mut(&id).ok_or(SwitchError::Unknown)?;
         if !matches!(v.phase, Phase::Ready | Phase::Draining) {
             return Err(SwitchError::NotReady(v.phase));
@@ -2007,23 +2030,21 @@ impl Deployer {
                 // by a crash, a deliberate stop or a failed rollback. They
                 // are checked before anything is installed, so a refusal
                 // leaves no record in the kernel.
-                let stale: Vec<SubmissionId> = self
+                // A submission that failed to install may share its numeric
+                // ID with an unrelated program already in the kernel.
+                let stale: Vec<u64> = self
                     .versions
-                    .keys()
-                    .copied()
-                    .filter(|&v| v != id && k.bound_triggers(v.0) > 0)
-                    .collect();
-                if stale
                     .iter()
-                    .any(|&from| !k.retarget_allowed(from.0, id.0, &limits))
-                {
-                    return Err(SwitchError::TriggerRejected);
-                }
+                    .filter_map(|(&other, version)| {
+                        (version.installed && other != id && k.slots.iter().any(|s| s.routes_to(other.0)))
+                            .then_some(other.0)
+                    })
+                    .collect();
+                let plan = k.prepare_routes(&stale, id.0, &limits)
+                    .ok_or(SwitchError::TriggerRejected)?;
                 self.install(k, id)
                     .map_err(|_| SwitchError::KernelRejected)?;
-                for from in stale {
-                    k.retarget_program(from.0, id.0);
-                }
+                k.commit_routes(plan);
                 self.versions.get_mut(&id).expect("checked").phase = Phase::Active;
                 self.active = Some(id);
                 self.history.push(id);
@@ -2034,15 +2055,18 @@ impl Deployer {
     }
 
     fn install(&mut self, k: &mut Kernel, id: SubmissionId) -> Result<(), ()> {
-        self.kernel_id = Some(k.id);
+        if !self.accepts_kernel(k) {
+            return Err(());
+        }
         let v = self.versions.get_mut(&id).ok_or(())?;
         if v.installed {
-            return Ok(());
+            return k.programs.contains_key(&id.0).then_some(()).ok_or(());
         }
         if !k.install_program(id.0, v.limits) {
             return Err(());
         }
         k.programs.get_mut(&id.0).ok_or(())?.managed_roi = self.roi_protocol;
+        self.kernel_id.get_or_insert(k.id);
         v.installed = true;
         if let Some(worker) = v.worker.as_mut() {
             worker.identify(k.id, id.0);
@@ -2063,13 +2087,11 @@ impl Deployer {
             .get(&to)
             .ok_or(CutoverError::KernelRejected)?
             .limits;
-        if !k.retarget_allowed(from.0, to.0, &limits) {
-            return Err(CutoverError::TriggerRejected);
-        }
+        let plan = k.prepare_routes(&[from.0], to.0, &limits)
+            .ok_or(CutoverError::TriggerRejected)?;
         self.install(k, to)
             .map_err(|_| CutoverError::KernelRejected)?;
-        k.retarget_program(from.0, to.0)
-            .ok_or(CutoverError::TriggerRejected)?;
+        k.commit_routes(plan);
         if let Some(old) = self.versions.get_mut(&from)
             && old.phase == Phase::Active
         {
@@ -2110,6 +2132,9 @@ impl Deployer {
     /// is relaunched after its artifact hash is verified again; until it is
     /// ready, new calls stay queued in the kernel.
     pub fn rollback(&mut self, k: &mut Kernel) -> Result<SubmissionId, RollbackError> {
+        if !self.accepts_kernel(k) {
+            return Err(RollbackError::KernelRejected);
+        }
         let current = self.active.ok_or(RollbackError::NoActiveVersion)?;
         let mut target = None;
         for candidate in self.history.iter().rev().copied() {
@@ -2872,10 +2897,10 @@ impl Deployer {
         }
         // Calls queued behind the in-flight ones must not wait forever.
         self.drain_queue(k, id);
-        let bound = k.bound_triggers(id.0);
+        let bound = k.slots.iter().any(|s| s.routes_to(id.0));
         // An exclusive instance whose RUN was revoked, a deliberate stop and a
         // version nobody is bound to are never brought back automatically.
-        if !was_active || deliberate || dedicated || bound == 0 {
+        if !was_active || deliberate || dedicated || !bound {
             if was_active {
                 self.active = None;
                 self.history.retain(|&x| x != id);
@@ -3012,6 +3037,9 @@ impl Deployer {
     /// Fail every call still queued in the kernel for a version that no longer
     /// dispatches. Without this the callers would wait forever.
     fn drain_queue(&mut self, k: &mut Kernel, id: SubmissionId) -> usize {
+        if self.kernel_id != Some(k.id) || !self.versions.get(&id).is_some_and(|v| v.installed) {
+            return 0;
+        }
         let dropped = k.drain_program(id.0, |_| {});
         if dropped > 0 {
             self.reports

@@ -364,6 +364,12 @@ struct Slot {
     terminal_reported: bool,
 }
 impl Slot {
+    /// Definition named by the latest accepted version. Calls already in
+    /// flight still belong to the effective configuration in `self.config`.
+    fn latest_config(&self) -> Option<&Arc<TriggerConfig>> {
+        self.pending.as_ref().map(|(config, _)| config).or(self.config.as_ref())
+    }
+
     /// Whether this live slot runs the given program revision.
     pub(crate) fn bound_to(&self, id: u64) -> bool {
         self.state != State::Vacant
