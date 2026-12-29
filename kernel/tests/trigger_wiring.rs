@@ -1841,6 +1841,104 @@ fn tg_fire_limit_retires_a_pending_confirmation_at_the_spent_budget() {
 }
 
 #[test]
+fn a_host_parked_definition_is_visible_at_its_reported_revision() {
+    check_host_parked_edit(false);
+}
+
+#[test]
+fn a_field_limited_editor_preserves_a_parked_host_change_on_first_use() {
+    check_host_parked_edit(true);
+}
+
+fn check_host_parked_edit(restricted: bool) {
+    let transport = Arc::new(ManualTransport::default());
+    let mut worker = external_trigger("go", Value::Null);
+    worker["identity"] = json!({"scope": "shared"});
+    let doc = json!({
+        "model": model_section(),
+        "triggers": [worker, system_manager(external_trigger("admin", Value::Null))]
+    });
+    let (mut host, handles) = boot(doc, transport.clone());
+    let (worker, manager) = (handles[0], handles[1]);
+    let label = host.trigger_label(worker);
+    let get = format!("get {label}");
+    let read = if restricted {
+        "read:limits.max_fires"
+    } else {
+        "read"
+    };
+    host.allow_root(manager, worker, read).unwrap();
+    host.allow_root(manager, worker, "write:limits.max_fires")
+        .unwrap();
+    let mut now = NOW;
+    if !restricted {
+        let original = run_tg_probe(&mut host, manager, "admin", &get, now).unwrap();
+        assert_eq!(original["config"]["source"]["external"]["channel"], "go");
+    }
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    let mut next = (**host.kernel().config(worker).unwrap()).clone();
+    next.input.tools.core = false;
+    next.source.external.as_mut().unwrap().channel = "after".to_owned();
+    host.kernel_mut()
+        .replace_config(worker, Arc::new(next), ConfigVersion::new(2).unwrap(), now)
+        .unwrap();
+    assert_eq!(
+        host.kernel().state(worker).unwrap().status(),
+        Status::Draining
+    );
+    let got = run_tg_probe(&mut host, manager, "admin", &get, now).unwrap();
+    assert_eq!(got["version"], 2);
+    assert_eq!(got["state"]["version"], 1);
+    assert_eq!(got["state"]["status"], "draining");
+    if restricted {
+        assert!(got["config"].get("source").is_none());
+        assert!(got["config"].get("input").is_none());
+    } else {
+        assert_eq!(got["config"]["source"]["external"]["channel"], "after");
+        assert_eq!(got["config"]["input"]["tools"]["core"], false);
+    }
+    // The writer can change the limit only. It cannot revert the host's
+    // source or tool menu, even when it cannot see those fields.
+    let edit = format!("set {label} {}", json!({"v":2, "limits":{"max_fires":500}}));
+    run_tg_probe(&mut host, manager, "admin", &edit, now).unwrap();
+    assert!(run_tg_probe(&mut host, manager, "admin", &edit, now).is_err());
+    let revised = run_tg_probe(&mut host, manager, "admin", &get, now).unwrap();
+    assert_eq!(revised["version"], 3);
+    assert_eq!(revised["config"]["limits"]["max_fires"], 500);
+    assert_eq!(host.kernel().config_version(worker), Some(1));
+    assert_eq!(host.rounds().iter().next().unwrap().version.get(), 1);
+    assert_eq!(host.deliver(channel_event("go"), now), 0);
+    assert_eq!(host.deliver(channel_event("after"), now), 0);
+    transport.complete(0);
+    pump(&mut host, &mut now, |host| host.rounds().is_empty());
+    assert_eq!(host.kernel().config_version(worker), Some(3));
+    let config = host.kernel().config(worker).unwrap();
+    assert!(!config.input.tools.core);
+    assert_eq!(config.limits.max_fires, Some(500));
+    assert_eq!(host.deliver(channel_event("go"), now), 0);
+    assert_eq!(host.deliver(channel_event("after"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 2);
+    assert_eq!(host.rounds().iter().next().unwrap().version.get(), 3);
+    let requests = transport.requests();
+    assert!(
+        requests[0]
+            .tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    assert!(
+        requests[1]
+            .tools
+            .as_ref()
+            .is_none_or(|tools| tools.is_empty())
+    );
+    transport.complete(1);
+    pump(&mut host, &mut now, |host| host.rounds().is_empty());
+    assert_eq!(transport.streams(), 2);
+}
+
+#[test]
 fn cancelling_a_parked_edit_keeps_tg_versions_monotonic_through_the_next_dispatch() {
     let transport = Arc::new(ManualTransport::default());
     let mut worker = external_trigger("go", Value::Null);

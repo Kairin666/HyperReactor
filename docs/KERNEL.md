@@ -24,6 +24,7 @@
 3. **收编**（adopt）时，`Harness` 为在役实例建立版本化配置（`ConfigStore`）。首次接入一个代次时，只为从未授予的基础自身权限发放 `use` 授权并报告 `GrantChanged`。首次命令前已收回的授权也保持撤销。宿主直接调用 `replace_config` 后，下一次 tg 以内核为准更新配置，保留该代次的授权和撤权记录。宿主仍可显式重新授权。
 4. 旧写法映射 → `contract::tg::parse` → **创建类命令的预检**（见 §2.1）→ `contract::manage::apply` → 执行返回的效果 → 回执。
 5. **版本以内核为准**：`get` 报告内核的最新版本（含挂起的替换）；`"v"` 按内核版本比较，命中后翻译成归约器存储的版本；安装用内核的下一个版本；事件里的版本也改写成内核版本，实例已消失时（`delete`、`stop`、`reincarnate` 的旧代）用命令到达时的内核版本。
+   宿主直接提交的替换也遵循这条规则。排空期间，`get` 的 `config` 返回最新版本中允许读取的字段，`state.version` 仍是当前运行版本。后续增量编辑从最新配置开始，只覆盖本次获准写入的字段，旧轮继续使用发射时的配置。
 6. **失败不留痕**：调用归约器之前对权限存储做快照（`PermStore::snapshot`）。效果分两段执行：先全部校验（内核 `can_adopt` / `can_reincarnate` / `check_replacement`、配方绑定），后统一提交；提交段只调用不会失败的入口（`install_instance`、`commit_reincarnate`、`commit_replacement`），没有任何可失败的步骤。任何一步失败都恢复配置表与权限快照，内核侧此时还没有被改动，事件也还没有入队。
 
 `schema()` 由 `tg::COMMANDS` 与 `Exposure::grammar()` 生成。
