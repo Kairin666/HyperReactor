@@ -350,3 +350,5 @@ mod combined_winner_late;
 mod combined_late_applied;
 #[path = "recovery_process/combined_conflict_commit.rs"]
 mod combined_conflict_commit;
+#[path = "recovery_process/combined_recovery_edges.rs"]
+mod combined_recovery_edges;
