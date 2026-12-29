@@ -90,7 +90,7 @@ pub(crate) struct ImageSlots {
 pub(super) struct Slot {
     pub(super) part: usize,
     pub(super) url: Box<dyn AsRef<str> + Send + Sync>,
-    origin: Option<OriginToken>,
+    pub(super) origin: Option<OriginToken>,
 }
 
 impl ImageSlots {

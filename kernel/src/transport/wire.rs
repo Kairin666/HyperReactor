@@ -993,3 +993,53 @@ fn looks_like_chat_frame(frame: &SseFrame) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|object| object.starts_with("chat.completion"))
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{ModelRequest, ProviderConfig, build_body};
+
+    #[test]
+    fn responses_wire_adapter_encode_reaches_the_original_typed_encoder() {
+        let provider = ProviderConfig::deepseek_official();
+        let mut request = ModelRequest::text("deepseek-flash", "deepseek-official", "hi");
+        request.instructions = Some("instructions text".into());
+        request.effort = Some("low".into());
+        request.max_output = Some(12);
+        let wire = WireRequest {
+            model: &request.model,
+            input: &request.input,
+            instructions: request.instructions.as_deref(),
+            max_output_tokens: request.max_output,
+            effort: request.effort.as_deref(),
+            tools: None,
+            tool_choice: None,
+            stream: true,
+        };
+        let via_adapter = ResponsesWire.encode(&wire, None).expect("responses adapter encodes");
+        let via_build_body = serde_json::to_string(&build_body(&provider, &request).unwrap()).unwrap();
+        assert_eq!(via_adapter, via_build_body, "the Responses adapter path keeps the original bytes");
+        assert!(ResponsesWire.accepts_prepared_images());
+        assert!(ResponsesWire.sends_tools(&provider));
+    }
+
+    #[test]
+    fn chat_wire_refuses_a_prepared_slot_dispatch_instead_of_writing_empty_urls() {
+        let mut slots = ImageSlots::new(0);
+        slots.urls.push(crate::transport::dispatch::Slot {
+            part: 1,
+            url: Box::new("data:image/png;base64,AAAA".to_owned()),
+            origin: None,
+        });
+        let input = &[];
+        let wire = WireRequest::new("m", input);
+        let error = ChatCompletionsWire
+            .encode(&wire, Some(PreparedImages::new(&slots)))
+            .expect_err("slots are refused for the Chat wire");
+        assert!(matches!(error, TransportError::Unsupported(_)), "{error:?}");
+        assert!(error.to_string().contains("prepared image slots"), "{error}");
+        assert!(!ChatCompletionsWire.accepts_prepared_images());
+        let provider = ProviderConfig { wire: Wire::chat_completions(), ..ProviderConfig::deepseek_official() };
+        assert!(!ChatCompletionsWire.sends_tools(&provider));
+    }
+}
+
