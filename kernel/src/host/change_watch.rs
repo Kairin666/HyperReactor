@@ -10,12 +10,11 @@
 //! goes through the ordinary round/executor path.
 use super::Host;
 use crate::{
-    Handle, Rights,
+    Handle, Rights, State,
     admission::Refusal,
     adapter::{CaptureReply, CaptureRequest, Caret, Scale as AdapterScale, Ticket},
     change::{ChangeDecision, ChangeDetector, ChangeFrame, ChangePolicy, ChangeReason},
-    contract::{config::{FeedSpec as ContractFeed, Scale}, state::Status},
-    contract::config::SourceKind,
+    contract::config::{FeedSpec as ContractFeed, Scale, SourceKind},
     host::preroll::{self, FrameGeometry},
     media::frame::StoredFrame,
     obs::EventKind,
@@ -186,17 +185,18 @@ impl Host {
     }
 
     fn live_watch_version(kernel: &crate::Kernel, handle: Handle, now: u64) -> Option<u64> {
-        // A new self child occupies a slot before its parent's branch commits.
-        // Mere reservation must not start a detector or a device request.
+        // A running final turn can outlive its right to sample again. InGrace
+        // can also hide a pause or a pending replacement. Keep sampling under
+        // temporary admission pressure so the latest change can coalesce.
         let slot = kernel.lookup(handle)?;
-        if slot.awaiting.is_some() || !slot.rights.contains(Rights::VIEW | Rights::CAPTURE)
-            || slot.stopped || kernel.expired_at(handle, now)
+        if !matches!(slot.state, State::Running | State::PendingGrace | State::InGrace)
+            || super::halted(slot) || super::exhausted(slot) || super::single_round(slot)
+            || slot.stopped || !slot.rights.contains(Rights::VIEW | Rights::CAPTURE)
+            || kernel.expired_at(handle, now)
         {
             return None;
         }
-        let state = kernel.state(handle)?;
-        matches!(state.status(), Status::Running | Status::PendingGrace | Status::InGrace)
-            .then(|| state.version().get())
+        Some(slot.version.get())
     }
 
     /// Reconcile watcher subscribers with the live Trigger table. Inactive,
@@ -590,30 +590,23 @@ impl Host {
         for mut change in queued {
             let can_fire = {
                 let kernel = self.harness.kernel();
-                let Some(state) = kernel.state(change.trigger) else { continue; };
+                let Some(version) = kernel.config_version(change.trigger) else { continue; };
                 let Event::FrameChange { feed, frame_seq, .. } = &change.event else { continue; };
                 // A feed id is local to a configuration. Even on the same
                 // handle it can now refer to a different ROI or detector.
-                if state.version().get() != change.version {
+                if version != change.version {
                     self.bus.emit(now, EventKind::Other("change.event_discarded".to_owned()),
                         Some(change.trigger), None, json!({
                             "reason": "config_changed", "feed": feed, "frame_seq": frame_seq,
-                            "config_version": change.version, "current_version": state.version().get(),
+                            "config_version": change.version, "current_version": version,
                         }));
                     continue;
                 }
                 let Some(config) = kernel.config(change.trigger) else { continue; };
                 let feed_ok = config.source.frame_change.as_ref().is_some_and(|spec| spec.feed == *feed);
-                // remaining_fires()==Some(0) is exhausted; a once-renewed
-                // instance that already fired cannot take another FrameChange.
-                let spent = state.remaining_fires() == Some(0)
-                    || (state.fires() >= 1 && config.lifecycle.renew_mode == crate::contract::config::RenewMode::Once);
                 config.source.kind == SourceKind::FrameChange
                     && feed_ok
-                    && matches!(state.status(), Status::Running | Status::PendingGrace | Status::InGrace)
-                    && kernel.permits(change.trigger, Rights::VIEW | Rights::CAPTURE)
-                    && !kernel.is_stopped(change.trigger)
-                    && !spent
+                    && Self::live_watch_version(kernel, change.trigger, now) == Some(change.version)
             };
             if !can_fire { continue; }
             if change.retry_at(self.kernel(), now).is_none_or(|at| at > now) {

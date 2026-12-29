@@ -249,7 +249,10 @@ replace the program publisher.
   discards its detector/baseline/pending; an empty watcher cancels its in-flight ticket and drops its frame
   buffer. Lost VIEW/CAPTURE, pause, stop, expiry, exhaustion, config replacement and
   `capture.change.enabled=false` therefore cause no further capture or dispatch. A Trigger not satisfying
-  these conditions never creates a watcher.
+  these conditions never creates a watcher. Starting the last allowed turn (including
+  `renew_mode=once`) releases the subscription even if that turn is still running.
+  A paused confirmation or one draining toward a replacement also stops sampling.
+  A temporary in-flight or admission limit still allows sampling and coalescing.
 - A static host configuration that omits `rights` gives a frame_change Trigger VIEW and CAPTURE
   by default. An explicit list is authoritative. Dynamic `tg new`, `copy` and `reincarnate`
   require both live kernel bits on the creator when the resulting source is frame_change.
