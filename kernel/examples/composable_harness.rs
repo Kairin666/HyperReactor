@@ -220,22 +220,14 @@ enum MountError {
 }
 
 // Application opt-in. Call mount_reaction directly for ordinary multicast.
-// Check effective subscriptions, including paused peers. A later edit or
-// install can change this set, so this check grants no permanent reservation.
+// Include paused peers and edits already accepted behind a live stream.
+// A later edit or install can still change this set.
 fn mount_unique(host: &mut Host, now: u64) -> Result<(Handle, Handle), MountError> {
+    let kernel = host.kernel();
     for peer in host.live_handles() {
-        let source = &host.kernel().config(peer).unwrap().source;
-        let (subscription, event) = match source.kind {
-            SourceKind::External => (
-                source.external.as_ref().unwrap().channel.as_str(),
-                REPLY_READY,
-            ),
-            SourceKind::Signal if !source.is_call_only() => {
-                (source.signal.as_ref().unwrap().name.as_str(), HIGHLIGHT)
-            }
-            _ => continue,
-        };
-        if subscription == "*" || subscription == event {
+        if kernel.has_named_subscription(peer, SourceKind::External, REPLY_READY)
+            || kernel.has_named_subscription(peer, SourceKind::Signal, HIGHLIGHT)
+        {
             return Err(MountError::Subscribed(peer));
         }
     }
@@ -600,6 +592,104 @@ fn preflight_refuses_overlap_before_consuming_either_slot() {
         for handle in [relay, listener] {
             assert_eq!(host.kernel().state(handle).unwrap().generation(), 1);
         }
+    }
+}
+
+#[test]
+fn preflight_checks_already_accepted_edits_before_the_draft_drains() {
+    use SourceKind::{External, Signal};
+    use hyperreactor_kernel::contract::{ConfigVersion, Status};
+
+    for (kind, name, call_only, conflict) in [
+        (Signal, HIGHLIGHT, false, true),
+        (Signal, "*", false, true),
+        (Signal, "*", true, false),
+        (Signal, REPLY_READY, false, false),
+        (External, REPLY_READY, false, true),
+        (External, "*", false, true),
+        (External, HIGHLIGHT, false, false),
+    ] {
+        let clock = Probe::new(true);
+        let script = Arc::new(Script::default());
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+        deps.clock = Arc::new(ProbeClock(clock.clone()));
+        deps.model = Some(script.clone());
+        assert!(deps.programs.install(coordinator(deliveries.clone(), None)));
+        let mut config = HostConfig::default();
+        config.tools.enabled = false;
+        let mut host = Host::new(config, deps);
+        let timeout = Duration::from_secs(5);
+        let until = |host: &mut Host, done: &dyn Fn(&Host) -> bool| {
+            assert!(perf::drive_until(host, &clock, timeout, done));
+        };
+        until(&mut host, &|h| h.scene().observed);
+
+        // Changing source kind parks the edit behind the current stream.
+        let mut draft = model("draft", None);
+        let mut next = model("peer", None);
+        let event = if kind == Signal {
+            next.source = indicator().source.clone();
+            next.source.signal.as_mut().unwrap().name = name.into();
+            next.source.call_only = Some(call_only);
+            Event::ExternalChannel {
+                channel: "draft".into(),
+            }
+        } else {
+            draft.source = indicator().source.clone();
+            draft.source.signal.as_mut().unwrap().name = "draft".into();
+            next.source.external.as_mut().unwrap().channel = name.into();
+            Event::Signal {
+                name: "draft".into(),
+            }
+        };
+        let rights = Rights::FIRE | Rights::COMMIT | Rights::INFERENCE | Rights::RENEW;
+        let peer = host
+            .register(0, Ring::Reactor, rights, Arc::new(draft), clock.now_us())
+            .unwrap();
+        assert_eq!(host.deliver(event, clock.now_us()), 1);
+        until(&mut host, &|_| script.draft.get().is_some());
+        let original = host.kernel().config(peer).unwrap().clone();
+        let next = Arc::new(next);
+        let v2 = ConfigVersion::FIRST.next().unwrap();
+        host.kernel_mut()
+            .replace_config(peer, next.clone(), v2, clock.now_us())
+            .unwrap();
+        assert_eq!(
+            host.kernel().state(peer).unwrap().status(),
+            Status::Draining
+        );
+        if conflict {
+            let before = host.bus().stats().latest_seq;
+            assert_eq!(
+                mount_unique(&mut host, clock.now_us()),
+                Err(MountError::Subscribed(peer))
+            );
+            assert_eq!(host.bus().stats().latest_seq, before);
+            assert_eq!(host.live_handles(), vec![peer]);
+            // Cancel just the pending edit. The draft is still streaming.
+            host.kernel_mut()
+                .replace_config(peer, original.clone(), v2.next().unwrap(), clock.now_us())
+                .unwrap();
+        }
+        let (relay, listener) = mount_unique(&mut host, clock.now_us()).unwrap();
+        for handle in [relay, listener] {
+            assert_eq!(host.kernel().state(handle).unwrap().generation(), 1);
+        }
+        let draft = script.draft.get().unwrap();
+        assert!(draft.send(TransportEvent::Completed { usage: None }));
+        until(&mut host, &|h| h.rounds().is_empty());
+        let expected = if conflict { original } else { next };
+        assert_eq!(host.kernel().config(peer).unwrap().source, expected.source);
+        let event = Event::ExternalChannel {
+            channel: REPLY_READY.into(),
+        };
+        assert_eq!(host.deliver(event, clock.now_us()), 1);
+        until(&mut host, &|_| script.indicator.lock().unwrap().is_some());
+        let indicator = script.indicator.lock().unwrap().take().unwrap();
+        assert!(indicator.send(TransportEvent::Completed { usage: None }));
+        until(&mut host, &|h| h.rounds().is_empty() && !h.programs_busy());
+        assert_eq!(*deliveries.lock().unwrap(), [1]);
     }
 }
 
