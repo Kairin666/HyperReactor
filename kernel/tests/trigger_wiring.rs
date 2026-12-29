@@ -782,6 +782,128 @@ fn rewind_after_returns_the_following_branch_to_its_anchor_after_n_commits() {
     control.shutdown();
 }
 
+#[cfg(feature = "sqlite")]
+fn rewind_root(host: &mut Host, text: &str) -> i64 {
+    let point = CachePoint::committed(
+        vec![json!({"role": "user", "content": text})],
+        vec![hyperreactor_kernel::harness::schema()],
+        hyperreactor_kernel::inference::Protocol::Functions,
+    )
+    .unwrap();
+    host.archive_mut().save(None, &point).unwrap()
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn rewind_after_a_live_anchor_edit_rechecks_only_the_selected_prefix() {
+    for (supersede, invalid_edit) in [(true, false), (false, false), (false, true)] {
+        let transport = Arc::new(ManualTransport::default());
+        let mut task = external_trigger("go", Value::Null);
+        task["identity"] = json!({"scope": "shared"});
+        let doc = json!({
+            "model": model_section(),
+            "triggers": [task, system_manager(external_trigger("admin", Value::Null))]
+        });
+        let (mut host, handles) = boot(doc, transport.clone());
+        let (worker, manager) = (handles[0], handles[1]);
+        grant_all_management(&mut host, manager, worker);
+        let a = rewind_root(&mut host, "first selection");
+        let b = rewind_root(&mut host, "second selection");
+        for node in [a, b] {
+            host.archive_mut().grant_read_branch_for(manager, node).unwrap();
+        }
+        let grant = host.archive_mut().grant_read_branch_for(worker, a).unwrap();
+        host.archive_mut().grant_read_branch_for(worker, b).unwrap();
+        let mut now = NOW;
+        assert_eq!(host.deliver(channel_event("go"), now), 1);
+        pump(&mut host, &mut now, |_| transport.streams() == 1);
+        let before = transport.requests()[0].input.clone();
+        let label = host.trigger_label(worker);
+        let edit = if invalid_edit { json!([{"Delete": 999}]) } else { json!([]) };
+        for node in [Some(a), supersede.then_some(b)].into_iter().flatten() {
+            let patch = json!({"context": {
+                "anchor": format!("node:{node}"), "rewind_after": 2, "edit": edit
+            }});
+            run_tg_probe(&mut host, manager, "admin", &format!("set {label} {patch}"), now).unwrap();
+            assert_eq!(host.kernel().state(worker).unwrap().status(), Status::Draining);
+        }
+        let selected = if supersede { "second selection" } else { "first selection" };
+        transport.complete(0);
+        pump(&mut host, &mut now, |h| h.rounds().is_empty());
+        assert!(host.archive().await_writes(Duration::from_secs(2)));
+        let old = host.archive().head(Some(worker)).unwrap();
+        for i in 1..=2 {
+            assert_eq!(host.deliver(channel_event("go"), now), 1);
+            pump(&mut host, &mut now, |_| transport.streams() == i + 1);
+            assert_eq!(transport.requests()[i].input[0]["content"], selected);
+            transport.complete(i);
+            pump(&mut host, &mut now, |h| h.rounds().is_empty());
+            assert!(host.archive().await_writes(Duration::from_secs(2)));
+        }
+        let requests = transport.requests();
+        assert_eq!(requests[0].input, before);
+        // The original commit excludes the volatile clock notice on the wire.
+        let prior = host.archive().prefix(old).unwrap();
+        assert_eq!(
+            prior.items().cloned().collect::<Vec<_>>(),
+            [json!({"role":"user","content":[{"type":"input_text","text":"look at the screen go"}]})]
+        );
+        assert_eq!(requests[2].input.len(), requests[1].input.len() + 1);
+        assert_eq!(
+            host.bus().snapshot(0).iter().any(|e| e.kind.as_str() == "context.edit.refused"),
+            invalid_edit
+        );
+        assert!(host.archive_mut().revoke_grant_id(grant).unwrap());
+        let who = host.archive().principal_for(worker, Ring::Reactor).unwrap();
+        assert!(host.archive().prefix_for(&who, a).is_err());
+        assert!(host.archive().prefix_for(&who, b).is_ok());
+        assert_eq!(host.deliver(channel_event("go"), now), 1);
+        if !supersede {
+            assert_eq!(transport.streams(), 3, "the rewound prefix must still require Read");
+            assert!(host.bus().snapshot(0).iter().any(|event| {
+                event.kind == EventKind::RoundAborted && event.trigger == Some(worker)
+                    && event.data["reason"].as_str().is_some_and(|s| s.contains("history prefix"))
+            }));
+            host.archive_mut().grant_read_branch_for(worker, a).unwrap();
+            assert_eq!(host.deliver(channel_event("go"), now), 1);
+        }
+        pump(&mut host, &mut now, |_| transport.streams() == 4);
+        assert_eq!(transport.requests()[3].input[0]["content"], selected);
+        assert_eq!(transport.requests()[3].input.len(), requests[1].input.len());
+        transport.complete(3);
+        pump(&mut host, &mut now, |h| h.rounds().is_empty());
+        host.shutdown();
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn rewind_after_a_successful_context_edit_records_the_new_origin() {
+    let transport = scripted();
+    let mut task = external_trigger("go", Value::Null);
+    task["context"] = json!({
+        "follow": true, "rewind_after": 1, "edit": [{"Edit": [1, "replacement"]}]
+    });
+    let doc = json!({"model": model_section(), "triggers": [task]});
+    let (mut host, handles) = boot(doc, Arc::new(transport.clone()));
+    let worker = handles[0];
+    let node = rewind_root(&mut host, "original");
+    let root = host.archive().prefix(node).unwrap();
+    host.archive_mut().grant_read_branch_for(worker, node).unwrap();
+    assert!(host.kernel_mut().retarget_prompt_from(worker, root, Some(node)));
+    let mut now = NOW;
+    run_round(&mut host, "go", &mut now);
+    let edited = host.archive().head(Some(worker)).unwrap();
+    assert_ne!(edited, node);
+    let checkpoint = hyperreactor_kernel::checkpoint::export_kernel(host.kernel()).unwrap();
+    let slot = checkpoint.slots.iter().find(|s| s.slot == worker.slot()).unwrap();
+    assert_eq!(slot.recipe.as_ref().unwrap().anchor_node, Some(edited));
+    run_round(&mut host, "go", &mut now);
+    assert_eq!(transport.requests()[0].input[0]["content"], "original");
+    assert_eq!(transport.requests()[1].input[0]["content"], "replacement");
+    host.shutdown();
+}
+
 // ---------------------------------------------------------------------------
 // 3. context.edit
 // ---------------------------------------------------------------------------

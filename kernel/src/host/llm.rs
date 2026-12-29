@@ -1903,12 +1903,20 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
         // returns to the prefix the cycle started from instead of following
         // the newest commit. The committed branch itself stays archived and
         // immutable; only the next prefix changes.
+        let mut next_node = None;
         let mut next = match (
             round.config.as_ref().and_then(|config| config.context.rewind_after),
             base_point,
         ) {
             (Some(turns), Some(base)) => {
-                host.rewind_next(round.source, base, point.clone(), turns)
+                let selected = host.rewind_next(round.source, base, point.clone(), turns);
+                if !Arc::ptr_eq(&selected, &point) {
+                    // A rewind chooses this cycle's ancestor, not a descendant
+                    // whose origin retarget_prompt can infer. Keep the fired
+                    // recipe's provenance so the next request rechecks Read.
+                    next_node = turn.recipe.as_ref().and_then(|recipe| recipe.anchor_node);
+                }
+                selected
             }
             _ => point,
         };
@@ -1916,16 +1924,15 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
         // a new immutable node; the committed branch and its parent are not
         // rewritten. An edit that does not apply leaves the prefix unedited and
         // is reported with `context.edit.refused`.
-        let mut edited_node: Option<i64> = None;
         if let Some(config) = round.config.as_ref()
             && !config.context.edit.is_empty()
             && let Some((edited, node)) =
                 edited_context_point(host, round.source, &next, &config.context.edit, now)
         {
             next = edited;
-            edited_node = node;
+            next_node = node;
         }
-        let moved = match edited_node {
+        let moved = match next_node {
             Some(node) => host
                 .kernel_mut()
                 .retarget_prompt_from(round.source, next, Some(node)),

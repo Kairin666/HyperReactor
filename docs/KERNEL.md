@@ -82,6 +82,8 @@
 
 宿主混用 `tg set` 和 `Kernel::replace_config` 时，取消停放的配置、切换到其他锚点或改为非模型目标，会同时丢弃待生效的节点前缀。以后直接写回相同的锚点名称不会恢复这段前缀。保留同一前缀的优先级等热编辑仍等旧轮结束。若还要修改这段前缀的 `context.rewind_gate`，请通过 `Harness` 的 `tg set` 重新检查归档权限并按新预算裁剪。直接替换配置无法重算前缀，此时返回 `ReplaceError::Budget`，原有停放版本和前缀保持不变。
 
+当 `context.rewind_after` 将下一轮的前缀回退到本周期的归档锚点时，宿主保留该前缀的来源，发送请求前重新检查读取权限。若随后应用的 `context.edit` 成功，新节点成为来源。若编辑被拒绝，回退后的前缀和来源保持不变。回退不会改写已提交的历史。
+
 **诊断事件**（`Harness::drain_anchor_events`，不在契约事件队列里）：`Bound { trigger, anchor, node, prefix, trimmed }` 与 `Refused { trigger, anchor, reason }`。`new` / `copy` / `reincarnate` 的回执形状不变（仍是 id 字符串），裁剪了多少、哪一段、为什么在 `Bound` 事件的 `trimmed` 里。继承来的节点派生前缀不重绑，不发 `Bound`；授权失败发 `Refused { reason: Denied }`。
 
 ### 2.2 Ring 暴露
