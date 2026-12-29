@@ -1052,6 +1052,8 @@ pub struct Host {
     views: view::ViewStore,
     /// Bounded local voice Query queue, partial merge and utterance dedupe.
     voice_state: crate::voice::VoiceState,
+    /// All pending transcripts belong to one generation of the voice owner.
+    voice_queue_owner: Option<Handle>,
     /// Cross-thread trusted local sidecar mailbox and atomic Stop latch.
     voice_shared: Arc<VoiceControlShared>,
     /// Voice-origin rounds that an authenticated Redirect may still cancel.
@@ -1404,6 +1406,7 @@ impl Host {
             rewind: HashMap::new(),
             views: view::ViewStore::default(),
             voice_state: crate::voice::VoiceState::new(voice_max_pending, voice_max_utterance_bytes),
+            voice_queue_owner: None,
             voice_shared: Arc::new(VoiceControlShared::new(voice_wake)),
             voice_rounds: HashMap::new(),
             voice_retry: None,
@@ -4297,6 +4300,7 @@ impl Host {
 
     fn voice_clear_state(&mut self) {
         self.voice_state.clear_pending();
+        self.voice_queue_owner = None;
         self.voice_rounds.clear();
         self.voice_retry = None;
         self.pending_voice_payload = None;
@@ -4394,6 +4398,20 @@ impl Host {
         Some(VoiceAttempt::Rejected { reason: code.to_owned() })
     }
 
+    /// Apply edits before a direct Query, a revision or a queued retry. A new
+    /// owner may receive fresh speech on the same channel, but cannot inherit
+    /// transcripts accepted for the old one. Preserve dedupe and finality.
+    fn voice_sync_recipient(&mut self, now: u64) {
+        self.apply_queued_config();
+        let owner = self.kernel().voice_binding();
+        if self.voice_queue_owner != owner {
+            if self.voice_state.pending_len() != 0 {
+                self.voice_reject_pending_all(now, "voice_owner_changed");
+            }
+            self.voice_queue_owner = owner;
+        }
+    }
+
     /// Validate the unique reserved voice owner and try to start its oldest
     /// pending Query through the existing voice admission. Nothing is removed
     /// from the pending queue until an actual turn is emitted.
@@ -4404,8 +4422,6 @@ impl Host {
             return None;
         }
         let front = self.voice_state.front_pending().cloned()?;
-        // A direct voice indication can arrive between host steps.
-        self.apply_queued_config();
         let owner = match self.voice_owner_check() {
             Ok(owner) => owner,
             Err(code) => return self.voice_reject_pending_all(now, code),
@@ -4482,8 +4498,9 @@ impl Host {
             self.voice_retry = None;
             return;
         }
-        if self.voice_commit_in_flight() { return; }
-        while self.voice_retry_allowed(now) {
+        loop {
+            self.voice_sync_recipient(now);
+            if self.voice_commit_in_flight() || !self.voice_retry_allowed(now) { return; }
             match self.voice_service_front(now) {
                 Some(VoiceAttempt::Started { .. }) if self.voice_state.pending_len() > 0 => continue,
                 _ => return,
@@ -4496,6 +4513,7 @@ impl Host {
         if self.estopped.is_some() {
             return self.voice_reject_ack(ind, now, "estopped");
         }
+        self.voice_sync_recipient(now);
         let utid = ind.utterance_id();
         let acceptance = if ind.is_final() {
             self.voice_state.submit_query_final(ind.seq(), utid, ind.text(), ind.confidence(), ind.at_us())
