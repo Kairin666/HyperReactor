@@ -1113,3 +1113,61 @@ fn restoring_a_pending_record_into_full_history_converts_it_to_uncertain_and_sta
     drop(host);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn try_receipt_host(dir: &Path, registry: ProgramRegistry) -> Result<Host, String> {
+    let mut config = durable_config(dir);
+    config.security.policy = receipt_policy();
+    let device = Arc::new(RecordingDevice::new(scene("https://example.com/receipts", 1, 1)));
+    let mut deps = HostDeps::new(device);
+    deps.output = Arc::new(RecordingOutput::new());
+    deps.programs = registry;
+    deps.clock = Arc::new(ManualClock::new(NOW));
+    Host::try_new(config, deps)
+}
+
+#[test]
+fn invalid_or_duplicate_device_receipt_identity_checkpoint_fails_closed() {
+    use hyperreactor_kernel::checkpoint::{CheckpointEnvelope, DeviceActionId, DeviceOutcome, DeviceRecord};
+    let dir = temp_dir("receipts-invalid");
+    let done_base = Arc::new(AtomicU64::new(0));
+    {
+        let device = Arc::new(RecordingDevice::new(scene("https://example.com/receipts", 1, 1)));
+        let mut host = open_receipt_host(&dir, device, receipt_registry(&[("one", 1, done_base.clone())]));
+        host.register(0, Ring::Reactor, Rights::ALL, Arc::new(receipt_trigger("go", "one", 1)), NOW).unwrap();
+        host.checkpoint_now().unwrap();
+    }
+    let base: CheckpointEnvelope = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    let handle = receipt_handle(&base);
+    let valid = synthetic_receipt(&handle, 1);
+    let next_session = base.payload.revision.checked_add(1).unwrap();
+    assert!(next_session >= 2, "base checkpoint revision leaves room for prior receipt session 1");
+    let attempts: Vec<(&str, Vec<DeviceRecord>)> = vec![
+        ("duplicate id", vec![valid.clone(), valid.clone()]),
+        ("zero session", vec![DeviceRecord { id: DeviceActionId { session: 0, stream: (1, 1), call: 1 }, ..valid.clone() }]),
+        ("future session", vec![DeviceRecord { id: DeviceActionId { session: next_session, stream: (1, 1), call: 1 }, ..valid.clone() }]),
+        ("pending without ticket", vec![DeviceRecord { ticket: None, outcome: DeviceOutcome::Pending, ..valid.clone() }]),
+        ("applied without ticket", vec![DeviceRecord { ticket: None, outcome: DeviceOutcome::Applied, ..valid.clone() }]),
+        ("possible with ticket", vec![DeviceRecord { ticket: Some(7), outcome: DeviceOutcome::Possible, ..valid.clone() }]),
+    ];
+    for (label, records) in attempts {
+        let mut envelope = base.clone();
+        envelope.payload.pending.device_records = records;
+        seal_receipt_checkpoint(&dir, &mut envelope);
+        let bytes = std::fs::read(dir.join("state.json")).unwrap();
+        let registry = receipt_registry(&[("one", 1, Arc::new(AtomicU64::new(0)))]);
+        let error = match try_receipt_host(&dir, registry) {
+            Ok(_) => panic!("{label}: invalid receipt checkpoint must fail closed"),
+            Err(error) => error,
+        };
+        assert!(error.contains("invalid or duplicate device receipt identity"), "{label}: {error}");
+        assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), bytes, "{label}: failed startup leaves checkpoint bytes unchanged");
+    }
+    let mut valid_envelope = base.clone();
+    let second = synthetic_receipt(&handle, 2);
+    valid_envelope.payload.pending.device_records = vec![valid.clone(), second.clone()];
+    seal_receipt_checkpoint(&dir, &mut valid_envelope);
+    let host = try_receipt_host(&dir, receipt_registry(&[("one", 1, Arc::new(AtomicU64::new(0)))])).expect("valid receipt checkpoint still opens after rejected attempts");
+    assert_eq!(host.device_receipts().collect::<Vec<_>>(), vec![valid, second]);
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
+}
