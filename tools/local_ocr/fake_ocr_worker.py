@@ -13,9 +13,13 @@ Test-only hooks (all off by default, so normal protocol behavior is unchanged):
   --oversize-bytes N    emit one unterminated response line larger than N
   --anomaly KIND        tamper with the result line (invalid_json, unknown_status,
                         wrong_generation, wrong_request_id, wrong_expires,
-                        bad_confidence, bad_bbox, over_budget_memory, crash)
+                        bad_confidence, bad_bbox, over_budget_memory,
+                        reserved_over_budget, nan_confidence, text_too_long,
+                        too_many_regions, crash)
   --bad-ready KIND      tamper with the ready line (budget, engine, device,
                         network, protocol)
+  --mode hang           emit ready, read the request, then sleep 30 s before
+                        answering (recognize response-wait timeout/cancel test)
   --mode no-read        emit ready, then never read stdin (write-block test)
 """
 from __future__ import annotations
@@ -200,6 +204,16 @@ def main() -> int:
             response["regions"][0]["bbox"] = response["regions"][0]["bbox"][:3]
         elif anomaly == "over_budget_memory":
             response["memory"]["peak_allocated_mib"] = float(budget) + 50.0
+        elif anomaly == "reserved_over_budget":
+            response["memory"]["reserved_mib"] = float(budget) + 50.0
+        elif anomaly == "nan_confidence":
+            # json.dumps(..., allow_nan=True) emits the non-standard NaN token;
+            # the Rust side must never accept it as a confidence.
+            response["regions"][0]["confidence"] = float("nan")
+        elif anomaly == "text_too_long":
+            response["regions"][0]["text"] = "x" * 2049
+        elif anomaly == "too_many_regions":
+            response["regions"] = [response["regions"][0] for _ in range(257)]
         elif anomaly == "crash":
             sys.stderr.write("fake-stderr-marker: worker crashed in the fake test\n")
             sys.stderr.flush()
