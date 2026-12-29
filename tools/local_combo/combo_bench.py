@@ -123,7 +123,13 @@ def write_json(path: Path, obj: Any) -> None:
 
 
 def gpu_query() -> dict[str, Any]:
-    """Whole-GPU nvidia-smi snapshot.  Shared-GPU signal, not per-process accounting."""
+    """Whole-GPU nvidia-smi snapshot.  Shared-GPU signal, not per-process accounting.
+
+    ``free_mib`` here is the raw ``memory.free`` field, not ``total - used``:
+    nvidia-smi used+free may sum to less than total (reserved/unreported MiB).
+    Upstream ASR stats derive their own free_mib as total_mib - system_used_mib,
+    so never mix the two free-memory definitions.  The target check uses used only.
+    """
     try:
         out = subprocess.check_output(
             [
@@ -161,6 +167,9 @@ class Config:
         self.asr_budget_mib = int(args.asr_budget_mib)
         self.out_dir = Path(args.out_dir).expanduser().resolve()
         self.tag = args.tag
+        self.asr_transport = getattr(args, "asr_transport", "upstream")
+        if self.asr_transport not in ("upstream", "driver"):
+            raise SystemExit("--asr-transport must be 'upstream' (fixed serve-jsonl) or 'driver' (pre-fix additive driver)")
         self._validate()
 
     def _validate(self) -> None:
@@ -266,13 +275,12 @@ class Config:
             "--languages", "ch_sim,en",
         ]
 
-    def asr_argv(self, budget_mib: int | None) -> list[str]:
-        """Co-residency ASR worker: additive resident-backend driver.
+    def asr_driver_argv(self, budget_mib: int | None) -> list[str]:
+        """Additive resident-backend driver (used for the pre-fix 617c1892 canonical run).
 
-        Upstream `serve-jsonl` closes its pipeline after the first transcribe;
-        asr_resident_driver.py keeps the same upstream FasterWhisperBackend
-        loaded once and creates a fresh upstream LocalAudioWorker/SileroVad per
-        transcribe.  See tools/local_combo/asr_resident_driver.py.
+        The old upstream serve-jsonl closed its pipeline after the first transcribe;
+        asr_resident_driver.py kept one upstream FasterWhisperBackend loaded and
+        created a fresh upstream LocalAudioWorker/SileroVad per transcribe.
         """
         argv = [
             self.audio_python, str(COMBO_DIR / "asr_resident_driver.py"),
@@ -284,6 +292,18 @@ class Config:
         if budget_mib is not None:
             argv.extend(["--gpu-budget-mib", str(budget_mib)])
         return argv
+
+    def asr_argv(self, budget_mib: int | None) -> list[str]:
+        """Co-residency ASR worker: fixed upstream serve-jsonl by default.
+
+        After merging local-audio-stream 178e43d9 the unmodified upstream CLI
+        reuses one resident backend with a fresh VAD/pipeline per transcribe.
+        Passing --asr-transport driver selects the pre-fix additive driver for
+        reproducing the original 617c1892 evidence.
+        """
+        if self.asr_transport == "driver":
+            return self.asr_driver_argv(budget_mib)
+        return self.asr_upstream_argv(budget_mib)
 
     def asr_upstream_argv(self, budget_mib: int | None) -> list[str]:
         """Unmodified upstream `python -m local_audio serve-jsonl` command (refusal tests)."""
@@ -456,14 +476,28 @@ def sampler_loop(state: dict[str, Any], state_lock: threading.Lock, samples: lis
 
     while not stop.is_set():
         started = time.perf_counter()
+        utc_start_epoch_ms = time.time() * 1000.0
         mono_ms = round((started - t0) * 1000.0, 3)
         with state_lock:
             stage = state.get("stage", "")
         gpu = gpu_query()
+        gpu_done = time.perf_counter()
+        gpu_done_mono_ms = round((gpu_done - t0) * 1000.0, 3)
+        utc_after_epoch_ms = time.time() * 1000.0
+        with state_lock:
+            stage_after = state.get("stage", "")
+        # mono_ms/stage are the *pre-query* label; utc and psutil fields below are
+        # read after nvidia-smi returns.  Boundary rows can therefore carry the
+        # previous stage label while already including a just-spawned process.
+        # New fields make this alignment explicit for future analysis.
         row: dict[str, Any] = {
             "utc": utc_now(),
+            "utc_capture_lag_ms": round(utc_after_epoch_ms - utc_start_epoch_ms, 1),
             "mono_ms": mono_ms,
             "stage": stage,
+            "stage_at_query_end": stage_after,
+            "gpu_query_done_mono_ms": gpu_done_mono_ms,
+            "gpu_query_latency_ms": round(gpu_done_mono_ms - mono_ms, 1),
             "gpu_used_mib": gpu.get("used_mib"),
             "gpu_free_mib": gpu.get("free_mib"),
             "gpu_util_pct": gpu.get("utilization_gpu_pct"),
@@ -1020,7 +1054,9 @@ def run_residency(args: argparse.Namespace) -> int:
             return {"n": len(rows), "rss_mib_max": round(max(rss), 2)}
         first_cpu = cpus[0]
         last_cpu = cpus[-1]
-        cpu_total = (float(last_cpu[f"{role}_cpu_user_s"]) + float(last_cpu[f"{role}_cpu_system_s"])) - (float(first_cpu[f"{role}_cpu_user_s"]) + float(first_cpu[f"{role}_cpu_system_s"]))
+        first_cumulative = float(first_cpu[f"{role}_cpu_user_s"]) + float(first_cpu[f"{role}_cpu_system_s"])
+        last_cumulative = float(last_cpu[f"{role}_cpu_user_s"]) + float(last_cpu[f"{role}_cpu_system_s"])
+        cpu_total = last_cumulative - first_cumulative  # window delta last minus first sample
         wall_s = (float(last_cpu["mono_ms"]) - float(first_cpu["mono_ms"])) / 1000.0
         # stage slices
         by_stage: dict[str, Any] = {}
@@ -1049,7 +1085,10 @@ def run_residency(args: argparse.Namespace) -> int:
             "rss_mib_after_both_loaded_idle_median": round(percentile([float(s[f"{role}_rss_mib"]) for s in idle_rows], 0.5), 2) if idle_rows else None,
             "cpu_user_s_last_sample": round(float(last_cpu[f"{role}_cpu_user_s"]), 3),
             "cpu_system_s_last_sample": round(float(last_cpu[f"{role}_cpu_system_s"]), 3),
+            "cpu_total_s_first_sample_cumulative": round(first_cumulative, 3),
+            "cpu_total_s_last_sample_cumulative": round(last_cumulative, 3),
             "cpu_total_s_over_sample_window": round(cpu_total, 3),
+            "cpu_total_definition": "over_sample_window = last_sample_cumulative - first_sample_cumulative; avg_cpu_pct uses this window delta. last_sample_cumulative is cumulative since process creation at the last psutil sample (first sample can be non-zero, e.g. ASR 0.125 s).",
             "sample_window_s": round(wall_s, 3),
             "avg_cpu_pct_of_one_core_over_window": round(cpu_total / wall_s * 100.0, 1) if wall_s > 0 else None,
             "max_num_threads": max(int(s.get(f"{role}_num_threads") or 0) for s in rows),
@@ -1126,6 +1165,9 @@ def run_residency(args: argparse.Namespace) -> int:
             "sample_count": len(gpu_samples),
             "sampler_interval_ms_target": args.sampler_interval_ms,
             "measurement": "whole-GPU nvidia-smi memory.used/free from a sampler thread plus stage snapshots; shared machine has non-benchmark GPU clients, so used includes them and delta is a coarse signal",
+            "gpu_free_field_definition": "gpu_free_mib is the raw nvidia-smi memory.free field (not total-used); nvidia-smi memory.used+memory.free can be below total due to reserved/unreported MiB. Upstream ASR stats' vram.free_mib is derived as total_mib - system_used_mib and is a different number; never mix them. Target checks use memory.used only.",
+            "peak_definition": "whole_gpu_used_peak_mib is the maximum observed on the sampler grid (~sampler_interval_ms_target; actual start spacing can be longer due to query overhead). Sub-interval spikes cannot be excluded; this is an observed peak, not an exact instantaneous maximum.",
+            "sampling_alignment": "Each sample records mono_ms and stage before nvidia-smi is invoked; utc and psutil fields are read after it returns. Boundary rows may carry the previous stage label while including a just-spawned process. Newer evidence rows also record stage_at_query_end, gpu_query_done_mono_ms and gpu_query_latency_ms; stage_summary groups by the pre-query label for comparability with the original canonical evidence.",
         },
         "worker_self_report": {"ocr": ocr_self, "asr": asr_self},
         "process": {"psutil_sampler": {"ocr": proc_summary("ocr"), "asr": proc_summary("asr")}},
@@ -1146,6 +1188,7 @@ def run_residency(args: argparse.Namespace) -> int:
             "paths_display": cfg.display(),
             "env_requirements": ["HR_LOCAL_AUDIO_CACHE", "HR_AUDIO_CUDA_LIBS_DIR", "optional HR_LOCAL_OCR_MODEL_DIR/HR_OCR_PYTHON/HR_AUDIO_PYTHON"],
             "ocr_budget_mib": cfg.ocr_budget_mib, "asr_budget_mib": cfg.asr_budget_mib,
+            "asr_transport": cfg.asr_transport,
             "alt_rounds": args.alt_rounds, "concurrent_rounds": args.conc_rounds, "warmup": args.warmup,
             "sampler_interval_ms_target": args.sampler_interval_ms,
             "request_timeout_s": args.request_timeout_s, "ready_timeout_s": args.ready_timeout_s,
@@ -1217,7 +1260,8 @@ def run_residency(args: argparse.Namespace) -> int:
     samples_csv = out_dir / f"samples-{cfg.tag}.csv"
     sample_fields = ["utc", "mono_ms", "stage", "gpu_used_mib", "gpu_free_mib", "gpu_util_pct", "gpu_total_mib",
                      "ocr_pid", "ocr_rss_mib", "ocr_cpu_user_s", "ocr_cpu_system_s", "ocr_num_threads",
-                     "asr_pid", "asr_rss_mib", "asr_cpu_user_s", "asr_cpu_system_s", "asr_num_threads"]
+                     "asr_pid", "asr_rss_mib", "asr_cpu_user_s", "asr_cpu_system_s", "asr_num_threads",
+                     "utc_capture_lag_ms", "stage_at_query_end", "gpu_query_done_mono_ms", "gpu_query_latency_ms"]
     with open(samples_csv, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=sample_fields, extrasaction="ignore")
         writer.writeheader()
@@ -1403,6 +1447,8 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--asr-budget-mib", type=int, default=3072)
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     parser.add_argument("--tag", default=DEFAULT_TAG)
+    parser.add_argument("--asr-transport", choices=["upstream", "driver"], default="upstream",
+                        help="ASR worker for residency: 'upstream' = fixed serve-jsonl (default after merge 178e43d9); 'driver' = pre-fix additive driver used for the original canonical run")
 
 
 def main() -> int:

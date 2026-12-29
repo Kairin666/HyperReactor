@@ -6,6 +6,8 @@ param(
     [int]$ConcRounds = 30,
     [int]$Warmup = 1,
     [string]$Tag = '2026-12-29',
+    [ValidateSet('upstream','driver')]
+    [string]$AsrTransport = 'upstream',
     [switch]$SkipUpstreamProbe
 )
 $ErrorActionPreference = 'Stop'
@@ -14,10 +16,12 @@ if (-not $env:HR_AUDIO_CUDA_LIBS_DIR) { throw 'Set HR_AUDIO_CUDA_LIBS_DIR to the
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location $repo
 try {
-    python tools/local_combo/combo_bench.py residency --alt-rounds $AltRounds --conc-rounds $ConcRounds --warmup $Warmup --tag $Tag
+    # default -AsrTransport upstream uses the fixed serve-jsonl (178e43d9+);
+    # pass -AsrTransport driver to reproduce the pre-fix 617c1892 canonical evidence.
+    python tools/local_combo/combo_bench.py residency --asr-transport $AsrTransport --alt-rounds $AltRounds --conc-rounds $ConcRounds --warmup $Warmup --tag $Tag
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     if (-not $SkipUpstreamProbe) {
-        python tools/local_combo/upstream_serve_jsonl_probe.py --tag $Tag
+        python tools/local_combo/post_fix_verify.py --tag $Tag
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     python tools/local_combo/combo_bench.py refusals --tag $Tag

@@ -1,0 +1,450 @@
+{
+ "evidence": "local_combo_gpu_budget_refusals",
+ "schema": "hyperreactor.local_combo.refusals/1",
+ "generated_at_utc": "2026-12-29T17:08:45.940Z",
+ "host": {
+  "platform": "Windows-11-10.0.26200-SP0",
+  "python": "3.14.4"
+ },
+ "config_display": {
+  "audio_cache": "<HR_LOCAL_AUDIO_CACHE>",
+  "cuda_libs_dir": "<HR_AUDIO_CUDA_LIBS_DIR>",
+  "ocr_model_dir": "~/.EasyOCR/model",
+  "ocr_python": "python",
+  "audio_python": "<HR_AUDIO_CACHE>/venv/.../python",
+  "wav": "<HR_LOCAL_AUDIO_CACHE>/audio/sapi-en-open-settings.wav",
+  "ocr_budget_mib": 1024,
+  "asr_budget_mib": 3072
+ },
+ "cases": [
+  {
+   "case": "asr_gpu_budget_64mib",
+   "role": "asr",
+   "budget_mib": 64,
+   "why": "declared ASR GPU budget below conservative tiny requirement (512 MiB)",
+   "argv_display": [
+    "<HR_LOCAL_AUDIO_CACHE>\\venv\\Scripts\\python.exe",
+    "-m",
+    "local_audio",
+    "serve-jsonl",
+    "--asr",
+    "faster-whisper",
+    "--device",
+    "cuda",
+    "--model",
+    "tiny",
+    "--cache-dir",
+    "<HR_LOCAL_AUDIO_CACHE>",
+    "--cuda-libs-dir",
+    "<HR_AUDIO_CUDA_LIBS_DIR>",
+    "--language",
+    "en",
+    "--gpu-budget-mib",
+    "64"
+   ],
+   "env_extra": {},
+   "cwd_display": "<REPO>\\tools\\local_audio",
+   "started_utc": "2026-12-29T17:08:11.901Z",
+   "elapsed_ms": 264.5,
+   "exit_code": 4,
+   "expected_exit_codes": [
+    4
+   ],
+   "expected_codes": [
+    "budget_below_required"
+   ],
+   "observed_error_codes": [
+    "budget_below_required"
+   ],
+   "typed_refusal": true,
+   "ready_seen": false,
+   "success_result_seen": false,
+   "cpu_fallback_observed": false,
+   "timed_out": false,
+   "pass": true,
+   "responses": [
+    {
+     "event": "error",
+     "error": "asr_error",
+     "code": "budget_below_required",
+     "details": {
+      "gpu_checked": true,
+      "device": "cuda",
+      "model": "tiny",
+      "required_min_mib": 512,
+      "gpu_budget_mib": 64,
+      "measurement": "conservative pre-load threshold; not a measured footprint for larger models",
+      "used_mib": 1063,
+      "total_mib": 8188,
+      "free_mib": 7125,
+      "refused": true,
+      "reason": "budget_below_required"
+     }
+    }
+   ],
+   "non_json_stdout": [],
+   "stderr_tail": [],
+   "gpu_before": {
+    "used_mib": 1063.0,
+    "free_mib": 6894.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:11.901Z"
+   },
+   "gpu_after": {
+    "used_mib": 1063.0,
+    "free_mib": 6894.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:12.618Z"
+   }
+  },
+  {
+   "case": "asr_gpu_budget_omitted",
+   "role": "asr",
+   "budget_mib": null,
+   "why": "device=cuda without an explicit positive GPU budget",
+   "argv_display": [
+    "<HR_LOCAL_AUDIO_CACHE>\\venv\\Scripts\\python.exe",
+    "-m",
+    "local_audio",
+    "serve-jsonl",
+    "--asr",
+    "faster-whisper",
+    "--device",
+    "cuda",
+    "--model",
+    "tiny",
+    "--cache-dir",
+    "<HR_LOCAL_AUDIO_CACHE>",
+    "--cuda-libs-dir",
+    "<HR_AUDIO_CUDA_LIBS_DIR>",
+    "--language",
+    "en"
+   ],
+   "env_extra": {},
+   "cwd_display": "<REPO>\\tools\\local_audio",
+   "started_utc": "2026-12-29T17:08:12.680Z",
+   "elapsed_ms": 209.9,
+   "exit_code": 4,
+   "expected_exit_codes": [
+    4
+   ],
+   "expected_codes": [
+    "gpu_budget_required"
+   ],
+   "observed_error_codes": [
+    "gpu_budget_required"
+   ],
+   "typed_refusal": true,
+   "ready_seen": false,
+   "success_result_seen": false,
+   "cpu_fallback_observed": false,
+   "timed_out": false,
+   "pass": true,
+   "responses": [
+    {
+     "event": "error",
+     "error": "asr_error",
+     "code": "gpu_budget_required",
+     "details": {
+      "device": "cuda",
+      "model": "tiny",
+      "required_min_mib": 512,
+      "gpu_budget_mib": null
+     }
+    }
+   ],
+   "non_json_stdout": [],
+   "stderr_tail": [],
+   "gpu_before": {
+    "used_mib": 1063.0,
+    "free_mib": 6894.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:12.680Z"
+   },
+   "gpu_after": {
+    "used_mib": 1071.0,
+    "free_mib": 6886.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:13.343Z"
+   }
+  },
+  {
+   "case": "asr_hidden_cuda",
+   "role": "asr",
+   "budget_mib": 3072,
+   "why": "CUDA hidden from the process: CUDA request must fail typed, never continue on CPU",
+   "argv_display": [
+    "<HR_LOCAL_AUDIO_CACHE>\\venv\\Scripts\\python.exe",
+    "-m",
+    "local_audio",
+    "serve-jsonl",
+    "--asr",
+    "faster-whisper",
+    "--device",
+    "cuda",
+    "--model",
+    "tiny",
+    "--cache-dir",
+    "<HR_LOCAL_AUDIO_CACHE>",
+    "--cuda-libs-dir",
+    "<HR_AUDIO_CUDA_LIBS_DIR>",
+    "--language",
+    "en",
+    "--gpu-budget-mib",
+    "3072"
+   ],
+   "env_extra": {
+    "CUDA_VISIBLE_DEVICES": "-1"
+   },
+   "cwd_display": "<REPO>\\tools\\local_audio",
+   "started_utc": "2026-12-29T17:08:13.418Z",
+   "elapsed_ms": 368.2,
+   "exit_code": 4,
+   "expected_exit_codes": [
+    4
+   ],
+   "expected_codes": [
+    "cuda_unavailable",
+    "cuda_runtime_unavailable"
+   ],
+   "observed_error_codes": [
+    "cuda_unavailable"
+   ],
+   "typed_refusal": true,
+   "ready_seen": false,
+   "success_result_seen": false,
+   "cpu_fallback_observed": false,
+   "timed_out": false,
+   "pass": true,
+   "responses": [
+    {
+     "event": "error",
+     "error": "asr_error",
+     "code": "cuda_unavailable",
+     "details": {
+      "device": "cuda"
+     }
+    }
+   ],
+   "non_json_stdout": [],
+   "stderr_tail": [],
+   "gpu_before": {
+    "used_mib": 1071.0,
+    "free_mib": 6886.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:13.418Z"
+   },
+   "gpu_after": {
+    "used_mib": 1063.0,
+    "free_mib": 6894.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:14.247Z"
+   }
+  },
+  {
+   "case": "ocr_vram_budget_64mib",
+   "role": "ocr",
+   "budget_mib": 64,
+   "why": "real EasyOCR model load under a 64 MiB per-process CUDA allocator cap",
+   "argv_display": [
+    "python",
+    "<REPO>\\tools\\local_ocr\\ocr_worker.py",
+    "--vram-budget-mib",
+    "64",
+    "--model-dir",
+    "~/.EasyOCR/model",
+    "--languages",
+    "ch_sim,en"
+   ],
+   "env_extra": {},
+   "cwd_display": "<REPO>",
+   "started_utc": "2026-12-29T17:08:14.309Z",
+   "elapsed_ms": 12779.8,
+   "exit_code": 6,
+   "expected_exit_codes": [
+    6
+   ],
+   "expected_codes": [
+    "cuda_oom"
+   ],
+   "observed_error_codes": [
+    "cuda_oom"
+   ],
+   "typed_refusal": true,
+   "ready_seen": false,
+   "success_result_seen": false,
+   "cpu_fallback_observed": false,
+   "timed_out": false,
+   "pass": true,
+   "responses": [
+    {
+     "type": "error",
+     "code": "cuda_oom",
+     "message": "CUDA out of memory. Tried to allocate 18.00 MiB. GPU 0 has a total capacity of 8.00 GiB of which 6.88 GiB is free. 64.00 MiB allowed; Of the allocated memory 48.07 MiB is allocated by PyTorch, and 13.93 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for M",
+     "details": {
+      "budget_mib": 64,
+      "phase": "model_load"
+     }
+    }
+   ],
+   "non_json_stdout": [],
+   "stderr_tail": [],
+   "gpu_before": {
+    "used_mib": 1063.0,
+    "free_mib": 6894.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:14.309Z"
+   },
+   "gpu_after": {
+    "used_mib": 1063.0,
+    "free_mib": 6894.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:27.539Z"
+   }
+  },
+  {
+   "case": "ocr_vram_budget_100000mib",
+   "role": "ocr",
+   "budget_mib": 100000,
+   "why": "declared OCR budget above total/free GPU memory: preflight refusal before model load",
+   "argv_display": [
+    "python",
+    "<REPO>\\tools\\local_ocr\\ocr_worker.py",
+    "--vram-budget-mib",
+    "100000",
+    "--model-dir",
+    "~/.EasyOCR/model",
+    "--languages",
+    "ch_sim,en"
+   ],
+   "env_extra": {},
+   "cwd_display": "<REPO>",
+   "started_utc": "2026-12-29T17:08:27.586Z",
+   "elapsed_ms": 7773.3,
+   "exit_code": 3,
+   "expected_exit_codes": [
+    3
+   ],
+   "expected_codes": [
+    "vram_insufficient"
+   ],
+   "observed_error_codes": [
+    "vram_insufficient"
+   ],
+   "typed_refusal": true,
+   "ready_seen": false,
+   "success_result_seen": false,
+   "cpu_fallback_observed": false,
+   "timed_out": false,
+   "pass": true,
+   "responses": [
+    {
+     "type": "error",
+     "code": "vram_insufficient",
+     "message": "free VRAM 7106.0 MiB is below the declared budget 100000 MiB",
+     "details": {
+      "budget_mib": 100000,
+      "free_mib": 7106.0,
+      "total_mib": 8187.5
+     }
+    }
+   ],
+   "non_json_stdout": [],
+   "stderr_tail": [],
+   "gpu_before": {
+    "used_mib": 1063.0,
+    "free_mib": 6894.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:27.586Z"
+   },
+   "gpu_after": {
+    "used_mib": 1063.0,
+    "free_mib": 6894.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:35.818Z"
+   }
+  },
+  {
+   "case": "ocr_hidden_cuda",
+   "role": "ocr",
+   "budget_mib": 1024,
+   "why": "CUDA hidden from torch: CUDA-only worker must refuse, not run EasyOCR on CPU",
+   "argv_display": [
+    "python",
+    "<REPO>\\tools\\local_ocr\\ocr_worker.py",
+    "--vram-budget-mib",
+    "1024",
+    "--model-dir",
+    "~/.EasyOCR/model",
+    "--languages",
+    "ch_sim,en"
+   ],
+   "env_extra": {
+    "CUDA_VISIBLE_DEVICES": "-1"
+   },
+   "cwd_display": "<REPO>",
+   "started_utc": "2026-12-29T17:08:35.881Z",
+   "elapsed_ms": 9601.1,
+   "exit_code": 2,
+   "expected_exit_codes": [
+    2
+   ],
+   "expected_codes": [
+    "cuda_unavailable"
+   ],
+   "observed_error_codes": [
+    "cuda_unavailable"
+   ],
+   "typed_refusal": true,
+   "ready_seen": false,
+   "success_result_seen": false,
+   "cpu_fallback_observed": false,
+   "timed_out": false,
+   "pass": true,
+   "responses": [
+    {
+     "type": "error",
+     "code": "cuda_unavailable",
+     "message": "torch.cuda.is_available() is false; CPU OCR fallback is not permitted",
+     "details": {}
+    }
+   ],
+   "non_json_stdout": [],
+   "stderr_tail": [],
+   "gpu_before": {
+    "used_mib": 1063.0,
+    "free_mib": 6894.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:35.881Z"
+   },
+   "gpu_after": {
+    "used_mib": 1063.0,
+    "free_mib": 6894.0,
+    "utilization_gpu_pct": 0.0,
+    "total_mib": 8188.0,
+    "utc": "2026-12-29T17:08:45.934Z"
+   }
+  }
+ ],
+ "summary": {
+  "generated_at_utc": "2026-12-29T17:08:45.940Z",
+  "cases_total": 6,
+  "cases_passed": 6,
+  "all_passed": true,
+  "cpu_fallback_observed_in_any_case": false,
+  "any_ready_emitted": false,
+  "any_success_result_emitted": false,
+  "note": "All cases are real worker process launches with stdin closed after start; a refused start emits a typed error JSON and exits non-zero. No CPU retry or fallback run was observed."
+ }
+}

@@ -78,6 +78,15 @@ def image_tokens(width: int, height: int, detail: str) -> int:
     return int(min(img["cap"], math.ceil(value - 1e-9)))
 
 
+def value_counts(values: list[float]) -> dict[str, int]:
+    """Exact per-value frequencies (JSON object keys are strings)."""
+    counts: dict[str, int] = {}
+    for value in values:
+        key = str(int(value)) if isinstance(value, (int, float)) and float(value).is_integer() else str(value)
+        counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: float(kv[0])))
+
+
 def summarize(values: list[float]) -> dict[str, Any]:
     if not values:
         return {"n": 0, "min": None, "mean": None, "p50": None, "p95": None, "p99": None, "max": None}
@@ -294,8 +303,17 @@ def main() -> int:
         "formula_checks": formula_checks(),
         "local_measured": {
             "requests_used": {"ocr": len(ocr_rows), "asr": len(asr_rows), "excluded_warmup": len(run.get("warmups", []))},
-            "ocr_structured_payload": {"description": "compact JSON of sanitized ocr.result signal payload (kind/operator/generation/expires_at_ms/width/height/regions with text, bbox, confidence)", "summary": ocr_summary},
-            "asr_final_transcript": {"description": "space-joined final transcript text; plus the finals JSON array as structured cross-check", "summary": asr_summary},
+            "ocr_structured_payload": {
+                "description": "compact JSON of sanitized ocr.result signal payload (kind/operator/generation/expires_at_ms/width/height/regions with text, bbox, confidence)",
+                "summary": ocr_summary,
+                "value_counts": {k: value_counts(ocr_agg[k]) for k in ("payload_chars", "payload_utf8_bytes", "payload_text_tokens", "payload_chars_over_4")},
+                "note": "Token counts are identical across all 50 OCR requests; chars/bytes vary slightly with generation/expires_at_ms digit width. Use medians for size and the all-identical token count; do not call every payload byte-identical.",
+            },
+            "asr_final_transcript": {
+                "description": "space-joined final transcript text; plus the finals JSON array as structured cross-check",
+                "summary": asr_summary,
+                "value_counts": {k: value_counts(asr_agg[k]) for k in ("final_text_chars", "final_text_utf8_bytes", "final_text_tokens", "final_text_chars_over_4")},
+            },
             "representative_ocr_payload_example_chars": local_rows[0]["payload_chars"] if local_rows else None,
             "representative_asr_text": asr_rows[0]["final_text"] if asr_rows else None,
         },
@@ -325,10 +343,16 @@ def main() -> int:
         writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(local_rows)
+    def out_label(path: Path) -> str:
+        try:
+            return str(path.resolve().relative_to(REPO_ROOT.resolve()))
+        except ValueError:
+            return str(path)
+
     print(json.dumps({
         "ok": True,
-        "token_estimate": str(json_path.relative_to(REPO_ROOT)),
-        "csv": str(csv_path.relative_to(REPO_ROOT)),
+        "token_estimate": out_label(json_path),
+        "csv": out_label(csv_path),
         "local_medians": {
             "ocr_payload_repo_tokens": ocr_summary["payload_text_tokens"]["p50"],
             "ocr_payload_chars_over_4": ocr_summary["payload_chars_over_4"]["p50"],

@@ -148,7 +148,24 @@
      "p99": 19.0,
      "max": 19.0
     }
-   }
+   },
+   "value_counts": {
+    "payload_chars": {
+     "678": 8,
+     "679": 42
+    },
+    "payload_utf8_bytes": {
+     "686": 8,
+     "687": 42
+    },
+    "payload_text_tokens": {
+     "197": 50
+    },
+    "payload_chars_over_4": {
+     "170": 50
+    }
+   },
+   "note": "Token counts are identical across all 50 OCR requests; chars/bytes vary slightly with generation/expires_at_ms digit width. Use medians for size and the all-identical token count; do not call every payload byte-identical."
   },
   "asr_final_transcript": {
    "description": "space-joined final transcript text; plus the finals JSON array as structured cross-check",
@@ -206,6 +223,20 @@
      "p95": 25.0,
      "p99": 25.0,
      "max": 25.0
+    }
+   },
+   "value_counts": {
+    "final_text_chars": {
+     "54": 50
+    },
+    "final_text_utf8_bytes": {
+     "54": 50
+    },
+    "final_text_tokens": {
+     "16": 50
+    },
+    "final_text_chars_over_4": {
+     "14": 50
     }
    }
   },

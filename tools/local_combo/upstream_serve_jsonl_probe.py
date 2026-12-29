@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Raw counterexample: unmodified upstream `python -m local_audio serve-jsonl` with two consecutive transcribes.
+"""Raw two-consecutive-transcribe probe of the currently checked-out upstream CLI.
 
-The first transcribe succeeds; run_wav() ends in worker.finish() ->
-pipeline.flush(), which closes the pipeline/VAD.  The second transcribe op
-therefore returns {"event":"error","code":"PipelineClosedError"}.  The upstream
-tool was not modified (task constraint); co-residency measurement uses the
-additive asr_resident_driver.py in this directory.
+History: on the pre-fix 617c1892 branch this produced the committed raw
+counterexample upstream-serve-jsonl-two-transcribes-2026-12-29.json (first
+transcribe succeeds; second returns PipelineClosedError because the flushed
+pipeline was reused).  After merging 178e43d9 the same unmodified CLI now
+returns two transcribe_result successes from one resident backend.  To avoid
+overwriting the historical pre-fix evidence, the default output name here is
+upstream-serve-jsonl-two-transcribes-repro-<tag>.json; pass --output-name to
+choose another name.  The richer fixed-vs-driver comparison lives in
+post_fix_verify.py.
 
 No usernames/paths are embedded; paths come from args or the HR_* env vars.
 """
@@ -27,6 +31,7 @@ from combo_bench import Config, DEFAULT_OUT_DIR, DEFAULT_TAG, add_common_args, w
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     add_common_args(ap)
+    ap.add_argument("--output-name", default=None, help="evidence JSON file name inside --out-dir (default upstream-serve-jsonl-two-transcribes-repro-<tag>.json)")
     args = ap.parse_args()
     cfg = Config(args)
     argv = cfg.asr_upstream_argv(cfg.asr_budget_mib)
@@ -74,11 +79,11 @@ def main() -> int:
             entry["stats_process"] = r["stats"].get("process")
         summary_responses.append(entry)
     evidence = {
-        "evidence": "upstream_serve_jsonl_two_transcribe_counterexample",
+        "evidence": "upstream_serve_jsonl_two_transcribe_probe",
         "schema": "hyperreactor.local_combo.upstream_probe/1",
         "argv_display": cfg.argv_display(argv),
         "cwd_display": "tools/local_audio",
-        "note": "unmodified upstream CLI; same process, two consecutive transcribe ops; the first succeeds, the second fails because the pipeline was closed by the first finish()",
+        "note": "unmodified upstream CLI; same process, two consecutive transcribe ops. On pre-fix 617c1892 the first succeeds and the second fails with PipelineClosedError because the flushed pipeline was reused; after merge 178e43d9 both succeed in one resident backend.",
         "stdout_responses": responses,
         "stdout_summary": summary_responses,
         "non_json_stdout": nonjson,
@@ -90,7 +95,8 @@ def main() -> int:
     }
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"upstream-serve-jsonl-two-transcribes-{cfg.tag}.json"
+    output_name = args.output_name or f"upstream-serve-jsonl-two-transcribes-repro-{cfg.tag}.json"
+    path = out_dir / output_name
     cleaned = cfg.scrub_obj(evidence)
     text = json.dumps(cleaned, ensure_ascii=False, indent=1) + "\n"
     assert str(Path.home()) not in text
