@@ -47,6 +47,20 @@
 | Harness 侧 RSI | 将 Trigger 编辑、程序版本和模型选择作为可回滚候选。固定预算并保留独立留出任务，多轮检验改进过程。一次成功或缓存命中不足以证明持续改进。 |
 | 具身接口 | 从模拟传感器和执行器开始。明确时间基准、坐标系、单位、观测时效、停止方式及回执含义。分开记录命令送达、设备确认和传感器观测到的结果。 |
 
+### 试用一个程序候选，核对采纳与回滚
+
+从仓库根目录运行[程序选择示例](../../kernel/examples/evaluate_program_routes.rs)。
+
+```sh
+cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example evaluate_program_routes
+```
+
+示例在临时 Host 内让 Ring1 程序逐条调用同一个 Ring2 Trigger。候选程序只收到前景变化量与背景噪声。评分器保留标签，每次比较给当前程序和候选各 4 条校准样本、4 条留出样本。两次试用的留出集互不重叠。每条样本只允许一次调用，按轮检查两端实际启动和完成的程序。这里固定的是调用次数，未比较耗时或算力成本。
+
+输出两行 JSON。只有校准正确数提高、留出正确数不降且留出误报不增加，才保留候选。第一行的灵敏阈值把校准正确数从 3 提到 4，却在留出集多报两次。评分器恢复原程序及其版本，Trigger 的配置版本前进到 3。第二行的去噪规则通过比较，配置版本前进到 4。两次决定后均另发一次不计分的调用确认当前路由。测试还覆盖错误程序版本和过期回滚请求。
+
+两个候选与数据均预先固定。这个例子验证 Harness 的评估和撤回流程，持续改进仍需独立任务、候选生成与多轮复验。
+
 ### 离线复验长任务与可选实时层
 
 在仓库根目录运行 `cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness`。[示例](../../kernel/examples/composable_harness.rs)让 Ring0 的脚本模型保持输出流打开。独立的低权限入口通过 `VoiceGate` 接收两条合成文本，核对重复输入、回复提交和第二轮读到的第一轮回复。基础和叠加模式的并发上限分别是 2 和 3，都为语音保留 1 个名额。
