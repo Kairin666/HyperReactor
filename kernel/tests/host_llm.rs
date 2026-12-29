@@ -3320,6 +3320,8 @@ fn a_pending_external_request_is_visible_and_spends_nothing_until_refund() {
     // The real refund wakes and starts the one retained opportunity once.
     fixture.now = start + 60_000_000;
     let refund = fixture.now;
+    assert_eq!(fixture.host.kernel().pending_event_deadline_us(second), Some(refund));
+    assert_eq!(fixture.host.next_wake_us(), Some(refund));
     fixture.host.step(refund);
     assert_eq!(transport.streams(), 2, "the refund starts the pending request");
     assert_eq!(
@@ -3356,6 +3358,59 @@ fn a_pending_external_request_is_visible_and_spends_nothing_until_refund() {
         llm::cancel_round(&mut fixture.host, id, "done", fixture.now);
     }
     fixture.settle();
+}
+
+#[test]
+fn pending_external_requests_wake_once_after_each_inclusive_deadline() {
+    let transport = ManualTransport::default();
+    let mut config = HostConfig::default();
+    config.tools.enabled = false;
+    config.concurrency.admission = Some(AdmissionConfig {
+        base_rpm: 60, hard_rpm: 60, voice_rpm: 0, concurrency: 1, voice_slots: 0,
+    });
+    let clock = Arc::new(ManualClock::new(NOW));
+    let mut f = Fixture::manual_with_config(transport.clone(), clock.clone(), config);
+    let mut register = |slot, channel: &str| {
+        let mut trigger = model(Protocol::Functions);
+        trigger.source.external = Some(ExternalSpec { channel: channel.into() });
+        f.register(slot, Ring::Reactor, trigger)
+    };
+    register(0, "busy");
+    let b = register(1, "b");
+    let c = register(2, "c");
+    // Keep the only slot occupied while two requests arrive one microsecond apart.
+    let start = f.now + 123;
+    for (at, channel, started) in [(start, "busy", 1), (start + 1, "b", 0), (start + 2, "c", 0)] {
+        f.now = at;
+        clock.set(at);
+        assert_eq!(f.host.deliver(Event::ExternalChannel { channel: channel.into() }, at), started);
+        f.host.step(at);
+    }
+    let deadline = f.host.kernel().pending_event_deadline_us(b).unwrap();
+    assert_eq!(f.host.kernel().pending_event_deadline_us(c), Some(deadline + 1));
+    assert_eq!(f.host.next_wake_us(), Some(deadline));
+    let receipts = EventKind::Other("trigger.event".into());
+    for at in [deadline, deadline, deadline + 1, deadline + 2] {
+        f.now = at;
+        clock.set(at);
+        f.host.step(at);
+        assert_eq!(f.events(&receipts).len() as u64, at - deadline);
+        if at < deadline + 2 {
+            assert_eq!(f.host.next_wake_us(), Some(at + 1));
+        }
+    }
+    for (i, receipt) in f.events(&receipts).iter().enumerate() {
+        let handle = [b, c][i];
+        assert_eq!(receipt.trigger, Some(handle));
+        assert_eq!(receipt.at_us, deadline + 1 + i as u64);
+        assert_eq!(receipt.data["reason"], "pending_expired");
+        let ledger = f.host.kernel().event_ledger(handle).unwrap();
+        assert_eq!((ledger.pending, ledger.dropped, ledger.admitted), (0, 1, 0));
+    }
+    assert!(f.host.next_wake_us().is_none_or(|at| at > deadline + 3));
+    assert_eq!(f.host.kernel().admission_charges(), (1, 2));
+    assert_eq!(transport.streams(), 1);
+    cancel_all_manual_rounds(&mut f);
 }
 
 /// Two Periodic model Triggers due at the same `first_ms` instant.
