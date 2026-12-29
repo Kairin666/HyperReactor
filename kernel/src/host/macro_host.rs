@@ -3048,6 +3048,16 @@ impl StepHost for MacroStepHost<'_> {
                 detail: "the macro invocation was cancelled before the program call".to_owned(),
             });
         }
+        // A Macro turn may carry frame evidence inherited from the Program
+        // that started it (or from model assembly). Its program step is an
+        // outbound relay, not a fresh authority: enforce the inherited absolute
+        // deadline and scene generation at the Host boundary before selecting
+        // an endpoint or calling the kernel. Evidence-free Macro turns pass.
+        if !self.host.turn_frame_evidence_live(&self.caller, self.now) {
+            return Err(StepError::Rejected {
+                detail: "stale_frame_evidence: the inherited frame evidence is no longer live".to_owned(),
+            });
+        }
         self.record_ticket(&request.step, request.ticket);
         self.ensure_live(request.rights | Rights::SIGNAL)?;
         let function = if request.function.is_empty() {
@@ -3120,6 +3130,15 @@ impl StepHost for MacroStepHost<'_> {
         if request.cancellation.cancelled() {
             return Err(StepError::Rejected {
                 detail: "the macro invocation was cancelled before the signal".to_owned(),
+            });
+        }
+        // Same inherited-evidence boundary as the macro program step: directed
+        // handle signals and named broadcasts must both be refused before any
+        // kernel lookup, admission or child dispatch once the inherited hard
+        // deadline or scene generation is stale. No evidence means no change.
+        if !self.host.turn_frame_evidence_live(&self.caller, self.now) {
+            return Err(StepError::Rejected {
+                detail: "stale_frame_evidence: the inherited frame evidence is no longer live".to_owned(),
             });
         }
         self.record_ticket(&request.step, request.ticket);

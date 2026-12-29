@@ -1048,12 +1048,15 @@ impl Host {
     /// earliest issuance generation and any scene-generation move all refuse
     /// frame-carrying capabilities before they can act or delegate again. A
     /// fresh read after a move keeps the old generation, so it never re-arms.
-    fn program_evidence_live(&self, id: super::RoundId, turn: &crate::Turn, now: u64) -> bool {
+    pub(crate) fn turn_frame_evidence_live(&self, turn: &crate::Turn, now: u64) -> bool {
         !turn.action_deadline_us().is_some_and(|deadline| now >= deadline)
             && turn
                 .evidence_generation()
                 .is_none_or(|generation| generation == self.scene.generation)
-            && !self.change_sample_moved(id)
+    }
+
+    fn program_evidence_live(&self, id: super::RoundId, turn: &crate::Turn, now: u64) -> bool {
+        self.turn_frame_evidence_live(turn, now) && !self.change_sample_moved(id)
     }
 }
 

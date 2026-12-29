@@ -627,13 +627,13 @@ impl Kernel {
         // just its capture-age deadline: validity and inherited deadlines from
         // an upstream call are both already folded into action_deadline_us.
         let effective_deadline = caller.action_deadline_us();
-        // A Program that already spent frame evidence cannot evade its hard
-        // deadline by issuing a plain call with no frame resource. Resource
-        // calls keep their existing gate; evidence-free RPC/model paths do not
-        // enter this branch.
-        let tainted_program = caller.has_frame_evidence()
-            && matches!(caller.target(), Target::Program(_) | Target::Function(_));
-        if (resource.is_some() || tainted_program)
+        // Any invocation that carries frame evidence is tainted, whichever
+        // target kind owns its current turn (Program, Function, Kernel, Macro
+        // or LLM). It cannot evade the inherited hard deadline by issuing a
+        // plain call with no frame resource. Evidence-free RPC/model paths do
+        // not enter this branch.
+        let tainted_caller = caller.has_frame_evidence();
+        if (resource.is_some() || tainted_caller)
             && effective_deadline.is_some_and(|deadline| now >= deadline)
         {
             return None;
@@ -686,11 +686,12 @@ impl Kernel {
         }
         let mut child = deliver(self)?;
         // A delegated frame carries the caller's evidence. So does any plain
-        // Program call issued by a tainted invocation: the child inherits the
+        // call issued by a tainted invocation, including Macro/LLM turns that
+        // relay an inherited Program capability: the child inherits the
         // earliest capture anchor, absolute action deadline and issuance
         // generation, never a later or weaker value. Evidence-free callers do
         // not enter this propagation path.
-        if resource.is_some() || tainted_program {
+        if resource.is_some() || tainted_caller {
             propagate_caller_evidence(caller, &mut child, issued_generation);
         }
         if resource.is_some() {
@@ -1057,5 +1058,61 @@ mod tests {
             !kernel.frame_argument_live(&tainted, T, Some(2)),
             "fresh attach cannot re-arm a round tainted by old-scene evidence"
         );
+    }
+
+    #[test]
+    fn inherited_evidence_uses_minima_and_never_clears_a_childs_earlier_evidence() {
+        let mut kernel = Kernel::new(1);
+        let source = kernel.register(0, Rights::ALL).unwrap();
+        let parent = turn(
+            source,
+            None,
+            T + 20 * MS,
+            Some(T + 20 * MS),
+            Some(T + 900 * MS),
+            Some(2),
+            None,
+        );
+        let mut fresh = turn(source, None, T + 20 * MS, None, None, None, None);
+        propagate_caller_evidence(&parent, &mut fresh, parent.evidence_generation());
+        assert_eq!(fresh.evidence_us(), Some(T + 20 * MS));
+        assert_eq!(fresh.evidence_deadline_us(), Some(T + 900 * MS));
+        assert_eq!(fresh.evidence_generation(), Some(2));
+
+        let mut earlier = turn(
+            source,
+            None,
+            T,
+            Some(T),
+            Some(T + 400 * MS),
+            Some(1),
+            None,
+        );
+        let parent_late = turn(
+            source,
+            None,
+            T + 20 * MS,
+            Some(T + 20 * MS),
+            Some(T + 900 * MS),
+            Some(2),
+            None,
+        );
+        propagate_caller_evidence(&parent_late, &mut earlier, parent_late.evidence_generation());
+        assert_eq!(earlier.evidence_us(), Some(T), "a later parent never replaces an earlier anchor");
+        assert_eq!(earlier.evidence_deadline_us(), Some(T + 400 * MS), "a later parent never extends the child deadline");
+        assert_eq!(earlier.evidence_generation(), Some(1), "a later parent never raises an earlier generation");
+
+        let child_only = turn(
+            source,
+            None,
+            T + 20 * MS,
+            Some(T + 10 * MS),
+            Some(T + 300 * MS),
+            Some(1),
+            None,
+        );
+        propagate_caller_evidence(&parent_late, &mut child_only, parent_late.evidence_generation());
+        assert_eq!(child_only.evidence_deadline_us(), Some(T + 300 * MS));
+        assert_eq!(child_only.evidence_generation(), Some(1));
     }
 }

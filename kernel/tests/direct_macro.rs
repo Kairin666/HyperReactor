@@ -2024,3 +2024,289 @@ fn direct_macro_named_signal_partial_adopts_child_and_releases_every_slot() {
     );
     assert_eq!(rig.host.last_macro_result(caller).unwrap()["kind"], "failed");
 }
+
+#[test]
+fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
+    use hyperreactor_kernel::{
+        contract::config::ExternalSpec,
+        media::frame::StoredFrame,
+        roi::Roi,
+        tools::Action,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let gate = Arc::new(AtomicBool::new(false));
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let target_status = Arc::new(Mutex::new(Vec::<String>::new()));
+    let limits = ProgramLimits {
+        concurrency: NonZeroUsize::MAX,
+        pending_per_trigger: NonZeroUsize::new(128).unwrap(),
+        default: ProgramPolicy::Ordered,
+        rights: Rights::ALL,
+    };
+    let mut programs = ProgramRegistry::new();
+    let parent_log = log.clone();
+    let parent = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+        if ctx.latest_frame().is_none() {
+            return Err("the tainted Program could not read the fresh latest frame".to_owned());
+        }
+        parent_log.lock().unwrap().push("parent:read".to_owned());
+        let delivered = ctx.signal("relay-to-macro", json!({"go": true}))
+            .map_err(|error| format!("{error:?}"))?;
+        parent_log.lock().unwrap().push(format!("parent:signal:{delivered}"));
+        Ok(())
+    });
+    programs.install(ProgramSpec::new(70, limits.clone()).entry(EntrySpec {
+        name: "run".to_owned(),
+        access: Access::Concurrent(NonZeroUsize::new(4).unwrap()),
+        default: ProgramPolicy::Parallel,
+        rights: Rights::ALL,
+        body: Body::Thread(parent),
+    }));
+    let wait_log = log.clone();
+    let wait_gate = gate.clone();
+    let waiter = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+        wait_log.lock().unwrap().push("wait:enter".to_owned());
+        while !wait_gate.load(Ordering::SeqCst) && !ctx.cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wait_log.lock().unwrap().push(format!("wait:release:cancelled={}", ctx.cancelled()));
+        ctx.reply(json!({"held": true}));
+        Ok(())
+    });
+    programs.install(ProgramSpec::new(71, limits.clone()).entry(EntrySpec {
+        name: "hold".to_owned(),
+        access: Access::Concurrent(NonZeroUsize::new(8).unwrap()),
+        default: ProgramPolicy::Parallel,
+        rights: Rights::ALL,
+        body: Body::Thread(waiter),
+    }));
+    let target_log = log.clone();
+    let target_results = target_status.clone();
+    let target = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+        target_log.lock().unwrap().push("target:ran".to_owned());
+        let status = match ctx.act(Action::Click { x: 12, y: 13 }) {
+            Ok(status) => format!("{status:?}"),
+            Err(error) => format!("{error:?}"),
+        };
+        target_results.lock().unwrap().push(format!("target:{status}"));
+        let _ = ctx.reply(json!({"ok": true}));
+        Ok(())
+    });
+    programs.install(ProgramSpec::new(41, limits).entry(EntrySpec {
+        name: "target".to_owned(),
+        access: Access::Concurrent(NonZeroUsize::new(8).unwrap()),
+        default: ProgramPolicy::Parallel,
+        rights: Rights::ALL,
+        body: Body::Thread(target),
+    }));
+
+    let mut macro_call = direct_trigger(Some(0), 30, None, "unused-call", "auto", 20, all_rights());
+    macro_call["source"] = json!({"kind": "signal", "signal": {"name": "relay-to-macro"}});
+    let mut macro_signal = direct_trigger(Some(1), 31, None, "unused-signal", "auto", 20, all_rights());
+    macro_signal["source"] = json!({"kind": "signal", "signal": {"name": "relay-to-macro"}});
+    let config = host_config(vec![macro_call, macro_signal]);
+    let mut rig = Rig::start_with_programs(&config, vec![], programs);
+    let macro_call_handle = rig.handle("T1");
+    let macro_signal_handle = rig.handle("T2");
+    let empty_effects = json!({"actions": [], "resources": [], "max_effects": 0, "allow_high_risk": false});
+    let call_def = macro_def(
+        "30", 1, json!([]), "bool",
+        json!([
+            {"id": "hold", "after": [], "rights": ["run", "signal"], "body": {"kind": "program", "program": "71", "function": "hold", "args": []}},
+            {"id": "relay", "after": ["hold"], "rights": ["run", "signal"], "body": {"kind": "program", "program": "41", "function": "target", "args": []}},
+            {"id": "ret", "after": ["relay"], "rights": [], "body": {"kind": "return", "value": true}}
+        ]),
+        json!(["run", "signal"]), empty_effects.clone(),
+    );
+    let signal_def = macro_def(
+        "31", 1, json!([]), "bool",
+        json!([
+            {"id": "hold", "after": [], "rights": ["run", "signal"], "body": {"kind": "program", "program": "71", "function": "hold", "args": []}},
+            {"id": "relay", "after": ["hold"], "rights": ["signal"], "body": {"kind": "signal", "route": "orders", "payload": {"go": true}}},
+            {"id": "ret", "after": ["relay"], "rights": [], "body": {"kind": "return", "value": true}}
+        ]),
+        json!(["run", "signal"]), empty_effects,
+    );
+    publish(&mut rig, &call_def, &[macro_call_handle]);
+    publish(&mut rig, &signal_def, &[macro_signal_handle]);
+
+    let mut parent_cfg = TriggerConfig::default();
+    parent_cfg.source.kind = SourceKind::External;
+    parent_cfg.source.external = Some(ExternalSpec { channel: "go".to_owned() });
+    parent_cfg.target.kind = TargetKind::Program;
+    parent_cfg.target.program = Some(ProgramRef { id: 70, version: None, function: "run".to_owned() });
+    parent_cfg.limits.max_fires = Some(20);
+    parent_cfg.limits.expires_at_us = Some(LATE);
+    parent_cfg.lifecycle.renew_mode = RenewMode::Auto;
+    rig.register_manual("P", 2, Ring::Reactor, Rights::ALL, parent_cfg);
+    let mut wait_cfg = TriggerConfig::default();
+    wait_cfg.source.kind = SourceKind::Signal;
+    wait_cfg.source.signal = Some(SignalSpec { name: "*".to_owned() });
+    wait_cfg.source.call_only = Some(true);
+    wait_cfg.target.kind = TargetKind::Program;
+    wait_cfg.target.program = Some(ProgramRef { id: 71, version: None, function: "hold".to_owned() });
+    wait_cfg.limits.max_fires = Some(20);
+    wait_cfg.limits.expires_at_us = Some(LATE);
+    wait_cfg.lifecycle.renew_mode = RenewMode::Auto;
+    rig.register_manual("Wait", 3, Ring::Reactor, Rights::ALL, wait_cfg);
+    let mut q_call_cfg = TriggerConfig::default();
+    q_call_cfg.source.kind = SourceKind::Signal;
+    q_call_cfg.source.signal = Some(SignalSpec { name: "*".to_owned() });
+    q_call_cfg.source.call_only = Some(true);
+    q_call_cfg.target.kind = TargetKind::Program;
+    q_call_cfg.target.program = Some(ProgramRef { id: 41, version: None, function: "target".to_owned() });
+    q_call_cfg.limits.max_fires = Some(20);
+    q_call_cfg.limits.expires_at_us = Some(LATE);
+    q_call_cfg.lifecycle.renew_mode = RenewMode::Auto;
+    rig.register_manual("QCall", 4, Ring::Reactor, Rights::ALL, q_call_cfg);
+    let mut q_signal_cfg = TriggerConfig::default();
+    q_signal_cfg.source.kind = SourceKind::Signal;
+    q_signal_cfg.source.signal = Some(SignalSpec { name: "orders".to_owned() });
+    q_signal_cfg.target.kind = TargetKind::Program;
+    q_signal_cfg.target.program = Some(ProgramRef { id: 41, version: None, function: "target".to_owned() });
+    q_signal_cfg.limits.max_fires = Some(20);
+    q_signal_cfg.limits.expires_at_us = Some(LATE);
+    q_signal_cfg.lifecycle.renew_mode = RenewMode::Auto;
+    rig.register_manual("QSig", 5, Ring::Reactor, Rights::ALL, q_signal_cfg);
+    let q_signal = rig.handle("QSig");
+
+    let captured_us = rig.now;
+    let fresh = Arc::new(StoredFrame {
+        id: 1,
+        width: 32,
+        height: 32,
+        pixels: vec![7; 32 * 32 * 4],
+        encoded: false,
+        captured_us,
+        sequence: 1,
+        scene: rig.host.scene().epoch,
+        geometry: Roi::new(0, 0, 32, 32).unwrap(),
+    });
+    rig.host.frames().publish_in_scene(fresh, rig.host.scene().generation);
+    assert_eq!(rig.start_delivery("go"), 1, "the tainted Program starts");
+    let deadline = captured_us + 1_000 * MS;
+    let wall = Instant::now() + Duration::from_secs(20);
+    while log.lock().unwrap().iter().filter(|line| line.as_str() == "wait:enter").count() < 2 {
+        assert!(Instant::now() < wall, "both Macro first steps did not reach the holding Program");
+        assert!(rig.now < deadline, "the first Macro relay must start before the inherited deadline");
+        rig.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let before = log.lock().unwrap().clone();
+    assert!(before.iter().any(|line| line == "parent:read"), "parent read frame evidence: {before:?}");
+    assert!(before.iter().any(|line| line == "parent:signal:2"), "both Macro subscribers received the tainted Program signal: {before:?}");
+    assert_eq!(before.iter().filter(|line| line.as_str() == "wait:enter").count(), 2, "Macro's inherited evidence reached its first Program call child: {before:?}");
+    assert!(target_status.lock().unwrap().is_empty(), "the post-deadline target has not run yet");
+
+    // Let both Macro invocations finish their first relay, then advance past the
+    // parent's capture deadline before they execute their second relay steps.
+    rig.now = deadline + 1;
+    gate.store(true, Ordering::SeqCst);
+    let wall = Instant::now() + Duration::from_secs(20);
+    while rig.events("macro.finished").len() < 2 {
+        assert!(Instant::now() < wall, "the Macro invocations did not settle after the inherited deadline");
+        rig.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let after = log.lock().unwrap().clone();
+    assert_eq!(after.iter().filter(|line| line == "wait:release:cancelled=false").count(), 2, "the pre-deadline first-step children really ran and returned: {after:?}");
+    assert!(!after.iter().any(|line| line == "target:ran"), "neither Macro call nor Macro signal reached the fresh target after D: {after:?}");
+    assert!(target_status.lock().unwrap().is_empty(), "the fresh target recorded no action status: {:?}", target_status.lock().unwrap());
+    assert_eq!(rig.host.kernel().state(q_signal).map_or(0, |state| state.fires()), 0, "the named signal subscriber never ran");
+    assert!(rig.acts().is_empty(), "no post-deadline device click was dispatched");
+    let finished = rig.events("macro.finished");
+    for event in &finished {
+        assert_eq!(event.data["kind"], "failed", "the stale relay must fail the Macro invocation: {}", event.data);
+        assert!(event.data.to_string().contains("stale_frame_evidence"), "the failure names inherited evidence expiry: {}", event.data);
+    }
+    rig.host.shutdown();
+}
+
+#[test]
+fn llm_child_start_keeps_inherited_program_evidence_at_minimum() {
+    use hyperreactor_kernel::media::frame::StoredFrame;
+    use hyperreactor_kernel::roi::Roi;
+    use std::time::Instant;
+
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let llm_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let body_log = log.clone();
+    let body_llm = llm_cell.clone();
+    let mut programs = ProgramRegistry::new();
+    let limits = ProgramLimits {
+        concurrency: NonZeroUsize::MAX,
+        pending_per_trigger: NonZeroUsize::new(128).unwrap(),
+        default: ProgramPolicy::Ordered,
+        rights: Rights::ALL,
+    };
+    let parent = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+        if ctx.latest_frame().is_none() {
+            return Err("the tainted Program could not read the fresh latest frame".to_owned());
+        }
+        body_log.lock().unwrap().push("parent:read".to_owned());
+        let llm = body_llm.lock().unwrap().expect("LLM Trigger register was stored");
+        let ticket = ctx.call(llm, json!({"question": "keep the inherited frame bounds"})).map_err(|error| format!("{error:?}"))?;
+        body_log.lock().unwrap().push("parent:called".to_owned());
+        let answer = ctx.wait_call(ticket);
+        body_log.lock().unwrap().push(format!("parent:reply:{answer:?}"));
+        Ok(())
+    });
+    programs.install(ProgramSpec::new(72, limits).entry(EntrySpec {
+        name: "ask".to_owned(),
+        access: Access::Concurrent(NonZeroUsize::new(4).unwrap()),
+        default: ProgramPolicy::Parallel,
+        rights: Rights::ALL,
+        body: Body::Thread(parent),
+    }));
+
+    // A real model target: the only source modification is making it a
+    // callable wildcard Signal endpoint so the Program can direct-call it.
+    let mut llm_json = publisher(0, "reactor", "unused-llm-channel");
+    llm_json["source"] = json!({"kind": "signal", "signal": {"name": "*"}, "call_only": true});
+    let config = host_config(vec![llm_json]);
+    let scripts = vec![vec![Step::Wait(Duration::from_secs(2)), done()]];
+    let mut rig = Rig::start_with_programs(&config, scripts, programs);
+    let llm = rig.handle("T1");
+    *llm_cell.lock().unwrap() = Some(llm);
+    let mut parent_cfg = TriggerConfig::default();
+    parent_cfg.source.kind = SourceKind::External;
+    parent_cfg.source.external = Some(hyperreactor_kernel::contract::config::ExternalSpec { channel: "go".to_owned() });
+    parent_cfg.target.kind = TargetKind::Program;
+    parent_cfg.target.program = Some(ProgramRef { id: 72, version: None, function: "ask".to_owned() });
+    parent_cfg.limits.max_fires = Some(20);
+    parent_cfg.limits.expires_at_us = Some(LATE);
+    parent_cfg.lifecycle.renew_mode = RenewMode::Auto;
+    rig.register_manual("InheritedLLM", 1, Ring::Reactor, Rights::ALL, parent_cfg);
+
+    let captured_us = rig.now;
+    let fresh = Arc::new(StoredFrame {
+        id: 1,
+        width: 32,
+        height: 32,
+        pixels: vec![9; 32 * 32 * 4],
+        encoded: false,
+        captured_us,
+        sequence: 1,
+        scene: rig.host.scene().epoch,
+        geometry: Roi::new(0, 0, 32, 32).unwrap(),
+    });
+    rig.host.frames().publish_in_scene(fresh, rig.host.scene().generation);
+    assert_eq!(rig.start_delivery("go"), 1, "the tainted Program starts");
+
+    let wall = Instant::now() + Duration::from_secs(20);
+    while !rig.host.rounds().iter().any(|round| round.source == llm) {
+        assert!(Instant::now() < wall, "the inherited-evidence LLM round did not start");
+        rig.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let log_seen = log.lock().unwrap().clone();
+    assert!(log_seen.iter().any(|line| line == "parent:read"), "parent read the frame: {log_seen:?}");
+    assert!(log_seen.iter().any(|line| line == "parent:called"), "the live tainted parent was allowed to call the LLM before D: {log_seen:?}");
+    let llm_round = rig.host.rounds().iter().find(|round| round.source == llm).expect("the real LLM round is active");
+    assert_eq!(llm_round.evidence_us, Some(captured_us), "llm::start must not erase the inherited earliest anchor");
+    assert_eq!(llm_round.evidence_deadline_us, Some(captured_us + 1_000 * MS), "llm::start must not erase the inherited hard deadline");
+    assert_eq!(llm_round.action_deadline_us(), Some(captured_us + 1_000 * MS), "the active model round still exposes the inherited absolute deadline");
+    rig.host.shutdown();
+}

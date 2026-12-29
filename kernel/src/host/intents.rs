@@ -808,6 +808,15 @@ fn signal(
     payload: Value,
     now: u64,
 ) {
+    // A model turn can carry frame evidence: either its own assembled image
+    // bounds or minima inherited from a frame-reading Program/Macro parent.
+    // Signals are outbound relays, so an expired deadline or a generation move
+    // refuses them before route lookup or named fan-out. Evidence-free model
+    // turns pass unchanged.
+    if !host.turn_frame_evidence_live(turn, now) {
+        round.refuse(queued, "stale_frame_evidence");
+        return;
+    }
     let model = host.model.is_some();
     let source = turn.source();
     let handle = route_of(turn, to).or_else(|| host.harness().resolve(to).ok());
@@ -974,6 +983,14 @@ fn start_call(
         args,
         tool_binding,
     } = request;
+    // Model calls are outbound too. Once frame evidence is stale by deadline
+    // or observed generation movement, refuse before permission resolution,
+    // kernel child delivery or pending-call bookkeeping. Evidence-free model
+    // calls are unaffected.
+    if !host.turn_frame_evidence_live(turn, now) {
+        round.refuse(queued, "stale_frame_evidence");
+        return;
+    }
     let model = host.model.is_some();
     let source = turn.source();
     // A tool the host bound is authorized by the binding, but the caller still

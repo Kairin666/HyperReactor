@@ -180,20 +180,27 @@ reads add no limit to the program's actions.
 
 Reading either `change_frame()` or a latest frame taints the whole Program invocation,
 not only its frame requests. Once its evidence is no longer live (at the absolute
-deadline, after an observed scene identity change or after the triggering sample has
-been invalidated/replaced), an ordinary `signal` delivers zero and emits a payload-free
+deadline, or after an observed scene identity change whose generation differs from the
+inherited evidence generation, including a change-frame sample from an older scene),
+an ordinary `signal` delivers zero and emits a payload-free
 `intent.refused` with reason `stale_frame_evidence`; an ordinary `call` returns
 `CallFailed` with that reason and the same audit event. No subscriber, builtin intent,
 child round or effect is created, and arguments are not copied into the audit record.
 Effects keep their existing `Stale` settlement and real receipts. Reply, text and renew
 are not widened into side effects by this taint rule.
 
-Before the deadline, every plain Program call and every Program signal fan-out child
-(Program, Function or Kernel builtin) inherits the caller's earliest evidence anchor,
-absolute action deadline and issued generation before `dispatch_turn` starts. A grandchild
-inherits through its own call or signal, taking minima only: it can neither revive an
-older ancestor's provenance nor extend it with a later frame. Evidence-free Programs
-retain ordinary periodic RPC, call and model paths unchanged.
+Before the deadline, every plain call and signal from an evidence-bearing turn carries
+the same minima through every Target kind: Program, Function and Kernel builtin children
+receive the caller's earliest evidence anchor, absolute action deadline and issued
+generation before `dispatch_turn` starts, and Macro or LLM turns retain and relay those
+values instead of laundering or overwriting them. Macro's program and signal steps check
+the inherited deadline and current scene generation before kernel delivery; LLM assembly
+takes minima with any inherited bounds and its outbound call/signal intents check the
+same gate. A grandchild inherits through its own call or signal, taking minima only: it
+can neither revive an older ancestor's provenance nor extend it with a later frame.
+Evidence-free Programs, Macro/LLM children and periodic RPC/model paths remain unchanged.
+A replacement of a change-frame sample within the same scene generation is not itself a
+generation move; the absolute captured deadline still bounds all outbound egress.
 
 When the host detects a new scene generation, it expires program input still waiting
 for dispatch. A program that read the old change sample also gets `Stale` for new
