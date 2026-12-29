@@ -98,6 +98,8 @@ cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.
 
 额度为 33 时，第一轮用去 17 次，第二轮评分中断，最后一次测量确认已恢复原程序。预期只输出第一轮评分，标准错误显示 `measurements=33 limit=33` 和 `BudgetRestored { revision: 5 }`，进程以非零状态结束。改为 34 可完成两轮。若候选确认失败且用完最后一次额度，评分器恢复配置并报告 `RestoreUnconfirmed`，不会超额调用。
 
+若应用为任一 Trigger 设置了 `limits.max_fires`，试用前会分别核对两端剩余次数。完整一轮最多计分 16 次再确认 1 次，双方各需至少剩 18 次，给下一个调用者留 1 次。测量余额只有 10 次时，双方各需剩 11 次。次数不足时报 `FireLimitBeforeTrial`。若候选确认失败，评分器先恢复配置，再检查额外确认是否会耗尽任一端，无法保留下一次调用时报告 `RestoreUnconfirmed`。
+
 ### 离线复验长任务与可选实时层
 
 在仓库根目录运行 `cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness`。[示例](../../kernel/examples/composable_harness.rs)让 Ring0 的脚本模型保持输出流打开。独立的低权限入口通过 `VoiceGate` 接收两条合成文本，核对重复输入、回复提交和第二轮读到的第一轮回复。基础和叠加模式的并发上限分别是 2 和 3，都为语音保留 1 个名额。
