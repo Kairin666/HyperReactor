@@ -26,18 +26,20 @@ use super::{
 };
 use serde_json::json;
 use std::{
+    collections::HashMap,
     fmt,
     io::{ErrorKind, Read},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
 const MAX_DETAIL_CHARS: usize = 200;
-const WAIT_SLICE: Duration = Duration::from_millis(5);
 
 /// An immutable encoded request body, cheap to clone and shared only within
 /// one transport's bounded encoded-body cache. It deliberately contains no
@@ -449,6 +451,9 @@ impl AcquireError {
 
 struct Pool {
     lanes: Vec<Lane>,
+    // A thread can be in only one blocking acquire at a time. Each wait
+    // has its own channel, even if the same thread handles another job.
+    waiters: HashMap<thread::ThreadId, mpsc::SyncSender<()>>,
     // Factories run outside the lock but already own capacity. This also
     // covers synchronous prewarm, which has no worker admission guard.
     creating: usize,
@@ -492,7 +497,6 @@ impl Pool {
 struct Lanes {
     make: BackendFactory,
     inner: Mutex<Pool>,
-    freed: Condvar,
     /// Notified after a worker exits and returns its lane, so diagnostics can
     /// wait for the transport to become quiescent.
     idle: Condvar,
@@ -504,6 +508,19 @@ struct Lanes {
 impl Lanes {
     fn lock(&self) -> MutexGuard<'_, Pool> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // Snapshot the current waiters before releasing the pool. As with a
+    // condition variable, each of them rechecks admission under the lock.
+    fn signal_capacity(mut pool: MutexGuard<'_, Pool>) {
+        if pool.waiters.is_empty() {
+            return;
+        }
+        let waiters = std::mem::take(&mut pool.waiters);
+        drop(pool);
+        for wake in waiters.into_values() {
+            let _ = wake.try_send(());
+        }
     }
 
     /// Leases the most recently used idle lane, or a new one. When every
@@ -534,8 +551,7 @@ impl Lanes {
                     pool = self.lock();
                     pool.creating -= 1;
                     let Ok(backend) = made else {
-                        drop(pool);
-                        self.freed.notify_all();
+                        Self::signal_capacity(pool);
                         self.idle.notify_all();
                         return Err(AcquireError::FactoryPanicked);
                     };
@@ -559,11 +575,31 @@ impl Lanes {
                             waited: timeout,
                         });
                     }
-                    pool = self
-                        .freed
-                        .wait_timeout(pool, (deadline - now).min(WAIT_SLICE))
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0;
+                    // Register both signals before releasing the pool. A
+                    // single buffered wake survives the gap before recv.
+                    // Cancel only signals this waiter and takes no pool lock.
+                    let (wake, ready) = mpsc::sync_channel(1);
+                    let interrupt = wake.clone();
+                    let hook = cancel
+                        .arm(move || {
+                            let _ = interrupt.try_send(());
+                        })
+                        .ok_or(AcquireError::Cancelled)?;
+                    let id = thread::current().id();
+                    pool.waiters.insert(id, wake);
+                    drop(pool);
+                    let _ = ready.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                    cancel.disarm(hook);
+                    pool = self.lock();
+                    pool.waiters.remove(&id);
+                    // A release or limit increase while reacquiring the
+                    // lock cannot extend the original admission budget.
+                    if Instant::now() >= deadline && !cancel.is_cancelled() {
+                        return Err(AcquireError::Busy {
+                            lanes: active,
+                            waited: timeout,
+                        });
+                    }
                     continue;
                 }
             };
@@ -615,8 +651,8 @@ impl Lanes {
             } else {
                 discard.push(pool.lanes.remove(index));
             }
+            Self::signal_capacity(pool);
         }
-        self.freed.notify_all();
         for lane in discard {
             Counters::bump(&self.counters.lanes_discarded);
             interrupt_backend(lane.backend);
@@ -660,10 +696,10 @@ impl HttpTransport {
                 make,
                 inner: Mutex::new(Pool {
                     lanes: Vec::new(),
+                    waiters: HashMap::new(),
                     creating: 0,
                     limits: LaneLimits::default(),
                 }),
-                freed: Condvar::new(),
                 idle: Condvar::new(),
                 next_id: AtomicU64::new(1),
                 next_lease: AtomicU64::new(1),
@@ -692,8 +728,9 @@ impl HttpTransport {
     /// Update admission limits without revoking current leases or factories.
     /// Existing waiters keep their deadlines and recheck the new capacity.
     pub fn with_lane_limits(self, limits: LaneLimits) -> Self {
-        self.lanes.lock().limits = limits;
-        self.lanes.freed.notify_all();
+        let mut pool = self.lanes.lock();
+        pool.limits = limits;
+        Lanes::signal_capacity(pool);
         self
     }
 
@@ -1105,14 +1142,27 @@ mod tests {
             make: Arc::new(move || Box::new(Idle(interrupts.clone())) as Box<dyn HttpBackend>),
             inner: Mutex::new(Pool {
                 lanes: Vec::new(),
+                waiters: HashMap::new(),
                 creating: 0,
                 limits,
             }),
-            freed: Condvar::new(),
             idle: Condvar::new(),
             next_id: AtomicU64::new(1),
             next_lease: AtomicU64::new(1),
             counters: Counters::default(),
+        }
+    }
+
+    fn wait_for_lane_hook(token: &CancelToken, armed: bool) -> bool {
+        let started = Instant::now();
+        loop {
+            if token.lock().hooks.len() == usize::from(armed) {
+                return true;
+            }
+            if started.elapsed() >= Duration::from_secs(2) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -1155,6 +1205,8 @@ mod tests {
             })
         );
         assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(token.lock().hooks.is_empty(), "timeout left an interrupt armed");
+        assert!(lanes.lock().waiters.is_empty());
         assert_eq!(lanes.counters.lanes_created.load(Ordering::Relaxed), 1);
         lanes.finish(held.id, true);
         assert!(lanes.acquire(&token).is_ok());
@@ -1169,34 +1221,97 @@ mod tests {
         };
         let lanes = Arc::new(test_lanes(limits, Arc::new(AtomicUsize::new(0))));
         let held = lanes.acquire(&CancelToken::new()).unwrap();
-        let waiter = {
-            let lanes = lanes.clone();
-            std::thread::spawn(move || lanes.acquire(&CancelToken::new()))
-        };
-        std::thread::sleep(Duration::from_millis(20));
-        lanes.finish(held.id, true);
-        let lease = waiter.join().unwrap().expect("the freed lane");
-        assert_eq!(lease.id, held.id);
-    }
-
-    #[test]
-    fn a_waiting_request_can_be_cancelled() {
-        let limits = LaneLimits {
-            max_lanes: 1,
-            acquire_timeout: Duration::from_secs(5),
-            ..LaneLimits::default()
-        };
-        let lanes = Arc::new(test_lanes(limits, Arc::new(AtomicUsize::new(0))));
-        let _held = lanes.acquire(&CancelToken::new()).unwrap();
         let token = CancelToken::new();
         let waiter = {
             let lanes = lanes.clone();
             let token = token.clone();
             std::thread::spawn(move || lanes.acquire(&token))
         };
-        std::thread::sleep(Duration::from_millis(20));
-        token.cancel();
-        assert_eq!(waiter.join().unwrap().err(), Some(AcquireError::Cancelled));
+        let armed = wait_for_lane_hook(&token, true);
+        lanes.finish(held.id, true);
+        let lease = waiter.join().unwrap().expect("the freed lane");
+        assert!(armed, "the request never armed a lane wait");
+        assert!(token.lock().hooks.is_empty(), "lease inherited a wait hook");
+        assert!(lanes.lock().waiters.is_empty());
+        assert_eq!(lease.id, held.id);
+        lanes.finish(lease.id, true);
+    }
+
+    #[test]
+    fn capacity_added_after_the_wait_expired_cannot_admit_the_request() {
+        let timeout = Duration::from_millis(200);
+        let limits = LaneLimits {
+            max_lanes: 1,
+            acquire_timeout: timeout,
+            ..LaneLimits::default()
+        };
+        let lanes = Arc::new(test_lanes(limits, Arc::new(AtomicUsize::new(0))));
+        let held = lanes.acquire(&CancelToken::new()).unwrap();
+        let token = CancelToken::new();
+        let waiter = {
+            let lanes = lanes.clone();
+            let token = token.clone();
+            std::thread::spawn(move || lanes.acquire(&token))
+        };
+        let armed = wait_for_lane_hook(&token, true);
+        let mut pool = lanes.lock();
+        // No capacity signal or cancellation. The wait has timed out
+        // once it withdraws its hook, but cannot yet recheck the pool.
+        let expired = wait_for_lane_hook(&token, false);
+        pool.limits.max_lanes = 2;
+        drop(pool);
+        let result = waiter.join().unwrap();
+        lanes.finish(held.id, true);
+        assert!(armed && expired, "the test did not observe the wait expire");
+        assert_eq!(
+            result.err(),
+            Some(AcquireError::Busy {
+                lanes: 1,
+                waited: timeout
+            })
+        );
+        assert_eq!(lanes.counters.lanes_created.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_waiting_request_can_be_cancelled() {
+        const LOOSE: Duration = Duration::from_secs(2);
+        let limits = LaneLimits {
+            max_lanes: 1,
+            acquire_timeout: Duration::from_secs(10),
+            ..LaneLimits::default()
+        };
+        let interrupts = Arc::new(AtomicUsize::new(0));
+        let lanes = Arc::new(test_lanes(limits, interrupts.clone()));
+        let held = lanes.acquire(&CancelToken::new()).unwrap();
+        let token = CancelToken::new();
+        let (finished, result) = std::sync::mpsc::channel();
+        let waiter = {
+            let lanes = lanes.clone();
+            let token = token.clone();
+            std::thread::spawn(move || finished.send(lanes.acquire(&token).err()).unwrap())
+        };
+        let armed = wait_for_lane_hook(&token, true);
+        // The caller can request cancellation even while another thread
+        // owns the pool lock. The waiter must wake without a lane return.
+        let pool = lanes.lock();
+        let (sent, called) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            token.cancel();
+            sent.send(()).unwrap();
+        });
+        let returned = called.recv_timeout(LOOSE);
+        drop(pool);
+        caller.join().unwrap();
+        let end = result.recv_timeout(LOOSE);
+        lanes.finish(held.id, true);
+        waiter.join().unwrap();
+        assert!(armed, "the request never armed a lane wait");
+        assert_eq!(returned, Ok(()), "cancel took the pool lock");
+        assert_eq!(end, Ok(Some(AcquireError::Cancelled)));
+        assert!(lanes.lock().waiters.is_empty());
+        assert_eq!(interrupts.load(Ordering::SeqCst), 0);
+        assert_eq!(lanes.counters.lanes_reused.load(Ordering::Relaxed), 0);
     }
 }
 #[cfg(test)]

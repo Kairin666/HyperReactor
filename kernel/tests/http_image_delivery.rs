@@ -12,7 +12,7 @@ use hyperreactor_kernel::{
     },
     media::frame::Annotation,
     transport::{
-        HttpBackend, HttpFailure, HttpRequest, HttpTransport, ModelCapabilities, ModelRoute,
+        HttpBackend, HttpFailure, HttpRequest, HttpTransport, LaneLimits, ModelCapabilities, ModelRoute,
         ModelRouter, ProviderConfig,
     },
     triggers::Event,
@@ -90,10 +90,18 @@ fn urls_and_labels(request: &Value) -> Vec<(&str, &str)> {
     found
 }
 
-#[test]
-fn http_round_keeps_surviving_snapshot_and_commits_annotations_in_order() {
+struct GatedHttp {
+    host: Host,
+    http: HttpTransport,
+    bodies: mpsc::Receiver<Value>,
+    reserved: mpsc::Receiver<()>,
+    resume: mpsc::Sender<()>,
+}
+
+fn gated_http(limits: LaneLimits) -> GatedHttp {
     let (posts, bodies) = mpsc::channel();
-    let (go, gate) = mpsc::channel();
+    let (entered, reserved) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
     let gate = Mutex::new(Some(gate));
     let provider = ProviderConfig {
         name: "record".into(),
@@ -105,18 +113,15 @@ fn http_round_keeps_surviving_snapshot_and_commits_annotations_in_order() {
         "offline",
         Arc::new(move || {
             if let Some(first) = gate.lock().unwrap().take() {
-                first
-                    .recv_timeout(WAIT)
-                    .expect("the host must return before HTTP encoding");
+                entered.send(()).unwrap();
+                first.recv_timeout(WAIT).expect("the host must return before HTTP encoding");
             }
             Box::new(Recorder(posts.clone()))
         }),
-    );
-    let router = ModelRouter::new(vec![ModelRoute::new(
-        provider,
-        ModelCapabilities::all(),
-        Arc::new(http),
-    )]);
+    )
+    .with_lane_limits(limits);
+    let router =
+        ModelRouter::new(vec![ModelRoute::new(provider, ModelCapabilities::all(), Arc::new(http.clone()))]);
     let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
     deps.model = Some(Arc::new(router));
     deps.clock = Arc::new(ManualClock::new(NOW));
@@ -124,6 +129,12 @@ fn http_round_keeps_surviving_snapshot_and_commits_annotations_in_order() {
     config.tools.enabled = false;
     let mut host = Host::new(config, deps);
     drive_until(&mut host, |h| h.scene().observed);
+    GatedHttp { host, http, bodies, reserved, resume }
+}
+
+#[test]
+fn http_round_keeps_surviving_snapshot_and_commits_annotations_in_order() {
+    let GatedHttp { mut host, bodies, reserved, resume, .. } = gated_http(LaneLimits::default());
     let mut trigger = perf::model_trigger(
         None,
         "test",
@@ -158,7 +169,8 @@ fn http_round_keeps_surviving_snapshot_and_commits_annotations_in_order() {
     host.staged_for_mut(handle)
         .unwrap()
         .install(perf::staged_block(vec![image(NEW, "replacement")], NOW));
-    go.send(()).unwrap();
+    reserved.recv_timeout(WAIT).unwrap();
+    resume.send(()).unwrap();
     drive_until(&mut host, settled);
     let first = bodies.recv_timeout(WAIT).unwrap();
     let before = urls_and_labels(&first);
@@ -177,6 +189,90 @@ fn http_round_keeps_surviving_snapshot_and_commits_annotations_in_order() {
     assert_eq!(after[2].0, NEW);
     assert!(after[2].1.contains("replacement"));
     assert!(bodies.try_recv().is_err());
+    host.shutdown();
+}
+
+#[test]
+fn cancelling_a_contending_image_round_only_aborts_that_trigger() {
+    use hyperreactor_kernel::{host::llm, obs::EventKind};
+
+    let GatedHttp {
+        mut host,
+        http,
+        bodies,
+        reserved,
+        resume,
+    } = gated_http(LaneLimits {
+        max_lanes: 1,
+        acquire_timeout: WAIT,
+        ..LaneLimits::default()
+    });
+    let mut register = |slot, channel: &str, url: &str| {
+        let mut trigger = perf::model_trigger(
+            None,
+            channel,
+            Protocol::Functions,
+            "model",
+            vec![perf::latest_feed(0)],
+            1,
+            "look",
+        );
+        trigger.inference.provider = Some("record".into());
+        let handle = host
+            .register(slot, Ring::Reactor, Rights::ALL, Arc::new(trigger), NOW)
+            .unwrap();
+        host.staged_for_mut(handle)
+            .unwrap()
+            .install(perf::staged_block(vec![image(url, channel)], NOW));
+        handle
+    };
+    let first = register(0, "first", OLD);
+    let second = register(1, "second", NEW);
+    let event = |channel: &str| Event::ExternalChannel {
+        channel: channel.into(),
+    };
+    assert_eq!(host.deliver(event("first"), NOW), 1);
+    reserved.recv_timeout(WAIT).unwrap();
+    assert_eq!(host.deliver(event("second"), NOW), 1);
+    drive_until(&mut host, |_| http.stats().requests == 2);
+    let waiting = host
+        .llm_rounds()
+        .iter()
+        .find(|r| r.source == second)
+        .unwrap();
+    let (id, cancel) = (waiting.id, waiting.cancel.clone());
+    llm::cancel_round(&mut host, id, "withdraw image", NOW);
+    let acknowledged = cancel.wait_acknowledged(Duration::from_secs(2));
+    let held = http.stats();
+    resume.send(()).unwrap();
+    drive_until(&mut host, |h| {
+        h.rounds().is_empty() && h.llm_rounds().is_empty()
+    });
+    assert!(acknowledged && cancel.is_cancelled());
+    assert_eq!((held.lanes_created, held.cancelled), (0, 1));
+    assert!(http.wait_quiescent(WAIT));
+    let stats = http.stats();
+    assert_eq!((stats.completed, stats.cancelled, stats.failed), (1, 1, 0));
+    let sent = bodies.recv_timeout(WAIT).unwrap();
+    let images = urls_and_labels(&sent);
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].0, OLD);
+    assert!(images[0].1.contains("first"));
+    assert!(
+        bodies.try_recv().is_err(),
+        "the cancelled image reached the backend"
+    );
+    let events = host.bus().snapshot(0);
+    let count = |trigger, kind| {
+        events
+            .iter()
+            .filter(|e| e.trigger == Some(trigger) && e.kind == kind)
+            .count()
+    };
+    assert_eq!(count(first, EventKind::RoundCommitted), 1);
+    assert_eq!(count(first, EventKind::RoundAborted), 0);
+    assert_eq!(count(second, EventKind::RoundAborted), 1);
+    assert_eq!(count(second, EventKind::RoundCommitted), 0);
     host.shutdown();
 }
 
