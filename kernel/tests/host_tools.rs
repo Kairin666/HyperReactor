@@ -206,6 +206,53 @@ fn durable_tool_feeds_wait_for_their_own_explicit_resume() {
 
 #[test]
 #[cfg(feature = "sqlite")]
+fn an_interrupted_final_tool_call_drops_only_its_own_binding() {
+    use hyperreactor_kernel::contract::{ConfigVersion, Status};
+    let (dir, cfg) = durable_tools();
+    let mut world = World::open(cfg.clone(), None);
+    let caller = world.caller;
+    let any = world.host.tool_handle("any").unwrap();
+    let track = world.host.tool_handle("track").unwrap();
+    let mut limit = (**world.host.kernel().config(any).unwrap()).clone();
+    limit.limits.max_fires = Some(1);
+    world
+        .host
+        .kernel_mut()
+        .replace_config(any, Arc::new(limit), ConfigVersion::new(2).unwrap(), NOW)
+        .unwrap();
+    world.candidates();
+    let turn = world.turn();
+    let call = world
+        .host
+        .signal_tool(
+            "any",
+            &turn,
+            json!({"task": "last", "count": 1}),
+            world.clock.now(),
+        )
+        .unwrap();
+    let state = world.host.kernel().state(any).unwrap();
+    assert_eq!(state.fires(), 1);
+    assert_eq!(state.inflight(), 1);
+    world.host.checkpoint_now().unwrap();
+    drop((call, turn, world));
+
+    let mut restarted = World::open(cfg, Some(caller));
+    assert_eq!(
+        restarted.host.kernel().state(any).unwrap().status(),
+        Status::Exhausted
+    );
+    assert!(restarted.host.resume_recovered(any).is_err());
+    assert!(restarted.host.tool_handle("any").is_none());
+    assert_eq!(restarted.host.tool_handle("track"), Some(track));
+    restarted.host.resume_recovered(track).unwrap();
+    assert!(restarted.acts().is_empty());
+    drop(restarted);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+#[cfg(feature = "sqlite")]
 fn durable_tool_handles_resume_the_original_generations_and_accept_fresh_work() {
     use hyperreactor_kernel::contract::Status;
     let (dir, cfg) = durable_tools();

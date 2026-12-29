@@ -144,6 +144,10 @@ pub struct SlotCheckpoint {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending_grace: bool,
     pub stopped: bool,
+    /// Preserve a consumed generation without reserving its slot. Older
+    /// snapshots cannot distinguish a natural end from a fire-only stop.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub naturally_ended: bool,
     pub run_revoked: bool,
     pub terminal: Option<String>,
     pub terminal_at: u64,
@@ -985,6 +989,11 @@ pub fn export_kernel(kernel: &crate::Kernel) -> Result<KernelCheckpoint, Checkpo
     for (index, slot) in kernel.slots.iter().enumerate() {
         let Some(config) = &slot.config else { continue };
         let runtime = &slot.runtime;
+        // Interrupt a started confirmation without replaying it. If its
+        // fire budget is already spent, the ordinary final-turn settlement
+        // must release the slot on restore, including lifecycle.grace turns.
+        let interrupt_confirmation = slot.state == crate::State::InGrace
+            && !crate::triggers::exhausted(slot) && !crate::triggers::single_round(slot);
         let mut saved = SlotCheckpoint {
             slot: index, generation: slot.generation, ring: ring_checkpoint(slot.ring), rights: slot.rights.bits(),
             denied_entries: entry_denials(kernel, slot)?,
@@ -992,10 +1001,9 @@ pub fn export_kernel(kernel: &crate::Kernel) -> Result<KernelCheckpoint, Checkpo
             created_at_us: slot.created_at_us, updated_at_us: slot.updated_at_us,
             paused: slot.paused,
             pending_grace: slot.state == crate::State::PendingGrace,
-            // Already started confirmations are interrupted, never replayed.
-            // A silent confirmation can also leave a non-terminal vacant slot.
-            stopped: slot.stopped || matches!(slot.state, crate::State::InGrace | crate::State::Draining)
+            stopped: slot.stopped || interrupt_confirmation || slot.state == crate::State::Draining
                 || (slot.state == crate::State::Vacant && slot.terminal.is_none()),
+            naturally_ended: slot.state == crate::State::Vacant && slot.terminal.is_none(),
             run_revoked: slot.run_revoked,
             terminal: slot.terminal.as_ref().map(|t| serde_json::to_value(t).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "running".to_owned())),
             terminal_at: slot.terminal_at,
@@ -1053,9 +1061,14 @@ pub(crate) fn restore_kernel_checked<T>(
         slot.config = Some(config.clone()); slot.version = version; slot.fires = sc.fires; slot.last_fire_us = sc.last_fire_us;
         slot.created_at_us = sc.created_at_us; slot.updated_at_us = sc.updated_at_us; slot.run_revoked = sc.run_revoked;
         slot.stopped = sc.stopped;
-        slot.paused = terminal.is_none(); // recovery.on_restart=pause: every live restored instance waits for explicit resume
+        slot.paused = terminal.is_none() && !sc.naturally_ended;
         slot.terminal = terminal; slot.terminal_at = sc.terminal_at;
-        slot.state = if sc.pending_grace {
+        slot.state = if sc.naturally_ended {
+            if !sc.stopped || sc.pending_grace || terminal.is_some() || slot.rights.contains(Rights::FIRE) {
+                return Err(CheckpointError::Corrupt("inconsistent natural end in trigger checkpoint".to_owned()));
+            }
+            crate::State::Vacant
+        } else if sc.pending_grace {
             if sc.stopped || terminal.is_some() {
                 return Err(CheckpointError::Corrupt("a stopped trigger cannot owe Grace".to_owned()));
             }
@@ -1083,6 +1096,9 @@ pub(crate) fn restore_kernel_checked<T>(
     kernel.inflight.clear();
     let mut handles = Vec::new();
     for sc in &cp.slots {
+        // No permit crosses a restart. A last fire interrupted before its
+        // completion must release the generation just as a returned turn does.
+        kernel.settle_fire_limit(sc.slot, cp.clock);
         kernel.rebind(sc.slot);
         handles.push(HandleCheckpoint { kernel: cp.kernel_id, slot: sc.slot, generation: sc.generation });
         if let Some(pending) = &sc.runtime.pending_event {
@@ -1115,9 +1131,18 @@ pub(crate) fn restore_kernel_checked<T>(
 pub fn resume_restored_trigger(kernel: &mut crate::Kernel, h: crate::Handle) -> bool {
     if h.kernel != kernel.id { return false; }
     let Some(slot) = kernel.slots.get_mut(h.slot).filter(|s| s.generation == h.generation) else { return false; };
-    if slot.config.is_none() || !matches!(slot.state, crate::State::Running | crate::State::PendingGrace) || slot.stopped || slot.terminal.is_some() || slot.pending.is_some() { return false; }
-    slot.paused = false;
+    // The report is historical. Only a restore sets this pause on a
+    // contract slot. Replaying the report must not undo a later tg pause.
+    if !slot.paused
+        || !matches!(slot.state, crate::State::Running | crate::State::PendingGrace)
+        || slot.stopped || slot.terminal.is_some() || slot.pending.is_some()
+        || slot.awaiting.is_some() || crate::triggers::exhausted(slot) || crate::triggers::single_round(slot)
+    {
+        return false;
+    }
     let Some(config) = slot.config.clone() else { return false; };
+    if config.limits.expires_at_us.is_some_and(|at| kernel.clock >= at) { return false; }
+    slot.paused = false;
     if !config.lifecycle.enabled {
         let mut next = (*config).clone();
         next.lifecycle.enabled = true;

@@ -1387,6 +1387,58 @@ fn event_queue_reports_every_lifecycle_step_once() {
 }
 
 #[test]
+fn restart_distinguishes_a_natural_vacancy_from_a_fire_only_stop() {
+    use hyperreactor_kernel::checkpoint::{export_kernel, restore_kernel, resume_restored_trigger};
+
+    let mut k = Kernel::new(2);
+    let mut config = periodic(0, 100);
+    config.lifecycle.renew_mode = RenewMode::Once;
+    let done = reg(&mut k, 0, config);
+    let held = reg(&mut k, 1, periodic(0, 100));
+    let turn = k.trigger(done, Event::Timer, 0, model).unwrap();
+    assert_eq!(k.finish(turn, Decision::Renew), Outcome::Stopped);
+    assert!(k.stop_firing(held));
+    let saved = export_kernel(&k).unwrap();
+    let mut wire = serde_json::to_value(&saved).unwrap();
+    assert_eq!(wire["slots"][0]["naturally_ended"], true);
+    assert!(wire["slots"][1].get("naturally_ended").is_none());
+    let mut restored = Kernel::new(2);
+    restore_kernel(&mut restored, &saved).unwrap();
+    assert_eq!(restored.live_instances(), 1);
+    assert!(restored.is_stopped(held));
+    assert!(!resume_restored_trigger(&mut restored, held));
+    assert!(restored.state(done).is_none());
+    let new = reg(&mut restored, 0, periodic(0, 100));
+    assert_ne!(new, done);
+    assert!(!restored.permits(done, Rights::FIRE));
+    assert!(restored.trigger(new, Event::Timer, 0, model).is_some());
+
+    // Ambiguous older records must keep their reservation.
+    wire["slots"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("naturally_ended");
+    let mut old = Kernel::new(2);
+    restore_kernel(&mut old, &serde_json::from_value(wire).unwrap()).unwrap();
+    assert!(old.is_stopped(done) && old.is_stopped(held));
+    assert_eq!(old.live_instances(), 2);
+
+    // Reject contradictory records before replacing any live slot.
+    for i in 0..4 {
+        let mut invalid = saved.clone();
+        let entry = &mut invalid.slots[0];
+        match i {
+            0 => entry.stopped = false,
+            1 => entry.pending_grace = true,
+            2 => entry.terminal = Some("exhausted".to_owned()),
+            _ => entry.rights = Rights::ALL.bits(),
+        }
+        assert!(restore_kernel(&mut restored, &invalid).is_err());
+        assert!(restored.permits(new, Rights::FIRE));
+    }
+}
+
+#[test]
 fn checkpoint_preserves_unstarted_grace_and_never_replays_a_started_confirmation() {
     use hyperreactor_kernel::checkpoint::{export_kernel, restore_kernel, resume_restored_trigger};
     let mut k = Kernel::new(2);

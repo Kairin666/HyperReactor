@@ -146,7 +146,7 @@ fn restore_with_tools(
     cp: &CheckpointPayload,
 ) -> Result<(Vec<HandleCheckpoint>, BTreeMap<String, Handle>), String> {
     use crate::checkpoint::CheckpointError::Corrupt;
-    crate::checkpoint::restore_kernel_checked(kernel, &cp.kernel, |slots| {
+    let (handles, mut bindings) = crate::checkpoint::restore_kernel_checked(kernel, &cp.kernel, |slots| {
         let mut bindings = BTreeMap::new();
         if !config.tools.enabled || config.concurrency.slots < 3 {
             return Ok(bindings);
@@ -163,7 +163,10 @@ fn restore_with_tools(
             bindings.insert(name.clone(), expected);
         }
         Ok(bindings)
-    }).map_err(|e| e.to_string())
+    }).map_err(|e| e.to_string())?;
+    // A validated service can retire as its interrupted last fire settles.
+    bindings.retain(|_, h| kernel.lookup(*h).is_some());
+    Ok((handles, bindings))
 }
 
 pub(crate) fn normalized_path(raw: &str) -> String {
@@ -907,10 +910,8 @@ impl Host {
 
     pub fn resume_recovered(&mut self, handle: Handle) -> Result<(), String> {
         if !crate::checkpoint::resume_restored_trigger(self.harness.kernel_mut(), handle) {
-            return Err("Trigger is not resumable: unknown/old handle, or paused state is terminal/stopped".to_owned());
+            return Err("Trigger is not resumable: no eligible recovery pause for this generation".to_owned());
         }
-        // Keep the harness's derived state/store consistent before the next step.
-        let _ = self.harness.kernel().state(handle);
         Ok(())
     }
 }

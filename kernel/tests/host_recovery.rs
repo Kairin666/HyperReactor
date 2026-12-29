@@ -404,6 +404,136 @@ fn off_mode_checkpoint_now_does_no_io() {
 }
 
 #[test]
+fn resume_all_consumes_each_recovery_pause_only_once() {
+    use hyperreactor_kernel::contract::{ConfigVersion, Status};
+
+    let dir = temp_dir("resume-once");
+    let counter = Arc::new(AtomicU64::new(0));
+    let mut host = rig(&dir, registry(counter.clone())).host;
+    let worker = host
+        .register(
+            0,
+            Ring::Reactor,
+            Rights::ALL,
+            Arc::new(program_trigger(4)),
+            NOW,
+        )
+        .unwrap();
+    host.checkpoint_now().unwrap();
+    drop(host);
+
+    let mut host = rig(&dir, registry(counter.clone())).host;
+    assert_eq!(host.resume_all_recovered(), 1);
+    let again = host.resume_all_recovered();
+    let mut paused = program_trigger(4);
+    paused.lifecycle.enabled = false;
+    host.kernel_mut()
+        .replace_config(
+            worker,
+            Arc::new(paused.clone()),
+            ConfigVersion::new(2).unwrap(),
+            NOW,
+        )
+        .unwrap();
+    let after_pause = host.resume_all_recovered();
+    let single = host.resume_recovered(worker);
+    // This generation never belonged to the restart report.
+    let fresh = host
+        .register(1, Ring::Reactor, Rights::ALL, Arc::new(paused), NOW)
+        .unwrap();
+    let unrelated = host.resume_recovered(fresh);
+    let sent = host.deliver(
+        Event::ExternalChannel {
+            channel: "go".to_owned(),
+        },
+        NOW + 1,
+    );
+    for i in 0..20 {
+        host.step(NOW + 2 + i);
+        if host.rounds().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let states = [worker, fresh].map(|h| host.kernel().state(h).unwrap().status());
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(sent, 0, "a repeated recovery request enabled paused work");
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    assert_eq!((again, after_pause), (0, 0));
+    assert!(single.is_err() && unrelated.is_err());
+    assert_eq!(states, [Status::Paused; 2]);
+}
+
+#[test]
+fn interrupted_last_fire_is_not_a_resumable_trigger() {
+    check_interrupted_limit(false, false);
+}
+
+#[test]
+fn interrupted_once_is_not_a_resumable_trigger() {
+    check_interrupted_limit(true, false);
+}
+
+#[test]
+fn interrupted_last_fire_of_a_confirmation_releases_its_slot() {
+    check_interrupted_limit(false, true);
+}
+
+#[test]
+fn interrupted_once_confirmation_releases_its_slot() {
+    check_interrupted_limit(true, true);
+}
+
+fn check_interrupted_limit(once: bool, confirmation: bool) {
+    use hyperreactor_kernel::contract::Status;
+
+    let dir = temp_dir("interrupted-limit");
+    let counter = Arc::new(AtomicU64::new(0));
+    let mut host = rig(&dir, registry(counter.clone())).host;
+    let mut config = program_trigger(if once { 4 } else { 1 });
+    config.lifecycle.grace = confirmation;
+    if once {
+        config.lifecycle.renew_mode = RenewMode::Once;
+    }
+    let handle = host
+        .register(0, Ring::Reactor, Rights::ALL, Arc::new(config), NOW)
+        .unwrap();
+    let event = || Event::ExternalChannel {
+        channel: "go".to_owned(),
+    };
+    let last = host
+        .kernel_mut()
+        .trigger(handle, event(), NOW, || true)
+        .unwrap();
+    assert_eq!(last.is_grace(), confirmation);
+    assert_eq!(host.kernel().state(handle).unwrap().fires(), 1);
+    host.checkpoint_now().unwrap();
+    drop(last);
+    drop(host);
+    let mut host = rig(&dir, registry(counter)).host;
+    let listed = host.recovery_report().unwrap().paused_triggers.len();
+    let resumed = host.resume_all_recovered();
+    let single = host.resume_recovered(handle);
+    assert_eq!(host.deliver(event(), NOW + 1), 0);
+    let status = host.kernel().state(handle).map(|s| s.status());
+    let occupied = host.kernel().live_instances();
+    host.checkpoint_now().unwrap();
+    drop(host);
+    let mut again = rig(&dir, registry(Arc::new(AtomicU64::new(0)))).host;
+    let second = (
+        again.resume_all_recovered(),
+        again.kernel().live_instances(),
+    );
+    drop(again);
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!((listed, resumed, single.is_ok()), (0, 0, false));
+    assert_eq!(occupied, 0);
+    assert_eq!(second, (0, 0));
+    assert_eq!(status, (!once).then_some(Status::Exhausted));
+}
+
+#[test]
 fn durable_resume_keeps_only_the_unstarted_grace_confirmation() {
     use hyperreactor_kernel::{Decision, Outcome, contract::Status};
     let dir = temp_dir("grace");
