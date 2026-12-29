@@ -1102,7 +1102,7 @@ mod tests {
         assert_eq!(earlier.evidence_deadline_us(), Some(T + 400 * MS), "a later parent never extends the child deadline");
         assert_eq!(earlier.evidence_generation(), Some(1), "a later parent never raises an earlier generation");
 
-        let child_only = turn(
+        let mut child_only = turn(
             source,
             None,
             T + 20 * MS,
