@@ -26,7 +26,13 @@
           "bytes": 643854,
           "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
         }
-      ]
+      ],
+      "license": "MIT",
+      "license_sources": [
+        "https://github.com/snakers4/silero-vad/blob/master/LICENSE"
+      ],
+      "license_checked": "2026-12-30: upstream LICENSE is MIT (Copyright (c) 2020-present Silero Team); model file is the sherpa-onnx release silero_vad.onnx",
+      "redistribution": "NOT committed or redistributed by this repo; user downloads from the listed release URL into an external cache; retain upstream license notices if redistributing independently"
     },
     "sherpa_streaming_zipformer_small_bilingual_zh_en": {
       "source": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16.tar.bz2",
@@ -58,7 +64,14 @@
         }
       ],
       "extracted_int8_total_bytes": 49752335,
-      "note": "archive includes fp32 and alternate encoder variants; only listed int8 files are used; not committed"
+      "note": "archive includes fp32 and alternate encoder variants; only listed int8 files are used; not committed",
+      "license": "Apache-2.0 (upstream repos declare it; the release archive itself has no LICENSE or model card)",
+      "license_sources": [
+        "https://github.com/k2-fsa/sherpa-onnx/blob/master/LICENSE",
+        "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16"
+      ],
+      "license_checked": "2026-12-30: GitHub API /repos/k2-fsa/sherpa-onnx/license and raw LICENSE are Apache-2.0; HF API card for the matching-name sherpa-ncnn sibling has license apache-2.0. The downloaded sherpa-onnx archive listing contains no LICENSE/model card, so confirm terms with upstream before any redistribution",
+      "redistribution": "NOT committed or redistributed by this repo; user downloads from the listed release URL into an external cache; archive includes other variants not used/committed here"
     },
     "faster_whisper_tiny": {
       "source": "https://huggingface.co/Systran/faster-whisper-tiny",
@@ -89,7 +102,13 @@
           "sha256": "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913",
           "symlink_or_copy": false
         }
-      ]
+      ],
+      "license": "MIT",
+      "license_sources": [
+        "https://huggingface.co/Systran/faster-whisper-tiny"
+      ],
+      "license_checked": "2026-12-30: Hugging Face model API cardData.license=mit and raw README front matter license: mit; card says conversion of openai/whisper-tiny to CTranslate2 format",
+      "redistribution": "NOT committed or redistributed by this repo; user downloads into an external cache; original OpenAI Whisper and CTranslate2 upstream notices apply"
     },
     "faster_whisper_tiny.en": {
       "source": "https://huggingface.co/Systran/faster-whisper-tiny.en",
@@ -120,7 +139,13 @@
           "sha256": "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf",
           "symlink_or_copy": false
         }
-      ]
+      ],
+      "license": "MIT",
+      "license_sources": [
+        "https://huggingface.co/Systran/faster-whisper-tiny.en"
+      ],
+      "license_checked": "2026-12-30: Hugging Face model API cardData.license=mit and raw README front matter license: mit; card says conversion of openai/whisper-tiny.en to CTranslate2 format",
+      "redistribution": "NOT committed or redistributed by this repo; user downloads into an external cache; original OpenAI Whisper and CTranslate2 upstream notices apply"
     }
   },
   "samples": {
@@ -155,5 +180,7 @@
       "kind": "synthetic local SAPI TTS (Microsoft Huihui/Zira), concatenated where noted",
       "ground_truth_text": "请帮我打开设置，然后查看网络状态。"
     }
-  }
+  },
+  "licenses_checked_date": "2026-12-30",
+  "license_note": "Informational metadata from upstream pages/APIs; not legal advice. No model binaries are stored in the repository."
 }

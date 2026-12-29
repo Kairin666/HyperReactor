@@ -92,10 +92,12 @@ class LocalAudioWorker:
     def _on_speech_start(self, utterance_id: int, audio_start_us: int) -> None:
         if self.barge_in_mode == "none":
             return
+        now = int(self.clock_us())
+        # Stale queued text is not outstanding voice work; drop it first.
+        self.host.expire_pending(now)
         busy = self.host.outstanding_voice_ids()
         if not busy or self.host.estopped is not None:
             return
-        now = int(self.clock_us())
         if self.barge_in_mode == "redirect":
             event = self.bridge.make_redirect_event(
                 utterance_id,
@@ -195,6 +197,7 @@ class LocalAudioWorker:
                 "rights": sorted(self.host.rights),
                 "max_pending": self.host.state.max_pending,
                 "max_utterance_bytes": self.host.state.max_utterance_bytes,
+                "expired_pending": self.host.expired_pending,
             },
             "barge_in_events": [r.to_dict() for r in self.barge_in_events],
             "queue_refusals": self.queue_refusals,

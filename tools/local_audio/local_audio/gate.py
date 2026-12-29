@@ -217,6 +217,10 @@ class PendingVoice:
     at_us: int
     original_bytes: int
     truncated: bool
+    # Prototype-local TTL guard metadata (not part of Rust VoiceState):
+    # bridge-supplied half-open event validity [created, valid_until).
+    # Admission rechecks this at dispatch; None keeps pure Rust-like behavior.
+    valid_until_us: Optional[int] = None
 
 
 class VoiceStateMirror:
@@ -315,8 +319,9 @@ class VoiceStateMirror:
         at_us: int,
         *,
         is_final: bool = False,
+        valid_until_us: Optional[int] = None,
     ) -> tuple[str, int]:
-        return self._submit(seq, utterance_id, text, confidence, at_us, is_final)
+        return self._submit(seq, utterance_id, text, confidence, at_us, is_final, valid_until_us)
 
     def submit_query_final(
         self,
@@ -325,8 +330,10 @@ class VoiceStateMirror:
         text: Optional[str],
         confidence: Optional[float],
         at_us: int,
+        *,
+        valid_until_us: Optional[int] = None,
     ) -> tuple[str, int]:
-        return self._submit(seq, utterance_id, text, confidence, at_us, True)
+        return self._submit(seq, utterance_id, text, confidence, at_us, True, valid_until_us)
 
     def _submit(
         self,
@@ -336,6 +343,7 @@ class VoiceStateMirror:
         confidence: Optional[float],
         at_us: int,
         is_final: bool,
+        valid_until_us: Optional[int] = None,
     ) -> tuple[str, int]:
         if not _is_seq(utterance_id) or utterance_id <= 0:
             raise VoiceGateError("invalid_utterance")
@@ -347,6 +355,7 @@ class VoiceStateMirror:
         )
         if index is not None:
             pending = self._pending[index]
+            validity = None if valid_until_us is None else int(valid_until_us)
             if text is not None:
                 _validate_text(text)
                 bounded, original_bytes, truncated = truncate_utterance(
@@ -360,6 +369,7 @@ class VoiceStateMirror:
                 pending.truncated = truncated
                 pending.at_us = at_us
                 pending.seq = seq
+                pending.valid_until_us = validity
                 if confidence is not None:
                     pending.confidence = float(confidence)
             elif confidence is not None:
@@ -367,9 +377,11 @@ class VoiceStateMirror:
                 pending.confidence = float(confidence)
                 pending.at_us = at_us
                 pending.seq = seq
+                pending.valid_until_us = validity
             else:
                 pending.at_us = at_us
                 pending.seq = seq
+                pending.valid_until_us = validity
             if is_final:
                 self.finalized.add(utterance_id)
             return ("updated", utterance_id)
@@ -395,6 +407,7 @@ class VoiceStateMirror:
                 at_us=at_us,
                 original_bytes=original_bytes,
                 truncated=truncated,
+                valid_until_us=None if valid_until_us is None else int(valid_until_us),
             )
         )
         self._remember(utterance_id)
@@ -512,6 +525,9 @@ class VoiceHostMirror:
         self.next_round = 1
         self._voice_retry_reason: Optional[str] = None
         self.last_now = 0
+        # Prototype-local extension: count of pending items dropped at an
+        # admission/voice-entry TTL recheck (not a Rust Host counter).
+        self.expired_pending = 0
 
     # -- configuration / observability ------------------------------------
     def grant(self, *rights: str) -> None:
@@ -606,6 +622,35 @@ class VoiceHostMirror:
             )
         return ("rejected", code)
 
+    def _reject_expired(self, pending: PendingVoice) -> None:
+        """Drop one expired pending item with a typed local rejection."""
+        self.state.take_pending(pending.utterance_id)
+        if self.state.pending_len() == 0:
+            self._voice_retry_reason = None
+        self.expired_pending += 1
+        self._emit(
+            "voice.rejected",
+            {
+                "seq": pending.seq,
+                "utterance_id": pending.utterance_id,
+                "reason": "stale_event",
+                "kind": "expired",
+            },
+        )
+
+    def expire_pending(self, now: int) -> list[int]:
+        """Prototype-local TTL sweep over all pending items (Rust extension).
+
+        Only items carrying bridge-supplied valid_until_us are eligible.
+        Dropped items never dispatch and never emit voice.query/finalized.
+        """
+        dropped: list[int] = []
+        for item in self.state.pending():
+            if item.valid_until_us is not None and now >= item.valid_until_us:
+                self._reject_expired(item)
+                dropped.append(item.utterance_id)
+        return dropped
+
     def _service_front(self, now: int) -> tuple[str, Any]:
         if self.estopped is not None:
             self.state.clear_pending()
@@ -614,6 +659,12 @@ class VoiceHostMirror:
         front = self.state.front_pending()
         if front is None:
             return ("none", None)
+        if front.valid_until_us is not None and now >= front.valid_until_us:
+            # Half-open validity recheck right before pending admission.
+            # Prototype-local, stricter than the current Rust Host (whose
+            # pending items carry no valid_until and are not rechecked).
+            self._reject_expired(front)
+            return ("expired", "stale_event")
         owner_error = self._owner_check()
         if owner_error is not None:
             return self._reject_pending_all(owner_error)
@@ -698,7 +749,13 @@ class VoiceHostMirror:
         )
 
     # -- public voice entry ------------------------------------------------
-    def voice_indication(self, ind: VoiceIndication, now: int) -> VoiceAck:
+    def voice_indication(
+        self,
+        ind: VoiceIndication,
+        now: int,
+        *,
+        valid_until_us: Optional[int] = None,
+    ) -> VoiceAck:
         self.last_now = now
         if not self.enabled:
             return self._ack(ind, "Rejected", "voice_disabled")
@@ -726,7 +783,7 @@ class VoiceHostMirror:
         if ind.kind == "redirect":
             return self._voice_redirect(ind, now)
         if ind.kind == "query":
-            return self._voice_query(ind, now)
+            return self._voice_query(ind, now, valid_until_us=valid_until_us)
         return self._reject_ack(ind, now, "invalid_kind")
 
     def _voice_redirect(self, ind: VoiceIndication, now: int) -> VoiceAck:
@@ -781,18 +838,34 @@ class VoiceHostMirror:
         ack.queue_len = self.state.pending_len()
         return ack
 
-    def _voice_query(self, ind: VoiceIndication, now: int) -> VoiceAck:
+    def _voice_query(
+        self, ind: VoiceIndication, now: int, *, valid_until_us: Optional[int] = None
+    ) -> VoiceAck:
         if self.estopped is not None:
             return self._reject_ack(ind, now, "estopped")
+        if valid_until_us is not None and now >= int(valid_until_us):
+            # Direct host calls carrying an expired validity must not mutate
+            # state; the bridge normally rejects this even earlier.
+            return self._reject_ack(ind, now, "stale_event")
         utid = ind.utterance_id
+        pending_existed = self.state.pending_of(utid) is not None
+        if not pending_existed:
+            # A new utterance entry may reclaim slots held by expired queued
+            # text before the max_pending check.  An existing pending id is
+            # updated first so a fresh final/partial can refresh its validity.
+            self.expire_pending(now)
         try:
             acceptance = self.state.submit_query_final(
-                ind.seq, utid, ind.text, ind.confidence, ind.at_us
+                ind.seq, utid, ind.text, ind.confidence, ind.at_us,
+                valid_until_us=valid_until_us,
             ) if ind.is_final else self.state.submit_query(
-                ind.seq, utid, ind.text, ind.confidence, ind.at_us
+                ind.seq, utid, ind.text, ind.confidence, ind.at_us,
+                valid_until_us=valid_until_us,
             )
         except VoiceGateError as error:
             return self._reject_ack(ind, now, error.code)
+        if pending_existed:
+            self.expire_pending(now)
         kind, _ = acceptance
         if kind == "duplicate":
             ack = self._ack(ind, "Duplicate")
@@ -880,6 +953,8 @@ class VoiceHostMirror:
             ack = self._ack(ind, "Queued", attempt_value)
         elif attempt_kind == "rejected":
             ack = self._ack(ind, "Rejected", attempt_value)
+        elif attempt_kind == "expired":
+            ack = self._ack(ind, "Rejected", "stale_event")
         else:
             ack = self._ack(ind, "Rejected", "not_started")
         ack.queue_len = self.state.pending_len()
@@ -900,6 +975,8 @@ class VoiceHostMirror:
         while self.state.pending_len() > 0:
             result = self._service_front(now)
             results.append(result)
-            if result[0] != "started":
+            # An expired head was dropped with a typed outcome; keep looking
+            # so stale text cannot block later valid pending utterances.
+            if result[0] not in ("started", "expired"):
                 break
         return results

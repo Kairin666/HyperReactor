@@ -13,7 +13,7 @@
     "duration_us": 3535000,
     "kind": "wav_file_chunks",
     "paced": false,
-    "provenance": "synthetic local SAPI TTS or public-domain sample; never a real microphone recording"
+    "provenance": "synthetic local SAPI TTS (Windows SAPI, 16 kHz mono PCM16); SHA-256 and construction in evidence/model-manifest.json; caller-asserted, not a microphone recording"
   },
   "run": {
     "asr": "faster-whisper",
@@ -32,7 +32,7 @@
     "barge_in_mode": "none",
     "vad": "silero"
   },
-  "wall_ms": 884.508,
+  "wall_ms": 652.422,
   "event_counts": {
     "partial": 7,
     "final": 1
@@ -53,8 +53,8 @@
       "confidence": 0.6208279087736716,
       "audio_start_us": 138000,
       "audio_end_us": 639937,
-      "created_at_us": 291452385994,
-      "valid_until_us": 291453885994
+      "created_at_us": 299749891594,
+      "valid_until_us": 299751391594
     },
     {
       "utterance_id": 1001,
@@ -63,8 +63,8 @@
       "confidence": 0.5752624316348267,
       "audio_start_us": 138000,
       "audio_end_us": 959937,
-      "created_at_us": 291452428129,
-      "valid_until_us": 291453928129
+      "created_at_us": 299749924060,
+      "valid_until_us": 299751424060
     },
     {
       "utterance_id": 1001,
@@ -73,8 +73,8 @@
       "confidence": 0.5652161221586032,
       "audio_start_us": 138000,
       "audio_end_us": 1279937,
-      "created_at_us": 291452527668,
-      "valid_until_us": 291454027668
+      "created_at_us": 299749956831,
+      "valid_until_us": 299751456831
     },
     {
       "utterance_id": 1001,
@@ -83,8 +83,8 @@
       "confidence": 0.6893147163960264,
       "audio_start_us": 138000,
       "audio_end_us": 1599937,
-      "created_at_us": 291452610682,
-      "valid_until_us": 291454110682
+      "created_at_us": 299749999467,
+      "valid_until_us": 299751499467
     },
     {
       "utterance_id": 1001,
@@ -93,8 +93,8 @@
       "confidence": 0.7058935963172923,
       "audio_start_us": 138000,
       "audio_end_us": 1919937,
-      "created_at_us": 291452664395,
-      "valid_until_us": 291454164395
+      "created_at_us": 299750041067,
+      "valid_until_us": 299751541067
     },
     {
       "utterance_id": 1001,
@@ -103,8 +103,8 @@
       "confidence": 0.6830133730331247,
       "audio_start_us": 138000,
       "audio_end_us": 2239937,
-      "created_at_us": 291452719256,
-      "valid_until_us": 291454219256
+      "created_at_us": 299750083021,
+      "valid_until_us": 299751583021
     },
     {
       "utterance_id": 1001,
@@ -113,8 +113,8 @@
       "confidence": 0.6866411993994264,
       "audio_start_us": 138000,
       "audio_end_us": 2559937,
-      "created_at_us": 291452795635,
-      "valid_until_us": 291454295635
+      "created_at_us": 299750127297,
+      "valid_until_us": 299751627297
     }
   ],
   "finals": [
@@ -125,8 +125,8 @@
       "confidence": 0.7144530594943049,
       "audio_start_us": 138000,
       "audio_end_us": 3039937,
-      "created_at_us": 291452960054,
-      "valid_until_us": 291462960054
+      "created_at_us": 299750253640,
+      "valid_until_us": 299760253640
     }
   ],
   "results": [
@@ -270,7 +270,7 @@
   "stats": {
     "schema": "hyperreactor.local_audio.worker_stats/1",
     "worker": "local-audio-python-prototype",
-    "worker_uptime_s": 1.035,
+    "worker_uptime_s": 0.786,
     "source": {
       "kind": "wav_file_chunks",
       "id": "sapi-en-open-settings.wav",
@@ -295,50 +295,50 @@
       "required_min_mib": 512,
       "gpu_budget_mib": 3072,
       "measurement": "conservative pre-load threshold; not a measured footprint for larger models",
-      "used_mib": 2475,
+      "used_mib": 1071,
       "total_mib": 8188,
-      "free_mib": 5713,
+      "free_mib": 7117,
       "refused": false,
-      "baseline_used_mib": 2475,
-      "free_before_load_mib": 5713
+      "baseline_used_mib": 1071,
+      "free_before_load_mib": 7117
     },
     "vram": {
       "applicable": true,
       "total_mib": 8188,
-      "system_used_mib": 2691,
-      "free_mib": 5497,
-      "baseline_used_mib": 2475,
-      "after_load_used_mib": 2652,
-      "delta_load_mib": 177,
-      "delta_now_mib": 216,
-      "delta_peak_observed_mib": 216,
+      "system_used_mib": 1307,
+      "free_mib": 6881,
+      "baseline_used_mib": 1071,
+      "after_load_used_mib": 1257,
+      "delta_load_mib": 186,
+      "delta_now_mib": 236,
+      "delta_peak_observed_mib": 236,
       "measurement": "whole-GPU nvidia-smi used delta vs before-load baseline; not isolated per-process accounting"
     },
-    "load_ms": 1645.689,
+    "load_ms": 4332.575,
     "latency_ms": {
       "partial": {
         "count": 8,
-        "last_ms": 57.271,
-        "mean_ms": 86.168,
-        "p50_ms": 53.392,
-        "p95_ms": 301.534,
-        "max_ms": 301.534
+        "last_ms": 38.824,
+        "mean_ms": 61.501,
+        "p50_ms": 29.492,
+        "p95_ms": 282.136,
+        "max_ms": 282.136
       },
       "final": {
         "count": 1,
-        "last_ms": 70.514,
-        "mean_ms": 70.514,
-        "p50_ms": 70.514,
-        "p95_ms": 70.514,
-        "max_ms": 70.514
+        "last_ms": 57.943,
+        "mean_ms": 57.943,
+        "p50_ms": 57.943,
+        "p95_ms": 57.943,
+        "max_ms": 57.943
       }
     },
     "process": {
-      "pid": 39744,
-      "rss_mib": 778.34,
-      "cpu_user_s": 1.25,
-      "cpu_system_s": 0.625,
-      "num_threads": 36,
+      "pid": 6728,
+      "rss_mib": 774.03,
+      "cpu_user_s": 0.906,
+      "cpu_system_s": 0.469,
+      "num_threads": 34,
       "python_version": "3.14.4"
     },
     "versions": {
@@ -362,51 +362,51 @@
         "required_min_mib": 512,
         "gpu_budget_mib": 3072,
         "measurement": "conservative pre-load threshold; not a measured footprint for larger models",
-        "used_mib": 2475,
+        "used_mib": 1071,
         "total_mib": 8188,
-        "free_mib": 5713,
+        "free_mib": 7117,
         "refused": false,
-        "baseline_used_mib": 2475,
-        "free_before_load_mib": 5713
+        "baseline_used_mib": 1071,
+        "free_before_load_mib": 7117
       },
       "vram": {
         "applicable": true,
         "total_mib": 8188,
-        "system_used_mib": 2691,
-        "free_mib": 5497,
-        "baseline_used_mib": 2475,
-        "after_load_used_mib": 2652,
-        "delta_load_mib": 177,
-        "delta_now_mib": 216,
-        "delta_peak_observed_mib": 216,
+        "system_used_mib": 1307,
+        "free_mib": 6881,
+        "baseline_used_mib": 1071,
+        "after_load_used_mib": 1257,
+        "delta_load_mib": 186,
+        "delta_now_mib": 236,
+        "delta_peak_observed_mib": 236,
         "measurement": "whole-GPU nvidia-smi used delta vs before-load baseline; not isolated per-process accounting"
       },
-      "load_ms": 1645.689,
+      "load_ms": 4332.575,
       "latency_ms": {
         "partial": {
           "count": 8,
-          "last_ms": 57.271,
-          "mean_ms": 86.168,
-          "p50_ms": 53.392,
-          "p95_ms": 301.534,
-          "max_ms": 301.534
+          "last_ms": 38.824,
+          "mean_ms": 61.501,
+          "p50_ms": 29.492,
+          "p95_ms": 282.136,
+          "max_ms": 282.136
         },
         "final": {
           "count": 1,
-          "last_ms": 70.514,
-          "mean_ms": 70.514,
-          "p50_ms": 70.514,
-          "p95_ms": 70.514,
-          "max_ms": 70.514
+          "last_ms": 57.943,
+          "mean_ms": 57.943,
+          "p50_ms": 57.943,
+          "p95_ms": 57.943,
+          "max_ms": 57.943
         }
       },
       "inference_failures": 0,
       "process": {
-        "pid": 39744,
-        "rss_mib": 778.34,
-        "cpu_user_s": 1.25,
-        "cpu_system_s": 0.625,
-        "num_threads": 36,
+        "pid": 6728,
+        "rss_mib": 774.03,
+        "cpu_user_s": 0.906,
+        "cpu_system_s": 0.469,
+        "num_threads": 34,
         "python_version": "3.14.4"
       },
       "versions": {
@@ -439,7 +439,7 @@
     "queue": {
       "max_events": 64,
       "current_len": 0,
-      "max_len_observed": 64,
+      "max_len_observed": 1,
       "counters": {
         "offered": 8,
         "queued": 8,
@@ -491,7 +491,8 @@
         "renew"
       ],
       "max_pending": 8,
-      "max_utterance_bytes": 8192
+      "max_utterance_bytes": 8192,
+      "expired_pending": 0
     },
     "barge_in_events": [],
     "queue_refusals": 0
@@ -513,7 +514,7 @@
       "bytes_utf8": 54,
       "original_bytes": 54,
       "truncated": false,
-      "at_us": 291452960054
+      "at_us": 299750253640
     }
   ]
 }

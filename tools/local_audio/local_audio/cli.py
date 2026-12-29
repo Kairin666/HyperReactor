@@ -198,7 +198,10 @@ def _summarize(
             "duration_us": wav.duration_us,
             "kind": "wav_file_chunks",
             "paced": bool(args.pace),
-            "provenance": "synthetic local SAPI TTS or public-domain sample; never a real microphone recording",
+            # Caller assertion only. Never infer provenance from the path or
+            # claim synthetic/public-domain/microphone status for arbitrary WAVs.
+            "provenance": getattr(args, "provenance", None)
+            or "caller-supplied WAV; provenance unverified (pass --provenance to assert a label)",
         },
         "run": {
             "asr": args.asr,
@@ -491,11 +494,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--jsonl-out", default=None)
     p_run.add_argument("--stats-out", default=None)
     p_run.add_argument("--summary-out", default=None)
+    p_run.add_argument("--provenance", default=None,
+                       help="caller-asserted provenance label for the summary; not validated against the WAV")
     p_run.set_defaults(func=_cmd_run_wav)
 
     p_serve = sub.add_parser("serve-jsonl", help="resident JSONL worker: stats/transcribe/shutdown commands on stdin/stdout")
     _add_worker_args(p_serve)
-    p_serve.add_argument("--stats-on-ready", action="store_true")
     p_serve.set_defaults(func=_cmd_serve_jsonl)
 
     p_mic = sub.add_parser("probe-microphone", help="open a real input device briefly and report stats only")

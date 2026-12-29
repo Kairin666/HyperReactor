@@ -327,6 +327,7 @@ class BoundedTranscriptQueue:
             raise ValueError("max_events_must_be_positive_int")
         self.max_events = max_events
         self._items: list[TranscriptEvent] = []
+        self._max_len_observed = 0
         self.counters: dict[str, int] = {
             "offered": 0,
             "queued": 0,
@@ -344,6 +345,10 @@ class BoundedTranscriptQueue:
     def items(self) -> list[TranscriptEvent]:
         return list(self._items)
 
+    def _note_observed_len(self) -> None:
+        if len(self._items) > self._max_len_observed:
+            self._max_len_observed = len(self._items)
+
     def _oldest_partial_index(self) -> Optional[int]:
         for i, item in enumerate(self._items):
             if item.kind == "partial":
@@ -359,10 +364,12 @@ class BoundedTranscriptQueue:
                 if item.kind == "partial" and item.utterance_id == event.utterance_id:
                     self._items[i] = event
                     self.counters["coalesced_partials"] += 1
+                    self._note_observed_len()
                     return "coalesced_partial"
             if len(self._items) < self.max_events:
                 self._items.append(event)
                 self.counters["queued"] += 1
+                self._note_observed_len()
                 return "queued"
             idx = self._oldest_partial_index()
             if idx is None:
@@ -372,11 +379,13 @@ class BoundedTranscriptQueue:
             self.counters["dropped_oldest_partials"] += 1
             self._items.append(event)
             self.counters["queued"] += 1
+            self._note_observed_len()
             return "queued_evicting_oldest_partial"
         # final events have priority over queued partials
         if len(self._items) < self.max_events:
             self._items.append(event)
             self.counters["queued"] += 1
+            self._note_observed_len()
             return "queued"
         idx = self._oldest_partial_index()
         if idx is None:
@@ -386,6 +395,7 @@ class BoundedTranscriptQueue:
         self.counters["evicted_partials_for_final"] += 1
         self._items.append(event)
         self.counters["queued"] += 1
+        self._note_observed_len()
         return "queued_evicting_partial_for_final"
 
     def drain(self, now_us: int) -> list[TranscriptEvent]:
@@ -403,6 +413,8 @@ class BoundedTranscriptQueue:
         return {
             "max_events": self.max_events,
             "current_len": len(self._items),
-            "max_len_observed": self.max_events,
+            # Actual high-water mark of len(queue) since construction; 0 when
+            # nothing was ever queued, never the capacity unless reached.
+            "max_len_observed": self._max_len_observed,
             "counters": dict(self.counters),
         }

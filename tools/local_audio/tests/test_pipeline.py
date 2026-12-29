@@ -128,6 +128,157 @@ def test_event_validity_window_is_enforced_before_gate_and_host():
     assert VoiceGateMirror().query(1, 8, "hi", None, 0).at_us == 0
 
 
+def test_pending_validity_is_rechecked_at_admission_and_expired_never_dispatches():
+    """Reviewer M1 counterexample: final queued at 1.05 s, valid until 1.10 s,
+    admission at 5.0 s must be a typed expiry, never a dispatch."""
+    clock = ManualClock(1_000_000)
+    host = VoiceHostMirror(admission_open=False)
+    bridge = VoiceBridge(VoiceGateMirror(), host, clock)
+    stale = make_event(
+        "final", utterance_id=5, revision=1, text="stale after expiry",
+        created_at_us=1_000_000, ttl_us=100_000,
+    )
+    clock.now_us = 1_050_000
+    queued = bridge.handle(stale, clock())
+    assert queued.status == "submitted" and queued.ack.kind == "Queued"
+    assert host.state.pending_of(5).valid_until_us == 1_100_000
+    assert host.state.is_finalized(5)
+    host.set_admission(True)
+    clock.now_us = 5_000_000
+    assert host.try_admit_front(clock()) == ("expired", "stale_event")
+    assert host.dispatched == [] and host.pending_ids() == []
+    assert host.expired_pending == 1
+    rejected = host.events_named("voice.rejected")[-1]
+    assert (rejected["utterance_id"], rejected["reason"], rejected["kind"]) == (5, "stale_event", "expired")
+    assert host.events_named("voice.query") == []
+    # Not polluted: a fresh utterance admitted at the same time starts round 1.
+    fresh = make_event(
+        "final", utterance_id=6, revision=1, text="fresh after expiry",
+        created_at_us=clock(), ttl_us=2_000_000,
+    )
+    res = bridge.handle(fresh, clock())
+    assert res.status == "submitted" and res.ack.kind == "Accepted" and res.ack.round == 1
+    assert res.indication.seq == 2, "only the stale queued event consumed seq 1"
+    assert len(host.dispatched) == 1
+    assert (host.dispatched[0].utterance_id, host.dispatched[0].text) == (6, "fresh after expiry")
+
+
+@pytest.mark.parametrize(
+    ("admit_at", "expected"),
+    [(1_099_999, "started"), (1_100_000, "expired")],
+)
+def test_pending_validity_boundary_is_half_open_at_admission(admit_at, expected):
+    clock = ManualClock(1_000_000)
+    host = VoiceHostMirror(admission_open=False)
+    bridge = VoiceBridge(VoiceGateMirror(), host, clock)
+    event = make_event(
+        "final", utterance_id=5, revision=1, text="boundary text",
+        created_at_us=1_000_000, ttl_us=100_000,
+    )
+    clock.now_us = 1_050_000
+    assert bridge.handle(event, clock()).ack.kind == "Queued"
+    assert host.state.pending_of(5).valid_until_us == 1_100_000
+    host.set_admission(True)
+    result = host.try_admit_front(admit_at)
+    if expected == "started":
+        assert result == ("started", 1)
+        assert [d.text for d in host.dispatched] == ["boundary text"]
+        assert host.expired_pending == 0 and host.pending_ids() == []
+    else:
+        assert result == ("expired", "stale_event")
+        assert host.dispatched == []
+        assert host.expired_pending == 1 and host.pending_ids() == []
+        assert host.events_named("voice.rejected")[-1]["reason"] == "stale_event"
+
+
+def test_final_update_refreshes_pending_validity_and_allows_later_admission():
+    clock = ManualClock(1_000_000)
+    host = VoiceHostMirror(admission_open=False)
+    bridge = VoiceBridge(VoiceGateMirror(), host, clock)
+    partial = make_event(
+        "partial", utterance_id=10, revision=1, text="please open",
+        created_at_us=1_000_000, ttl_us=100_000,
+    )
+    clock.now_us = 1_050_000
+    assert bridge.handle(partial, clock()).ack.kind == "Queued"
+    assert host.state.pending_of(10).valid_until_us == 1_100_000
+    final = make_event(
+        "final", utterance_id=10, revision=2, text="please open settings",
+        created_at_us=1_500_000, ttl_us=5_000_000,
+    )
+    clock.now_us = 1_500_000
+    updated = bridge.handle(final, clock())
+    assert updated.status == "submitted" and updated.ack.kind == "Finalized"
+    assert host.state.pending_of(10).valid_until_us == 6_500_000
+    assert host.state.pending_of(10).text == "please open settings"
+    host.set_admission(True)
+    clock.now_us = 3_000_000  # after old partial expiry, before refreshed final expiry
+    assert host.try_admit_front(clock()) == ("started", 1)
+    assert [d.text for d in host.dispatched] == ["please open settings"]
+    assert host.expired_pending == 0
+
+
+def test_try_admit_all_skips_expired_front_and_admits_later_valid_pending():
+    clock = ManualClock(1_000_000)
+    host = VoiceHostMirror(admission_open=False, max_pending=4)
+    bridge = VoiceBridge(VoiceGateMirror(), host, clock)
+    clock.now_us = 1_050_000
+    stale = make_event(
+        "final", utterance_id=20, revision=1, text="stale front",
+        created_at_us=1_000_000, ttl_us=100_000,
+    )
+    assert bridge.handle(stale, clock()).ack.kind == "Queued"
+    good = make_event(
+        "final", utterance_id=21, revision=1, text="valid second",
+        created_at_us=1_050_000, ttl_us=5_000_000,
+    )
+    assert bridge.handle(good, clock()).ack.kind == "Queued"
+    host.set_admission(True)
+    attempts = host.try_admit_all(4_000_000)
+    assert attempts == [("expired", "stale_event"), ("started", 1)]
+    assert [d.utterance_id for d in host.dispatched] == [21]
+    assert host.dispatched[0].text == "valid second"
+    assert host.pending_ids() == [] and host.expired_pending == 1
+
+
+def test_new_voice_entry_drops_expired_pending_before_queue_capacity_or_admission():
+    clock = ManualClock(1_000_000)
+    host = VoiceHostMirror(admission_open=False, max_pending=1)
+    bridge = VoiceBridge(VoiceGateMirror(), host, clock)
+    clock.now_us = 1_050_000
+    stale = make_event(
+        "partial", utterance_id=30, revision=1, text="stale fills only slot",
+        created_at_us=1_000_000, ttl_us=100_000,
+    )
+    assert bridge.handle(stale, clock()).ack.kind == "Queued"
+    assert host.state.pending_len() == 1
+    clock.now_us = 5_000_000
+    fresh = make_event(
+        "final", utterance_id=31, revision=1, text="fresh uses freed slot",
+        created_at_us=clock(), ttl_us=2_000_000,
+    )
+    res = bridge.handle(fresh, clock())
+    assert res.status == "submitted" and res.ack.kind == "Queued"
+    assert res.ack.reason == "voice_slots", "expired slot was swept before max_pending check"
+    assert host.expired_pending == 1 and host.pending_ids() == [31]
+    assert host.dispatched == []
+    host.set_admission(True)
+    assert host.try_admit_front(clock()) == ("started", 1)
+    assert [d.utterance_id for d in host.dispatched] == [31]
+    assert host.dispatched[0].text == "fresh uses freed slot"
+
+
+def test_host_direct_expired_query_is_typed_rejected_without_state_mutation():
+    host = VoiceHostMirror(admission_open=False)
+    gate = VoiceGateMirror()
+    ind = gate.query_final(1, 77, "stale direct", 0.5, 1_000_000)
+    ack = host.voice_indication(ind, 1_100_000, valid_until_us=1_100_000)
+    assert (ack.kind, ack.reason) == ("Rejected", "stale_event")
+    assert host.state.pending_len() == 0 and not host.state.is_known(77)
+    assert host.dispatched == []
+    assert host.events_named("voice.rejected")[-1]["reason"] == "stale_event"
+
+
 def test_bridge_guards_revision_and_gate_errors_do_not_reach_host():
     clock = ManualClock(10_000_000)
     host = VoiceHostMirror(admission_open=False)
@@ -355,3 +506,41 @@ def test_permission_withdrawal_after_pending_audio_partial_blocks_admission_and_
     assert worker.host.dispatched == []
     assert not worker.host.state.is_finalized(1001)
     assert worker.host.events_named("voice.query.finalized") == []
+
+
+def test_queue_stats_report_actual_observed_peak_not_capacity():
+    queue = BoundedTranscriptQueue(5)
+    assert queue.stats()["max_events"] == 5 and queue.stats()["max_len_observed"] == 0
+    for uid in (1, 2):
+        queue.offer(make_event("partial", utterance_id=uid, revision=1, text=f"p{uid}", created_at_us=100, ttl_us=10_000))
+    assert queue.stats()["current_len"] == 2 and queue.stats()["max_len_observed"] == 2
+    # Coalescing in place does not increase the queue or the observed peak.
+    assert queue.offer(make_event("partial", utterance_id=1, revision=2, text="p1new", created_at_us=100, ttl_us=10_000)) == "coalesced_partial"
+    assert queue.stats()["max_len_observed"] == 2 and len(queue) == 2
+    assert len(queue.drain(200)) == 2
+    assert queue.stats()["current_len"] == 0 and queue.stats()["max_len_observed"] == 2
+    # High-water mark persists after drain but equals real occupancy, not capacity.
+    tiny = BoundedTranscriptQueue(2)
+    tiny.offer(make_event("final", utterance_id=10, revision=1, text="f10", created_at_us=100, ttl_us=10_000))
+    tiny.offer(make_event("final", utterance_id=11, revision=1, text="f11", created_at_us=100, ttl_us=10_000))
+    assert tiny.stats()["max_len_observed"] == 2
+    with pytest.raises(QueueFullError):
+        tiny.offer(make_event("final", utterance_id=12, revision=1, text="f12", created_at_us=100, ttl_us=10_000))
+    assert tiny.stats()["max_len_observed"] == 2 and tiny.stats()["counters"]["refused_full"] == 1
+    assert len(tiny.drain(200)) == 2
+    assert tiny.stats()["max_len_observed"] == 2
+
+
+def test_worker_auto_drain_false_queue_full_propagates_and_counts_refusals():
+    clock = ManualClock(1_000_000)
+    worker = make_worker(clock, auto_drain=False, max_queue=1, admission_open=False)
+    first = make_event("final", utterance_id=50, revision=1, text="first", created_at_us=clock(), ttl_us=10_000_000)
+    second = make_event("final", utterance_id=51, revision=1, text="second", created_at_us=clock(), ttl_us=10_000_000)
+    assert worker._enqueue(first) == []
+    assert worker.queue.stats()["current_len"] == 1 and worker.queue.stats()["max_len_observed"] == 1
+    with pytest.raises(QueueFullError):
+        worker._enqueue(second)
+    assert worker.queue_refusals == 1
+    assert worker.queue.stats()["current_len"] == 1 and worker.queue.stats()["max_len_observed"] == 1
+    assert [e.utterance_id for e in worker.queue.items()] == [50]
+    assert worker.host.dispatched == []

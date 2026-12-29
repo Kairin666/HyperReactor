@@ -4,9 +4,10 @@ Independent Python 3.14 tool on branch `dsh/local-audio-stream` (base `3ec81e0d`
 It turns real chunked audio into typed partial/final transcript events and maps
 them onto the existing `VoiceGate` semantics. **It is a local front-end
 prototype, not a HyperReactor wire feature and not authority**: it adds no
-grants, does not call a model API, does not persist transcripts and does not
-change Rust host defaults, wire formats or model routes. No push or pull
-request is made from this branch.
+grants, does not call a model API, does not write transcripts to disk (it still
+holds transcript text in process memory, see known gaps) and does not change
+Rust host defaults, wire formats or model routes. No push or pull request is
+made from this branch.
 
 Open PRs checked before editing: #207 (pending voice binding to receiving
 Trigger) and #201 (`ProgramCtx::stage_audio` / `voice_indication`). This work
@@ -76,12 +77,40 @@ text for the model. Events are frozen dataclasses; JSON round-trip is tested.
 **Validity is enforced by this trusted front end before constructing a gate
 indication**: `VoiceBridge.handle` returns `status="expired"`,
 `reason="stale_event"` without consuming a seq or touching host state, and
-`BoundedTranscriptQueue.drain(now)` drops expired entries. The gate/Host accept
-`at_us` as data and do not themselves re-check freshness.
+`BoundedTranscriptQueue.drain(now)` drops expired entries.
+
+**Admission-time TTL recheck — prototype-local, stricter than the current Rust
+Host.** The bridge passes each accepted event's half-open `valid_until_us` to
+the Python `VoiceHostMirror`, which stores it on `PendingVoice.valid_until_us`
+(pure `VoiceStateMirror.submit_query[_final](..., valid_until_us=...)`). Before
+`_service_front` admits/dispatches a pending item it checks
+`now >= valid_until_us` again. An expired item is removed without dispatch,
+emits `voice.rejected {reason:"stale_event", kind:"expired"}`,
+increments `host.expired_pending`, and `try_admit_front(now)` returns
+`("expired", "stale_event")`; `try_admit_all(now)` continues to later valid
+pending items. A new-query entry sweeps expired pending slots before the
+`max_pending` check; an accepted partial/final update for an existing pending
+id refreshes its `valid_until_us` before sweeping. `voice_indication(...,
+valid_until_us=...)` directly rejects `now >= valid_until_us` with
+`Rejected(stale_event)` and no state mutation; worker speech onset expires
+pending items before barge-in outstanding-work detection. Tests cover the
+reviewer counterexample (queued final created 1.0 s / valid 1.1 s, admission at
+5.0 s -> typed expiry, zero dispatch), the half-open boundary
+(`valid_until - 1` starts, `valid_until` expires), final-update TTL refresh,
+`try_admit_all` skipping an expired head, and a fresh query reclaiming an
+expired queue slot. Calls without `valid_until_us` (plain gate/Rust probe
+conformance) keep the original no-TTL behavior.
+
+This guard is **only in the Python prototype mirror**. Current Rust
+`VoiceState`/`PendingVoice` and the Host have **no** `valid_until` field and do
+**not** recheck pending TTL at admission; the 125-command Rust probe compares
+only the pure gate/state without this extension. A product integration must add
+an equivalent guard in Rust (the bridge-only check is insufficient once text is
+queued). The docs and tests do not claim Rust Host TTL equivalence.
 
 ## VoiceGate mapping (pinned by tests)
 
-| Local event | Existing gate call | Existing Host outcome exercised |
+| Local event | Existing gate call | Mirrored Host outcome (Python mirror, not live Host) |
 | --- | --- | --- |
 | `partial` transcript | `VoiceGate.query(seq, utterance_id, text, confidence, at_us)` with `is_final=false` | New pending utterance: `Queued` (reason `voice_slots` while simulated lane full) or `Accepted` (starts round if lane free); revision of still-pending id: `Updated` merges text/confidence/seq and emits no second trigger; revision after dispatch: `Duplicate` no-op. |
 | `final` transcript | `VoiceGate.query_final(...)` | Pending id: `Finalized` closes it; final replaces pending text/confidence/seq/at_us before use. New id: `Accepted`/`Queued` records closure only after that outcome; late revisions become `Rejected(utterance_finalized)`. Final on an already dispatched/redirected known id is `Duplicate` and never retroactively closes it. |
@@ -106,8 +135,8 @@ Important existing-semantics limits that the prototype **does not hide**:
    `estopped`, `no_fire`, `no_inference`, `no_commit`, plus `Redirected`/
    `Stopped` handling. Unknown or malformed indications never reach production
    Rust through this tool.
-3. The Python host mirror is **not** the Host and proves no admission/admission
-   receipt beyond these pinned rules. The Rust probe covers `VoiceGate` and
+3. The Python host mirror is **not** the Host and proves no Host admission or
+   model receipt beyond these pinned rules. The Rust probe covers `VoiceGate` and
    `VoiceState` field-for-field; existing `kernel/tests/voice_control.rs`
    remains the Host authority.
 
@@ -145,6 +174,18 @@ every offer:
 - `drain(now_us)` removes expired entries (half-open TTL) and returns the rest
   FIFO. Counters: offered/queued/coalesced/dropped/evicted/refused/expired/drained.
 
+`stats()` reports `max_events` (capacity), `current_len`, and
+`max_len_observed` = the actual high-water mark of `len(queue)` updated on
+every offer (0 if nothing was ever queued; never just the capacity). With the
+default worker `auto_drain=True`, each event is drained right after it is
+offered, so regenerated evidence shows `max_len_observed: 1`, not 64
+(previously the field wrongly returned capacity; fixed after review).
+`test_queue_stats_report_actual_observed_peak_not_capacity` pins peak 0->2->2
+across coalesce/drain and refusal behavior; the paused-consumer test pins the
+bound under backpressure. `latency_ms.*.count` counts backend decode calls
+(including chunk-level sherpa calls and finalize calls), not emitted partial
+events; compare with `pipeline.partial_events`/`event_counts` for event counts.
+
 Tests pin: max 3 queue with 5 utterance partials ends at 3 entries and 2
 evictions; coalescing leaves newest revision; finals evict partials and then
 refuse a fourth final; a paused-consumer worker with `max_queue=2` processes
@@ -167,22 +208,34 @@ by queue_full is not finalized.
   `GpuBudgetExceeded(code="budget_below_required", details={required_min_mib:512, gpu_budget_mib:64,...})`.
 - After load, observed whole-GPU delta is compared to the budget; over-budget
   raises `observed_load_exceeds_budget` and drops the model, no CPU retry.
-- Any CUDA import/load/inference failure raises `AsrUnavailable` with
-  `cuda_runtime_unavailable` / `cuda_inference_failed`; there is no `except:
-  device="cpu"` anywhere. CPU `faster-whisper` is a separate explicit
-  `device="cpu"` construction. `SherpaOnlineBackend(device="cuda")` raises
-  `AsrUnavailable("gpu_backend_unavailable")` because the installed wheel is
-  CPU-only.
+- Any CUDA request/load/inference failure raises a typed `AsrUnavailable`;
+  there is no `except: device="cpu"` fallback anywhere. The typed codes:
+  `cuda_unavailable` (device-count call failed or reported no CUDA device),
+  `cuda_runtime_unavailable` (CTranslate2 import, faster-whisper/CTranslate2
+  model load, or CUDA library initialization failed before the model was
+  ready), `cuda_inference_failed` (the first/later `transcribe()` call raised;
+  observed on the real missing-library path), and `cuda_libs_dir_missing`
+  (explicit directory does not exist). CPU `faster-whisper` is a separate
+  explicit `device="cpu"` construction. `SherpaOnlineBackend(device="cuda")`
+  raises `AsrUnavailable("gpu_backend_unavailable")` because the installed
+  wheel is CPU-only. None of these paths retries on CPU or reuses a partial
+  result.
 - CTranslate2 on Windows needed CUDA 12 `cublas64_12.dll`/`cudnn64_9.dll`:
   we pass the existing PyTorch `.../torch/lib` directory via
   `--cuda-libs-dir` (or `HR_AUDIO_CUDA_LIBS_DIR`), which prepends PATH and
-  adds a DLL directory before importing CTranslate2. Without it, the run fails
-  `cuda_runtime_unavailable` (no CPU fallback). Torch itself was not installed
-  into the cache venv.
+  adds a DLL directory before importing CTranslate2. Without it, the real
+  reviewer run (and our code path) loaded the model but the first inference
+  raised `AsrUnavailable(code="cuda_inference_failed",
+  details.error="RuntimeError: Library cublas64_12.dll is not found or cannot
+  be loaded")`; earlier failures can surface as `cuda_runtime_unavailable` or
+  `cuda_unavailable` depending on the phase. No CPU fallback in any case. Torch
+  itself was not installed into the cache venv.
 - faster-whisper 1.2.1 with PyAV 19.1.0 raises `TypeError: open() got an
   unexpected keyword argument 'metadata_errors'` when given a WAV path. We
   always decode WAV ourselves and pass a float32 mono numpy array to
-  `transcribe()`, avoiding that path; no PyAV pin workaround is needed.
+  `transcribe()`, avoiding that path. `requirements.txt` pins `av==19.1.0` to
+  reproduce the tested environment rather than resolving an arbitrary newer
+  PyAV.
 
 ## External cache and models (never committed)
 
@@ -208,36 +261,82 @@ av 19.1.0, psutil 7.2.2, pytest 9.1.1 (see requirements.txt).
 Runtime: Python 3.14.4, Windows 11 10.0.26200, RTX 4060 Laptop 8,188 MiB,
 driver 610.62.
 
+### Upstream license notes (checked 2026-12-30; informational, not legal advice)
+
+No model binaries are stored in or redistributed by this repository; every
+model is downloaded by the user from its upstream URL into an external cache.
+Keep upstream license/notice files when redistributing independently.
+
+- **Silero VAD** (`silero_vad.onnx`): upstream
+  [snakers4/silero-vad LICENSE](https://github.com/snakers4/silero-vad/blob/master/LICENSE)
+  is MIT (`Copyright (c) 2020-present Silero Team`); the ONNX file is the
+  listed sherpa-onnx release artifact.
+- **sherpa-onnx streaming zipformer small bilingual zh-en 2023-02-16**: the
+  k2-fsa/sherpa-onnx repository LICENSE is Apache-2.0 and the same-name
+  [sherpa-ncnn Hugging Face sibling](https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16)
+  model card declares `license: apache-2.0`. Caveat: the downloaded
+  sherpa-onnx release archive itself contains no LICENSE/model card; confirm
+  terms with upstream before redistributing. Only its int8 encoder/decoder/
+  joiner/tokens files are used.
+- **Systran/faster-whisper-tiny and tiny.en**: their Hugging Face model cards
+  (API `cardData.license=mit`, README front matter `license: mit`) declare MIT;
+  the cards describe them as conversions of `openai/whisper-tiny` /
+  `openai/whisper-tiny.en` to CTranslate2. Both revisions are recorded in the
+  manifest; only tiny is in the evidence table above (tiny.en was exploratory).
+
+License metadata sources and caveats are repeated per model in
+[evidence/model-manifest.json](evidence/model-manifest.json). The manifest
+previously had a Silero note only; sherpa and Whisper license metadata were
+added after review.
+
 ## Real inference evidence (committed under evidence/)
 
-All four GPU runs were explicit `--device cuda --gpu-budget-mib 3072` with
+All five GPU runs were explicit `--device cuda --gpu-budget-mib 3072` with
 `faster-whisper tiny float16`, Silero VAD, chunk 100 ms, partial interval
 300 ms, partial minimum 500 ms, admission closed (simulated full lane) and
 then opened once after final to admit the merged text, unless noted. Wall times
-are unpaced unless marked paced: 3.5–7.4 s of WAV processed in well under a
-second; the paced run processed 3.535 s in 3.501 s wall.
+are unpaced unless marked paced: 3.535–7.36 s of WAV processed in 0.65–0.86 s
+wall unpaced; the paced run processed 3.535 s in 3.501 s wall. The six
+summaries were regenerated on 2026-12-30 with the post-review code.
 
 | Evidence file | Input -> final recognized text | Events / acks | Latency (ms, partial count / p50 / p95 / max; final) | Load ms | VRAM delta load / peak (MiB, whole-GPU) | RSS MiB |
 | --- | --- | --- | --- | --- | --- | --- |
-| [gpu-faster-whisper-tiny-sapi-en-merge.json](evidence/gpu-faster-whisper-tiny-sapi-en-merge.json) | en TTS 3.535 s → `Please open the settings and check the network status.` | 7 partials + final; Queued→Updated×6→Finalized; dispatched round text = final | 8 / 53.392 / 301.534 / 301.534; final 70.514 | 1645.689 | +177 / 216 | 778.34 |
-| [gpu-faster-whisper-tiny-sapi-en-paced-merge.json](evidence/gpu-faster-whisper-tiny-sapi-en-paced-merge.json) | same WAV, paced real-time replay 3.501 s wall | same; p50 28.863, p95/max 233.567; final 47.061 | 8 / 28.863 / 233.567 / 233.567; final 47.061 | 7162.025 | +179 / 229 | 778.01 |
-| [gpu-faster-whisper-tiny-sapi-zh-merge.json](evidence/gpu-faster-whisper-tiny-sapi-zh-merge.json) | zh TTS 4.76 s, two VAD segments → `請幫我打開設置`, `然後查看網絡狀態` (tiny outputs Traditional script; semantic match) | 9 partials + 2 finals; each Queued→Updated…→Finalized; two rounds admitted with final texts | 11 / 29.351 / 371.452 / 371.452; final 2, mean 60.676, p50 48.485, max 72.866 | 3664.217 | +186 / 236 | 779.72 |
-| [gpu-faster-whisper-tiny-two-turn-barge-redirect.json](evidence/gpu-faster-whisper-tiny-two-turn-barge-redirect.json) | synthetic two-turn en 7.36 s, admission open, `--barge-in redirect` → finals correct: `Please open the settings and check the network status.` and `Please turn off the Bluetooth adapter.` | partial 1001#1 `Accepted` round1; later Duplicate; at second speech onset `Redirected` supersedes [1001], cancelled_rounds [1]; partial 1002#1 `Accepted` round2; later Duplicate | 14 / 32.240 / 398.526 / 398.526; final 2, mean 50.314, p50 44.354, max 56.275 | 2516.561 | +179 / 229 | 780.9 |
-| [gpu-faster-whisper-tiny-two-turn-barge-stop.json](evidence/gpu-faster-whisper-tiny-two-turn-barge-stop.json) | same two-turn WAV, admission open, `--barge-in stop` | partial 1001#1 `Accepted` round1; at second speech onset `Stopped` reason `voice_stop`; one estop; all new-utterance partials/final `Rejected(estopped)`; only one dispatched request | 14 / 29.075 / 261.758 / 261.758; final 2, mean 49.544, p50 32.724, max 66.363 | 1946.925 | +179 / 229 | 780.7 |
-| [cpu-sherpa-zipformer-int8-sapi-en-merge.json](evidence/cpu-sherpa-zipformer-int8-sapi-en-merge.json) | en TTS 3.535 s, explicit sherpa int8 CPU → final `PLEASE OPEN THE SETTINGS AND CHECK THE NETWORK STATUS` (uppercase model style) | 8 partials + final; Queued→Updated×7→Finalized; merged round admitted with final text | 85 per-chunk decode ops / 0.051 / 6.831 / 22.268; final 7.072 | 894.158 | not applicable (explicit CPU) | 145.40 |
+| [gpu-faster-whisper-tiny-sapi-en-merge.json](evidence/gpu-faster-whisper-tiny-sapi-en-merge.json) | en TTS 3.535 s -> `Please open the settings and check the network status.` | 7 partials + final; Queued→Updated×6→Finalized; dispatched round text = final | 8 / 29.492 / 282.136 / 282.136; final 57.943 | 4332.575 | +186 / 236 | 774.03 |
+| [gpu-faster-whisper-tiny-sapi-en-paced-merge.json](evidence/gpu-faster-whisper-tiny-sapi-en-paced-merge.json) | same WAV, paced real-time replay 3.501 s wall | same; p50 27.379, p95/max 229.792; final 45.443 | 8 / 27.379 / 229.792 / 229.792; final 45.443 | 1842.275 | +179 / 229 | 773.08 |
+| [gpu-faster-whisper-tiny-sapi-zh-merge.json](evidence/gpu-faster-whisper-tiny-sapi-zh-merge.json) | zh TTS 4.76 s, two VAD segments -> `請幫我打開設置`, `然後查看網絡狀態` (tiny outputs Traditional script; semantic match) | 9 partials + 2 finals; each Queued→Updated…→Finalized; two rounds admitted with final texts | 11 / 25.420 / 236.839 / 236.839; final 2, mean 41.434, p50 38.146, max 44.722 | 4102.619 | +178 / 228 | 775.15 |
+| [gpu-faster-whisper-tiny-two-turn-barge-redirect.json](evidence/gpu-faster-whisper-tiny-two-turn-barge-redirect.json) | synthetic two-turn en 7.36 s, admission open, `--barge-in redirect` -> finals correct: `Please open the settings and check the network status.` and `Please turn off the Bluetooth adapter.` | partial 1001#1 `Accepted` round1; later Duplicate; at second speech onset `Redirected` supersedes [1001], cancelled_rounds [1]; partial 1002#1 `Accepted` round2; later Duplicate | 14 / 25.560 / 275.898 / 275.898; final 2, mean 42.881, p50 34.609, max 51.153 | 6094.594 | +178 / 228 | 776.16 |
+| [gpu-faster-whisper-tiny-two-turn-barge-stop.json](evidence/gpu-faster-whisper-tiny-two-turn-barge-stop.json) | same two-turn WAV, admission open, `--barge-in stop` | partial 1001#1 `Accepted` round1; at second speech onset `Stopped` reason `voice_stop`; one estop; all new-utterance partials/final `Rejected(estopped)`; only one dispatched request | 14 / 25.843 / 259.241 / 259.241; final 2, mean 38.421, p50 30.407, max 46.436 | 9153.171 | +178 / 228 | 776.04 |
+| [cpu-sherpa-zipformer-int8-sapi-en-merge.json](evidence/cpu-sherpa-zipformer-int8-sapi-en-merge.json) | en TTS 3.535 s, explicit sherpa int8 CPU -> final `PLEASE OPEN THE SETTINGS AND CHECK THE NETWORK STATUS` (uppercase model style) | 8 partials + final; Queued→Updated×7→Finalized; merged round admitted with final text | 85 per-chunk decode ops / 0.046 / 6.637 / 21.694; final 6.452 | 752.422 | not applicable (explicit CPU) | 145.73 |
 
 RSS includes interpreter + loaded model + worker (measured via psutil).
 Whole-GPU VRAM delta is `nvidia-smi memory.used` after load minus before-load
-baseline on the whole GPU; other GPU clients on this shared machine moved the
-baseline between runs (1096–2475 MiB). Across runs load delta was 177–186 MiB
-and observed peak 216–236 MiB in committed evidence (an earlier smoke run
-observed 254/291); this is coarse shared-GPU signal, not per-process VRAM.
+baseline on the whole GPU; other GPU clients on this shared machine changed
+the baseline between runs (regenerated evidence: 1071–1078 MiB; earlier runs
+observed 1096–2475 MiB). Across regenerated runs load delta was 178–186 MiB
+and observed peak 228–236 MiB (earlier smoke observed 254/291); this is a
+coarse shared-GPU signal, not per-process VRAM.
+
+Post-review evidence checks: all six `stats.queue.max_len_observed` fields are
+the real observed high-water mark `1` (with `max_events: 64`, `current_len: 0`
+and offered == queued == drained == emitted events because `auto_drain=True`);
+the previous `64` was capacity mislabeled as a peak and is gone. All six show
+`host.expired_pending: 0` for these short (sub-TTL) runs; the separate TTL
+tests cover expiry. `source.provenance` is the explicit `--provenance` label
+passed by the caller (synthetic local SAPI TTS) and is an assertion, not
+content validation; the WAV SHA-256 fields match `evidence/model-manifest.json`.
+Summaries include the host-local `stats.process.pid` (no path/account); strip
+it if evidence policy forbids runtime IDs.
+
 Budget refusal: `--gpu-budget-mib 64` refuses before load with
 `budget_below_required` (required 512), verified by
 `test_gpu_budget_refusal_is_typed_and_never_falls_back_to_cpu`; no model was
-loaded and no CPU run happened. A CUDA-request failure path is implemented
-(`AsrUnavailable(cuda_runtime_unavailable)`); the successful runs used
-`--cuda-libs-dir` pointing at existing PyTorch CUDA 12 DLLs.
+loaded and no CPU run happened. CUDA failures are typed with no CPU fallback:
+without `--cuda-libs-dir` the real reviewer run loaded the model then the first
+inference raised `AsrUnavailable(cuda_inference_failed)` (error `Library
+cublas64_12.dll is not found or cannot be loaded`); failures during import/
+device count/model load raise `cuda_runtime_unavailable` or `cuda_unavailable`
+instead. All successful CUDA runs used `--cuda-libs-dir` pointing at existing
+PyTorch CUDA 12 DLLs.
 
 ### Confidence, accuracy and known gaps
 
@@ -269,23 +368,43 @@ loaded and no CPU run happened. A CUDA-request failure path is implemented
 ## Reproduce
 
 Use an external cache (no secrets, no paid APIs; network only for the model
-downloads listed above). Example commands from a shell with
-`HR_LOCAL_AUDIO_CACHE` and `HR_AUDIO_CUDA_LIBS_DIR` set:
+downloads listed above). The three environment variables are:
+
+- `HR_LOCAL_AUDIO_CACHE`: external cache root containing `venv/`, `models/`
+  and synthetic `audio/` (required by real-model tests and CLI model lookup).
+- `HR_AUDIO_CUDA_LIBS_DIR`: directory holding CUDA 12 `cublas64_12.dll` and
+  cuDNN 9 DLLs for CTranslate2 (required for CUDA runs/tests; ignored/optional
+  for pure CPU tests). In this environment it was the existing PyTorch cu126
+  `torch/lib`.
+- `HR_AUDIO_GATE_PROBE`: path to the compiled Rust JSONL probe executable
+  (required for `test_rust_conformance.py` / a green 69-test count; without it
+  that test is skipped). After the Cargo build below, on POSIX shells set
+  `export HR_AUDIO_GATE_PROBE="$HR_LOCAL_AUDIO_CACHE/cargo-target/debug/examples/local_audio_voice_probe.exe"`;
+  PowerShell: `$env:HR_AUDIO_GATE_PROBE = "$env:HR_LOCAL_AUDIO_CACHE\cargo-target\debug\examples\local_audio_voice_probe.exe"`.
+
+Example setup (POSIX shell; substitute your own external directories):
 
 ```sh
-# unit tests (no models, no hardware required)
-python -m pytest -q tools/local_audio/tests/test_events.py tools/local_audio/tests/test_gate.py \
-  tools/local_audio/tests/test_audio.py tools/local_audio/tests/test_pipeline.py
+export HR_LOCAL_AUDIO_CACHE=/path/to/external/local-audio-cache
+export HR_AUDIO_CUDA_LIBS_DIR=/path/to/cuda12-libs   # cuBLAS 12 + cuDNN 9 DLL dir
+export HR_AUDIO_GATE_PROBE="$HR_LOCAL_AUDIO_CACHE/cargo-target/debug/examples/local_audio_voice_probe.exe"
 
-# real-model evidence tests + Rust probe (optional; skip when env/files absent)
-python -m pytest -q tools/local_audio/tests/test_real_models.py tools/local_audio/tests/test_rust_conformance.py
+# unit tests, no models/hardware/env required: 61 passed
+python -m pytest -q tools/local_audio/tests/test_events.py tools/local_audio/tests/test_gate.py \
+  tools/local_audio/tests/test_audio.py tools/local_audio/tests/test_pipeline.py \
+  tools/local_audio/tests/test_serve_jsonl.py
+
+# all tests with the three env variables set: 69 passed (61 unit + 7 real + 1 Rust probe)
+python -m pytest -q tools/local_audio/tests
+# without optional env/files the real-model and Rust-probe tests skip
 
 # GPU merge demo then post-finish admission (simulated full voice lane)
 python -m local_audio run-wav "$HR_LOCAL_AUDIO_CACHE/audio/sapi-en-open-settings.wav" \
   --asr faster-whisper --device cuda --model tiny --gpu-budget-mib 3072 \
   --cache-dir "$HR_LOCAL_AUDIO_CACHE" --cuda-libs-dir "$HR_AUDIO_CUDA_LIBS_DIR" \
   --language en --chunk-ms 100 --partial-interval-ms 300 --partial-min-audio-ms 500 \
-  --barge-in none --admission closed --summary-out out.json --jsonl-out out.jsonl
+  --barge-in none --admission closed --provenance "synthetic local SAPI TTS (caller assertion)" \
+  --summary-out out.json --jsonl-out out.jsonl
 
 # GPU barge-in redirect / stop on the two-turn synthetic WAV
 python -m local_audio run-wav "$HR_LOCAL_AUDIO_CACHE/audio/sapi-en-two-turns.wav" ... \
@@ -303,6 +422,11 @@ python -m local_audio run-wav "$HR_LOCAL_AUDIO_CACHE/audio/sapi-en-open-settings
 python -m local_audio probe-microphone --seconds 0.5
 python -m local_audio probe-env
 ```
+
+`run-wav --provenance` is a **caller assertion** recorded in the summary; it
+is not verified from file contents. Omitted, the summary says the provenance
+is unverified. The committed evidence runs passed an explicit synthetic-TTS
+label and their WAV hashes match the manifest.
 
 `python -m local_audio` commands run with `tools/local_audio` on PYTHONPATH
 (run from that directory or install nothing: `python -m local_audio ...` from
@@ -354,7 +478,7 @@ on startup refusal. Co-residency with the OCR worker is not yet measured.
 CARGO_TARGET_DIR="$HR_LOCAL_AUDIO_CACHE/cargo-target" cargo build --locked --offline \
   --manifest-path kernel/Cargo.toml --example local_audio_voice_probe
 python tools/local_audio/rust_conformance.py \
-  --probe "$HR_LOCAL_AUDIO_CACHE/cargo-target/debug/examples/local_audio_voice_probe.exe" \
+  --probe "$HR_AUDIO_GATE_PROBE" \
   --report "$HR_LOCAL_AUDIO_CACHE/rust-conformance.json"
 CARGO_TARGET_DIR="$HR_LOCAL_AUDIO_CACHE/cargo-target" cargo test --quiet --locked --offline \
   --manifest-path kernel/Cargo.toml --test voice_control -- --test-threads=1

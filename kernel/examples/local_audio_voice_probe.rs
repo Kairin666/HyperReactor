@@ -19,7 +19,7 @@
 //!   {"cmd":"quit"}
 
 use hyperreactor_kernel::voice::{QueryAcceptance, VoiceError, VoiceGate, VoiceState};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
 fn error_value(error: VoiceError) -> Value {
@@ -29,7 +29,10 @@ fn error_value(error: VoiceError) -> Value {
 fn run_gate(gate: VoiceGate, request: &Value) -> Value {
     let op = request.get("op").and_then(Value::as_str).unwrap_or("");
     let seq = request.get("seq").and_then(Value::as_u64).unwrap_or(0);
-    let utterance_id = request.get("utterance_id").and_then(Value::as_u64).unwrap_or(0);
+    let utterance_id = request
+        .get("utterance_id")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let at_us = request.get("at_us").and_then(Value::as_u64).unwrap_or(0);
     let confidence = request.get("confidence").and_then(Value::as_f64);
     let text = request.get("text").and_then(Value::as_str);
@@ -103,7 +106,10 @@ fn run_state(state: &mut VoiceState, request: &Value) -> Value {
     match op {
         "submit" | "submit_final" => {
             let seq = request.get("seq").and_then(Value::as_u64).unwrap_or(0);
-            let utterance_id = request.get("utterance_id").and_then(Value::as_u64).unwrap_or(0);
+            let utterance_id = request
+                .get("utterance_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let at_us = request.get("at_us").and_then(Value::as_u64).unwrap_or(0);
             let confidence = request.get("confidence").and_then(Value::as_f64);
             let text = request.get("text").and_then(Value::as_str);
@@ -135,7 +141,10 @@ fn run_state(state: &mut VoiceState, request: &Value) -> Value {
             }
         }
         "take" => {
-            let utterance_id = request.get("utterance_id").and_then(Value::as_u64).unwrap_or(0);
+            let utterance_id = request
+                .get("utterance_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let before = pending_json(state, utterance_id);
             let taken = state.take_pending(utterance_id);
             json!({
@@ -145,7 +154,8 @@ fn run_state(state: &mut VoiceState, request: &Value) -> Value {
         }
         "supersede" => {
             let ids: Vec<u64> = request
-                .get("ids").and_then(Value::as_array)
+                .get("ids")
+                .and_then(Value::as_array)
                 .map(|items| items.iter().filter_map(Value::as_u64).collect())
                 .unwrap_or_default();
             let removed = state.supersede_pending(&ids);
@@ -156,16 +166,24 @@ fn run_state(state: &mut VoiceState, request: &Value) -> Value {
             json!({"ok": true, "removed": ids, "pending_len": state.pending_len()})
         }
         "mark_finalized" => {
-            let utterance_id = request.get("utterance_id").and_then(Value::as_u64).unwrap_or(0);
+            let utterance_id = request
+                .get("utterance_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let marked = state.mark_finalized(utterance_id);
             json!({"ok": true, "marked": marked, "finalized": state.is_finalized(utterance_id)})
         }
         "status" => {
-            let pending: Vec<Value> = state.pending().map(|p| json!({
-                "seq": p.seq, "utterance_id": p.utterance_id, "text": p.text,
-                "confidence": p.confidence, "at_us": p.at_us,
-                "original_bytes": p.original_bytes, "truncated": p.truncated,
-            })).collect();
+            let pending: Vec<Value> = state
+                .pending()
+                .map(|p| {
+                    json!({
+                        "seq": p.seq, "utterance_id": p.utterance_id, "text": p.text,
+                        "confidence": p.confidence, "at_us": p.at_us,
+                        "original_bytes": p.original_bytes, "truncated": p.truncated,
+                    })
+                })
+                .collect();
             json!({
                 "ok": true, "pending_len": state.pending_len(), "pending": pending,
                 "last_seq": state.last_seq(),
@@ -181,7 +199,9 @@ fn main() {
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
-        let Ok(line) = line else { break; };
+        let Ok(line) = line else {
+            break;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -190,8 +210,14 @@ fn main() {
             Err(_) => json!({"ok": false, "error": "invalid_json"}),
             Ok(request) => match request.get("cmd").and_then(Value::as_str) {
                 Some("init") => {
-                    let max_pending = request.get("max_pending").and_then(Value::as_u64).unwrap_or(8) as usize;
-                    let max_utterance_bytes = request.get("max_utterance_bytes").and_then(Value::as_u64).unwrap_or(8192) as usize;
+                    let max_pending = request
+                        .get("max_pending")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8) as usize;
+                    let max_utterance_bytes = request
+                        .get("max_utterance_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8192) as usize;
                     state = VoiceState::new(max_pending, max_utterance_bytes);
                     json!({"ok": true, "max_pending": state.max_pending(), "max_utterance_bytes": state.max_utterance_bytes()})
                 }
