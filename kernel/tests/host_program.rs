@@ -4163,7 +4163,6 @@ fn main() {
         assert_eq!(parent.evidence_us, Some(NOW), "attach adopted the exact frame anchor");
         assert_eq!(parent.evidence_deadline_us, Some(deadline), "the round exposes the adopted hard age deadline");
         assert_eq!(parent.action_deadline_us, Some(deadline), "round action gate matches the live Turn");
-        assert_eq!(host.next_wake_us(), Some(deadline), "auto ROI deadline must be host-visible without another event");
         auto_parent_round = Some(parent.round);
         wait_condition("auto ROI relay reaches the thread sink", || {
             host.step(clock.now());
@@ -4174,10 +4173,39 @@ fn main() {
         }).expect("relay child round is registered");
         assert_eq!(sink_round.action_deadline_us(), Some(deadline), "the delegated child keeps the same deadline");
         auto_sink_round = Some(sink_round.id.get());
-        assert_eq!(host.next_wake_us(), Some(deadline));
-        // No timer/event producer fires here: move the simulated host clock to
-        // the deadline next_wake announced and let the sink submit its action.
-        clock.set(deadline);
+        // A target carrying a `latest` capture feed also runs the Host's live
+        // pre-roll sampler at a fixed 10 ms sampling period
+        // (`plan_live_feed` / `live_step`). That real timer was due at NOW+10ms,
+        // while the evidence deadline is NOW+400ms, so the earliest wake here
+        // is legitimately the sampler rather than the RoundState deadline.
+        let first_wake = host.next_wake_us().expect("a future Host timer remains");
+        assert_eq!(first_wake, NOW + 10_000, "the first wake is the live-feed pre-roll sample tick");
+        assert_eq!(host.preroll().next_wake_us(&host), Some(first_wake), "the earlier wake belongs to pre-roll capture");
+        // Drive only Host's own announced timers, without any new external
+        // input. The parent and delegated sink both carry the adopted action
+        // deadline, which must bound every announced wake and make the exact
+        // deadline itself host-visible as the timer chain reaches it. The
+        // 10 ms pre-roll ticks are finite, so cap the chain rather than ever
+        // running toward a distant idle/grace deadline.
+        let mut wake_steps = 0usize;
+        let mut saw_deadline_wake = false;
+        while host.now() < deadline {
+            let next = host.next_wake_us().expect("the adopted round deadlines keep a future wake pending");
+            assert!(next > host.now(), "next_wake_us must announce a strictly future instant");
+            assert!(next <= deadline, "the before-deadline timer chain must not jump past the adopted evidence deadline ({next} > {deadline})");
+            wake_steps += 1;
+            assert!(wake_steps <= 256, "timer chain did not reach the evidence deadline within 256 bounded wakes");
+            clock.set(next);
+            host.step(next);
+            if next == deadline {
+                saw_deadline_wake = true;
+                break;
+            }
+        }
+        assert!(saw_deadline_wake, "the bounded timer chain must expose the exact evidence deadline as a Host wake");
+        assert_eq!(host.now(), deadline);
+        // The sink's submission is still held until this deadline has elapsed;
+        // releasing it now exercises the real stale-observation rejection.
         stale_gate.store(true, Ordering::SeqCst);
     }
     wait_condition(&format!("managed ROI reply ({mode})"), || {
