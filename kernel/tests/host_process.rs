@@ -822,6 +822,105 @@ fn a_pure_program_configuration_runs_and_stops_gracefully() {
     assert_no_leftovers(&dir);
 }
 
+fn fixture_runtime() -> String {
+    let node = Command::new(std::env::var("HR_ADAPTER_TEST_NODE").unwrap_or_else(|_| "node".into()))
+        .args(["-p", "process.execPath"]).output().expect("resolve fixture runtime");
+    assert!(node.status.success());
+    String::from_utf8(node.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn stdio_device_runs_a_trigger_without_browser_arguments() {
+    let dir = TempDir::new("stdio");
+    dir.write("echo.mjs", include_str!("fixtures/adapter-echo.mjs"));
+    dir.write("device probe.mjs", r#"
+        import { writeFileSync } from "node:fs";
+        const args = process.argv.slice(2);
+        if (process.env.HRT_PARENT_ONLY || args.length !== 2 ||
+            args[0] !== "--heartbeat" || args[1] !== "one & two 设备.txt") {
+          throw Error("unexpected device environment or arguments");
+        }
+        writeFileSync("started.txt", "ready");
+        await import("./echo.mjs");
+    "#);
+    let model = dir.write("model.json", &json!({"scripts":[[
+        {"type":"function_args_done", "call_id":"motion", "name":"move",
+         "arguments":json!({"x":120,"y":80}).to_string()},
+        {"type":"completed"}
+    ]]}).to_string());
+    let mut config = base_config(&dir);
+    config["device"] = json!({"kind":"stdio",
+        "command":[fixture_runtime(),"device probe.mjs","--heartbeat","one & two 设备.txt"]
+    });
+    config["model"] = json!({"kind":"script","path":text(&model)});
+    config["triggers"] = json!([{
+        "rights":["fire","renew","commit","inference","hid","view"],
+        "source":{"kind":"once","at_ms":0}, "limits":{"max_fires":1},
+        "target":{"kind":"llm"}, "inference":{"protocol":"functions"},
+        "input":{"blocks":[{"kind":"text","text":"move in the fixture"}],"tools":{"tail":["move"]}},
+        "output":{"actions":["move"]}, "lifecycle":{"renew_mode":"once"}
+    }]);
+    let path = config_path(&dir, &config);
+    let finished = Running::start(&path, &["--self-test"], &[
+        ("HRT_SELF_TEST_SECONDS", "1"), ("HRT_PARENT_ONLY", "parent")
+    ]).wait();
+    assert_eq!(finished.code, EXIT_OK, "{}", finished.stderr);
+    assert!(dir.path().join("started.txt").is_file());
+    assert!(dir.path().join("one & two 设备.txt").is_file());
+    let summary = finished.summary();
+    assert_eq!(summary["effects"]["dispatched"], 1, "{summary}");
+    assert_eq!(summary["effects"]["applied"], 1, "{summary}");
+    assert_eq!(summary["drained"], true, "{summary}");
+    let events = jsonl(&dir.path().join("obs/events.jsonl"));
+    let emitted = kinds(&events);
+    for kind in ["trigger.fired", "effect.dispatched", "effect.applied", "host.stopped"] {
+        assert!(emitted.contains(kind), "{kind} missing from {emitted:?}");
+    }
+    assert!(!events.iter().any(|event| event.to_string().contains("one & two")));
+}
+
+#[test]
+fn stdio_device_rejects_missing_executables_and_browser_overrides_before_start() {
+    let dir = TempDir::new("stdio-refusal");
+    let mut config = base_config(&dir);
+    config["device"] = json!({"kind":"stdio","command":["missing-device","private-argument"]});
+    let path = config_path(&dir, &config);
+    for (args, field) in [
+        (vec!["--self-test"], "device.command"),
+        (vec!["--self-test", "--headed"], "device.headless"),
+        (vec!["--self-test", "--headless"], "device.headless"),
+    ] {
+        let finished = Running::start(&path, &args, &[]).wait();
+        assert_eq!(finished.code, EXIT_CONFIG, "{}", finished.stderr);
+        assert!(finished.stderr.contains(field), "{}", finished.stderr);
+        assert!(!finished.stderr.contains("private-argument"));
+        assert!(!dir.path().join("obs").exists());
+    }
+    dir.write("data.txt", "a data file");
+    for path in ["node", "data.txt", "."] {
+        config["device"]["command"] = json!([path]);
+        let path = config_path(&dir, &config);
+        let finished = Running::start(&path, &["--self-test"], &[]).wait();
+        assert_eq!(finished.code, EXIT_CONFIG, "{}", finished.stderr);
+        assert!(finished.stderr.contains("device.command"));
+        assert!(!dir.path().join("obs").exists());
+    }
+}
+
+#[test]
+fn stdio_device_startup_does_not_echo_an_adapters_arguments() {
+    let dir = TempDir::new("stdio-early-exit");
+    dir.write("early.mjs", "console.error(process.argv[2]); process.exitCode = 1;");
+    let mut config = base_config(&dir);
+    config["device"] = json!({"kind":"stdio","command":[fixture_runtime(),"early.mjs","probe-argument"]});
+    let path = config_path(&dir, &config);
+    let finished = Running::start(&path, &["--self-test"], &[]).wait();
+    assert_eq!(finished.code, EXIT_RUNTIME, "{}", finished.stderr);
+    assert!(finished.stderr.contains("stdio device closed during hello"), "{}", finished.stderr);
+    assert!(!finished.stderr.contains("probe-argument"));
+    assert!(!finished.stdout.contains("probe-argument"));
+}
+
 #[test]
 fn summary_reports_retained_aborted_rounds_and_keeps_exit_zero() {
     let dir = TempDir::new("summary-aborted");
