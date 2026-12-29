@@ -69,6 +69,8 @@ const DRAG_STEP_PX = 16;
 const DRAG_MAX_STEPS = 24;
 // How long a closing browser is given to leave by itself.
 const BROWSER_CLOSE_MS = 1000;
+const SCENE_READ_MS = 2500;
+const MAX_PENDING_INPUTS = 64;
 
 // Runs in the page before its own scripts, in every document of the main
 // frame. It only reports what it sees; all decisions are taken here.
@@ -79,7 +81,7 @@ const INIT_SCRIPT = `(() => {
   // main-world window.__hrSignal/__hrDomPending/__hrDomEpoch no longer exist.
   const binding = globalThis.__hrIsolatedSignal;
   const defer = globalThis.setTimeout.bind(globalThis);
-  const signal = (kind, payload) => { try { binding(JSON.stringify({ kind, payload })); } catch (error) {} };
+  const signal = (kind, payload, url) => { try { binding(JSON.stringify({ kind, payload, url })); } catch (error) {} };
   let own = 0;
   let dirty = false;
   let title = document.title;
@@ -94,13 +96,33 @@ const INIT_SCRIPT = `(() => {
       signal("mutation", { dom_epoch: domEpoch });
     }, 50);
   }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  // Scrollbars can shrink the visual viewport. Only a nonidentity mapping
+  // or an empty area makes the layout coordinates unusable by this adapter.
+  const visual = globalThis.visualViewport;
+  const mapped = () => Math.round(innerWidth * devicePixelRatio) > 0 &&
+    Math.round(innerHeight * devicePixelRatio) > 0 &&
+    (!visual || (visual.width > 0 && visual.height > 0 &&
+      visual.scale === 1 && visual.offsetLeft === 0 && visual.offsetTop === 0));
+  let lastMapped;
+  const checkVisual = (resize = false) => {
+    const next = mapped();
+    if (resize || next !== lastMapped) {
+      lastMapped = next;
+      signal("scene", { mapped: next });
+    }
+  };
+  visual?.addEventListener("resize", () => checkVisual());
+  visual?.addEventListener("scroll", () => checkVisual());
+  globalThis.addEventListener("resize", () => checkVisual(true));
   globalThis.__hrReadScene = () => ({
+    url: document.URL,
     title: document.title,
     foreground: document.hasFocus(),
     visible: document.visibilityState === "visible",
     w: innerWidth,
     h: innerHeight,
     dpr: devicePixelRatio,
+    mapped: (lastMapped = mapped()),
     domPending: dirty,
     domEpoch,
   });
@@ -112,13 +134,14 @@ const INIT_SCRIPT = `(() => {
   const user = (input) => (event) => {
     if (!event.isTrusted) return;
     if (own > 0) { own -= 1; return; }
+    if (input !== "keydown" && !mapped()) return;
     signal("user_input", {
       input,
       key: event.key ?? null,
       button: event.button ?? null,
       x: event.clientX ?? null,
       y: event.clientY ?? null,
-    });
+    }, document.URL);
   };
   for (const input of ["pointerdown", "keydown", "wheel"]) {
     globalThis.addEventListener(input, user(input), true);
@@ -204,6 +227,7 @@ const scene = {
   title: "",
   foreground: false,
   visible: false,
+  mapped: false,
   viewport: { w: 0, h: 0, dpr: 1 },
   epoch: 0,
   revision: 0,
@@ -211,7 +235,8 @@ const scene = {
 // Set when a main-frame navigation or a new document was announced, even if
 // every field the scene reading compares happens to be identical (same-URL
 // reload). The next syncScene still starts a new scene generation.
-let documentChanged = false;
+let pendingDocument = null;
+let mappingLoss = 0;
 let pendingNavigation = null;
 let lastDomEpoch = 0;
 // Batch keyed credit: the exact debounced DOM epoch whose revision was already
@@ -298,8 +323,7 @@ async function describeEngine(started, channel) {
 let closing = false;
 let cdpSession = null;
 let mainFrameId = null;
-let isolatedContextId = null;
-const isolatedContextIds = new Set();
+let isolatedContext = null;
 
 async function setupIsolatedWorld(cdp) {
   cdpSession = cdp;
@@ -309,19 +333,19 @@ async function setupIsolatedWorld(cdp) {
   mainFrameId = tree.frameTree.frame.id;
   cdp.on("Runtime.executionContextCreated", ({ context }) => {
     if (context.name === "hr-isolated" && context.auxData?.frameId === mainFrameId) {
-      isolatedContextId = context.id;
-      isolatedContextIds.add(context.id);
+      isolatedContext = context;
     }
   });
   cdp.on("Runtime.executionContextDestroyed", ({ executionContextId }) => {
-    isolatedContextIds.delete(executionContextId);
-    if (isolatedContextId === executionContextId) isolatedContextId = null;
+    if (isolatedContext?.id === executionContextId) isolatedContext = null;
   });
+  cdp.on("Runtime.executionContextsCleared", () => { isolatedContext = null; });
   cdp.on("Runtime.bindingCalled", (event) => {
-    if (event.name !== "__hrIsolatedSignal" || !isolatedContextIds.has(event.executionContextId)) return;
+    // Destruction of the preceding world can lag creation of its replacement.
+    if (event.name !== "__hrIsolatedSignal" || !isolatedContext || event.executionContextId !== isolatedContext.id) return;
     let message;
     try { message = JSON.parse(event.payload); } catch (error) { return; }
-    if (message && typeof message.kind === "string") onSignal(message.kind, message.payload);
+    if (message && typeof message.kind === "string") onSignal(message.kind, message.payload, message.url);
   });
   // Binding is exposed ONLY to the hr-isolated world; page / main-world
   // scripts have no __hrSignal function and cannot forge batches or focus.
@@ -329,13 +353,13 @@ async function setupIsolatedWorld(cdp) {
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: INIT_SCRIPT, worldName: "hr-isolated" });
 }
 
-async function isolatedEval(expression, timeoutMs = 2500) {
+async function isolatedEval(expression, timeoutMs = SCENE_READ_MS) {
   const until = Date.now() + timeoutMs;
   let lastError = null;
   while (Date.now() < until) {
     const cdp = cdpSession;
-    const id = isolatedContextId;
-    if (cdp && id !== null) {
+    const id = isolatedContext?.id;
+    if (cdp && id !== undefined) {
       try {
         const result = await cdp.send("Runtime.evaluate", {
           expression, contextId: id, returnByValue: true, awaitPromise: true,
@@ -355,12 +379,16 @@ async function isolatedSetOwn(n) {
 
 async function readScene() {
   const info = await isolatedEval("__hrReadScene()");
-  if (!info || typeof info.title !== "string") throw new Error("invalid isolated scene snapshot");
+  if (!info || typeof info.title !== "string" || typeof info.url !== "string") {
+    throw new Error("invalid isolated scene snapshot");
+  }
+  const mapped = info.mapped === true && Math.round(info.w * info.dpr) > 0 && Math.round(info.h * info.dpr) > 0;
   return {
-    url: page.url(),
+    url: info.url,
     title: info.title,
     foreground: !!info.foreground,
-    visible: !!info.visible,
+    visible: !!info.visible && mapped,
+    mapped,
     w: Number(info.w),
     h: Number(info.h),
     dpr: Number(info.dpr),
@@ -380,6 +408,7 @@ function applyScene(now, force = false) {
     now.title !== scene.title ||
     now.foreground !== scene.foreground ||
     now.visible !== scene.visible ||
+    now.mapped !== scene.mapped ||
     now.w !== scene.viewport.w ||
     now.h !== scene.viewport.h ||
     now.dpr !== scene.viewport.dpr;
@@ -388,6 +417,8 @@ function applyScene(now, force = false) {
   scene.title = now.title;
   scene.foreground = now.foreground;
   scene.visible = now.visible;
+  if (scene.mapped !== now.mapped) pointer.x = pointer.y = null;
+  scene.mapped = now.mapped;
   scene.viewport = { w: now.w, h: now.h, dpr: now.dpr };
   scene.epoch += 1;
   scene.revision += 1;
@@ -402,28 +433,80 @@ function flushNavigation() {
   emitEvent({ kind: "navigation", url });
 }
 
+function documentChanged() {
+  if (pendingDocument) {
+    clearTimeout(pendingDocument.timer);
+    pendingDocument.inputs = null;
+  }
+  pendingDocument = { inputs: [] };
+  scheduleRefresh();
+}
+
+function reportInput(payload, url) {
+  const pending = pendingDocument;
+  if (!pending) {
+    if (url === scene.url && (scene.mapped || payload.input === "keydown")) {
+      emitEvent({ kind: "user_input", ...payload });
+    }
+    return;
+  }
+  // Share the scheduled scene read. Bound both retained input and wait time
+  // even if CDP never settles. A replacement gets a separate buffer.
+  if (!pending.inputs || pending.inputs.length >= MAX_PENDING_INPUTS) return;
+  if (!pending.inputs.length) {
+    pending.context = isolatedContext;
+    pending.url = url;
+    pending.deadline = nowNs() + SCENE_READ_MS * 1e6;
+    pending.timer = setTimeout(() => { pending.inputs = null; }, SCENE_READ_MS);
+    pending.timer.unref();
+  }
+  if (pending.context === isolatedContext && pending.url === url) pending.inputs.push(payload);
+}
+
 async function syncSceneOnce() {
   // Serialized + snapshot version check: read the isolated-world snapshot and
   // its private DOM batch epoch together; if a mutation signal advanced the
   // consumed epoch while this read was in flight, the snapshot is stale and
   // is discarded/re-read instead of applying an old title/revision/credit.
   for (;;) {
-    const next = await readScene();
+    const pending = pendingDocument;
+    const context = isolatedContext;
+    const lossAtStart = mappingLoss;
+    let next;
+    try {
+      next = await readScene();
+      // A previous document's reply cannot acknowledge a newer navigation.
+      if (pending !== pendingDocument || context !== isolatedContext || mappingLoss !== lossAtStart) continue;
+      // The isolated world and Playwright's frame notifications can arrive
+      // in either order. Wait for another signal instead of polling a mismatch.
+      if (next.url !== page.url() || (pendingNavigation !== null && pendingNavigation !== next.url)) {
+        throw new Error("frame and document URLs disagree");
+      }
+    } catch (error) {
+      if (pending) pending.inputs = null;
+      throw error;
+    }
     const epochAtRead = next.domEpoch;
     const pendingAtRead = next.domPending;
-    const force = documentChanged;
     // A consumed mutation newer than the snapshot means the await raced it.
     if (epochAtRead < lastDomEpoch) continue;
-    documentChanged = false;
+    pendingDocument = null;
     const titleChanged = next.title !== scene.title;
     const inFlight = pendingAtRead || epochAtRead !== lastDomEpoch;
-    applyScene(next, force);
+    applyScene(next, pending !== null);
     if (titleChanged && inFlight) {
       // Token-batch credit: only the exact next/observed debounced batch is
       // already charged by this title scene. page scripts cannot name it.
       creditedDomEpoch = pendingAtRead ? epochAtRead + 1 : epochAtRead;
     }
     flushNavigation();
+    if (pending) {
+      clearTimeout(pending.timer);
+      if (!closing && pending.context === context && pending.url === next.url &&
+          pending.inputs && nowNs() < pending.deadline) {
+        for (const payload of pending.inputs) reportInput(payload, pending.url);
+      }
+    }
     return;
   }
 }
@@ -457,7 +540,7 @@ function scheduleRefresh() {
       refreshAgain = false;
       await syncScene();
     } while (refreshAgain);
-  })().finally(() => {
+  })().catch(error => log("warn", `scene refresh failed: ${error.message}`)).finally(() => {
     refreshing = null;
     if (refreshAgain) scheduleRefresh();
   });
@@ -479,6 +562,7 @@ function rectOf(roi) {
 }
 
 function checkClip(clip) {
+  if (!scene.mapped) refuse("roi_outside_viewport", "no usable viewport mapping");
   const { w, h } = scene.viewport;
   if (
     clip.x < 0 ||
@@ -1322,6 +1406,9 @@ async function runAct(job) {
       started = nowNs();
       return writeAct(id, "rejected", "revision_mismatch", `the scene revision is ${scene.revision}`, started, started);
     }
+    if (!scene.mapped && (USES_TARGET.includes(msg.op) || msg.op === "hold_button")) {
+      refuse("out_of_viewport", "no usable viewport mapping");
+    }
     let plan;
     try {
       plan = await planAct(msg);
@@ -1568,7 +1655,7 @@ function emergency(reason) {
   shutdown(1);
 }
 
-function onSignal(kind, payload) {
+function onSignal(kind, payload, url) {
   if (closing) return;
   switch (kind) {
     case "document":
@@ -1577,10 +1664,17 @@ function onSignal(kind, payload) {
       lastDomEpoch = 0;
       creditedDomEpoch = null;
       resetObjects();
-      documentChanged = true;
-      scheduleRefresh();
+      documentChanged();
       break;
     case "scene":
+      // An isolated observation can go unusable and recover while a CDP
+      // read is blocked. Retire the last confirmed mapping immediately so
+      // the host can release held input. Only a fresh read can restore it.
+      if (payload?.mapped === false) {
+        mappingLoss += 1;
+        if (pendingDocument) pendingDocument.inputs = null;
+        if (scene.mapped) applyScene({ ...scene, ...scene.viewport, visible: false, mapped: false });
+      }
       scheduleRefresh();
       break;
     case "mutation": {
@@ -1601,7 +1695,7 @@ function onSignal(kind, payload) {
       break;
     }
     case "user_input":
-      emitEvent({ kind: "user_input", ...payload });
+      reportInput(payload, url);
       break;
     default:
       break;
@@ -1698,11 +1792,10 @@ async function main() {
     // the new document epoch/revision. This covers same-URL reloads and
     // same-document history navigations alike.
     pendingNavigation = frame.url();
-    documentChanged = true;
     // Do not reset object handles here: framenavigated also fires for
     // same-document history/#hash navigations where existing candidates stay
     // valid. A real new document resets them in its "document" init signal.
-    scheduleRefresh();
+    documentChanged();
   });
   page.on("crash", () => emergency("the page crashed"));
   page.on("close", () => emergency("the page was closed"));
