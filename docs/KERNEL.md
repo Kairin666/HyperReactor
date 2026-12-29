@@ -78,6 +78,8 @@
 
 **`set context.anchor`**：节点锚点按 drain 处理——在途轮次保留发射时的配方，替换被停放，期间不发射新轮次；最后一轮结束后新前缀生效（`Kernel::set_pending_anchor` 把前缀记在配方上，`rebind` 在配置生效时取用；配置里记的锚点文本与停放的前缀不一致时丢弃）。注册表里 `context.anchor` 的变更类别仍是 `hot`，drain 语义由 `Harness` 强制。
 
+宿主混用 `tg set` 和 `Kernel::replace_config` 时，取消停放的配置、切换到其他锚点或改为非模型目标，会同时丢弃待生效的节点前缀。以后直接写回相同的锚点名称不会恢复这段前缀。保留同一前缀的优先级等热编辑仍等旧轮结束。若还要修改这段前缀的 `context.rewind_gate`，请通过 `Harness` 的 `tg set` 重新检查归档权限并按新预算裁剪。直接替换配置无法重算前缀，此时返回 `ReplaceError::Budget`，原有停放版本和前缀保持不变。
+
 **诊断事件**（`Harness::drain_anchor_events`，不在契约事件队列里）：`Bound { trigger, anchor, node, prefix, trimmed }` 与 `Refused { trigger, anchor, reason }`。`new` / `copy` / `reincarnate` 的回执形状不变（仍是 id 字符串），裁剪了多少、哪一段、为什么在 `Bound` 事件的 `trimmed` 里。继承来的节点派生前缀不重绑，不发 `Bound`；授权失败发 `Refused { reason: Denied }`。
 
 ### 2.2 Ring 暴露

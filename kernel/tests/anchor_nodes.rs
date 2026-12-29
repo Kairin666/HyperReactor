@@ -994,6 +994,133 @@ fn a_budget_that_cannot_be_met_refuses_the_anchor() {
     w.h.kernel_mut().fail(t);
 }
 
+fn pending_node_prefix(w: &mut World, select: impl FnOnce(&Chain) -> i64) -> (Turn, String) {
+    let c = chain(w);
+    grant_branch(w, "T1", c.a1);
+    w.full(w.root, w.sup);
+    let now = w.tick();
+    let inflight = turn_of(&mut w.h, w.sup, "sup", now);
+    let anchor = format!("node:{}", select(&c));
+    let mut editor = turn_of(&mut w.h, w.root, "host", now);
+    let patch = json!({"context":{"anchor":anchor}});
+    assert_eq!(w.h.tg(&mut editor, &format!("set T2 {patch}"), now), Ok(json!(true)));
+    assert_eq!(w.h.tg(&mut editor, "get T2", now).unwrap()["anchor_pending"], anchor);
+    w.h.kernel_mut().fail(editor);
+    (inflight, anchor)
+}
+
+#[test]
+fn cancelled_node_prefix_cannot_reappear_when_the_host_reuses_the_anchor_text() {
+    check_dropped_node_prefix(false);
+}
+
+#[test]
+fn a_superseded_node_prefix_cannot_survive_an_intervening_drain() {
+    check_dropped_node_prefix(true);
+}
+
+fn check_dropped_node_prefix(park_another: bool) {
+    use hyperreactor_kernel::contract::ConfigVersion;
+    let mut w = World::new("cancel-node");
+    let (inflight, anchor) = pending_node_prefix(&mut w, |c| c.e);
+    let now = w.tick();
+    let before = request(&w.h, &inflight, now);
+    let effective = w.h.kernel().config(w.sup).unwrap().clone();
+    let mut replacement = (*effective).clone();
+    if park_another {
+        replacement.validity.max_age_ms = Some(500);
+    }
+    w.h.kernel_mut()
+        .replace_config(w.sup, Arc::new(replacement), ConfigVersion::new(3).unwrap(), now)
+        .unwrap();
+    // A trusted configuration edit does not resolve an archive node.
+    // Reusing the text cannot consume the cancelled command's binding.
+    let mut next = (*effective).clone();
+    next.context.anchor = anchor;
+    let now = w.tick();
+    w.h.kernel_mut().replace_config(w.sup, Arc::new(next), ConfigVersion::new(4).unwrap(), now).unwrap();
+    w.h.kernel_mut().fail(inflight);
+    let turn = turn_of(&mut w.h, w.sup, "sup", now);
+    assert_eq!(request(&w.h, &turn, now), before);
+    w.h.kernel_mut().fail(turn);
+}
+
+#[test]
+fn a_host_edit_cannot_reuse_a_parked_node_prefix_under_a_different_gate() {
+    use hyperreactor_kernel::{contract::ConfigVersion, triggers::ReplaceError};
+    let mut w = World::new("node-gate");
+    let (inflight, anchor) = pending_node_prefix(&mut w, |c| c.e);
+    let now = w.tick();
+    let mut next = (**w.h.kernel().config(w.sup).unwrap()).clone();
+    next.context.anchor = anchor;
+    next.context.rewind_gate.bytes = Some(1);
+    let revision = ConfigVersion::new(3).unwrap();
+    let result = w.h.kernel_mut().replace_config(w.sup, Arc::new(next), revision, now);
+    assert!(matches!(result, Err(ReplaceError::Budget(_))), "{result:?}");
+    // The refused update consumes neither the version nor the parked prefix.
+    w.h.kernel_mut().fail(inflight);
+    let now = w.tick();
+    assert_eq!(w.h.kernel().state(w.sup).unwrap().version().get(), 2);
+    let turn = turn_of(&mut w.h, w.sup, "sup", now);
+    let items = request(&w.h, &turn, now);
+    assert_eq!(&items[..3], &[system("stable"), user("u0"), user("summary")]);
+    w.h.kernel_mut().fail(turn);
+}
+
+#[test]
+fn a_host_edit_preserving_a_parked_node_prefix_still_waits_for_the_active_round() {
+    use hyperreactor_kernel::contract::{ConfigVersion, Status};
+    let mut w = World::new("extend-node");
+    let (inflight, anchor) = pending_node_prefix(&mut w, |c| c.e);
+    let now = w.tick();
+    let mut next = (**w.h.kernel().config(w.sup).unwrap()).clone();
+    next.context.anchor = anchor.clone();
+    next.schedule.priority = 7;
+    w.h.kernel_mut().replace_config(w.sup, Arc::new(next), ConfigVersion::new(3).unwrap(), now).unwrap();
+    assert_eq!(w.h.kernel().state(w.sup).unwrap().status(), Status::Draining);
+    assert_eq!(w.h.kernel().config(w.sup).unwrap().context.anchor, "base");
+    w.h.kernel_mut().fail(inflight);
+    let now = w.tick();
+    let installed = w.h.kernel().config(w.sup).unwrap();
+    assert_eq!(installed.context.anchor, anchor);
+    assert_eq!(installed.schedule.priority, 7);
+    let turn = turn_of(&mut w.h, w.sup, "sup", now);
+    let items = request(&w.h, &turn, now);
+    assert_eq!(&items[..3], &[system("stable"), user("u0"), user("summary")]);
+    w.h.kernel_mut().fail(turn);
+}
+
+#[test]
+fn a_manager_can_rebind_the_parked_node_prefix_with_a_new_rewind_gate() {
+    let mut w = World::new("node-rebind");
+    let (inflight, anchor) = pending_node_prefix(&mut w, |c| c.a3);
+    let now = w.tick();
+    let old = request(&w.h, &inflight, now);
+    let mut editor = turn_of(&mut w.h, w.root, "host", now);
+    w.h.drain_anchor_events();
+    let set_gate = |gate: Value| format!("set T2 {}", json!({"v":2,"context":{"rewind_gate":gate}}));
+    let too_small = set_gate(json!({"bytes":1}));
+    assert_eq!(w.h.tg(&mut editor, &too_small, now), Err(Error::Capacity));
+    assert_eq!(w.h.drain_anchor_events(), vec![refused("T1", anchor.clone(), AnchorRefusal::Budget)]);
+    let trimmed = set_gate(json!({"turns":1}));
+    assert_eq!(w.h.tg(&mut editor, &trimmed, now), Ok(json!(true)));
+    assert!(matches!(
+        w.h.drain_anchor_events().as_slice(),
+        [AnchorEvent::Bound { trimmed: Some(AnchorTrim { before: 2, after: 1, .. }), .. }]
+    ));
+    assert_eq!(request(&w.h, &inflight, now), old);
+    w.h.kernel_mut().fail(editor);
+    w.h.kernel_mut().fail(inflight);
+    let now = w.tick();
+    assert_eq!(w.h.kernel().state(w.sup).unwrap().version().get(), 3);
+    assert_eq!(w.h.kernel().config(w.sup).unwrap().context.anchor, anchor);
+    let turn = turn_of(&mut w.h, w.sup, "sup", now);
+    let items = request(&w.h, &turn, now);
+    assert_eq!(&items[..2], &[system("stable"), user("u0")]);
+    assert_eq!(items.len(), 3, "two prefix items and the live suffix");
+    w.h.kernel_mut().fail(turn);
+}
+
 #[test]
 fn set_context_anchor_takes_effect_after_the_rounds_in_flight_drain() {
     let mut w = World::new("drain");

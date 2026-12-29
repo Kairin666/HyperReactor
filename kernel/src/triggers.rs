@@ -516,6 +516,17 @@ pub(crate) enum Plan {
     Install,
 }
 
+/// A node prefix resolved by the Harness belongs to the parked model
+/// configuration. The raw configuration API cannot resolve archive nodes.
+fn carries_parked_prefix(slot: &Slot, next: &TriggerConfig) -> bool {
+    next.target.kind == TargetKind::Llm
+        && slot
+            .recipe
+            .as_ref()
+            .and_then(|recipe| recipe.pending_anchor.as_ref())
+            .is_some_and(|(text, _, _)| text == &next.context.anchor)
+}
+
 /// Why a configuration could not be bound to the target it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetError {
@@ -1567,6 +1578,8 @@ impl Kernel {
     /// A change with `re_admit` budget impact is admitted again,
     /// with the slot's own current load excluded. The event is emitted when the
     /// new configuration takes effect.
+    /// A replacement retaining a parked archive prefix must keep its rewind
+    /// budget. Use the Harness to resolve the prefix under a different gate.
     pub fn replace_config(
         &mut self,
         h: Handle,
@@ -1575,6 +1588,16 @@ impl Kernel {
         now: u64,
     ) -> Result<(), ReplaceError> {
         let (next, plan) = self.check_replacement(h, &next, version, now)?;
+        let slot = &self.slots[h.slot];
+        if plan != Plan::Cancel
+            && let Some((parked, _)) = &slot.pending
+            && carries_parked_prefix(slot, &next)
+            && parked.context.rewind_gate != next.context.rewind_gate
+        {
+            return Err(ReplaceError::Budget(
+                "changing a parked node prefix budget requires an archive rebind",
+            ));
+        }
         self.commit_replacement(h, next, plan, version, now, true);
         Ok(())
     }
@@ -1630,7 +1653,9 @@ impl Kernel {
                 Err(ReplaceError::NoChange)
             };
         }
-        let mut drain = false;
+        // The anchor text alone is hot. Once a history prefix is waiting
+        // for active rounds, a subsequent hot edit cannot install it early.
+        let mut drain = carries_parked_prefix(s, &next);
         let mut re_admit = false;
         for change in &changes {
             let Some(spec) = field::lookup(&change.path) else {
@@ -1709,6 +1734,14 @@ impl Kernel {
         self.discard_pending_offer(h.slot, now, "config_changed");
         let s = &mut self.slots[h.slot];
         s.updated_at_us = now;
+        // Drop a superseded binding at acceptance, including when another
+        // parked revision replaces it and rebind() is not called yet.
+        if (plan == Plan::Cancel || !carries_parked_prefix(s, &next))
+            && let Some(recipe) = &mut s.recipe
+            && recipe.pending_anchor.is_some()
+        {
+            Arc::make_mut(recipe).pending_anchor = None;
+        }
         match plan {
             Plan::Cancel => {
                 // The effective contents are unchanged, but the rollback is
