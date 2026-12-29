@@ -19,6 +19,7 @@
 //! by the operating system and the exit is confirmed by a later `pump`.
 use crate::{
     Decision, Handle, Rights, Turn,
+    checkpoint::DeviceOutcome,
     entries::{Access, Entry},
     host::{
         Host,
@@ -153,13 +154,51 @@ pub enum ProgramError {
     Closed,
 }
 
-/// Handle of one outstanding request inside a program.
+/// The kernel status and, for a dispatched action, its adapter disposition.
+/// An uncertain disposition must not be treated as a rejection or replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ticket(u64);
+pub struct EffectReceipt {
+    pub status: Status,
+    /// None for an unsent action or host-only output. A dispatched action
+    /// reports Applied, Rejected or Uncertain, never Pending or Possible.
+    pub device: Option<DeviceOutcome>,
+}
+
+// Keep the public ProgramResponse shape intact. The optional disposition
+// travels with its own terminal response, including while parked out of order.
+type WorkerResponse = (ProgramResponse, Option<DeviceOutcome>);
+struct ResponseSender(Sender<WorkerResponse>);
+
+impl ResponseSender {
+    fn send(&self, response: ProgramResponse) -> Result<(), std::sync::mpsc::SendError<WorkerResponse>> {
+        self.0.send((response, None))
+    }
+
+    fn settle_effect(&self, call: u64, status: Status, device: Option<DeviceOutcome>) {
+        let _ = self.0.send((ProgramResponse::EffectSettled { call, status }, device));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketKind {
+    Effect,
+    Call,
+}
+
+/// Handle of one outstanding request inside a program. Call numbers are
+/// local to an invocation, so neither the number nor the round alone is
+/// sufficient when another host runs the same program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticket {
+    call: u64,
+    round: RoundId,
+    pool: u64,
+    kind: TicketKind,
+}
 
 impl Ticket {
     pub fn id(self) -> u64 {
-        self.0
+        self.call
     }
 }
 
@@ -171,7 +210,6 @@ pub struct FrameStore {
 
 #[derive(Debug, Default)]
 struct PublishedFrame {
-    #[cfg(windows)]
     decoded: Option<Arc<StoredFrame>>,
     frame: Option<Arc<StoredFrame>>,
     /// Host scene generation the publisher recorded for `frame`. Direct
@@ -212,19 +250,27 @@ impl FrameStore {
         };
     }
 
-    // Called by the single runner after checking the reader's live rights
-    // and declared feeds. Never use a frame id as proof of identity. Do not
-    // hold the publication lock while copying the pixels.
-    fn crop(&self, frame: &Arc<StoredFrame>, roi: Roi) -> Option<Arc<StoredFrame>> {
-        {
-            let current = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
-            if current.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, frame))
-                && let Some(hit) = current.crops.iter().find(|c| c.geometry == roi)
-            {
-                return Some(hit.clone());
-            }
+    // Never use a frame id as proof of identity. Never hold the publication
+    // lock while decoding or copying the pixels.
+    fn cached_crop(&self, frame: &Arc<StoredFrame>, roi: Roi) -> Option<Arc<StoredFrame>> {
+        let current = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        if !Arc::ptr_eq(current.frame.as_ref()?, frame) {
+            return None;
         }
-        let result = Arc::new(crop(frame, roi)?);
+        current.crops.iter().find(|c| c.geometry == roi).cloned()
+    }
+
+    // The runner calls this on its short worker for encoded sources.
+    fn crop(&self, frame: &Arc<StoredFrame>, roi: Roi) -> Option<Arc<StoredFrame>> {
+        if let Some(hit) = self.cached_crop(frame, roi) {
+            return Some(hit);
+        }
+        let result = if frame.encoded {
+            let raw = self.decoded_pixels(frame.clone(), frame.geometry)?;
+            Arc::new(crop(&raw, roi)?)
+        } else {
+            Arc::new(crop(frame, roi)?)
+        };
         let mut current = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
         if current.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, frame))
             && current.crops.len() < 64
@@ -236,10 +282,14 @@ impl FrameStore {
         Some(result)
     }
 
-    /// Called only after checking live rights, age, scene and geometry.
-    /// Keep the decoded identity stable across independent Managed runners.
     #[cfg(windows)]
     pub(crate) fn managed_pixels(&self, frame: Arc<StoredFrame>, region: Roi) -> Option<Arc<StoredFrame>> {
+        self.decoded_pixels(frame, region)
+    }
+
+    /// Called only after checking live rights, age, scene and geometry.
+    /// Share the decoded allocation between consumers of the same source.
+    fn decoded_pixels(&self, frame: Arc<StoredFrame>, region: Roi) -> Option<Arc<StoredFrame>> {
         if !frame.encoded {
             return Some(frame);
         }
@@ -299,8 +349,9 @@ impl FrameStore {
 /// What a program can do from its own thread.
 pub struct ProgramCtx {
     round: RoundId,
+    pool: u64,
     tx: Sender<WorkerRequest>,
-    rx: Receiver<ProgramResponse>,
+    rx: Receiver<WorkerResponse>,
     /// Wakes a sleeping host after every request. A program message is an
     /// outside event, so the host must not have to poll for it.
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -317,8 +368,9 @@ pub struct ProgramCtx {
     renew: bool,
     reply: Option<Value>,
     /// Responses that belong to another outstanding request.
-    parked: Vec<ProgramResponse>,
+    parked: Vec<WorkerResponse>,
     timeout: Duration,
+    frame_waiter: Arc<Mutex<Option<u64>>>,
 }
 
 impl ProgramCtx {
@@ -426,18 +478,35 @@ impl ProgramCtx {
 
     fn read_frame(&mut self, roi: Option<Roi>, pin: bool) -> Option<(Arc<StoredFrame>, Option<u64>)> {
         let call = self.next_ticket();
+        *self.frame_waiter.lock().unwrap_or_else(PoisonError::into_inner) = Some(call);
         self.send(ProgramRequest::Frame { call, roi, pin }).ok()?;
         // A matching refusal is a completed read that returned no frame. It
         // must unwind immediately; returning None from `take` would make
         // wait_for park the response and keep waiting for this same call id.
-        self.wait_for(call, |response| match response {
+        let take = |response| match response {
             ProgramResponse::Frame { call: id, frame, generation } if id == call => {
                 Some(frame.map(|frame| (frame, generation)))
             }
             _ => None,
-        })
-        .ok()
-        .flatten()
+        };
+        match self.wait_for(call, take) {
+            Ok(result) => result,
+            Err(error) => {
+                // A real-time wait may expire while the host clock is still.
+                // Either withdraw before delivery or collect the exact reply
+                // the host already sent under this lock, even at the boundary.
+                let waiting = self.frame_waiter.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if waiting.is_some() {
+                    (self.wake)();
+                } else if error == ProgramError::Timeout {
+                    while let Ok(response) = self.rx.try_recv() {
+                        if let Some(result) = take(response.0.clone()) { return result; }
+                        self.parked.push(response);
+                    }
+                }
+                None
+            }
+        }
     }
 
     /// Pin the exact snapshot authorized by this round's VIEW and feeds. The
@@ -499,17 +568,33 @@ impl ProgramCtx {
             ProgramResponse::Effect { call: id, result } if id == call => Some(result),
             _ => None,
         })? {
-            Ok(_) => Ok(Ticket(call)),
+            Ok(_) => Ok(self.ticket(call, TicketKind::Effect)),
             Err(reason) => Err(ProgramError::Refused(reason)),
         }
     }
 
-    /// Wait until an effect reaches a terminal state.
+    /// Consume the effect's terminal receipt once, returning its status only.
     pub fn wait_effect(&mut self, ticket: Ticket) -> Result<Status, ProgramError> {
-        self.wait_for(ticket.0, |response| match response {
-            ProgramResponse::EffectSettled { call, status } if call == ticket.0 => Some(status),
+        self.wait_effect_receipt(ticket).map(|receipt| receipt.status)
+    }
+
+    /// Consume this invocation's effect receipt, preserving the distinction
+    /// between device rejection and an unconfirmed dispatch. Choose this or
+    /// `wait_effect` once per ticket. A copy does not retain a second receipt.
+    pub fn wait_effect_receipt(&mut self, ticket: Ticket) -> Result<EffectReceipt, ProgramError> {
+        self.check_ticket(ticket, TicketKind::Effect)?;
+        self.wait_for_response(ticket.call, |(response, device)| match response {
+            ProgramResponse::EffectSettled { call, status } if call == ticket.call => {
+                Some(EffectReceipt { status, device })
+            }
             _ => None,
         })
+    }
+
+    /// Submit one effect and wait for its kernel status and device disposition.
+    pub fn act_receipt(&mut self, action: Action) -> Result<EffectReceipt, ProgramError> {
+        let ticket = self.submit(action)?;
+        self.wait_effect_receipt(ticket)
     }
 
     /// Submit one effect and wait for its receipt.
@@ -546,16 +631,17 @@ impl ProgramCtx {
             ProgramResponse::CallFailed { call: id, reason } if id == call => Some(Err(reason)),
             _ => None,
         })? {
-            Ok(()) => Ok(Ticket(call)),
+            Ok(()) => Ok(self.ticket(call, TicketKind::Call)),
             Err(reason) => Err(ProgramError::Refused(reason)),
         }
     }
 
     /// Wait for the reply of a call.
     pub fn wait_call(&mut self, ticket: Ticket) -> Result<Value, ProgramError> {
-        self.wait_for(ticket.0, |response| match response {
-            ProgramResponse::CallReturned { call, value } if call == ticket.0 => Some(Ok(value)),
-            ProgramResponse::CallFailed { call, reason } if call == ticket.0 => {
+        self.check_ticket(ticket, TicketKind::Call)?;
+        self.wait_for(ticket.call, |response| match response {
+            ProgramResponse::CallReturned { call, value } if call == ticket.call => Some(Ok(value)),
+            ProgramResponse::CallFailed { call, reason } if call == ticket.call => {
                 Some(Err(ProgramError::Refused(reason)))
             }
             _ => None,
@@ -571,6 +657,17 @@ impl ProgramCtx {
     fn next_ticket(&mut self) -> u64 {
         self.next_call += 1;
         self.next_call
+    }
+
+    fn ticket(&self, call: u64, kind: TicketKind) -> Ticket {
+        Ticket { call, round: self.round, pool: self.pool, kind }
+    }
+
+    fn check_ticket(&self, ticket: Ticket, kind: TicketKind) -> Result<(), ProgramError> {
+        if ticket != self.ticket(ticket.call, kind) {
+            return Err(ProgramError::Refused("wrong invocation or ticket kind".into()));
+        }
+        Ok(())
     }
 
     fn send(&mut self, request: ProgramRequest) -> Result<(), ProgramError> {
@@ -594,6 +691,14 @@ impl ProgramCtx {
         call: u64,
         mut take: impl FnMut(ProgramResponse) -> Option<T>,
     ) -> Result<T, ProgramError> {
+        self.wait_for_response(call, |(response, _)| take(response))
+    }
+
+    fn wait_for_response<T>(
+        &mut self,
+        call: u64,
+        mut take: impl FnMut(WorkerResponse) -> Option<T>,
+    ) -> Result<T, ProgramError> {
         let deadline = Instant::now() + self.timeout;
         loop {
             if self.cancel.cancelled() {
@@ -602,7 +707,7 @@ impl ProgramCtx {
             if let Some(index) = self
                 .parked
                 .iter()
-                .position(|response| response_matches(response, call))
+                .position(|(response, _)| response_matches(response, call))
             {
                 let response = self.parked.remove(index);
                 if let Some(value) = take(response) {
@@ -615,14 +720,13 @@ impl ProgramCtx {
                 return Err(ProgramError::Timeout);
             }
             match self.rx.recv_timeout(deadline - now) {
-                Ok(ProgramResponse::Cancelled) => return Err(ProgramError::Cancelled),
-                Ok(response) => {
-                    if let Some(value) = take(response.clone()) {
+                Ok((ProgramResponse::Cancelled, _)) => return Err(ProgramError::Cancelled),
+                Ok(response) if response_matches(&response.0, call) => {
+                    if let Some(value) = take(response) {
                         return Ok(value);
                     }
-                    // Not ours: keep it for the request it belongs to.
-                    self.parked.push(response);
                 }
+                Ok(response) => self.parked.push(response),
                 Err(RecvTimeoutError::Timeout) => return Err(ProgramError::Timeout),
                 Err(RecvTimeoutError::Disconnected) => return Err(ProgramError::Closed),
             }
@@ -933,6 +1037,25 @@ impl Host {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FrameRead {
+    call: u64,
+    roi: Option<Roi>,
+    pin: bool,
+}
+
+enum FrameAccess {
+    Ready { frame: Arc<StoredFrame>, until: u64 },
+    Decode { source: Arc<StoredFrame>, region: Roi },
+}
+
+/// Only the host and its short worker see the source of a restricted crop.
+struct DecodedRegion {
+    source: Arc<StoredFrame>,
+    generation: u64,
+    pixels: Arc<StoredFrame>,
+}
+
 impl Host {
     /// Serve one program latest-frame read. This is the single gate behind
     /// `latest_frame`, `frame_roi` and `pin_frame`: live rights, the declared
@@ -941,14 +1064,14 @@ impl Host {
     /// when `pin` is set the raw snapshot format is validated before the
     /// evidence commit, so a failed pin adds no deadline or generation.
     fn program_latest_frame(
-        &mut self,
+        &self,
         id: super::RoundId,
         source: Handle,
-        turn: &mut crate::Turn,
+        turn: &crate::Turn,
         now: u64,
-        roi: Option<Roi>,
-        pin: bool,
-    ) -> Option<Arc<StoredFrame>> {
+        read: FrameRead,
+        decoded: Option<DecodedRegion>,
+    ) -> Option<FrameAccess> {
         let round = self.rounds.get(id)?;
         if round.source != source || turn.source() != source {
             return None;
@@ -991,28 +1114,39 @@ impl Host {
         if now.checked_sub(latest.captured_us)? >= max_age_us {
             return None;
         }
-        let frame = match roi {
-            Some(roi)
-                if regions.is_empty() || regions.iter().any(|region| region.contains(roi)) =>
-            {
-                self.frames.crop(&latest, roi)?
-            }
+        let region = match read.roi {
+            Some(roi) if regions.is_empty() || regions.iter().any(|r| r.contains(roi)) => Some(roi),
             Some(_) => return None,
-            None if regions.is_empty() => latest,
-            None => {
-                if regions.iter().any(|region| region.contains(latest.geometry)) {
-                    latest
-                } else if regions.len() == 1 && latest.geometry.contains(regions[0]) {
-                    self.frames.crop(&latest, regions[0])?
-                } else {
+            None if regions.is_empty() || regions.iter().any(|r| r.contains(latest.geometry)) => None,
+            None if regions.len() == 1 && latest.geometry.contains(regions[0]) => Some(regions[0]),
+            None => return None,
+        };
+        // Returning from the worker repeats the entire gate above. A scene
+        // move, replacement publication or changed grant invalidates the job.
+        let frame = match (region, decoded) {
+            (Some(roi), Some(done)) if done.generation == scene_generation
+                && Arc::ptr_eq(&done.source, &latest) && done.pixels.geometry == roi => done.pixels,
+            (_, Some(_)) => return None,
+            (Some(roi), None) if latest.encoded => {
+                if read.pin || !cfg!(feature = "browser-host") || !latest.geometry.contains(roi)
+                    || latest.geometry.dimensions() != (latest.width, latest.height)
+                    || latest.width.max(latest.height) > crate::media::encode::MAX_DIMENSION
+                    || crate::media::codec::rgba_len(latest.width, latest.height)? > 64 * 1024 * 1024
+                {
                     return None;
                 }
+                let Some(hit) = self.frames.cached_crop(&latest, roi) else {
+                    return Some(FrameAccess::Decode { source: latest, region: roi });
+                };
+                hit
             }
+            (Some(roi), None) => self.frames.crop(&latest, roi)?,
+            (None, None) => latest,
         };
         // Validate the pin format before committing evidence. `pin_frame`
         // returning None (encoded pixels, mismatched geometry or RGBA length)
         // must not tighten this round's action deadline.
-        if pin
+        if read.pin
             && (frame.encoded
                 || frame.geometry.dimensions() != (frame.width, frame.height)
                 || (frame.width as usize)
@@ -1022,25 +1156,29 @@ impl Host {
         {
             return None;
         }
+        let until = frame.captured_us.saturating_add(max_age_us);
+        Some(FrameAccess::Ready { frame, until })
+    }
+
+    fn commit_program_frame(&mut self, id: RoundId, turn: &mut Turn, at: u64, until: u64) -> Option<()> {
         // Only a successful read makes these pixels evidence. Later program
         // effects inherit the turn's hard gate at enqueue; repeated fresh
         // reads take the minimum capture, deadline and issuance generation.
         // Keeping the earliest generation means a later fresh read in G2 can
         // never re-sign a pin or delegated resource issued in old G1.
-        let at = frame.captured_us;
-        let until = at.saturating_add(max_age_us);
+        let scene_generation = self.scene.generation;
         let oldest = turn.evidence_us().map_or(at, |old| old.min(at));
         let deadline = turn.evidence_deadline_us().map_or(until, |old| old.min(until));
         let generation = turn
             .evidence_generation()
             .map_or(scene_generation, |old| old.min(scene_generation));
+        let round = self.rounds.get_mut(id)?;
         turn.set_evidence(Some(oldest), Some(deadline));
         turn.set_evidence_generation(Some(generation));
-        let round = self.rounds.get_mut(id)?;
         round.evidence_us = Some(oldest);
         round.evidence_deadline_us = Some(deadline);
         round.evidence_generation = Some(generation);
-        Some(frame)
+        Some(())
     }
 
     /// Whether an invocation may keep using the frame evidence it already
@@ -1126,8 +1264,10 @@ struct Running {
     function: String,
     event: u64,
     turn: Option<Turn>,
-    tx: Sender<ProgramResponse>,
+    tx: ResponseSender,
     rx: Receiver<WorkerRequest>,
+    // One blocking read at a time. Never wait on the program from the host.
+    frame_waiter: Arc<Mutex<Option<u64>>>,
     /// The pool ticket of the task body, until the pool reports that the
     /// body left.
     ticket: Option<PoolTicket>,
@@ -1135,6 +1275,8 @@ struct Running {
     /// explicitly on timeout and at shutdown. A task that is still queued
     /// when it is set never runs.
     token: PoolToken,
+    /// ProgramCtx waits for its frame reply, so at most one crop can be outstanding.
+    crop: Option<(FrameRead, PoolTicket)>,
     effects: Vec<(u64, Stream)>,
     calls: Vec<(u64, Reply)>,
     cancel: Cancellation,
@@ -1156,6 +1298,58 @@ struct Running {
 }
 
 impl Running {
+    fn waiting_for_frame(&self, read: FrameRead) -> bool {
+        self.frame_waiter.try_lock().is_ok_and(|waiting| *waiting == Some(read.call))
+    }
+
+    fn answer_frame(&mut self, host: &mut Host, read: FrameRead, ready: Option<(Arc<StoredFrame>, u64)>) {
+        // No decode, crop or other expensive work under this lock. If the
+        // worker is withdrawing, it has already given up on this reply.
+        let Ok(mut waiting) = self.frame_waiter.try_lock() else { return; };
+        if *waiting != Some(read.call) { return; }
+        *waiting = None;
+        let frame = ready.and_then(|(frame, until)| {
+            host.commit_program_frame(self.round, self.turn.as_mut()?, frame.captured_us, until)?;
+            Some(frame)
+        });
+        let generation = self.turn.as_ref().and_then(|turn| turn.evidence_generation());
+        let _ = self.tx.send(ProgramResponse::Frame { call: read.call, frame, generation });
+    }
+
+    fn cancel_crop(&mut self, pool: &Pool) {
+        if let Some((_, ticket)) = self.crop.take() {
+            pool.cancel_or_detach(ticket);
+            let _ = pool.forget(ticket);
+        }
+    }
+
+    fn poll_crop(&mut self, pool: &Pool, host: &mut Host, now: u64) {
+        let Some((read, ticket)) = self.crop else { return; };
+        let now = now.max(host.clock.now_us());
+        if self.cancelled.is_some() || self.finished.is_some() || self.cancel.cancelled()
+            || self.deadline_us.is_some_and(|deadline| now >= deadline) || !self.waiting_for_frame(read)
+        {
+            self.cancel_crop(pool);
+            self.answer_frame(host, read, None);
+            return;
+        }
+        let done = match pool.poll_with_wake(ticket, Some(&host.stop.inner)) {
+            Ok(Some(Outcome::Queued | Outcome::Running)) => return,
+            Ok(Some(outcome @ Outcome::Finished { cancelled: false, .. })) =>
+                outcome.into_value::<Option<DecodedRegion>>().flatten(),
+            _ => None,
+        };
+        self.crop = None;
+        let frame = done.and_then(|done| {
+            let turn = self.turn.as_ref()?;
+            match host.program_latest_frame(self.round, self.source, turn, now, read, Some(done))? {
+                FrameAccess::Ready { frame, until } => Some((frame, until)),
+                FrameAccess::Decode { .. } => None,
+            }
+        });
+        self.answer_frame(host, read, frame);
+    }
+
     fn publish_result(&self, host: &mut Host, error: Option<&str>, now: u64) {
         host.finish_program_text(
             format!("program:{}.{}", self.program, self.function),
@@ -1575,6 +1769,9 @@ impl InProcRunner {
         };
         let (request_tx, request_rx) = channel();
         let (response_tx, response_rx) = channel();
+        let pool = self.pool.as_ref().map(Pool::id).unwrap_or_default();
+        let frame_waiter = Arc::new(Mutex::new(None));
+        let context_waiter = frame_waiter.clone();
         let cancel = host
             .rounds()
             .get(round)
@@ -1609,6 +1806,7 @@ impl InProcRunner {
         let task = move |_token: PoolToken| {
             let mut ctx = ProgramCtx {
                 round,
+                pool,
                 tx: request_tx,
                 rx: response_rx,
                 wake: context_wake,
@@ -1626,6 +1824,7 @@ impl InProcRunner {
                 reply: None,
                 parked: Vec::new(),
                 timeout,
+                frame_waiter: context_waiter,
             };
             let error = spec(&mut ctx).err();
             // The pool notifies the host once the ticket is terminal, even
@@ -1671,10 +1870,12 @@ impl InProcRunner {
             function,
             event: invocation.event,
             turn: Some(invocation.turn),
-            tx: response_tx,
+            tx: ResponseSender(response_tx),
             rx: request_rx,
+            frame_waiter,
             ticket,
             token,
+            crop: None,
             effects: Vec::new(),
             calls: Vec::new(),
             cancel,
@@ -1698,6 +1899,11 @@ impl InProcRunner {
         }
         for request in requests {
             self.handle(index, host, now, request);
+        }
+        // Poll a newly submitted crop immediately to arm the host wake. No
+        // periodic polling or blocking wait is needed while the worker runs.
+        if let (Some(running), Some(pool)) = (self.running.get_mut(index), self.pool.as_ref()) {
+            running.poll_crop(pool, host, now);
         }
     }
 
@@ -1970,13 +2176,37 @@ impl InProcRunner {
                 // accepted read becomes round evidence.
                 let round_id = running.round;
                 let source = running.source;
-                let frame = running
+                let read = FrameRead { call, roi, pin };
+                if !running.waiting_for_frame(read) { return; }
+                // A new synchronous read supersedes an abandoned crop.
+                if let Some(pool) = &self.pool { running.cancel_crop(pool); }
+                let access = running
                     .turn
-                    .as_mut()
-                    .filter(|_| accepting)
-                    .and_then(|turn| host.program_latest_frame(round_id, source, turn, now, roi, pin));
-                let generation = running.turn.as_ref().and_then(|turn| turn.evidence_generation());
-                let _ = running.tx.send(ProgramResponse::Frame { call, frame, generation });
+                    .as_ref()
+                    .filter(|_| accepting && !running.cancel.cancelled())
+                    .and_then(|turn| host.program_latest_frame(round_id, source, turn, now, read, None));
+                match access {
+                    Some(FrameAccess::Ready { frame, until }) => running.answer_frame(host, read, Some((frame, until))),
+                    Some(FrameAccess::Decode { source, region }) => {
+                        let frames = host.frames.clone();
+                        let generation = host.scene().generation;
+                        let cancel = running.cancel.clone();
+                        let token = PoolToken::from_source(move || cancel.cancelled());
+                        let decode = move |token: PoolToken| {
+                            if token.cancelled() { return None; }
+                            let pixels = frames.crop(&source, region)?;
+                            Some(DecodedRegion { source, generation, pixels })
+                        };
+                        if let Some(pool) = &self.pool
+                            && let Ok(ticket) = pool.submit_short(decode, token)
+                        {
+                            running.crop = Some((read, ticket));
+                        } else {
+                            running.answer_frame(host, read, None);
+                        }
+                    }
+                    None => running.answer_frame(host, read, None),
+                }
             }
             ProgramRequest::Finish {
                 renew,
@@ -2297,13 +2527,11 @@ impl ProgramRunner for InProcRunner {
         }
         self.settle_host(host, now);
         // Effects the device bridge collected.
-        for (stream, status) in host.bridge_mut().take_settled() {
+        for (stream, status, device) in host.bridge_mut().take_program_receipts() {
             for running in &mut self.running {
                 if let Some(at) = running.effects.iter().position(|(_, s)| *s == stream) {
                     let (call, _) = running.effects.remove(at);
-                    let _ = running
-                        .tx
-                        .send(ProgramResponse::EffectSettled { call, status });
+                    running.tx.settle_effect(call, status, device);
                     break;
                 }
             }
@@ -2312,7 +2540,10 @@ impl ProgramRunner for InProcRunner {
         while index < self.running.len() {
             self.serve(index, host, now);
             if self.advance(index, host, now) {
-                self.running.remove(index);
+                let mut removed = self.running.remove(index);
+                if let Some(pool) = &self.pool {
+                    removed.cancel_crop(pool);
+                }
             } else {
                 index += 1;
             }
@@ -2562,4 +2793,136 @@ fn managed_decode_is_scoped_to_the_exact_publication() {
     assert!(!Arc::ptr_eq(&first, &second));
     store.managed_pixels(frame, roi).unwrap();
     assert!(Arc::ptr_eq(&second, &store.managed_pixels(next, roi).unwrap()));
+}
+
+#[cfg(all(test, feature = "browser-host"))]
+#[test]
+fn encoded_crop_rechecks_authority_age_and_publication_after_worker_wait() {
+    use crate::{
+        Ring,
+        contract::{TriggerConfig, config::{ExternalSpec, Policy as QueuePolicy, ProgramRef,
+            RenewMode, SourceKind, TargetKind}},
+        host::{HostDeps, ManualClock, config::HostConfig, testing::RecordingDevice},
+        triggers::Event,
+    };
+    use std::sync::mpsc::sync_channel;
+
+    let start = 10_000_000;
+    let area = Roi::new(0, 0, 32, 32).unwrap();
+    let inside = Roi::new(1, 2, 8, 9).unwrap();
+    let jpeg = crate::media::codec::encode_jpeg(&[70; 32 * 32 * 4], 32, 32, 80).unwrap();
+    for change in ["none", "revoke", "expire", "replace", "scene", "cancel", "full", "broken", "timeout"] {
+        let clock = Arc::new(ManualClock::new(start));
+        let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+        deps.clock = clock.clone();
+        let (send, received) = sync_channel(0);
+        let (reported, waiting) = channel();
+        let limits = Limits {
+            concurrency: 1.try_into().unwrap(),
+            pending_per_trigger: 1.try_into().unwrap(),
+            default: Policy::Ordered,
+            rights: Rights::ALL,
+        };
+        deps.programs.install(ProgramSpec::new(41, limits).entry(EntrySpec {
+            name: "read".into(),
+            access: Access::Concurrent(1.try_into().unwrap()),
+            default: Policy::Ordered,
+            rights: Rights::ALL,
+            body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+                let first = ctx.frame_roi(inside);
+                let same = first.as_ref().is_some_and(|read| {
+                    ctx.frame_roi(inside).is_some_and(|again| again.pixels == read.pixels)
+                });
+                let pinned = first.is_some() && ctx.pin_frame(Some(inside)).is_some();
+                if change == "timeout" { reported.send(()).unwrap(); }
+                let _ = send.send((first, same, pinned));
+                Ok(())
+            })),
+        }));
+        let mut config = HostConfig::default();
+        if change == "timeout" { config.programs.call_timeout_ms = 250; }
+        let mut host = Host::new(config, deps);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let step = |host: &mut Host| {
+            assert!(Instant::now() < deadline, "host stalled during {change}");
+            host.step(clock.now());
+            std::thread::yield_now();
+        };
+        while !host.scene.observed { step(&mut host); }
+        let mut trigger = TriggerConfig::default();
+        trigger.source.kind = SourceKind::External;
+        trigger.source.external = Some(ExternalSpec { channel: "probe".into() });
+        trigger.target.kind = TargetKind::Program;
+        trigger.target.program = Some(ProgramRef { id: 41, version: None, function: "read".into() });
+        trigger.target.policy = QueuePolicy::Ordered;
+        trigger.lifecycle.renew_mode = RenewMode::Auto;
+        trigger.limits.expires_at_us = Some(u64::MAX / 2);
+        let reader = host.register(0, Ring::Reactor, Rights::ALL, Arc::new(trigger), start).unwrap();
+        let frame = Arc::new(StoredFrame {
+            id: 1, width: 32, height: 32, encoded: true,
+            pixels: if change == "broken" { vec![0; 8] } else { jpeg.clone() },
+            captured_us: start, sequence: 1, scene: host.scene.epoch, geometry: area,
+        });
+        host.frames.publish_in_scene(frame.clone(), host.scene.generation);
+
+        // Occupy the resident short worker before dispatch. The invocation
+        // must queue its decode and leave the host free to apply changes.
+        let runner = InProcRunner::new(&host.programs, host.frames.clone(), 1);
+        let (started, active) = channel();
+        let (release, blocked) = channel::<()>();
+        runner.pool.as_ref().unwrap().submit_short(move |_| {
+            started.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(10));
+        }, PoolToken::new()).unwrap();
+        active.recv_timeout(Duration::from_secs(5)).unwrap();
+        if change == "full" {
+            runner.pool.as_ref().unwrap().submit_short(|_| (), PoolToken::new()).unwrap();
+        }
+        host.runners[0] = Box::new(runner);
+        assert_eq!(host.deliver(Event::ExternalChannel { channel: "probe".into() }, start), 1);
+        while host.program_pool_metrics().unwrap().short_queued == 0 { step(&mut host); }
+        assert!(host.rounds().iter().all(|round| round.evidence_us.is_none()));
+        match change {
+            "revoke" => { host.kernel_mut().revoke(None, reader, Rights::VIEW, |_, _, _| true); }
+            "expire" => clock.set(start + 1_000_000),
+            "replace" => host.frames.publish_in_scene(Arc::new((*frame).clone()), host.scene.generation),
+            "scene" => {
+                host.scene.generation += 1;
+                host.frames.publish_in_scene(frame.clone(), host.scene.generation);
+            }
+            "cancel" => host.estop("cancel pending crop"),
+            _ => {}
+        }
+        let mut hold = Some(release);
+        if change != "full" { drop(hold.take()); }
+        let (result, same, pinned) = if change == "timeout" {
+            // Keep the host clock still. Both short tasks finish, but the
+            // program's wall-clock wait expires before the next host step.
+            while host.program_pool_metrics().unwrap().finished < 2 {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            step(&mut host);
+            received.recv_timeout(Duration::from_secs(2)).unwrap()
+        } else {
+            loop {
+                step(&mut host);
+                if let Ok(result) = received.try_recv() { break result; }
+            }
+        };
+        drop(hold);
+        assert_eq!(result.as_ref().map(|f| f.geometry), (change == "none").then_some(inside), "{change}");
+        assert_eq!(same, change == "none");
+        assert!(!pinned, "even a cache hit cannot pin an encoded publication");
+        if change == "none" {
+            // Blocker, program body and one decode. A repeat is a cache hit.
+            assert_eq!(host.program_pool_metrics().unwrap().submitted, 3);
+        }
+        if change != "none" {
+            assert!(host.rounds().iter().all(|round| round.evidence_us.is_none()
+                && round.evidence_deadline_us.is_none() && round.evidence_generation.is_none()), "{change}");
+        }
+        host.shutdown();
+    }
 }

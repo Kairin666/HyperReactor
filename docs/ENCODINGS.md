@@ -29,6 +29,18 @@ pub struct EncodeParams { flow, rgb, rank, slit, boxes, glyph, trail, grid }   /
 - 编码名（`Encoding::parse`）严格匹配小写：`raw`、`flow`、`rgb`、`rank`、`slit`、`boxes`、`glyph`、`trail`、`grid`。
 - 输出 alpha 恒为 255：所有把输入像素拷进输出的路径都把 alpha 置 255，不继承输入 alpha；只有 `raw` 原样保留输入 alpha。`encode_dump check-alpha` 用 alpha 为 0、7、255 和混合值的输入复核这一点。
 
+**区分设备采集和模型输入。** 在启用 `browser-host` 的普通预采集路径上，`device.capture_format` 可选默认的 `jpeg` 或 `png`。浏览器的 `quality` 只用于 JPEG。时间线保存压缩字节，消费时再解码。PNG 标签与文件签名不一致时该次采集记为缺帧，其他有效采样仍可使用。PNG 解码只接受与声明尺寸一致的静态图，单边不超过 8192 像素，RGBA8 内容不超过 64 MiB。动画、截断数据和超限图像不能作为有效像素输入。下游按每个 feed 的格式和质量生成模型请求中的 JPEG 图像。选择 PNG 采集不会改变请求的媒体类型。
+
+自定义设备同时提供 `geometry` 时，报告的图像宽高必须与 `frame.w`、`frame.h` 一致。比较的是图像像素数，保留 CSS 缩放和设备像素比的既有换算。尺寸冲突的采样不会进入时间线或发布给程序。
+
+在 `kernel/` 中运行以下离线用例，依赖需已缓存。合成设备和内存传输覆盖采集、时间线、预处理和实际模型请求，不访问外部服务。
+
+```sh
+cargo test --offline --locked --test verify_video -- png_ all_nine_formats changing_declared_quality revoking_view
+```
+
+九种编码的用例以 10 fps 采样 400 ms，含两端共五帧，检查九张图的顺序、尺寸和标注。另有用例检查质量换档时丢弃旧块、撤销观察权限后停止采集，以及 PNG 正常读取和错误标签的处理。帧数与输出图数由窗口、采样率和编码共同决定。
+
 ### 0.3 最少帧数
 
 | 编码 | 最少帧数 | 实际用到的帧 |

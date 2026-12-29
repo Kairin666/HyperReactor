@@ -64,6 +64,17 @@ node -e "const fs=require('fs');const es=fs.readFileSync('obs/events.jsonl','utf
 
 **退出码 0 只表示正常停止，不代表每次发射都已提交**：请同时看 `round.aborted` 与 `round.committed`，不要只读 `applied`。字段说明见 [OBSERVABILITY.md](docs/OBSERVABILITY.md)，durable 检查点和可运行的嵌入恢复示例见 [RECOVERY.md](docs/RECOVERY.md)。
 
+## 各部分如何配合
+
+| 需要 | 机制 | 从这里读 |
+| --- | --- | --- |
+| 对定时器或变化的画面作出反应 | 事件路由、观察窗口、预编码帧 | [Trigger 契约](docs/CONTRACT.md) · [画面变化](docs/CHANGE.md) |
+| 决定谁可以行动 | 授权、预算、撤销与版本化宏 | [三层分工](docs/RINGS.md) · [宏](docs/MACROS.md) |
+| 让长任务可控 | 已提交历史、可编辑分支、上下文选择 | [归档](docs/ARCHIVE-HOST.md) · [访问控制](docs/CONTEXT-ACL.md) |
+| 理解失败 | 宿主事件、本地面板与可复现测试 | [可观测性](docs/OBSERVABILITY.md) · [测试](docs/TESTING.md) |
+
+英文与中文简介都覆盖了设计思路与第一次运行；更深入的工程参考大多为中文。[浏览文档](docs/README.md)。
+
 ## 继续了解
 
 - [设计原则](docs/DESIGN-COMPASS.md)解释为什么要完整定义任务，同时按需分配能力。
@@ -71,4 +82,8 @@ node -e "const fs=require('fs');const es=fs.readFileSync('obs/events.jsonl','utf
 - [文档索引](docs/README.md)从机制定位到源码、契约和测试。
 - [参与开发](CONTRIBUTING.md)列出可以独立完成的任务、复现方法和评审标准。
 
-欢迎提供失败样本，特别是某个长任务拖慢短任务、历史越长响应越慢、采集晚于截止时间的情况。请用本地合成数据复现，避免上传原始页面、请求或密钥。
+## 帮助塑造下一个版本
+
+特别有用的贡献，是能稳定复现“某个长任务拖慢短任务、历史越长响应越慢、采集晚于截止时间”的案例；[起步任务](CONTRIBUTING.md#starter-tasks)列出了调度、缓存行为、浏览器时序和文档方面的方向。请用本地合成数据复现，避免上传原始页面、请求或密钥，并同时提交失败样本与改进方案。
+
+[Apache License 2.0](LICENSE) · [依赖声明](THIRD_PARTY.md)

@@ -267,6 +267,23 @@ production captures use `publish_in_scene(frame, current generation)`. A real sc
 change clears `FrameStore` (the initial observation is not a change), so even that trusted
 seam cannot carry pixels into the next scene.
 
+With `browser-host`, an in-process program can request a region of a published JPEG or
+PNG. A restricted `latest_frame()` that needs a crop follows the same path. The host
+checks the region before queuing work. Its existing short worker decodes the image and
+returns only the requested RGBA8 region to the host. The host checks the original
+publication by allocation identity, the scene generation, current rights and age
+again before sending the region to the program. A new publication with the same frame
+ID cannot complete an old read. Repeated reads can use the bounded per-publication cache.
+The program's wall-clock timeout and the host's reply settle the same request once.
+A late result cannot add evidence after the caller has given up, even if the host clock
+has not advanced.
+
+The source must have one image pixel per physical pixel, at most 8192 pixels per side
+and at most 64 MiB of decoded RGBA8 data. A full worker queue, decode failure, cancellation
+or invalidated read returns no image and binds no new evidence. Whole-frame reads within
+the grant keep their existing representation. Only raw publications support `pin_frame`,
+even after a successful crop of an encoded frame.
+
 The host clock must not be earlier than the frame's `captured_us`. Freshness is half-open:
 a read succeeds only while `now - captured_us < effective limit`; at the exact limit it
 returns `None`, the same boundary at which the kernel rejects a queued action. The effective

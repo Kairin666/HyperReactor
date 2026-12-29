@@ -1274,7 +1274,34 @@ impl Kernel {
         config: Arc<TriggerConfig>,
         now: u64,
     ) -> Result<Handle, RegisterError> {
-        let h = self.adopt_instance(index, ring, rights, config, now)?;
+        self.register_config_with(index, ring, rights, config, now, |_| Ok(()))
+    }
+
+    /// Run the host's final fallible preparation after admission checks, while
+    /// the slot is still vacant. The exclusive borrow keeps this generation
+    /// reserved until installation. Never publish the handle on failure.
+    pub(crate) fn register_config_with(
+        &mut self,
+        index: usize,
+        ring: crate::Ring,
+        rights: Rights,
+        config: Arc<TriggerConfig>,
+        now: u64,
+        prepare: impl FnOnce(Handle) -> Result<(), RegisterError>,
+    ) -> Result<Handle, RegisterError> {
+        self.can_adopt(index, rights, &config, now, None)?;
+        let generation = self.slots[index]
+            .generation
+            .checked_add(1)
+            .ok_or(RegisterError::Occupied)?;
+        let next = Handle {
+            kernel: self.id,
+            slot: index,
+            generation,
+        };
+        prepare(next)?;
+        let h = self.install_instance(index, ring, rights, config, now);
+        debug_assert_eq!(h, next);
         let config = self.slots[index]
             .config
             .clone()
@@ -1286,20 +1313,6 @@ impl Kernel {
             config,
         }));
         Ok(h)
-    }
-
-    /// Everything `register_config` does except reporting the creation: the
-    /// caller already produced that event.
-    pub(crate) fn adopt_instance(
-        &mut self,
-        index: usize,
-        ring: crate::Ring,
-        rights: Rights,
-        config: Arc<TriggerConfig>,
-        now: u64,
-    ) -> Result<Handle, RegisterError> {
-        self.can_adopt(index, rights, &config, now, None)?;
-        Ok(self.install_instance(index, ring, rights, config, now))
     }
 
     /// Everything that could refuse an instance, judged on the world as it is:
@@ -1407,7 +1420,10 @@ impl Kernel {
         now: u64,
     ) -> Result<(), RegisterError> {
         let s = self.lookup(old).ok_or(RegisterError::NoSuchSlot)?;
-        if s.config.is_none() || s.terminal.is_some() || s.state == State::Draining {
+        // A pending child belongs to the creating turn. Retiring it now
+        // would lose that dependency, and transferring it could give a
+        // different owner the parent's future commit.
+        if s.config.is_none() || s.terminal.is_some() || s.state == State::Draining || s.awaiting.is_some() {
             return Err(RegisterError::Occupied);
         }
         self.can_adopt(old.slot, rights, config, now, Some(old.slot))?;

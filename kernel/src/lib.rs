@@ -339,6 +339,10 @@ struct Slot {
     /// hold it. A parked or later switch to a program target must not hand the
     /// executable right back: revocation is monotonic within a generation.
     run_revoked: bool,
+    /// An explicit full revocation cancels this generation's in-flight model
+    /// rounds. Expiry can also leave an empty mask after a RUN-only revoke.
+    /// No checkpoint field is needed: in-flight rounds are never restored.
+    fully_revoked: bool,
     /// Version of the effective configuration.
     version: ConfigVersion,
     /// Rounds started so far; Grace rounds do not count.
@@ -562,6 +566,7 @@ impl Kernel {
         s.config = None;
         s.pending = None;
         s.run_revoked = false;
+        s.fully_revoked = false;
         s.version = ConfigVersion::FIRST;
         s.fires = 0;
         s.last_fire_us = None;
@@ -739,6 +744,7 @@ impl Kernel {
             self.discard_pending_offer(target.slot, self.clock, "revoked");
         }
         let s = &mut self.slots[target.slot];
+        s.fully_revoked |= bits == Rights::ALL;
         if bits.contains(Rights::RUN) {
             s.run_revoked = true;
         }

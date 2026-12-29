@@ -66,13 +66,20 @@ fn parse_doc(mut doc: Value) -> HostConfig {
 /// The formal JSON document entry: parse, resolve, construct and register
 /// every planned Trigger.
 fn boot(doc: Value, transport: Arc<dyn ModelTransport + Send + Sync>) -> (Host, Vec<Handle>) {
+    boot_with_device(doc, transport, Arc::new(RecordingDevice::default()))
+}
+
+fn boot_with_device(
+    doc: Value,
+    transport: Arc<dyn ModelTransport + Send + Sync>,
+    device: Arc<RecordingDevice>,
+) -> (Host, Vec<Handle>) {
     let mut config = parse_doc(doc);
     config.security.policy = open_policy();
     let planned = config
         .resolve(NOW)
         .expect("the configuration resolves")
         .triggers;
-    let device = Arc::new(RecordingDevice::default());
     let clock = Arc::new(ManualClock::new(NOW));
     let mut deps = HostDeps::new(device);
     deps.model = Some(transport);
@@ -522,6 +529,95 @@ fn two_voice_or_burst_owners_are_refused_by_config_while_normal_plus_voice_resol
     assert_eq!(parse_doc(one_burst).resolve(NOW).expect("one burst is allowed").triggers.len(), 2);
 }
 
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_failed_live_mount_cannot_receive_input_or_take_the_reserved_lane() {
+    use hyperreactor_kernel::triggers::RegisterError;
+
+    let transport = Arc::new(ManualTransport::default());
+    let doc = json!({
+        "model": model_section(),
+        "kernel": {"slots": 8, "admission": {"base_rpm": 6, "hard_rpm": 7, "voice_rpm": 1, "concurrency": 2, "voice_slots": 1}},
+        "triggers": [system_manager(external_trigger("task", Value::Null))]
+    });
+    let (mut host, handles) = boot(doc, transport.clone());
+    let task = handles[0];
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("task"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    assert!(transport.sinks.lock().unwrap()[0].send(TransportEvent::TextDelta("working".into())));
+    pump(&mut host, &mut now, |host| {
+        host.bus().snapshot(0).iter().any(|event| {
+            event.trigger == Some(task) && event.kind == EventKind::RoundFirstToken
+        })
+    });
+
+    // Mount a second listener while the first task is still streaming.
+    let mut listener = host.kernel().config(task).unwrap().as_ref().clone();
+    listener.source.external = Some(ExternalSpec { channel: "input".into() });
+    listener.limits.budget.rpm_class = RpmClass::Voice;
+    let listener = Arc::new(listener);
+    let slot = (task.slot() + 1) % 8;
+    let task_head = host.archive().head(Some(task)).unwrap();
+    let db = rusqlite::Connection::open(host.archive().location().unwrap()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_mount BEFORE INSERT ON checkpoints BEGIN
+         SELECT RAISE(ABORT, 'injected prefix failure'); END;",
+    )
+    .unwrap();
+    host.kernel_mut().drain_events();
+    assert_eq!(
+        host.register(task.slot(), Ring::Reactor, Rights::FIRE, listener.clone(), now),
+        Err(RegisterError::Occupied),
+    );
+    assert!(matches!(
+        host.register(slot, Ring::Reactor, Rights::FIRE, listener.clone(), now),
+        Err(RegisterError::Archive(_))
+    ));
+    db.execute_batch("DROP TRIGGER reject_mount").unwrap();
+    drop(db);
+    assert_eq!(host.archive().head(Some(task)), Some(task_head));
+    let created = host.kernel_mut().drain_events().len();
+    let started = host.deliver(channel_event("input"), now);
+    assert_eq!(
+        (created, started, host.kernel().voice_binding()),
+        (0, 0, None)
+    );
+    assert_eq!(host.kernel().admission_charges(), (1, 0));
+
+    let owner = host
+        .register(slot, Ring::Reactor, Rights::FIRE, listener, now)
+        .unwrap();
+    assert_eq!(host.kernel().voice_binding(), Some(owner));
+    let owner_head = host.archive().head(Some(owner)).unwrap();
+    assert_ne!(owner_head, task_head);
+    assert_eq!(host.deliver(channel_event("input"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 2);
+    transport.complete(1);
+    let finished = |host: &Host| {
+        host.bus()
+            .snapshot(0)
+            .into_iter()
+            .filter(|event| event.kind == EventKind::RoundFinished)
+            .map(|event| event.trigger.unwrap())
+            .collect::<Vec<_>>()
+    };
+    pump(&mut host, &mut now, |host| !finished(host).is_empty());
+    assert_eq!(finished(&host), [owner]);
+    assert_eq!(host.llm_rounds().len(), 1);
+    transport.complete(0);
+    pump(&mut host, &mut now, |host| {
+        host.rounds().is_empty() && host.llm_rounds().is_empty()
+    });
+    assert_eq!(finished(&host), [owner, task]);
+    assert!(host.archive().await_writes(Duration::from_secs(2)));
+    for (handle, root) in [(owner, owner_head), (task, task_head)] {
+        let head = host.archive().head(Some(handle)).unwrap();
+        assert_eq!(host.archive().branch_root(head).unwrap(), root);
+    }
+    host.shutdown();
+}
+
 #[test]
 fn runtime_register_and_replace_refuse_a_second_owner_and_revocation_allows_rebinding() {
     // Voice: normal + voice boots; a second voice register or an edit of the
@@ -686,6 +782,128 @@ fn rewind_after_returns_the_following_branch_to_its_anchor_after_n_commits() {
     control.shutdown();
 }
 
+#[cfg(feature = "sqlite")]
+fn rewind_root(host: &mut Host, text: &str) -> i64 {
+    let point = CachePoint::committed(
+        vec![json!({"role": "user", "content": text})],
+        vec![hyperreactor_kernel::harness::schema()],
+        hyperreactor_kernel::inference::Protocol::Functions,
+    )
+    .unwrap();
+    host.archive_mut().save(None, &point).unwrap()
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn rewind_after_a_live_anchor_edit_rechecks_only_the_selected_prefix() {
+    for (supersede, invalid_edit) in [(true, false), (false, false), (false, true)] {
+        let transport = Arc::new(ManualTransport::default());
+        let mut task = external_trigger("go", Value::Null);
+        task["identity"] = json!({"scope": "shared"});
+        let doc = json!({
+            "model": model_section(),
+            "triggers": [task, system_manager(external_trigger("admin", Value::Null))]
+        });
+        let (mut host, handles) = boot(doc, transport.clone());
+        let (worker, manager) = (handles[0], handles[1]);
+        grant_all_management(&mut host, manager, worker);
+        let a = rewind_root(&mut host, "first selection");
+        let b = rewind_root(&mut host, "second selection");
+        for node in [a, b] {
+            host.archive_mut().grant_read_branch_for(manager, node).unwrap();
+        }
+        let grant = host.archive_mut().grant_read_branch_for(worker, a).unwrap();
+        host.archive_mut().grant_read_branch_for(worker, b).unwrap();
+        let mut now = NOW;
+        assert_eq!(host.deliver(channel_event("go"), now), 1);
+        pump(&mut host, &mut now, |_| transport.streams() == 1);
+        let before = transport.requests()[0].input.clone();
+        let label = host.trigger_label(worker);
+        let edit = if invalid_edit { json!([{"Delete": 999}]) } else { json!([]) };
+        for node in [Some(a), supersede.then_some(b)].into_iter().flatten() {
+            let patch = json!({"context": {
+                "anchor": format!("node:{node}"), "rewind_after": 2, "edit": edit
+            }});
+            run_tg_probe(&mut host, manager, "admin", &format!("set {label} {patch}"), now).unwrap();
+            assert_eq!(host.kernel().state(worker).unwrap().status(), Status::Draining);
+        }
+        let selected = if supersede { "second selection" } else { "first selection" };
+        transport.complete(0);
+        pump(&mut host, &mut now, |h| h.rounds().is_empty());
+        assert!(host.archive().await_writes(Duration::from_secs(2)));
+        let old = host.archive().head(Some(worker)).unwrap();
+        for i in 1..=2 {
+            assert_eq!(host.deliver(channel_event("go"), now), 1);
+            pump(&mut host, &mut now, |_| transport.streams() == i + 1);
+            assert_eq!(transport.requests()[i].input[0]["content"], selected);
+            transport.complete(i);
+            pump(&mut host, &mut now, |h| h.rounds().is_empty());
+            assert!(host.archive().await_writes(Duration::from_secs(2)));
+        }
+        let requests = transport.requests();
+        assert_eq!(requests[0].input, before);
+        // The original commit excludes the volatile clock notice on the wire.
+        let prior = host.archive().prefix(old).unwrap();
+        assert_eq!(
+            prior.items().cloned().collect::<Vec<_>>(),
+            [json!({"role":"user","content":[{"type":"input_text","text":"look at the screen go"}]})]
+        );
+        assert_eq!(requests[2].input.len(), requests[1].input.len() + 1);
+        assert_eq!(
+            host.bus().snapshot(0).iter().any(|e| e.kind.as_str() == "context.edit.refused"),
+            invalid_edit
+        );
+        assert!(host.archive_mut().revoke_grant_id(grant).unwrap());
+        let who = host.archive().principal_for(worker, Ring::Reactor).unwrap();
+        assert!(host.archive().prefix_for(&who, a).is_err());
+        assert!(host.archive().prefix_for(&who, b).is_ok());
+        assert_eq!(host.deliver(channel_event("go"), now), 1);
+        if !supersede {
+            assert_eq!(transport.streams(), 3, "the rewound prefix must still require Read");
+            assert!(host.bus().snapshot(0).iter().any(|event| {
+                event.kind == EventKind::RoundAborted && event.trigger == Some(worker)
+                    && event.data["reason"].as_str().is_some_and(|s| s.contains("history prefix"))
+            }));
+            host.archive_mut().grant_read_branch_for(worker, a).unwrap();
+            assert_eq!(host.deliver(channel_event("go"), now), 1);
+        }
+        pump(&mut host, &mut now, |_| transport.streams() == 4);
+        assert_eq!(transport.requests()[3].input[0]["content"], selected);
+        assert_eq!(transport.requests()[3].input.len(), requests[1].input.len());
+        transport.complete(3);
+        pump(&mut host, &mut now, |h| h.rounds().is_empty());
+        host.shutdown();
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn rewind_after_a_successful_context_edit_records_the_new_origin() {
+    let transport = scripted();
+    let mut task = external_trigger("go", Value::Null);
+    task["context"] = json!({
+        "follow": true, "rewind_after": 1, "edit": [{"Edit": [1, "replacement"]}]
+    });
+    let doc = json!({"model": model_section(), "triggers": [task]});
+    let (mut host, handles) = boot(doc, Arc::new(transport.clone()));
+    let worker = handles[0];
+    let node = rewind_root(&mut host, "original");
+    let root = host.archive().prefix(node).unwrap();
+    host.archive_mut().grant_read_branch_for(worker, node).unwrap();
+    assert!(host.kernel_mut().retarget_prompt_from(worker, root, Some(node)));
+    let mut now = NOW;
+    run_round(&mut host, "go", &mut now);
+    let edited = host.archive().head(Some(worker)).unwrap();
+    assert_ne!(edited, node);
+    let checkpoint = hyperreactor_kernel::checkpoint::export_kernel(host.kernel()).unwrap();
+    let slot = checkpoint.slots.iter().find(|s| s.slot == worker.slot()).unwrap();
+    assert_eq!(slot.recipe.as_ref().unwrap().anchor_node, Some(edited));
+    run_round(&mut host, "go", &mut now);
+    assert_eq!(transport.requests()[0].input[0]["content"], "original");
+    assert_eq!(transport.requests()[1].input[0]["content"], "replacement");
+    host.shutdown();
+}
+
 // ---------------------------------------------------------------------------
 // 3. context.edit
 // ---------------------------------------------------------------------------
@@ -755,6 +973,195 @@ fn context_edit_applies_to_the_next_request_and_leaves_the_committed_branch_unch
     }
     host.shutdown();
     control.shutdown();
+}
+
+#[test]
+fn edit_and_append_context_policies_diverge_on_the_next_request_while_the_earlier_branch_stays_readable() {
+    let done = Step::Event(TransportEvent::Completed { usage: None });
+    let three_rounds = || {
+        ScriptedTransport::new(vec![
+            vec![
+                Step::Event(TransportEvent::TextDelta("first-output".to_owned())),
+                done.clone(),
+            ],
+            vec![
+                Step::Event(TransportEvent::TextDelta("second-output".to_owned())),
+                done.clone(),
+            ],
+            vec![
+                Step::Event(TransportEvent::TextDelta("third-output".to_owned())),
+                done.clone(),
+            ],
+        ])
+    };
+    let edit_transport = three_rounds();
+    let mut edit_trigger = external_trigger("go", json!({"rpm_class": "shared"}));
+    edit_trigger["context"] = json!({
+        "follow": true,
+        "edit": [{"Edit": [1, "summary of earlier context"]}]
+    });
+    let (mut edit_host, edit_handles) = boot(
+        json!({"model": model_section(), "triggers": [edit_trigger]}),
+        Arc::new(edit_transport.clone()),
+    );
+    let append_transport = three_rounds();
+    let mut append_trigger = external_trigger("go", json!({"rpm_class": "shared"}));
+    append_trigger["context"] = json!({"follow": true});
+    let (mut append_host, _append_handles) = boot(
+        json!({"model": model_section(), "triggers": [append_trigger]}),
+        Arc::new(append_transport.clone()),
+    );
+
+    let mut edit_now = NOW;
+    let mut append_now = NOW;
+    run_round(&mut edit_host, "go", &mut edit_now);
+    edit_now += 10_000;
+    #[cfg(feature = "sqlite")]
+    let archived_first = {
+        assert!(
+            edit_host.archive().await_writes(Duration::from_millis(1_000)),
+            "the first commit is visible before the edit derives from it"
+        );
+        let edited_head = edit_host
+            .archive()
+            .head(Some(edit_handles[0]))
+            .expect("the first commit and its derived edit node");
+        let archive = edit_host.harness_mut().archive_mut().expect("the harness reads the same archive");
+        let first_node = archive
+            .node(edited_head)
+            .unwrap()
+            .expect("edit node record")
+            .edited_from
+            .expect("the context edit derives from the round-1 commit node");
+        let items: Vec<String> = archive
+            .load(first_node)
+            .unwrap()
+            .items()
+            .map(|item| item.to_string())
+            .collect();
+        assert!(
+            items.iter().any(|item| item.contains("look at the screen go")),
+            "the first committed node holds the original prompt: {items:?}"
+        );
+        assert!(
+            items.iter().any(|item| item.contains("first-output")),
+            "the first committed node holds the round-1 output: {items:?}"
+        );
+        assert!(
+            !items.iter().any(|item| item.contains("summary of earlier context")),
+            "the original node was not edited in place: {items:?}"
+        );
+        let parent = archive.node(first_node).unwrap().expect("node record").parent;
+        (first_node, items, parent)
+    };
+    run_round(&mut append_host, "go", &mut append_now);
+    append_now += 10_000;
+    for _ in 0..2 {
+        run_round(&mut edit_host, "go", &mut edit_now);
+        edit_now += 10_000;
+        run_round(&mut append_host, "go", &mut append_now);
+        append_now += 10_000;
+    }
+
+    let edit_requests = edit_transport.requests();
+    let append_requests = append_transport.requests();
+    assert_eq!(
+        (edit_requests.len(), append_requests.len()),
+        (3, 3),
+        "three scripted rounds per policy"
+    );
+    assert_eq!(
+        edit_requests[0].input, append_requests[0].input,
+        "both policies start from the same prefix"
+    );
+    let summary = json!({"role": "user", "content": "summary of earlier context"});
+    // The outbound timing suffix is recomputed each round, so compare the
+    // committed history item from round 2 onward rather than round 1's suffix.
+    let append_first = append_requests[1].input[0].clone();
+    assert_ne!(append_first, summary);
+    assert!(
+        append_first.to_string().contains("look at the screen go"),
+        "the append policy keeps the original prompt: {append_first}"
+    );
+    for round in 0..3 {
+        assert_eq!(
+            edit_requests[round].input.len(),
+            append_requests[round].input.len(),
+            "the edit replaces one item with one message, round {round}"
+        );
+    }
+    for round in 1..3 {
+        assert_eq!(
+            edit_requests[round].input[0], summary,
+            "the edit policy starts round {round} from the summary"
+        );
+        assert_eq!(
+            append_requests[round].input[0], append_first,
+            "the append policy keeps the original first item in round {round}"
+        );
+        let edit_text = serde_json::to_string(&edit_requests[round].input).unwrap();
+        let append_text = serde_json::to_string(&append_requests[round].input).unwrap();
+        let previous = if round == 1 { "first-output" } else { "second-output" };
+        assert!(
+            edit_text.contains(previous),
+            "the edit policy keeps the previous commit's output in round {round}: {edit_text}"
+        );
+        assert!(
+            append_text.contains(previous),
+            "the append policy keeps the previous commit's output in round {round}: {append_text}"
+        );
+        assert!(
+            !append_text.contains("summary of earlier context"),
+            "the append policy never introduces the edit summary"
+        );
+    }
+    assert!(
+        edit_host
+            .bus()
+            .snapshot(0)
+            .iter()
+            .all(|event| event.kind != EventKind::Other("context.edit.refused".to_owned())),
+        "the edit was accepted in each round"
+    );
+
+    #[cfg(feature = "sqlite")]
+    {
+        let (first_node, first_items, first_parent) = archived_first;
+        assert!(
+            edit_host.archive().await_writes(Duration::from_millis(1_000)),
+            "the later commits and edits are visible"
+        );
+        let latest = edit_host
+            .archive()
+            .head(Some(edit_handles[0]))
+            .expect("the latest node");
+        assert_ne!(latest, first_node, "the edit policy descended into later nodes");
+        let latest_branch = edit_host.archive().branch_root(latest).unwrap();
+        let first_branch = edit_host.archive().branch_root(first_node).unwrap();
+        let archive = edit_host.harness_mut().archive_mut().expect("the harness reads the same archive");
+        let after: Vec<String> = archive
+            .load(first_node)
+            .unwrap()
+            .items()
+            .map(|item| item.to_string())
+            .collect();
+        assert_eq!(after, first_items, "the earlier committed node is unchanged after the edits");
+        assert_eq!(
+            archive.node(first_node).unwrap().expect("node record").parent,
+            first_parent,
+            "the earlier node's parent is unchanged"
+        );
+        assert!(
+            !archive.chain(latest).unwrap().contains(&first_node),
+            "the edited branch does not descend from or rewrite the earlier archive branch"
+        );
+        assert_ne!(
+            latest_branch, first_branch,
+            "the edit policy and the earlier committed node live on different branches"
+        );
+    }
+    edit_host.shutdown();
+    append_host.shutdown();
 }
 
 #[test]
@@ -1549,6 +1956,165 @@ fn system_manager(mut admin: Value) -> Value {
 }
 
 #[test]
+fn unloading_a_fire_only_stream_requires_explicit_full_revocation_even_after_expiry() {
+    for stop_all in [false, true] {
+        let transport = Arc::new(ManualTransport::default());
+        let mut worker = external_trigger("go", Value::Null);
+        worker["rights"] = json!(["fire"]);
+        let expiry = NOW + 10_000_000;
+        worker["limits"]["expires_at_us"] = json!(expiry);
+        let doc = json!({"model": model_section(), "triggers": [worker]});
+        let (mut host, handles) = boot(doc, transport.clone());
+        let worker = handles[0];
+        let mut now = NOW;
+        assert_eq!(host.deliver(channel_event("go"), now), 1);
+        pump(&mut host, &mut now, |_| transport.streams() == 1);
+        let token = host.llm_rounds()[0].cancel.clone();
+        let revoke = |host: &mut Host, bits| {
+            assert!(host.kernel_mut().revoke(None, worker, bits, |_, _, _| true));
+        };
+        revoke(&mut host, Rights::RUN);
+        revoke(&mut host, Rights::RUN);
+        now = expiry + 1;
+        host.step(now);
+        host.step(now + 1);
+        assert!(!token.is_cancelled(), "expiry alone must let the round finish");
+        assert_eq!(host.kernel().rights(worker), Some(Rights::default()));
+        if stop_all {
+            revoke(&mut host, Rights::ALL);
+            revoke(&mut host, Rights::RUN);
+        } else {
+            transport.complete(0);
+        }
+        now += 2;
+        pump(&mut host, &mut now, |h| h.rounds().is_empty());
+        assert_eq!(token.is_cancelled(), stop_all);
+        assert_eq!(host.kernel().state(worker).unwrap().status(), Status::Expired);
+        host.shutdown();
+    }
+}
+
+#[test]
+fn unloading_a_stream_releases_its_inputs_without_waiting_for_the_model() {
+    for command in ["stop {} all", "delete {}"] {
+        check_stream_unload(command, HoldState::Applied);
+    }
+}
+
+#[test]
+fn unloading_a_stream_withdraws_an_unstarted_device_action() {
+    check_stream_unload("stop {} all", HoldState::Queued);
+}
+
+#[test]
+fn unloading_a_stream_still_settles_a_started_device_action() {
+    check_stream_unload("delete {}", HoldState::Started);
+}
+
+#[derive(PartialEq)]
+enum HoldState {
+    Queued,
+    Started,
+    Applied,
+}
+
+fn check_stream_unload(command: &str, hold: HoldState) {
+    let transport = Arc::new(ManualTransport::default());
+    let device = Arc::new(RecordingDevice::default());
+    device.hold_acts(hold != HoldState::Applied);
+    let mut worker = external_trigger("go", Value::Null);
+    worker["identity"] = json!({"scope": "shared"});
+    worker["rights"] = json!(["fire", "renew", "commit", "hid"]);
+    worker["input"]["tools"]["tail"] = json!(["hold_key"]);
+    let doc = json!({
+        "model": model_section(),
+        "triggers": [worker, system_manager(external_trigger("admin", Value::Null))]
+    });
+    let (mut host, handles) = boot_with_device(doc, transport.clone(), device.clone());
+    let (worker, manager) = (handles[0], handles[1]);
+    let config = host.kernel().config(worker).unwrap().clone();
+    let rights = host.kernel().rights(worker).unwrap();
+    grant_all_management(&mut host, manager, worker);
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    let id = host.llm_rounds()[0].id;
+    let token = host.llm_rounds()[0].cancel.clone();
+    let sink = transport.sinks.lock().unwrap()[0].clone();
+    assert!(sink.send(TransportEvent::FunctionArgsDone {
+        call_id: "held".into(),
+        name: "hold_key".into(),
+        arguments: json!({"text": "Shift"}).to_string(),
+    }));
+    let count = |host: &Host, kind: EventKind| {
+        host.bus()
+            .snapshot(0)
+            .iter()
+            .filter(|e| e.round == Some(id.get()) && e.kind == kind)
+            .count()
+    };
+    if hold == HoldState::Applied {
+        pump(&mut host, &mut now, |h| count(h, EventKind::EffectApplied) == 1);
+    } else {
+        pump(&mut host, &mut now, |_| device.held() == 1);
+        if hold == HoldState::Started {
+            assert!(device.start_held(device.held_tickets()[0]));
+        }
+    }
+
+    // A separate open task must survive removal of this listener.
+    assert_eq!(host.deliver(channel_event("admin"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 2);
+    let line = command.replace("{}", &host.trigger_label(worker));
+    run_tg_probe(&mut host, manager, "admin", &line, now).unwrap();
+    assert!(host.next_wake_us().is_some_and(|at| at <= now + 1));
+    host.step(now);
+    assert!(token.is_cancelled(), "{line}");
+    if hold == HoldState::Started {
+        let old = host.llm_rounds().iter().find(|r| r.id == id).unwrap();
+        assert!(!old.can_advance(host.kernel()), "wait for the real receipt");
+        assert_eq!(count(&host, EventKind::RoundAborted), 0);
+        device.start_acts();
+    }
+    pump(&mut host, &mut now, |h| {
+        h.round(id).is_none() && count(h, EventKind::Other("input.released".into())) > 0
+    });
+    assert_eq!(device.held(), 0);
+    assert_eq!(count(&host, EventKind::EffectApplied), usize::from(hold != HoldState::Queued));
+    assert_eq!(count(&host, EventKind::EffectRejected), usize::from(hold == HoldState::Queued));
+    assert_eq!(count(&host, EventKind::RoundAborted), 1);
+    assert!(host.bus().snapshot(0).iter().any(|e| {
+        e.round == Some(id.get())
+            && e.kind.as_str() == "input.released"
+            && e.data["requested"]["keys"] == json!(["Shift"])
+    }));
+    assert_eq!(host.llm_rounds().len(), 1);
+    assert_eq!(host.llm_rounds()[0].source, manager);
+    assert!(!host.llm_rounds()[0].cancel.is_cancelled());
+
+    let next = host
+        .register(worker.slot(), Ring::Reactor, rights, config, now)
+        .unwrap();
+    assert_ne!(next, worker);
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 3);
+    transport.complete(0); // late response from the removed generation
+    host.step(now);
+    assert_eq!(host.llm_rounds().len(), 2);
+    assert_eq!(count(&host, EventKind::RoundFinished), 0);
+    transport.complete(1);
+    transport.complete(2);
+    pump(&mut host, &mut now, |h| h.rounds().is_empty());
+    for source in [manager, next] {
+        assert!(host.bus().snapshot(0).iter().any(|e| {
+            e.trigger == Some(source) && e.kind == EventKind::RoundFinished
+        }));
+    }
+    assert_eq!(device.acts().len(), 1);
+    host.shutdown();
+}
+
+#[test]
 fn refreshing_a_live_definition_preserves_withdrawn_self_permissions() {
     let transport = Arc::new(ManualTransport::default());
     let doc = json!({
@@ -1766,6 +2332,39 @@ fn pending_confirmation() -> (Host, Arc<ManualTransport>, Handle, Handle, String
         Status::PendingGrace
     );
     (host, transport, worker, manager, label)
+}
+
+#[test]
+fn unloading_a_grace_stream_distinguishes_stop_fire_from_stop_all() {
+    for scope in ["fire", "all"] {
+        let (mut host, transport, worker, manager, label) = pending_confirmation();
+        let mut now = NOW;
+        pump(&mut host, &mut now, |_| transport.streams() == 1);
+        assert_eq!(host.kernel().state(worker).unwrap().status(), Status::InGrace);
+        let token = host.llm_rounds()[0].cancel.clone();
+        // Withdrawing RUN alone does not revoke a model Trigger.
+        assert!(host.kernel_mut().revoke(None, worker, Rights::RUN, |_, _, _| true));
+        host.step(now);
+        assert!(!token.is_cancelled());
+        run_tg_probe(
+            &mut host,
+            manager,
+            "admin",
+            &format!("stop {label} {scope}"),
+            now,
+        )
+        .unwrap();
+        host.step(now);
+        assert_eq!(token.is_cancelled(), scope == "all");
+        if scope == "fire" {
+            assert_eq!(host.llm_rounds().len(), 1);
+            transport.complete(0);
+        }
+        pump(&mut host, &mut now, |h| h.rounds().is_empty());
+        assert_eq!(host.deliver(channel_event("go"), now), 0);
+        assert_eq!(transport.streams(), 1);
+        host.shutdown();
+    }
 }
 
 #[test]
@@ -1990,6 +2589,122 @@ fn cancelling_a_parked_edit_keeps_tg_versions_monotonic_through_the_next_dispatc
     transport.complete(1);
     pump(&mut host, &mut now, |host| host.rounds().is_empty());
     host.shutdown();
+}
+
+#[cfg(feature = "sqlite")]
+fn durable_edit_doc(name: &str) -> (Value, std::path::PathBuf) {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("hr-edit-{name}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut worker = external_trigger("go", Value::Null);
+    worker["identity"] = json!({"scope": "shared"});
+    let doc = json!({
+        "model": model_section(), "tools": {"enabled": false},
+        "archive": {"path": dir.join("history.sqlite"), "mode": "durable"},
+        "checkpoint": {"path": dir.join("state.json"), "mode": "durable"},
+        "triggers": [worker, system_manager(external_trigger("admin", Value::Null))]
+    });
+    (doc, dir)
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn recovering_a_parked_edit_cannot_reuse_its_version_for_another_candidate() {
+    let (doc, dir) = durable_edit_doc("restart");
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot(doc.clone(), transport.clone());
+    let (worker, manager) = (handles[0], handles[1]);
+    grant_all_management(&mut host, manager, worker);
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    let label = host.trigger_label(worker);
+    let edit = |host: &mut Host, version: u64, channel: &str, core: bool| {
+        let patch = json!({"v": version, "input": {"tools": {"core": core}},
+            "source": {"external": {"channel": channel}}});
+        run_tg_probe(host, manager, "admin", &format!("set {label} {patch}"), now)
+    };
+    let read = |host: &mut Host| {
+        run_tg_probe(host, manager, "admin", &format!("get {label}"), now).unwrap()
+    };
+    edit(&mut host, 1, "first", false).unwrap();
+    edit(&mut host, 2, "second", false).unwrap();
+    let revision = host.checkpoint_now().unwrap();
+    // Export does not drain the live task or cancel its pending replacement.
+    let active = host.kernel().state(worker).unwrap();
+    assert_eq!(active.status(), Status::Draining);
+    assert_eq!(active.version().get(), 1);
+    let latest = read(&mut host);
+    assert_eq!(latest["version"], 3);
+    assert_eq!(latest["config"]["source"]["external"]["channel"], "second");
+    drop(host);
+
+    let reopen = || {
+        let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+        deps.model = Some(transport.clone());
+        deps.clock = Arc::new(ManualClock::new(now));
+        deps.output = Arc::new(RecordingOutput::new());
+        Host::try_new(parse_doc(doc.clone()), deps).unwrap()
+    };
+    let mut host = reopen();
+    assert_eq!(host.recovery_report().unwrap().revision, revision);
+    assert_eq!(host.kernel().state(worker).unwrap().version().get(), 4);
+    host.checkpoint_now().unwrap();
+    drop(host);
+    let mut host = reopen();
+    host.resume_all_recovered();
+    let restored = read(&mut host);
+    assert_eq!(restored["version"], 4);
+    assert_eq!(restored["config"]["source"]["external"]["channel"], "go");
+    assert!(edit(&mut host, 1, "other", true).is_err());
+    edit(&mut host, 4, "other", true).unwrap();
+    for stale in [2, 3] {
+        assert!(edit(&mut host, stale, "go", true).is_err());
+    }
+    assert_eq!(host.deliver(channel_event("go"), now), 0);
+    assert_eq!(host.deliver(channel_event("other"), now), 1);
+    assert_eq!(host.rounds().iter().next().unwrap().version.get(), 5);
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn recovering_a_parked_edit_checks_the_last_accepted_version_for_overflow() {
+    use hyperreactor_kernel::{checkpoint::export_kernel, triggers::ReplaceError};
+
+    let (doc, dir) = durable_edit_doc("limit");
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot(doc, transport.clone());
+    let worker = handles[0];
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    let mut next = (**host.kernel().config(worker).unwrap()).clone();
+    next.input.tools.core = false;
+    let park = |host: &mut Host, config, version| {
+        host.kernel_mut().replace_config(worker, Arc::new(config), ConfigVersion::new(version).unwrap(), now)
+    };
+    park(&mut host, next.clone(), u64::MAX - 1).unwrap();
+    let saved = export_kernel(host.kernel()).unwrap();
+    assert_eq!(saved.slots.iter().find(|s| s.slot == worker.slot()).unwrap().version, u64::MAX);
+    host.checkpoint_now().unwrap();
+    let path = dir.join("state.json");
+    let good = std::fs::read(&path).unwrap();
+    next.source.external = Some(ExternalSpec { channel: "last".into() });
+    park(&mut host, next.clone(), u64::MAX).unwrap();
+    assert!(export_kernel(host.kernel()).is_err());
+    assert_eq!(host.kernel().state(worker).unwrap().version().get(), 1);
+    assert!(matches!(park(&mut host, next, 2), Err(ReplaceError::Version { current, .. })
+        if current.get() == u64::MAX));
+    assert!(host.checkpoint_now().is_err());
+    assert!(host.checkpoint_failed());
+    assert_eq!(std::fs::read(path).unwrap(), good);
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn voice_owner_trigger(expires_at_us: u64) -> Value {
