@@ -19,6 +19,11 @@ fn chrome_device(config: &mut Value, page: &str) {
     config["device"]["adapter"] = json!(text(&assets.join("tee-adapter.mjs")));
     config["device"]["url"] = json!(text(&assets.join(page)));
     config["device"]["headless"] = json!(std::env::var_os("HRT_TEST_HEADED").is_none());
+    if let Ok(channel) = std::env::var("HRT_TEST_CHANNEL") {
+        if !channel.is_empty() {
+            config["device"]["channel"] = json!(channel);
+        }
+    }
     config["device"]["wake_poll_us"] = json!(500);
     config["device"]["idle_poll_us"] = json!(250);
     // Existing real-Chrome tests use this exact minimal file: test-only exception:

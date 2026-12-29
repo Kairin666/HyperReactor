@@ -1,6 +1,7 @@
 // End-to-end tests of browser/adapter.mjs against a local fixture page in
-// headless Chrome. Nothing here touches the network, and every adapter
-// process this file starts is stopped again.
+// headless Chrome. Set HRT_TEST_CHANNEL=msedge to run the same page and cases
+// against Microsoft Edge instead. Nothing here touches the network, and every
+// adapter process this file starts is stopped again.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
@@ -13,6 +14,10 @@ const RELOAD_FIXTURE = pathToFileURL(fileURLToPath(new URL("./safety-reload.html
 const MUTATOR_FIXTURE = pathToFileURL(fileURLToPath(new URL("./safety-mutator.html", import.meta.url))).href;
 const PROTOCOL = "hyperreactor-adapter/1";
 const PATIENCE_MS = 30_000;
+// Chrome is the default engine; HRT_TEST_CHANNEL=msedge runs the same cases
+// against Microsoft Edge.
+const CHANNEL = process.env.HRT_TEST_CHANNEL || "";
+const BROWSER_IMAGE = CHANNEL.startsWith("msedge") ? "msedge.exe" : "chrome.exe";
 const OPS = [
   "click",
   "dblclick",
@@ -38,14 +43,14 @@ function withTimeout(promise, label, ms = PATIENCE_MS) {
   return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
 }
 
-// Chrome processes the operating system lists, or null when that cannot be
+// Browser processes the operating system lists, or null when that cannot be
 // determined. Used only to wait for the browsers this file started.
-function chromePids() {
+function browserPids() {
   if (process.platform !== "win32") return Promise.resolve(null);
   return new Promise((resolve) => {
     execFile(
       "tasklist",
-      ["/FI", "IMAGENAME eq chrome.exe", "/FO", "CSV", "/NH"],
+      ["/FI", `IMAGENAME eq ${BROWSER_IMAGE}`, "/FO", "CSV", "/NH"],
       { windowsHide: true },
       (error, stdout) => {
         if (error) return resolve(null);
@@ -60,17 +65,17 @@ function chromePids() {
   });
 }
 
-const CHROME_BEFORE = await chromePids();
+const BROWSER_BEFORE = await browserPids();
 
 // The operating system can take a while to let go of killed processes. The
 // test is over only when the browsers it started are no longer listed.
-async function waitForChromeToLeave() {
-  if (!CHROME_BEFORE) return;
+async function waitForBrowserToLeave() {
+  if (!BROWSER_BEFORE) return;
   const deadline = Date.now() + 60_000;
   for (;;) {
-    const now = await chromePids();
+    const now = await browserPids();
     if (!now || Date.now() >= deadline) return;
-    if ([...now].every((pid) => CHROME_BEFORE.has(pid))) return;
+    if ([...now].every((pid) => BROWSER_BEFORE.has(pid))) return;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
 }
@@ -93,9 +98,20 @@ const applied = (reply) => {
   return reply;
 };
 
+function adapterArgs(url, extra = []) {
+  return [
+    ADAPTER,
+    "--url",
+    url,
+    "--headless",
+    ...(CHANNEL ? ["--channel", CHANNEL] : []),
+    ...extra,
+  ];
+}
+
 class Adapter {
   static async start(extra = [], url = FIXTURE) {
-    const child = spawn(process.execPath, [ADAPTER, "--url", url, "--headless", ...extra], {
+    const child = spawn(process.execPath, adapterArgs(url, extra), {
       stdio: ["pipe", "pipe", "pipe"],
     });
     const adapter = new Adapter(child);
@@ -279,7 +295,7 @@ before(async () => {
 after(async (t) => {
   await adapter?.stop();
   const started = Date.now();
-  await waitForChromeToLeave();
+  await waitForBrowserToLeave();
   t.diagnostic(
     `waited ${Date.now() - started} ms for the browsers started by the tests to leave the process list`,
   );
@@ -289,6 +305,12 @@ test("hello reports capabilities and the adapter clock", async () => {
   const reply = await adapter.hello();
   assert.equal(reply.type, "hello");
   assert.equal(reply.caps.device, "browser");
+  assert.ok(reply.caps.engine, "hello reports the engine it launched");
+  assert.equal(reply.caps.engine.channel, CHANNEL || "chrome");
+  assert.match(reply.caps.engine.product, /^[A-Za-z]+\/\d/);
+  assert.match(reply.caps.engine.version, /^\d+\./);
+  if (CHANNEL === "msedge") assert.match(reply.caps.engine.product, /^Edg\//);
+  if (!CHANNEL) assert.match(reply.caps.engine.product, /^Chrome\//);
   assert.deepEqual([...reply.caps.ops].sort(), [...OPS].sort());
   assert.deepEqual(reply.caps.formats, ["jpeg", "png"]);
   assert.deepEqual(reply.caps.scales, ["css", "device"]);
@@ -1259,7 +1281,7 @@ test("estop rejects queued acts, interrupts the running one and releases held in
 test("a failed start reports an estop with the reason", async () => {
   const child = spawn(
     process.execPath,
-    [ADAPTER, "--url", new URL("./no-such-page.html", import.meta.url).href, "--headless"],
+    adapterArgs(new URL("./no-such-page.html", import.meta.url).href),
     { stdio: ["pipe", "pipe", "pipe"] },
   );
   const messages = [];

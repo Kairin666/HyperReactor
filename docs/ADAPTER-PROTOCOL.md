@@ -13,7 +13,7 @@
 - 帧数据用 base64（标准字母表，带填充）。后续可换二进制侧信道。
 - 未知字段一律忽略。未知消息类型记日志，不崩溃。无法解析的行记日志后跳过。
 
-浏览器适配器的启动参数：`--url <url>`（必填）、`--headless`、`--user-data-dir <dir>`（持久化 profile）、`--viewport <WxH|native>`（默认 1280x720）、`--device-scale-factor <n>`（默认 1）、`--channel <name>`（默认 `chrome`）。
+浏览器适配器的启动参数：`--url <url>`（必填）、`--headless`、`--user-data-dir <dir>`（持久化 profile）、`--viewport <WxH|native>`（默认 1280x720）、`--device-scale-factor <n>`（默认 1）、`--channel <name>`（默认 `chrome`；`msedge` 使用已安装的 Microsoft Edge）。实际启动的引擎见 `hello` 的 `caps.engine`。
 
 ## 2 消息表
 
@@ -142,7 +142,8 @@ Rust → 适配器：
 
 **hello**
 
-- `caps`：`{device, version, protocol, ops[], formats[], scales[], events[], eval_props[], limits{candidates, eval_matches}}`。Rust 侧保留整个 `caps` 对象。
+- `caps`：`{device, version, protocol, engine{channel, product, version}, ops[], formats[], scales[], events[], eval_props[], limits{candidates, eval_matches}}`。Rust 侧保留整个 `caps` 对象。
+- `engine` 报告实际启动的浏览器引擎：`channel` 是请求的启动通道（默认 `chrome`）；`product` 与 `version` 取自启动后的浏览器（CDP `Browser.getVersion` 与 `browser.version()`，例如 `Chrome/155.0.8059.40` 或 `Edg/159.0.4402.78`）。探测失败时无法取得的字段为空串。旧适配器没有该字段；它只是报告，不参与执行授权（握手仍按 `ops` 等既有字段判定）。
 
 ## 4 错误码
 
@@ -279,7 +280,7 @@ Windows 上，每个 `StdioAdapter` 在设备开始运行前，把本次启动�
 
 - Rust：`kernel/tests/adapter.rs`，设备是假适配器 `kernel/tests/fixtures/adapter-echo.mjs`（可暂停读取、停止读取后退出、发出任意行）。覆盖：请求响应关联（含乱序）、主动事件与优先通道、estop 越过排队请求并拒绝未开始的 act、cancel、断流结算且不重放、时钟换算、协议噪声、超限、hello 失败、`drag` 的起点 `from` 过线后被设备原样读出（坐标起点、对象起点、两者都给、不带 `from` 的旧请求）。`from` 的线格式另由 `kernel/src/adapter/protocol.rs` 的单元测试覆盖（带坐标、缺省为 `null`、与 `object_id` 并存）。
 - Rust：`kernel/tests/adapter_geometry.rs`，坐标契约：DPR 1 / 1.5 / 2 × `css` / `device` × 整屏 / ROI 偏移 / 奇数原点与奇数尺寸的换算、最后一列与最后一行、视口边界夹紧、图像外拒绝、`from_viewport` 不是单值逆；`capture` 响应里的 `geometry` 经一个用 `node -e` 启动的假适配器过线解码，以及不可用的几何被拒。
-- Node：`browser/adapter.test.mjs`（`node --test`），headless Chrome 加本地 `browser/adapter-fixture.html`（file://）。覆盖：每种 `act.op`、`scene`、`capture`、`candidates`、`release`、`eval`、epoch 校验窗口的两侧、`rejected` 无副作用、ttl 过期、cancel（含三行同块）、estop、主动事件、并发不阻塞、启动失败、进程退出。不访问外网。
+- Node：`browser/adapter.test.mjs`（`node --test`），headless Chrome（设 `HRT_TEST_CHANNEL=msedge` 时同一页面与用例改跑已安装的 Microsoft Edge）加本地 `browser/adapter-fixture.html`（file://）。覆盖：每种 `act.op`、`scene`、`capture`、`candidates`、`release`、`eval`、epoch 校验窗口的两侧、`rejected` 无副作用、ttl 过期、cancel（含三行同块）、estop、主动事件、并发不阻塞、启动失败、进程退出。不访问外网。
 - Node：同一文件里的拖动用例：坐标起点（`from` + `at`）与对象起点（`object_id` + `at`）都命中（指针事件与原生拖放的 `drop`）；两者都给时 `object_id` 为准并在 `detail` 里记明；步数按距离（10 / 16 / 17 / 40 / 1000 CSS 像素 → 1 / 1 / 2 / 3 / 24 步）；缺起点、缺终点、起点等于终点、起点或终点越界、`from` 类型非法（含 `object_id` 在场）都 `rejected` 且带正确 `code`、不触碰设备；对象起点的中心越出视口为 `out_of_viewport`；其它 op 忽略 `from`；拖动中途场景代次变化回 `uncertain`（`epoch_mismatch`）且按键已松开、后续步骤未执行；estop 中断拖动时按键已松开。
 - Node：同一文件里的坐标用例，`--device-scale-factor` 1、1.5、2 各跑一遍：`scene` 的 dpr、图像尺寸与 `geometry` 字段、候选坐标是视口 CSS 像素、换算后的 `click` 命中控件、奇数 ROI（781,361 起 241×241）的图像尺寸与末像素换算，以及不换算时点不中。
 - 测试自己负责收尾：每个适配器进程都通过 `bye` 或关闭 stdin 结束；全部用例结束后等待本次启动的 Chrome 进程从系统进程表里消失（Windows 上最多等 60 秒）。
