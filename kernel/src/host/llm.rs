@@ -1031,9 +1031,15 @@ fn dispatch_during_model_pump(host: &mut Host, now: u64) {
 
 /// Advance every model round the host owns. Never blocks.
 pub fn pump(host: &mut Host, now: u64) {
-    let ids: Vec<RoundId> = host.llm_rounds.iter().map(|round| round.id).collect();
-    for id in ids {
-        pump_round(host, id, now);
+    match host.llm_rounds.as_slice() {
+        [] => {}
+        [only] => pump_round(host, only.id, now),
+        multiple => {
+            let ids: Vec<RoundId> = multiple.iter().map(|round| round.id).collect();
+            for id in ids {
+                pump_round(host, id, now);
+            }
+        }
     }
 }
 
@@ -1359,6 +1365,9 @@ fn pump_round(host: &mut Host, id: RoundId, now: u64) {
 /// effect the bridge did dispatch is left to the bridge: it emits applied,
 /// rejected or uncertain once, and this never invents an applied event.
 fn report_undispatched_rejections(host: &mut Host, round: &mut ModelRound, now: u64) {
+    if round.calls.is_empty() {
+        return;
+    }
     // `dispatched_effects` and `settled_effects` are pump observations, not
     // the authority. A drive-tail dispatch happens after the last pump body
     // sync, and an embedder may drain bridge receipts with public
@@ -1515,13 +1524,13 @@ fn handle_event(
                     }
                 }
             }
-            let step = fields.parser.feed(seq, &mapped);
-            let intents = step.intents();
+            let (intents, error) = fields.parser.feed(seq, &mapped).into_parts();
+            let intent_count = intents.len();
             let call_id = remember_output_item(
                 fields.output,
                 fields.parser,
                 mapped,
-                !intents.is_empty(),
+                intent_count > 0,
                 free_text,
             );
             let first = intents.first().map(|intent| intent.seq);
@@ -1530,11 +1539,11 @@ fn handle_event(
                     fields.timeline.first_intent_us = Some(now);
                 }
                 outcome.queued.push(Queued {
-                    intent: intent.clone(),
+                    intent,
                     call_id: call_id.clone(),
                 });
             }
-            if let Some(error) = step.error() {
+            if let Some(error) = error {
                 // What was sealed before the error still runs.
                 outcome.failure = Some(format!("protocol error: {error}"));
                 return Signal::Failed;
@@ -1544,7 +1553,7 @@ fn handle_event(
                 return Signal::Terminal;
             }
             if let Some(first) = first {
-                let mut sealed = DrainSealed::new(seq, first).with_intents(intents.len());
+                let mut sealed = DrainSealed::new(seq, first).with_intents(intent_count);
                 if let Some(call_id) = call_id {
                     sealed = sealed.with_call_id(call_id);
                 }
@@ -2446,8 +2455,7 @@ fn release_barriers(host: &mut Host, round: &mut ModelRound, now: u64) {
 
 /// Record the stages this executor observes from the bridge and the ledger.
 fn sync_timeline(host: &Host, round: &mut ModelRound, _now: u64) {
-    let events = host.bus().snapshot(round.bus_cursor);
-    if events.is_empty() {
+    if host.bus().latest_seq() <= round.bus_cursor {
         return;
     }
     // Only the device bridge can pair the first dispatch with its receipt.
@@ -2461,10 +2469,10 @@ fn sync_timeline(host: &Host, round: &mut ModelRound, _now: u64) {
         round.timeline.receipt_us = state.timeline.receipt_us;
     }
     let id = round.id.get();
-    for event in events {
-        round.bus_cursor = round.bus_cursor.max(event.seq);
+    let mut first_action_at = None;
+    let latest = host.bus().visit_since(round.bus_cursor, |event| {
         if event.round != Some(id) {
-            continue;
+            return;
         }
         // Remember which effects have a bridge dispatch and which already
         // carry a terminal event, so a rejection reported below is never a
@@ -2487,14 +2495,18 @@ fn sync_timeline(host: &Host, round: &mut ModelRound, _now: u64) {
             )
         {
             round.timeline.first_action_us = Some(event.at_us);
-            host.bus.emit(
-                event.at_us,
-                EventKind::RoundFirstAction,
-                Some(round.source),
-                Some(round.id.get()),
-                json!({}),
-            );
+            first_action_at = Some(event.at_us);
         }
+    });
+    round.bus_cursor = round.bus_cursor.max(latest);
+    if let Some(at_us) = first_action_at {
+        host.bus.emit(
+            at_us,
+            EventKind::RoundFirstAction,
+            Some(round.source),
+            Some(id),
+            json!({}),
+        );
     }
 }
 

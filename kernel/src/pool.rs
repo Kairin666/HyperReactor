@@ -985,7 +985,7 @@ impl Pool {
                     ledger.short_claimed += 1;
                     ledger.tickets.insert(id, Entry::queued(lane, token));
                     ledger.short_queue.push_back(job);
-                    shared.short_cv.notify_all();
+                    shared.short_cv.notify_one();
                     Some(())
                 } else if ledger.short_queue.len() < inner.config.short_queue {
                     ledger.tickets.insert(id, Entry::queued(lane, token));
@@ -1002,7 +1002,7 @@ impl Pool {
                     ledger.long_claimed += 1;
                     ledger.tickets.insert(id, Entry::queued(lane, token));
                     ledger.long_queue.push_back(job);
-                    shared.long_cv.notify_all();
+                    shared.long_cv.notify_one();
                     Some(())
                 } else if ledger.long_threads < inner.config.long_workers {
                     ledger.long_threads += 1;

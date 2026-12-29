@@ -216,6 +216,20 @@ impl EventBus {
         self.snapshot_with_stats(since_seq).0
     }
 
+    /// Visit retained events with `seq > since_seq` without cloning records or
+    /// allocating a vector, returning the bus's highest sequence number.
+    pub fn visit_since(&self, since_seq: u64, mut f: impl FnMut(&ObsEvent)) -> u64 {
+        let state = self.inner.lock();
+        if state.latest <= since_seq {
+            return state.latest;
+        }
+        let start = state.index_after(since_seq);
+        for event in state.ring.range(start..) {
+            f(event);
+        }
+        state.latest
+    }
+
     /// Capture the cursor and eviction count with the exact events delivered.
     /// An emitter may advance the ring as soon as the caller starts formatting.
     pub(super) fn snapshot_with_stats(&self, since_seq: u64) -> (Vec<ObsEvent>, BusStats) {
@@ -492,4 +506,19 @@ mod snapshot_tests {
         assert_snapshot(&bus, 5, &[6]);
     }
 
+    #[test]
+    fn visit_since_matches_snapshot_for_all_cursor_positions() {
+        let bus = EventBus::new(3);
+        let mut seen = Vec::new();
+        assert_eq!(bus.visit_since(0, |e| seen.push(e.seq)), 0);
+        assert!(seen.is_empty());
+
+        publish(&bus, 5); // retained [3, 4, 5]
+        for cursor in [0u64, 2, 3, 4, 5, 99] {
+            seen.clear();
+            let latest = bus.visit_since(cursor, |e| seen.push(e.seq));
+            assert_eq!(latest, 5);
+            assert_eq!(seen, seqs(&bus.snapshot(cursor)));
+        }
+    }
 }
