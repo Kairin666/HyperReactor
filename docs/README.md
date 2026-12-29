@@ -17,6 +17,10 @@ cargo test --locked --manifest-path kernel/Cargo.toml --test w3_stream w35_indep
 cargo test --locked --manifest-path kernel/Cargo.toml --test trigger_wiring rewind_after_returns
 ```
 
+首次运行会先下载并编译锁定依赖。编译完成后，每条命令只选中一个测试，最后一行应包含 `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;`（`filtered out` 的数量随该测试文件内用例总数变化）。
+
+The first run downloads and builds the locked crates. After that, each command selects exactly one test and ends with a line containing `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;` (the filtered-out count depends on how many tests that binary contains).
+
 | Question · 问题 | What to look for · 读断言时看什么 |
 | --- | --- |
 | [Can a model choose how it sees the next turn?](../kernel/tests/active_vision.rs) | Four timed samples become one image. 看下一次请求实际携带的光流图和四个采样时刻。 |
@@ -24,7 +28,7 @@ cargo test --locked --manifest-path kernel/Cargo.toml --test trigger_wiring rewi
 | [Can the agent speak while it clicks?](../kernel/tests/w3_stream.rs) | Speech completes while the click receipt is pending. 再看 `w35_explicit_after`，只改依赖为何会改变执行顺序？ |
 | [What does a worker remember after a rewind?](../kernel/tests/trigger_wiring.rs) | Request lengths follow `1, 2, 1, 2, 1`. 观察五次请求的条目数，区别于供应商报告的缓存用量。 |
 
-Each command should select one test. For the full first run, see the [five-branch example](../README.md#run-your-first-trigger) or [中文快速开始](../README.zh-CN.md#运行第一个-trigger). For a real click during an open stream, see the [browser check](../README.md#see-a-click-before-the-stream-ends).
+For the full first run, see the [five-branch example](../README.md#run-your-first-trigger) or [中文快速开始](../README.zh-CN.md#运行第一个-trigger). For a real click during an open stream, see the [browser check](../README.md#see-a-click-before-the-stream-ends) or [中文说明](../README.zh-CN.md#观察模型流结束前的真实点击).
 
 ## Module reference · 模块索引
 
