@@ -1803,7 +1803,7 @@ impl InProcRunner {
                     0
                 } else if let Some(turn) = running.turn.as_ref().filter(|_| accepting) {
                     let model = host.model_configured();
-                    let children = host.kernel_mut().program_signal(turn, &name, &payload, now, model);
+                    let children = host.kernel_for_admission().program_signal(turn, &name, &payload, now, model);
                     let count = children.len();
                     for child in children {
                         host.dispatch_turn(child, None, now);
@@ -1910,7 +1910,7 @@ impl InProcRunner {
                         }
                         _ => unreachable!(),
                     };
-                    host.kernel_mut().call(turn, to, args, now, |_from, _to| true, || model)
+                    host.kernel_for_admission().call(turn, to, args, now, |_from, _to| true, || model)
                 });
                 match outcome {
                     Some((child, reply)) => {

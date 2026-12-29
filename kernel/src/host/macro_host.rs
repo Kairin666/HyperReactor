@@ -1859,7 +1859,7 @@ fn admit_pending_model(
         return false;
     }
     if model.lease.is_none() {
-        match host.kernel_mut().try_acquire_model_lease(owner, now) {
+        match host.kernel_for_admission().try_acquire_model_lease(owner, now) {
             Ok(Some(lease)) => model.lease = Some(lease),
             // No admission is configured: the request is unlimited.
             Ok(None) => {}
@@ -3192,7 +3192,7 @@ impl StepHost for MacroStepHost<'_> {
             });
         }
         let model = self.host.model_configured();
-        let call = self.host.kernel_mut()
+        let call = self.host.kernel_for_admission()
             .call_via_host(&self.caller, handle, payload, self.now, model);
         let Some((child, reply)) = call else {
             return Err(StepError::Rejected {
@@ -3264,7 +3264,7 @@ impl StepHost for MacroStepHost<'_> {
                     detail: format!("the caller may not signal `{route}`"),
                 });
             }
-            let report = match self.host.kernel_mut().signal_via_host(
+            let report = match self.host.kernel_for_admission().signal_via_host(
                 &self.caller, handle, request.payload, self.now, model,
             ) {
                 Ok(report) => report,
@@ -3306,7 +3306,7 @@ impl StepHost for MacroStepHost<'_> {
                 detail: "the caller no longer holds signal".to_owned(),
             });
         }
-        let report = match self.host.kernel_mut().signal_named_with_report(
+        let report = match self.host.kernel_for_admission().signal_named_with_report(
             &self.caller,
             route,
             Some(request.payload.clone()),

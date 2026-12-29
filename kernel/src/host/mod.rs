@@ -1610,7 +1610,7 @@ impl Host {
             return None;
         }
         let model = self.model_configured();
-        let (child, reply) = self.harness.kernel_mut()
+        let (child, reply) = self.kernel_for_admission()
             .call_via_host(caller, handle, payload, now, model)?;
         let round = self.dispatch_turn(child, None, now);
         self.drive(now);
@@ -1672,6 +1672,13 @@ impl Host {
     }
 
     pub fn kernel_mut(&mut self) -> &mut Kernel {
+        self.harness.kernel_mut()
+    }
+
+    /// A model stream, worker or macro can start a child in the same
+    /// pass that installed a new budget, before the next scheduler tick.
+    fn kernel_for_admission(&mut self) -> &mut Kernel {
+        self.apply_queued_config();
         self.harness.kernel_mut()
     }
 
@@ -3677,7 +3684,7 @@ impl Host {
                 "text": change.text.text(),
             });
             let model = self.model_configured();
-            let Some(mut turn) = self.harness.kernel_mut().trigger(
+            let Some(mut turn) = self.kernel_for_admission().trigger(
                 change.subscriber,
                 crate::triggers::Event::Signal { name },
                 now,
@@ -5533,6 +5540,9 @@ impl Host {
                 }
             }
         }
+        // Nested admissions may drain configuration events. Restore the
+        // actual ready cache first so their invalidations survive this pass.
+        self.preroll = preroll;
         if !stopped_now {
             self.retry_lanes(now);
             self.drain_unrouted_programs(now);
@@ -5548,7 +5558,7 @@ impl Host {
             if self.voice_stop_checkpoint(now) {
                 settle_only = true;
                 stopped_now = true;
-                preroll.clear();
+                self.preroll.clear();
             }
         }
         if !stopped_now {
@@ -5562,7 +5572,7 @@ impl Host {
             if self.voice_stop_checkpoint(now) {
                 settle_only = true;
                 stopped_now = true;
-                preroll.clear();
+                self.preroll.clear();
             }
         }
         // Runners dequeue before serving worker calls and releasing permits.
@@ -5575,7 +5585,7 @@ impl Host {
                 if self.voice_stop_checkpoint(now) {
                     settle_only = true;
                     stopped_now = true;
-                    preroll.clear();
+                    self.preroll.clear();
                 }
                 if !stopped_now {
                     runner.poll(self, now);
@@ -5587,7 +5597,7 @@ impl Host {
                 if self.voice_stop_checkpoint(now) {
                     settle_only = true;
                     stopped_now = true;
-                    preroll.clear();
+                    self.preroll.clear();
                 }
             }
         }
@@ -5598,7 +5608,7 @@ impl Host {
             if self.voice_stop_checkpoint(now) {
                 settle_only = true;
                 stopped_now = true;
-                preroll.clear();
+                self.preroll.clear();
             }
         }
         if !stopped_now {
@@ -5606,13 +5616,12 @@ impl Host {
             if self.voice_stop_checkpoint(now) {
                 settle_only = true;
                 stopped_now = true;
-                preroll.clear();
+                self.preroll.clear();
             }
         }
         if !settle_only && !stopped_now {
-            preroll.publish_latest(self);
+            self.preroll.publish_latest_in_scene(self.scene.generation);
         }
-        self.preroll = preroll;
         if !stopped_now {
             #[cfg(feature = "sqlite")]
             self.poll_sql_changes(now);
