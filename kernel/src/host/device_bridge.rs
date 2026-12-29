@@ -1087,6 +1087,38 @@ impl DeviceBridge {
         if let Some(id) = round {
             self.cancel_pending_round(id);
         }
+        self.release_owned_inputs(round, now)
+    }
+
+    /// Retire physical holds when their target goes away, even if the
+    /// originating program, model or macro is still running. Only withdraw
+    /// unstarted holds. Other work and explicit lifts retain their receipts.
+    pub(super) fn release_scene_holds(&mut self, now: u64) {
+        let mut owners = std::collections::BTreeSet::new();
+        let mut tickets = Vec::new();
+        for pending in &mut self.pending {
+            if let Some(change) = &pending.input
+                && change.action == InputAction::Hold
+            {
+                owners.insert(change.owner);
+                if !pending.cancelled {
+                    pending.cancelled = true;
+                    tickets.push(pending.device);
+                }
+            }
+        }
+        if !tickets.is_empty() {
+            self.device.cancel(&tickets);
+        }
+        owners.extend(self.held.iter().chain(&self.deferred_releases).map(|(owner, _)| *owner));
+        for owner in owners {
+            // Keep each round's release receipt. None is the owner of
+            // unscoped inputs, never a wildcard for a device-wide release.
+            self.release_owned_inputs(owner, now);
+        }
+    }
+
+    fn release_owned_inputs(&mut self, round: Option<RoundId>, now: u64) -> usize {
         let mut inputs = Vec::new();
         for pending in &mut self.pending {
             if let Some(change) = &mut pending.input

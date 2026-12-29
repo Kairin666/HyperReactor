@@ -4026,26 +4026,10 @@ impl Host {
         for event in &events {
             match event {
                 BridgeEvent::Scene(info) => {
-                    let initial = !self.scene.observed;
-                    let previous_epoch = self.scene.epoch;
-                    let previous_revision = self.scene.revision;
-                    if self.scene.observe(info, now) {
-                        let epoch_changed = !initial && previous_epoch != self.scene.epoch;
-                        self.on_scene_changed(now, initial, epoch_changed);
-                    } else if previous_revision != self.scene.revision {
-                        self.reset_tool_observations(now, "scene or revision changed");
-                    }
+                    self.observe_device_scene(now, |scene| scene.observe(info, now));
                 }
                 BridgeEvent::Event(adapter_event) => {
-                    let initial = !self.scene.observed;
-                    let previous_epoch = self.scene.epoch;
-                    let previous_revision = self.scene.revision;
-                    if self.scene.observe_event(adapter_event, now) {
-                        let epoch_changed = !initial && previous_epoch != self.scene.epoch;
-                        self.on_scene_changed(now, initial, epoch_changed);
-                    } else if previous_revision != self.scene.revision {
-                        self.reset_tool_observations(now, "scene or revision changed");
-                    }
+                    self.observe_device_scene(now, |scene| scene.observe_event(adapter_event, now));
                     // Real user input from the trusted device link feeds the
                     // glyph overlay of later captures. Recorded after the
                     // scene fold, under the generation the event belongs to.
@@ -6025,6 +6009,27 @@ impl Host {
         self.candidate_feed.last_scene_key = None;
         self.candidate_feed.next_due_us = now;
         self.reset_vision_scene(now, reason);
+    }
+
+    /// A scene reply and an unsolicited event carry the same transitions.
+    /// Handle each one in order, including loss and regain in a single batch.
+    fn observe_device_scene(&mut self, now: u64, observe: impl FnOnce(&mut SceneState) -> bool) {
+        let initial = !self.scene.observed;
+        let epoch = self.scene.epoch;
+        let revision = self.scene.revision;
+        let foreground = self.scene.foreground;
+        let visible = self.scene.visible;
+        if observe(&mut self.scene) {
+            let epoch_changed = !initial && epoch != self.scene.epoch;
+            // Navigation can advance the epoch within the same focused
+            // window. A macro may still have its own explicit lift to send.
+            if (foreground && !self.scene.foreground) || (visible && !self.scene.visible) {
+                self.bridge.release_scene_holds(now);
+            }
+            self.on_scene_changed(now, initial, epoch_changed);
+        } else if revision != self.scene.revision {
+            self.reset_tool_observations(now, "scene or revision changed");
+        }
     }
 
     fn on_scene_changed(&mut self, now: u64, initial_observation: bool, epoch_changed: bool) {
