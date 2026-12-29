@@ -755,6 +755,77 @@ fn check_program_input_cleanup(exit: &'static str) {
 }
 
 #[test]
+fn program_input_cleanup_on_estop_and_shutdown_accounts_for_both_releases() {
+    check_stop_release_receipts(|host| {
+        host.estop("operator stop");
+        host.shutdown();
+    });
+}
+
+#[test]
+fn program_input_cleanup_on_stop_handle_accounts_for_both_releases_before_run_returns() {
+    check_stop_release_receipts(|host| {
+        host.stop_handle().stop();
+        host.run();
+    });
+}
+
+fn check_stop_release_receipts(stop: impl FnOnce(&mut Host)) {
+    use hyperreactor_kernel::adapter::{DeviceRequest, ReleaseRequest};
+
+    let worker = ProgramSpec::new(91, limits()).entry(EntrySpec {
+        name: "hold".into(),
+        access: Access::Exclusive,
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(Arc::new(|ctx: &mut ProgramCtx| {
+            ctx.act(Action::HoldKey { code: 0x10 })
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(())
+        })),
+    });
+    let mut world = input_cleanup_world(worker);
+    world.register(0, to_function(external("go"), 91, "hold")).unwrap();
+    let event = Event::ExternalChannel { channel: "go".into() };
+    assert_eq!(world.host.deliver(event, world.clock.now()), 1);
+    // RecordingDevice queues the reply inside send. Stop at the first
+    // scoped request, without giving the host a separate drain step.
+    wait_condition("program release sent", || {
+        world.pump(1);
+        !input_releases(&world).is_empty()
+    });
+    let shift = ReleaseRequest::keys(&["Shift"]);
+    assert_eq!(input_releases(&world), [shift.clone()]);
+    let round = world.events(EventKind::RoundFinished)[0].round.unwrap();
+    stop(&mut world.host);
+
+    // A pump poll alone cannot satisfy this test. Each ticket needs its
+    // own terminal observation, even when the device lifted no real keys.
+    let releases: Vec<_> = world.device.requests().into_iter().filter_map(|(ticket, request, _)| {
+        match request {
+            DeviceRequest::Release(scope) => Some((ticket.get(), scope)),
+            _ => None,
+        }
+    }).collect();
+    assert_eq!(releases.len(), 2);
+    assert_eq!(releases[0].1, shift);
+    assert_eq!(releases[1].1, ReleaseRequest::all());
+    assert_ne!(releases[0].0, releases[1].0);
+    let receipts = world.events(EventKind::Other("input.released".into()));
+    assert!(world.events(EventKind::Other("input.release_failed".into())).is_empty());
+    assert_eq!(receipts.len(), 2, "requests {releases:?}, receipts {receipts:?}");
+    for (ticket, owner, purpose) in [
+        (releases[0].0, Some(round), "release"),
+        (releases[1].0, None, "estop"),
+    ] {
+        let receipt = receipts.iter().find(|e| e.data["ticket"] == ticket).expect("release ticket");
+        assert_eq!(receipt.round, owner);
+        assert_eq!(receipt.data["purpose"], purpose);
+        assert_eq!(receipt.data["requested"]["all"], owner.is_none());
+    }
+}
+
+#[test]
 fn program_input_cleanup_only_releases_the_finishing_programs_inputs() {
     for reject_second in [true, false] {
         check_overlapping_programs(reject_second);

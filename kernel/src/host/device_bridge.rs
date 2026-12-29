@@ -137,8 +137,7 @@ pub struct BridgeStats {
     pub refused: u64,
     /// Receipts that could not settle their ticket.
     pub unsettled: u64,
-    /// Host-issued releases the device did not confirm (an error or a closed
-    /// stream before the reply arrived).
+    /// Host-issued releases rejected or still unconfirmed on device or host close.
     pub release_failed: u64,
 }
 
@@ -520,10 +519,17 @@ impl DeviceBridge {
         }
     }
 
-    /// Requests the bridge is waiting for.
+    /// In-flight effects. Cleanup receipts are tracked independently.
     pub fn pending(&self) -> usize {
         self.pending.len()
     }
+
+    /// Cleanup requests awaiting a receipt, including full releases at stop.
+    /// These do not keep a round or an effect ledger open.
+    pub fn pending_releases(&self) -> usize {
+        self.releases.len()
+    }
+
     /// Macro streams do not own the caller's kernel stream. Resolve the
     /// caller for checkpoint attribution only, never for device policy.
     pub(super) fn macro_effect_parent(&self, stream: Stream) -> Option<u64> {
@@ -543,9 +549,8 @@ impl DeviceBridge {
         ))
     }
 
-    /// Everything the bridge is waiting for, including the scene request and
-    /// the host's own captures. The device pump polls only while this is
-    /// greater than zero.
+    /// Work requiring active device polling, including the scene request and
+    /// host captures. Cleanup alone does not keep the fast pump running.
     pub fn outstanding(&self) -> usize {
         self.pending.len()
             + usize::from(self.scene_request.is_some())
@@ -837,9 +842,9 @@ impl DeviceBridge {
     ) -> Option<adapter::Ticket> {
         // None releases every held input of that kind. Preserve explicit
         // empty lists so a keys-only release never touches another round's
-        // buttons (and vice versa). Only estop requests both wildcards.
+        // buttons (and vice versa). Only whole-host stops use both wildcards.
         let all = keys.is_none() && buttons.is_none();
-        if all && purpose != "estop" {
+        if all && (round.is_some() || !matches!(purpose, "estop" | "shutdown")) {
             return None;
         }
         let ticket = self.device.send(
@@ -993,23 +998,7 @@ impl DeviceBridge {
                     self.settle_leftovers(kernel, now, ctx);
                     // A release that was still outstanding can no longer be
                     // confirmed; record it as failed instead of assuming it.
-                    for release in std::mem::take(&mut self.releases) {
-                        self.stats.release_failed += 1;
-                        ctx.bus.emit(
-                            now,
-                            EventKind::Other("input.release_failed".to_owned()),
-                            None,
-                            release.round.map(RoundId::get),
-                            json!({
-                                "ticket": release.device.get(),
-                                "purpose": release.purpose,
-                                "reason": reason,
-                                "keys": release.keys,
-                                "buttons": release.buttons.iter().map(|b| mouse_button_name(*b)).collect::<Vec<_>>(),
-                                "all": release.all,
-                            }),
-                        );
-                    }
+                    self.abandon_releases(now, ctx.bus, &reason);
                     out.push(BridgeEvent::Closed { reason });
                 }
             }
@@ -1198,6 +1187,34 @@ impl DeviceBridge {
             )
             .is_some();
         usize::from(sent)
+    }
+
+    /// Final full release after the process has stopped accepting work.
+    /// Like an estop release, this must settle through a real device receipt.
+    pub fn release_all_for_shutdown(&mut self, now: u64) {
+        self.send_tracked_release(None, None, None, "shutdown", now);
+    }
+
+    /// The host or device closed without confirming these releases. A late
+    /// response cannot report success for an already terminal ticket.
+    pub(super) fn abandon_releases(&mut self, now: u64, bus: &EventBus, reason: &str) {
+        for release in std::mem::take(&mut self.releases) {
+            self.stats.release_failed += 1;
+            bus.emit(
+                now,
+                EventKind::Other("input.release_failed".to_owned()),
+                None,
+                release.round.map(RoundId::get),
+                json!({
+                    "ticket": release.device.get(),
+                    "purpose": release.purpose,
+                    "reason": reason,
+                    "keys": release.keys,
+                    "buttons": release.buttons.iter().map(|b| mouse_button_name(*b)).collect::<Vec<_>>(),
+                    "all": release.all,
+                }),
+            );
+        }
     }
 
     /// Emergency stop: the device stops starting actions and releases every

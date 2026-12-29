@@ -171,6 +171,16 @@ fn kinds(events: &[Value]) -> BTreeSet<String> {
         .collect()
 }
 
+fn assert_full_release(events: &[Value], purpose: &str) {
+    let receipts: Vec<_> = events.iter().filter(|event| {
+        event["kind"] == "input.released" && event["data"]["purpose"] == purpose
+    }).collect();
+    assert_eq!(receipts.len(), 1, "{purpose} release receipt");
+    assert_eq!(receipts[0]["data"]["requested"]["all"], true);
+    assert!(receipts[0]["data"]["ticket"].is_u64());
+    assert_eq!(events.last().unwrap()["kind"], "host.stopped");
+}
+
 /// What a finished host process left behind.
 struct Finished {
     code: i32,
@@ -753,6 +763,7 @@ fn a_pure_program_configuration_runs_and_stops_gracefully() {
     assert!(summary["effects"]["applied"].as_u64().unwrap() >= 1, "a capture reached the device");
 
     let events = jsonl(&dir.path().join("obs/events.jsonl"));
+    assert_full_release(&events, "shutdown");
     assert_eq!(summary["events"]["dropped"], 0, "small retained run did not evict events: {summary}");
     assert_eq!(summary["rounds_committed"], json!(events.iter().filter(|event| event["kind"] == "round.committed").count()), "summary committed count is the literal retained RoundCommitted event count: {summary}");
     // This capture Program finishes its rounds without emitting RoundCommitted;
@@ -910,6 +921,7 @@ fn the_panel_serves_the_default_view_and_stops_the_host() {
         .find(|event| event["kind"] == "estop")
         .unwrap_or_else(|| panic!("no estop event in {events:#?}"));
     assert_eq!(estop["data"]["reason"], "panel: test");
+    assert_full_release(&events, "estop");
     assert_eq!(events.last().unwrap()["data"]["outcome"], "estop");
 
     assert_no_leftovers(&dir);

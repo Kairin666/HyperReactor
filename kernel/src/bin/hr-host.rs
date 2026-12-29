@@ -39,11 +39,11 @@ mod voice_query_cli;
 
 use hyperreactor_kernel::{
     Handle, Rights,
-    adapter::{DeviceRequest, ReleaseRequest, StdioAdapter, StdioOptions},
+    adapter::{StdioAdapter, StdioOptions},
     host::{
         Clock, Host, HostDeps, StopHandle,
         config::{ConfigError, HostConfig, KeySource, PlannedTrigger, Resolved, ResolvedModel},
-        device_bridge::{BridgeEvent, NullOutput},
+        device_bridge::NullOutput,
         program::{ProgramRegistry, ProgramRunner},
     },
     obs::{
@@ -362,8 +362,8 @@ enum Outcome {
 enum Drain {
     /// Nothing was in flight, or everything finished.
     Drained,
-    /// The drain budget ran out; what was left is cancelled by the shutdown.
-    TimedOut,
+    /// Work remains or the device did not confirm the final release.
+    Incomplete,
     /// An emergency stop arrived while draining.
     Estopped(String),
     /// The device went away while draining.
@@ -1891,25 +1891,35 @@ fn drain_and_release(
         }
         std::thread::sleep(Duration::from_millis(2));
     };
-    let ticket = host
-        .bridge()
-        .device()
-        .send(DeviceRequest::Release(ReleaseRequest::all()), clock.now_us());
+    let failures = host.bridge().stats().release_failed;
+    host.bridge_mut().release_all_for_shutdown(clock.now_us());
     let deadline = Instant::now() + RELEASE_TIMEOUT;
     loop {
-        let events = host.poll_device(clock.now_us());
-        if events
-            .iter()
-            .any(|event| matches!(event, BridgeEvent::Unmatched { ticket: seen } if *seen == ticket))
-        {
+        host.poll_device(clock.now_us());
+        let stop = signals.lock().estop.take();
+        if let Some(reason) = stop {
+            host.estop(&reason);
+            return Drain::Estopped(reason);
+        }
+        if host.is_estopped() {
+            return Drain::Estopped(host.estop_reason().unwrap_or("estop").to_owned());
+        }
+        if host.bridge().is_closed() {
+            return Drain::DeviceLost;
+        }
+        if host.bridge().pending_releases() == 0 {
             break;
         }
         if Instant::now() >= deadline {
-            break;
+            return Drain::Incomplete;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    if drained { Drain::Drained } else { Drain::TimedOut }
+    if drained && host.bridge().stats().release_failed == failures {
+        Drain::Drained
+    } else {
+        Drain::Incomplete
+    }
 }
 
 /// Let the device answer an emergency stop before the adapter is closed,
@@ -1924,7 +1934,11 @@ fn settle_estop(host: &mut Host, clock: &ProcessClock) {
     let deadline = Instant::now() + ESTOP_SETTLE;
     loop {
         host.step(clock.now_us());
-        if host.rounds().is_empty() && host.llm_rounds().is_empty() && host.bridge().pending() == 0 {
+        if host.rounds().is_empty()
+            && host.llm_rounds().is_empty()
+            && host.bridge().pending() == 0
+            && host.bridge().pending_releases() == 0
+        {
             break;
         }
         if Instant::now() >= deadline {
@@ -1948,6 +1962,96 @@ fn settle_estop(host: &mut Host, clock: &ProcessClock) {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod stop_receipts {
+    use super::{Arc, Drain, Host, HostConfig, HostDeps, ProcessClock, Signals, drain_and_release};
+    use hyperreactor_kernel::{
+        adapter::{Caps, Device, DeviceMessage, DeviceRequest, Failure, ResponseBody, Ticket},
+        host::{device_bridge::BridgeEvent, testing::RecordingDevice},
+        obs::EventKind,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct DeviceStub {
+        inner: RecordingDevice,
+        paused: AtomicBool,
+        refuse: bool,
+    }
+
+    impl Device for DeviceStub {
+        fn send(&self, request: DeviceRequest, now: u64) -> Ticket {
+            self.inner.send(request, now)
+        }
+        fn poll(&self) -> Vec<DeviceMessage> {
+            if self.paused.load(Ordering::SeqCst) {
+                return Vec::new();
+            }
+            let mut replies = self.inner.poll();
+            if self.refuse {
+                for message in &mut replies {
+                    if let DeviceMessage::Response(reply) = message
+                        && matches!(reply.body, ResponseBody::Release(_))
+                    {
+                        reply.body = ResponseBody::Failed(Failure {
+                            code: "busy".into(),
+                            message: "release declined".into(),
+                        });
+                    }
+                }
+            }
+            replies
+        }
+        fn cancel(&self, tickets: &[Ticket]) { self.inner.cancel(tickets); }
+        fn estop(&self, reason: &str) { self.inner.estop(reason); }
+        fn caps(&self) -> Caps { self.inner.caps() }
+    }
+
+    #[test]
+    fn refused_release_does_not_count_as_drained() {
+        let device = Arc::new(DeviceStub { refuse: true, ..DeviceStub::default() });
+        let mut host = Host::new(HostConfig::default(), HostDeps::new(device));
+        let result = drain_and_release(&mut host, &ProcessClock::new(0), &Signals::new(), &[]);
+        assert!(matches!(result, Drain::Incomplete));
+        assert_eq!(host.bridge().pending_releases(), 0);
+        assert_eq!(host.bridge().stats().release_failed, 1);
+    }
+
+    #[test]
+    fn a_late_confirmation_cannot_reverse_a_terminal_release_failure() {
+        let device = Arc::new(DeviceStub::default());
+        device.paused.store(true, Ordering::SeqCst);
+        let mut host = Host::new(HostConfig::default(), HostDeps::new(device.clone()));
+        host.estop("stop");
+        host.step(1);
+        assert_eq!(host.bridge().pending_releases(), 1);
+        assert_eq!(host.bridge().stats().release_failed, 0);
+        host.shutdown();
+        host.shutdown();
+        assert_eq!(host.bridge().pending_releases(), 0);
+        let events = host.bus().snapshot(0);
+        let failures: Vec<_> = events.iter().filter(|event| {
+            event.kind == EventKind::Other("input.release_failed".into())
+        }).collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].data["purpose"], "estop");
+        let ticket = failures[0].data["ticket"].as_u64().unwrap();
+        device.paused.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !host.poll_device(2).iter().any(|e| {
+            matches!(e, BridgeEvent::Unmatched { ticket: late } if late.get() == ticket)
+        }) {
+            assert!(Instant::now() < deadline, "missing late receipt");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host.bridge().stats().release_failed, 1);
+        assert!(!host.bus().snapshot(0).iter().any(|event| {
+            event.kind == EventKind::Other("input.released".into())
+        }));
     }
 }
 
@@ -3012,7 +3116,7 @@ fn run(args: Args) -> i32 {
     let (mut code, label, drained) = match outcome {
         Outcome::Stopped => match drain_and_release(&mut host, &clock, &signals, &managed_state) {
             Drain::Drained => (EXIT_OK, "stopped", true),
-            Drain::TimedOut => (EXIT_OK, "stopped", false),
+            Drain::Incomplete => (EXIT_OK, "stopped", false),
             Drain::Estopped(reason) => {
                 settle_estop(&mut host, &clock);
                 eprintln!("hr-host: emergency stop: {reason}");

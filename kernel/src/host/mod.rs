@@ -635,6 +635,12 @@ impl DevicePump {
                 return 0;
             }
         }
+        self.poll_ready()
+    }
+
+    /// A stop can leave the pump idle with a receipt already available.
+    /// Use the same serialization as the worker, without awaiting a reply.
+    fn poll_ready(&self) -> usize {
         let Some(device) = &self.device else { return 0; };
         poll_device_into_queue(device.as_ref(), &self.poll_lock, &self.queue)
     }
@@ -4020,9 +4026,13 @@ impl Host {
     /// The messages come from the device pump, which wakes the loop when they
     /// arrive; the host thread itself never blocks on the device.
     pub fn poll_device(&mut self, now: u64) -> Vec<BridgeEvent> {
-        // Drain an already available reply before waiting for the pump
-        // thread's wake_poll interval. Inactive hosts keep the old idle bound.
-        self.pump.poll_now(now);
+        // Cleanup does not keep the pump active. Collect ready receipts even
+        // at an advancing instant, including the last step before a stop.
+        if self.bridge.pending_releases() != 0 {
+            self.pump.poll_ready();
+        } else {
+            self.pump.poll_now(now);
+        }
         let messages = self.pump.take();
         let mut ctx = BridgeContext {
             scene: &self.scene,
@@ -5944,6 +5954,8 @@ impl Host {
             // that stopped the host.
             self.step(now);
             if self.estopped.is_some() {
+                // Stop may have been raised after this step's device poll.
+                self.poll_stop_releases(now);
                 break;
             }
             if self.stop.is_stopped() {
@@ -6000,13 +6012,32 @@ impl Host {
         }
     }
 
-    /// Stop every runner and release what it holds.
+    fn poll_stop_releases(&mut self, now: u64) {
+        // A late hold receipt in the first batch can itself send a cleanup
+        // request. Give its immediate reply one pass without waiting or
+        // looping on a device that has stopped answering.
+        for _ in 0..2 {
+            if self.bridge.pending_releases() == 0 {
+                break;
+            }
+            self.poll_device(now);
+        }
+    }
+
+    /// Stop every runner, collect ready releases, then report unconfirmed
+    /// cleanup once. Callers wanting to await a delayed device can keep
+    /// stepping the stopped host before calling this terminal method.
     pub fn shutdown(&mut self) {
         let mut runners = std::mem::take(&mut self.runners);
         for runner in &mut runners {
             runner.shutdown(self);
         }
         self.runners = runners;
+        if self.bridge.pending_releases() != 0 {
+            let now = self.now.max(self.clock.now_us());
+            self.poll_stop_releases(now);
+            self.bridge.abandon_releases(now, &self.bus, "host shut down before release confirmation");
+        }
     }
 
     // poll_device can be followed directly by dispatch_effects. Withdraw
