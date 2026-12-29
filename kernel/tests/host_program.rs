@@ -4020,7 +4020,9 @@ fn main() {
     } else {
         Rights::FIRE | Rights::RUN | Rights::SIGNAL | Rights::COMMIT | Rights::RENEW
     };
-    host.register(2, Ring::Reactor, sink_rights, Arc::new(next), NOW).unwrap();
+    // FWD1 routes address the registered Trigger's Handle, while call grants
+    // address the resolved Target entry of that same Trigger.
+    let sink_trigger = host.register(2, Ring::Reactor, sink_rights, Arc::new(next), NOW).unwrap();
     let sink = host.kernel().resolve(sink_id, "read").unwrap();
     if mode != "no_grant" {
         assert!(
@@ -4035,7 +4037,7 @@ fn main() {
         let target = recipient.lock().unwrap().unwrap();
         runner.borrow_mut().deployer_mut().configure_roi_routes(
             vec![target],
-            vec![(target, "T3".to_owned(), sink)],
+            vec![(target, "T3".to_owned(), sink_trigger)],
         );
     }
     // The device reports its first scene asynchronously. A pin requested
