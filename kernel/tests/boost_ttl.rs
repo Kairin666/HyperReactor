@@ -877,6 +877,109 @@ fn tg_doc() -> Value {
     doc
 }
 
+fn capability_doc() -> Value {
+    let mut doc = tg_doc();
+    doc["triggers"][0]["rights"] = json!(["fire", "renew", "commit", "inference", "hid", "tts"]);
+    doc["triggers"][1]["rights"] = json!(["fire", "renew", "commit", "inference", "revoke"]);
+    doc
+}
+
+#[test]
+fn partial_revoke_keeps_the_live_raise_and_does_not_report_completion() {
+    use hyperreactor_kernel::Rights;
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot(capability_doc(), transport.clone());
+    let (owner, manager) = (handles[0], handles[1]);
+    for right in ["hid", "tts"] {
+        host.allow_root(manager, owner, right).unwrap();
+    }
+    for i in 1..=3 {
+        start_round(&mut host, &transport, NOW, i);
+    }
+    // The management turn consumes the fourth and last ordinary start.
+    let receipt = run_tg_probe(
+        &mut host,
+        manager,
+        "admin",
+        "revoke T1 hid,tts",
+        NOW + SECOND,
+    )
+    .unwrap();
+    assert_eq!(receipt["revoked"], json!(["hid", "tts"]));
+    assert!(!host.kernel().permits(owner, Rights::HID));
+    assert!(!host.kernel().permits(owner, Rights::TTS));
+    assert!(host.kernel().permits(owner, Rights::FIRE));
+    start_round(&mut host, &transport, NOW + 2 * SECOND, 4);
+    assert_eq!(host.kernel().admission_charges(), (5, 0));
+    assert_eq!(host.kernel().active_burst(), Some((owner, 1, NOW + TTL_US)));
+    let events = host.bus().snapshot(0);
+    let states: Vec<_> = events
+        .iter()
+        .filter(|e| e.trigger == Some(owner) && e.kind == EventKind::TriggerStateChanged)
+        .collect();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].data["note"], "hid,tts");
+    assert_eq!(states[0].data["to"], "revoked");
+    assert_eq!(states[0].data["scope"], "capabilities");
+    assert_eq!(states[0].data["actor"], "T2");
+    let mut projection = hyperreactor_kernel::obs::Projection::new();
+    projection.apply_all(events.iter());
+    let summary = projection.summary();
+    let view = summary.triggers.iter().find(|view| view.slot == 0).unwrap();
+    assert_eq!(view.status.as_deref(), Some("running"));
+    assert_eq!(view.finish_reason, None);
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.trigger == Some(owner) && e.kind == EventKind::TriggerFinished)
+    );
+    host.shutdown();
+}
+
+#[test]
+fn partial_revoke_preserves_voice_but_stop_fire_releases_it() {
+    use hyperreactor_kernel::voice::{VoiceAckKind, VoiceGate};
+    let transport = Arc::new(ManualTransport::default());
+    let mut doc = capability_doc();
+    doc["kernel"]["admission"]["voice_slots"] = json!(1);
+    doc["kernel"]["admission"]["voice_rpm"] = json!(1);
+    doc["voice"] = json!({"enabled": true});
+    doc["triggers"][0]["source"]["external"]["channel"] = json!("voice");
+    doc["triggers"][0]["limits"]["budget"] = json!({"rpm_class": "voice"});
+    let (mut host, handles) = boot(doc, transport.clone());
+    let (owner, manager) = (handles[0], handles[1]);
+    for right in ["hid", "stop"] {
+        host.allow_root(manager, owner, right).unwrap();
+    }
+    let gate = VoiceGate::local();
+    run_tg_probe(&mut host, manager, "admin", "revoke T1 hid", NOW + 1).unwrap();
+    host.step(NOW + 1);
+    let query = gate.query(1, 20, "first", None, NOW + 2).unwrap();
+    assert_eq!(
+        host.voice_indication(query, NOW + 2).kind,
+        VoiceAckKind::Accepted
+    );
+    wait_for_streams(&mut host, &transport, 1, NOW + 2);
+    run_tg_probe(&mut host, manager, "admin", "stop T1 fire", NOW + 3).unwrap();
+    host.step(NOW + 3);
+    assert_eq!(host.kernel().voice_binding(), None);
+    let query = gate.query(2, 21, "second", None, NOW + 4).unwrap();
+    assert_eq!(
+        host.voice_indication(query, NOW + 4).kind,
+        VoiceAckKind::Rejected
+    );
+    assert_eq!(transport.streams(), 1);
+    let finished: Vec<_> = host
+        .bus()
+        .snapshot(0)
+        .into_iter()
+        .filter(|e| e.trigger == Some(owner) && e.kind == EventKind::TriggerFinished)
+        .collect();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].at_us, NOW + 3);
+    host.shutdown();
+}
+
 fn tg_rig(transport: Arc<ManualTransport>) -> (Host, Handle, Handle) {
     let (mut host, handles) = boot(tg_doc(), transport);
     let owner = handles[0];

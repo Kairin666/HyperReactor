@@ -612,7 +612,9 @@ impl Projection {
         };
         let view = self.trigger_view(reference, event.at_us);
         view.updated_at_us = event.at_us;
-        if let Some(status) = text(&event.data, "to") {
+        if event.data["scope"] != "capabilities"
+            && let Some(status) = text(&event.data, "to")
+        {
             view.status = Some(status);
         }
         if let Some(error) = text(&event.data, "error") {

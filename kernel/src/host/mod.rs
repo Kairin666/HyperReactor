@@ -7434,12 +7434,21 @@ impl Host {
                     }
                 }
                 kind => {
+                    // Only a capability list is non-terminal. A fire-only
+                    // stop uses "fire", a kernel termination has no note.
+                    let partial = kind == ConfigEventKind::Revoked
+                        && event.note.as_deref().is_some_and(|note| note != "fire");
+                    let mut data = json!({"from": "", "to": kind.as_str(), "note": event.note});
+                    if partial {
+                        data["scope"] = json!("capabilities");
+                        data["actor"] = json!(actor);
+                    }
                     self.bus.emit(
                         event.at_us,
                         EventKind::TriggerStateChanged,
                         handle,
                         None,
-                        json!({"from": "", "to": kind.as_str(), "note": event.note}),
+                        data,
                     );
                     if matches!(
                         kind,
@@ -7453,6 +7462,13 @@ impl Host {
                             self.preroll.ready_invalidate(
                                 crate::media::ready::Invalidation::Revoked { reader: handle },
                             );
+                        }
+                        // Discard prepared reads even on partial withdrawal,
+                        // but leave this live generation's bindings intact.
+                        if partial {
+                            continue;
+                        }
+                        if let Some(handle) = handle {
                             // A finished instance keeps no voice lane and no
                             // temporary raise: both belong to the live generation.
                             self.harness.kernel_mut().unbind_voice(handle);
