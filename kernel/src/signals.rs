@@ -2,6 +2,7 @@
 use crate::{Handle, Kernel, Rights, Turn};
 use crate::{
     frames::{Frame, FramePool},
+    host::round::ManagedInputEvidence,
     programs::Cancellation,
     roi::Roi,
     triggers::Target,
@@ -344,7 +345,7 @@ impl Kernel {
         scene_epoch: u64,
         scene_generation: u64,
         now: u64,
-    ) -> Option<()> {
+    ) -> Option<ManagedInputEvidence> {
         let frame = store.latest_in_scene(scene_epoch, scene_generation)?;
         if !self.can_execute(turn) || !self.permits(turn.source, Rights::VIEW)
             || turn.has_frame_argument() || frame.scene != scene_epoch
@@ -378,6 +379,7 @@ impl Kernel {
         let generation = turn.evidence_generation().map_or(scene_generation, |old| old.min(scene_generation));
         turn.set_evidence(Some(oldest), Some(deadline));
         turn.set_evidence_generation(Some(generation));
+        let adopted = ManagedInputEvidence { oldest_us: oldest, deadline_us: deadline, generation };
         let deadline_us = turn.action_deadline_us();
         let message = turn.signal.get_or_insert_with(|| Box::new(Message {
             from: None, args: Value::Null, resource: None, tiles: Vec::new(), tx: None,
@@ -388,10 +390,13 @@ impl Kernel {
             frame: FrameBody::Program(frame),
             region: Some(region),
             origin: ResourceOrigin::Pinned,
-            generation: Some(scene_generation),
+            // The adopted generation is already the minimum against prior
+            // evidence. Tag the resource with it, not the newer scene into
+            // which a tainted invocation happens to have attached.
+            generation: Some(generation),
             deadline_us,
         });
-        Some(())
+        Some(adopted)
     }
 
     /// The program runner verifies that this immutable snapshot was
@@ -976,10 +981,12 @@ mod tests {
         assert!(exact.evidence_generation().is_none());
 
         let mut fresh = turn(source, Some(Arc::new(feed_config(400))), T, None, None, None, None);
-        assert!(
-            kernel
-                .attach_managed_input(&mut fresh, &store, 1, 1, T + 400 * MS - 1)
-                .is_some()
+        let fresh_evidence = kernel
+            .attach_managed_input(&mut fresh, &store, 1, 1, T + 400 * MS - 1)
+            .expect("fresh auto-attach");
+        assert_eq!(
+            fresh_evidence,
+            ManagedInputEvidence { oldest_us: T, deadline_us: T + 400 * MS, generation: 1 }
         );
         assert_eq!(fresh.evidence_generation(), Some(1));
         assert_eq!(fresh.evidence_deadline_us(), Some(T + 400 * MS));
@@ -1044,20 +1051,31 @@ mod tests {
             Some(1),
             None,
         );
-        assert!(
-            kernel
-                .attach_managed_input(&mut tainted, &store, 1, 2, T)
-                .is_some()
-        );
+        let tainted_evidence = kernel
+            .attach_managed_input(&mut tainted, &store, 1, 2, T)
+            .expect("tainted auto-attach");
         assert_eq!(
-            tainted.evidence_generation(),
+            tainted_evidence.generation, 1,
+            "the returned adopted generation is the earliest, never the current scene's G2"
+        );
+        assert_eq!(tainted.evidence_generation(), Some(1), "the earliest issuance generation must not be overwritten upward");
+        let attached = tainted.signal.as_ref().unwrap().resource.as_ref().unwrap();
+        assert_eq!(
+            attached.generation,
             Some(1),
-            "the earliest issuance generation must not be overwritten upward"
+            "the resource carries the adopted generation rather than re-signing as G2"
         );
-        assert!(
-            !kernel.frame_argument_live(&tainted, T, Some(2)),
-            "fresh attach cannot re-arm a round tainted by old-scene evidence"
-        );
+        assert!(!kernel.frame_argument_live(&tainted, T, Some(2)), "fresh attach cannot re-arm a round tainted by old-scene evidence");
+
+        // Generation zero is a real valid generation, not an absent marker.
+        let mut zero = turn(source, Some(Arc::new(feed_config(400))), T, None, None, Some(0), None);
+        let zero_evidence = kernel
+            .attach_managed_input(&mut zero, &store, 1, 2, T)
+            .expect("generation zero remains valid evidence");
+        assert_eq!(zero_evidence.generation, 0);
+        assert_eq!(zero.evidence_generation(), Some(0));
+        let attached = zero.signal.as_ref().unwrap().resource.as_ref().unwrap();
+        assert_eq!(attached.generation, Some(0));
     }
 
     #[test]

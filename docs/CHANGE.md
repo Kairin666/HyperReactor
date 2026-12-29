@@ -284,8 +284,15 @@ revive its inherited old resource.
 
 Managed ROI paths use the same kernel invariant. Auto-attached managed input reads only the
 current-generation latest frame, requires `age < min(feed.window.latest.max_age_ms,
-validity)`, and binds the turn/round capture time, earliest generation and deadline while
-issuing the resource's generation and absolute deadline. `grant_managed_roi` checks
+validity)`, and adopts the earliest capture time, evidence deadline and generation into the
+live Turn while issuing the resource with that adopted generation and absolute deadline.
+A successful attach also merges the same triple into the host-owned `RoundState` field by
+field with `min`: an earlier anchor/deadline or older generation already recorded on the
+round is never replaced, generation zero remains a real value, and a failed attach adds
+nothing. The merge makes `action_deadline_us()`, `next_wake_us()` and on-time `Stale`
+settlement of queued local effects see the same hard deadline as the Turn. A managed runner
+that moved its round out of the host table keeps that `RoundState` and applies the same
+update; the Turn remains the final action gate. `grant_managed_roi` checks
 `frame_argument_live` before mapping or duplicating any ROI, and the FWD1 relay checks that
 gate before consuming the parent delegation or calling `Kernel::call`. An expired or
 old-generation managed frame is refused without granting pixels to worker or sink.

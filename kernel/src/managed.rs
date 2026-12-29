@@ -15,6 +15,7 @@
 //! there is deliberately no path that accepts it.
 use crate::{
     Decision, Kernel, Turn,
+    host::round::ManagedInputEvidence,
     isolation::IsolatedWorker,
     native::{
         Artifact, CompileError, CompileLimits, Language, compile_confined, hex, sha256_file,
@@ -1531,6 +1532,9 @@ pub struct Deployer {
     /// Host-owned event reference of the invocation the last `next*` call
     /// released, so a host-side runner can find the round it belongs to.
     last_event: Option<u64>,
+    /// Evidence adopted by that same released invocation's managed
+    /// auto-attach. Cleared until the request line is actually dispatched.
+    last_evidence: Option<ManagedInputEvidence>,
 }
 
 impl Deployer {
@@ -1608,6 +1612,7 @@ impl Deployer {
             roi_reserve: None,
             kernel_id: None,
             last_event: None,
+            last_evidence: None,
         })
     }
 
@@ -1674,6 +1679,13 @@ impl Deployer {
     /// `next_with` released. `None` when nothing was released.
     pub fn last_event(&self) -> Option<u64> {
         self.last_event
+    }
+
+    /// Evidence adopted by the managed auto-attach of the invocation the
+    /// last `next_from_host*` released. `None` for other next paths or when
+    /// auto-attach did not run. The caller mirrors it onto its RoundState.
+    pub fn last_adopted_evidence(&self) -> Option<ManagedInputEvidence> {
+        self.last_evidence
     }
 
     fn status_of(&self, v: &Version) -> Status {
@@ -2220,11 +2232,22 @@ impl Deployer {
             host.scene().epoch,
             host.scene().generation,
         ));
-        self.next_inner(host.kernel_mut(), now, cancelled, |turn, event| {
+        let call = self.next_inner(host.kernel_mut(), now, cancelled, |turn, event| {
             turn.arguments().map_or_else(|| event.to_string(), |value| value.to_string()).into_bytes()
         }, input.as_ref().map(|(frames, epoch, generation)| {
             (frames.as_ref(), *epoch, *generation)
-        }))
+        }));
+        if let (Some(call), Some(event), Some(adopted)) =
+            (call, self.last_event, self.last_evidence)
+            && let Some(program) = self.call_version(call).map(|id| id.0)
+        {
+            // The host-owned round is still in its queued table here. Merge
+            // only the evidence actually adopted by a dispatched attachment,
+            // using the version the call was actually dispatched to. Runners
+            // that adopted the round earlier mirror the same getter output.
+            host.record_managed_input_evidence(program, event, adopted);
+        }
+        call
     }
 
     fn next_inner(
@@ -2236,6 +2259,7 @@ impl Deployer {
         input: Option<(&crate::host::program::FrameStore, u64, u64)>,
     ) -> Option<CallId> {
         self.last_event = None;
+        self.last_evidence = None;
         let mut order: Vec<SubmissionId> = self.active.into_iter().collect();
         order.extend(
             self.versions
@@ -2300,24 +2324,22 @@ impl Deployer {
             let wants_attached_input = !item.turn.has_frame_argument()
                 && !self.roi_inputs.is_empty()
                 && self.roi_inputs.contains(&item.turn.source());
+            let mut adopted_evidence = None;
             if wants_attached_input {
                 let attached = match input {
-                    Some((store, scene_epoch, scene_generation)) => k
-                        .attach_managed_input(
-                            &mut item.turn,
-                            store,
-                            scene_epoch,
-                            scene_generation,
-                            now,
-                        )
-                        .is_some(),
-                    None => false,
+                    Some((store, scene_epoch, scene_generation)) => {
+                        k.attach_managed_input(&mut item.turn, store, scene_epoch, scene_generation, now)
+                    }
+                    None => None,
                 };
-                if !attached {
+                let Some(adopted) = attached else {
+                    // A refused attach makes no evidence update and dispatches
+                    // no request: the round cannot be polluted by a stale frame.
                     k.fail(item.turn);
                     cancelled(id, item.event, None);
                     continue;
-                }
+                };
+                adopted_evidence = Some(adopted);
             }
             // The turn snapshot follows lane reordering, retries and adoption.
             // Bind before duplicating any handle or queueing worker input.
@@ -2408,6 +2430,7 @@ impl Deployer {
             io.queued.fetch_add(1, Ordering::AcqRel);
             self.next_call += 1;
             self.last_event = Some(item.event);
+            self.last_evidence = adopted_evidence;
             v.calls.push_back(Call {
                 relay: None,
                 id: CallId(number),

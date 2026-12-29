@@ -1020,7 +1020,7 @@ mod managed_host {
             Host,
             config::{HostConfig, PlannedTrigger},
             program::{ManagedRunner, ProgramRunner},
-            round::RoundId,
+            round::{RoundId, RoundState},
         },
         managed::{CallId, DeployPolicy, Deployer, Phase, Report, Runtime, SubmissionId, TrustLevel},
         obs::EventKind,
@@ -1047,6 +1047,10 @@ mod managed_host {
         event: u64,
         /// The deadline already asked the deployer to cancel the call.
         cancelling: bool,
+        /// The round state moved out of the Host when this runner adopted it.
+        /// A successful managed auto-attach mirrors its adopted evidence here,
+        /// so the runner can report the same action deadline as the live Turn.
+        state: RoundState,
     }
 
     pub struct ManagedHost {
@@ -1067,6 +1071,33 @@ mod managed_host {
         deadline_us: u64,
         now: u64,
         state: Arc<ManagedState>,
+    }
+
+    /// Combine the runner's periodic poll with an open round's effective
+    /// evidence deadline. `Host::next_wake_us` only offers wake instants
+    /// strictly after `now`; a deadline already reached must not suppress the
+    /// future poll fallback that settles its queued effects and receipts.
+    fn managed_wake_deadline(poll: Option<u64>, evidence: Option<u64>, now: u64) -> Option<u64> {
+        let future_evidence = evidence.filter(|at| *at > now);
+        match (poll, future_evidence) {
+            (Some(poll), Some(evidence)) => Some(poll.min(evidence)),
+            (poll, evidence) => poll.or(evidence),
+        }
+    }
+
+    /// Position of the not-yet-started open round released for `event`, given
+    /// each open round's `(event, call_is_some)` pair. The lane may release
+    /// invocations out of round order, so the event reference is the identity.
+    fn pending_open_round(
+        rounds: impl IntoIterator<Item = (u64, bool)>,
+        event: u64,
+    ) -> Option<usize> {
+        for (index, (queued_event, call_started)) in rounds.into_iter().enumerate() {
+            if !call_started && queued_event == event {
+                return Some(index);
+            }
+        }
+        None
     }
 
     fn limits() -> Limits {
@@ -1330,6 +1361,7 @@ mod managed_host {
                         call: None,
                         event,
                         cancelling: false,
+                        state: round,
                     });
                     self.state.open.fetch_add(1, Ordering::SeqCst);
                 }
@@ -1492,6 +1524,20 @@ mod managed_host {
                 .runner
                 .deployer_mut()
                 .next_from_host_checked(host, now, |_, event, error| dropped.push((event, error)));
+            // This runner adopted the round out of the Host table before the
+            // deployer dispatched it. Mirror the evidence actually adopted by
+            // a successful auto-attach onto that moved RoundState.
+            let adopted = self.runner.deployer().last_adopted_evidence();
+            let adopted_event = self.runner.deployer().last_event();
+            let pending = adopted_event.and_then(|event| pending_open_round(
+                self.open.iter().map(|round| (round.event, round.call.is_some())),
+                event,
+            ));
+            if let (Some(adopted), Some(position)) = (adopted, pending)
+                && let Some(round) = self.open.get_mut(position)
+            {
+                round.state.merge_managed_evidence(adopted);
+            }
             let dropped_count = dropped.len();
             // A stale invocation the lane skipped is named by its event
             // reference, not by its position: end exactly that round.
@@ -1594,14 +1640,102 @@ mod managed_host {
                         Phase::Compiling | Phase::Starting | Phase::Stopping | Phase::Draining
                     )
             });
-            (self.state.waiting() > 0 || !self.open.is_empty() || settling)
-                .then(|| self.now.saturating_add(super::MANAGED_POLL_US))
+            let poll = (self.state.waiting() > 0 || !self.open.is_empty() || settling)
+                .then(|| self.now.saturating_add(super::MANAGED_POLL_US));
+            // The adopted RoundState carries any inherited evidence and now the
+            // evidence actually adopted by managed auto-attach. Offer a future
+            // effective action deadline to Host::next_wake_us just like an
+            // ordinary registered round. A reached or passed deadline is not a
+            // wake instant (Host filters `at <= now`); keep the periodic poll
+            // then so worker reports and Stale receipts are still settled.
+            let evidence_deadline = self.open.iter()
+                .filter_map(|round| round.state.action_deadline_us())
+                .min();
+            managed_wake_deadline(poll, evidence_deadline, self.now)
         }
 
         fn shutdown(&mut self, host: &mut Host) {
             let now = host.now();
             self.end_all(host, now, "shutdown");
             self.runner.shutdown(host);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{managed_wake_deadline, pending_open_round};
+
+        const NOW: u64 = 1_000_000;
+        const POLL_US: u64 = 50_000;
+
+        #[test]
+        fn managed_wake_prefers_future_evidence_before_the_poll() {
+            let poll = NOW + POLL_US;
+            assert_eq!(managed_wake_deadline(Some(poll), Some(NOW + 1), NOW), Some(NOW + 1));
+            assert_eq!(
+                managed_wake_deadline(Some(poll), Some(NOW + POLL_US - 1), NOW),
+                Some(NOW + POLL_US - 1)
+            );
+        }
+
+        #[test]
+        fn managed_wake_keeps_poll_when_future_evidence_is_not_earlier() {
+            let poll = NOW + POLL_US;
+            assert_eq!(managed_wake_deadline(Some(poll), Some(poll), NOW), Some(poll));
+            assert_eq!(managed_wake_deadline(Some(poll), Some(poll + 1), NOW), Some(poll));
+        }
+
+        #[test]
+        fn managed_wake_keeps_poll_when_evidence_equals_now() {
+            let poll = NOW + POLL_US;
+            let next = managed_wake_deadline(Some(poll), Some(NOW), NOW);
+            assert_eq!(next, Some(poll));
+            assert!(next.is_some_and(|at| at > NOW), "Host offer needs a future instant");
+        }
+
+        #[test]
+        fn managed_wake_keeps_poll_when_evidence_has_passed() {
+            let poll = NOW + POLL_US;
+            let next = managed_wake_deadline(Some(poll), Some(NOW - 1), NOW);
+            assert_eq!(next, Some(poll));
+            assert!(next.is_some_and(|at| at > NOW), "expired evidence must not suppress polling");
+        }
+
+        #[test]
+        fn managed_wake_keeps_poll_without_evidence_deadline() {
+            let poll = NOW + POLL_US;
+            assert_eq!(managed_wake_deadline(Some(poll), None, NOW), Some(poll));
+        }
+
+        #[test]
+        fn managed_wake_requires_a_future_candidate() {
+            assert_eq!(managed_wake_deadline(None, None, NOW), None);
+            assert_eq!(managed_wake_deadline(None, Some(NOW), NOW), None);
+            assert_eq!(managed_wake_deadline(None, Some(NOW - 1), NOW), None);
+            assert_eq!(managed_wake_deadline(None, Some(NOW + 1), NOW), Some(NOW + 1));
+        }
+
+        #[test]
+        fn pending_open_round_matches_only_the_unstarted_exact_event() {
+            let rounds = [(10, true), (11, false), (12, false)];
+            assert_eq!(pending_open_round(rounds, 11), Some(1));
+            assert_eq!(pending_open_round(rounds, 12), Some(2));
+            assert_eq!(pending_open_round(rounds, 10), None, "a started call cannot be adopted again");
+            assert_eq!(pending_open_round(rounds, 13), None, "an unrelated event cannot match");
+        }
+
+        #[test]
+        fn pending_open_round_follows_release_order_not_numeric_event_order() {
+            let rounds = [(30, false), (10, false)];
+            assert_eq!(pending_open_round(rounds, 10), Some(1));
+            assert_eq!(pending_open_round(rounds, 30), Some(0));
+        }
+
+        #[test]
+        fn pending_open_round_skips_a_started_entry_for_the_same_event() {
+            let rounds = [(7, true), (7, false)];
+            assert_eq!(pending_open_round(rounds, 7), Some(1));
+            assert_eq!(pending_open_round([(7, true)], 7), None);
         }
     }
 }
