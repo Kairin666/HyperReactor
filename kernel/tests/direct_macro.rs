@@ -3045,6 +3045,19 @@ fn inherited_macro_output_cleanup_after_scene_move_is_not_refused() {
             "capture" => (json!(["view"]), json!(["view"]), json!({}), Vec::<String>::new(), Vec::<String>::new()),
             _ => unreachable!("listed output cleanup op"),
         };
+        // Macro validation requires required_rights to be exactly the union of
+        // every step's declared rights. Suspend asks for run+signal; emit asks
+        // for this op's real capabilities. Derive the union from those values
+        // instead of hard-coding one superset across all four cleanup ops.
+        let mut required_rights = vec!["run".to_owned(), "signal".to_owned()];
+        required_rights.extend(
+            step_rights
+                .as_array()
+                .expect("the cleanup step declares its capability rights as an array")
+                .iter()
+                .map(|right| right.as_str().expect("a Macro capability right string").to_owned()),
+        );
+        let required_rights = json!(required_rights);
         let gate = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(Vec::<String>::new()));
         let limits = ProgramLimits {
@@ -3090,7 +3103,7 @@ fn inherited_macro_output_cleanup_after_scene_move_is_not_refused() {
                 {"id": "emit", "after": ["suspend"], "rights": step_rights, "body": {"kind": "effect", "op": op, "args": args, "resources": resources.clone(), "high_risk": false}},
                 {"id": "ret", "after": ["emit"], "rights": [], "body": {"kind": "return", "value": true}}
             ]),
-            json!(["run", "signal", "tts", "hud", "view"]),
+            required_rights,
             json!({"actions": [op], "resources": resources, "max_effects": 1, "allow_high_risk": false}),
         );
         publish(&mut rig, &def, &[macro_handle]);
