@@ -84,7 +84,9 @@ layered=true replies=2 deliveries=[1, 0] draft=committed
 cargo test --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness unload_both_reactions_while_drafting
 ```
 
-第二次插话仍能提交，通知不再启动转发轮。卸载只撤销这两个 Trigger 及其在途工作，程序本体保留，示例会在原槽位重新装载。当前由应用处理装载冲突。下一步要在不同应用组合模块时，提前识别重复订阅、授权和优先级冲突。
+整层卸载后，第二次插话仍能提交，通知不再启动转发轮。程序本体保留。示例在原槽位重装两个 Trigger，旧流的迟到完成事件被拒绝，停用期间的通知也不会补发。第三次插话提交后，新转发器和监听器各启动一次。测试分别核对两代运行中的重复装载被拒、转发器取消确认、迟到信号被拒和模拟 Shift 的按轮释放回执，最后确认草稿提交。加上 `-- --nocapture` 可看到 `replies=3 deliveries=[1, 1] draft=committed`。
+
+示例的 `mount_unique` 在装载前检查当时的有效订阅，包括暂停的订阅。后续编辑或新装载仍可改变订阅关系。需要多播的应用可直接调用 `mount_reaction`。
 
 ## 平台与性能
 

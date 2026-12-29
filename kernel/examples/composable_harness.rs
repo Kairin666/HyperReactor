@@ -28,9 +28,10 @@ use std::{
     time::Duration,
 };
 
-const EXCHANGE: [(&str, &str); 2] = [
+const EXCHANGE: [(&str, &str); 3] = [
     ("How far along is the draft?", "Still drafting."),
     ("Can I send another note?", "Yes, the inbox is open."),
+    ("Is the indicator back?", "Yes, it is back."),
 ];
 const REPLY_READY: &str = "reply-ready";
 const HIGHLIGHT: &str = "highlight";
@@ -39,7 +40,7 @@ const HIGHLIGHT: &str = "highlight";
 #[derive(Default)]
 struct Script {
     draft: OnceLock<EventSink>,
-    indicator: OnceLock<EventSink>,
+    indicator: Mutex<Option<EventSink>>,
     summary: Option<&'static str>,
     first_item: OnceLock<Value>,
 }
@@ -73,7 +74,7 @@ impl ModelTransport for Script {
                 assert_eq!(data["voice_query"]["text"], question);
                 assert_eq!(
                     input.contains(EXCHANGE[0].1),
-                    id == 2 && self.summary.is_none()
+                    id >= 2 && self.summary.is_none()
                 );
                 if let Some(summary) = self.summary {
                     if id == 1 {
@@ -102,7 +103,7 @@ impl ModelTransport for Script {
                     name: "hold_key".into(),
                     arguments: json!({"text":"Shift"}).to_string(),
                 }));
-                assert!(self.indicator.set(sink).is_ok());
+                assert!(self.indicator.lock().unwrap().replace(sink).is_none());
             }
             _ => panic!("unexpected model"),
         }
@@ -111,7 +112,7 @@ impl ModelTransport for Script {
 
 fn coordinator(
     deliveries: Arc<Mutex<Vec<usize>>>,
-    late_refused: Option<Arc<OnceLock<bool>>>,
+    late_refused: Option<Arc<Mutex<Vec<bool>>>>,
 ) -> ProgramSpec {
     let limits = Limits {
         concurrency: 1.try_into().unwrap(),
@@ -143,7 +144,10 @@ fn coordinator(
                     std::thread::yield_now();
                 }
                 let late = ctx.signal(HIGHLIGHT, Value::Null);
-                refused.set(late == Err(ProgramError::Cancelled)).unwrap();
+                refused
+                    .lock()
+                    .unwrap()
+                    .push(late == Err(ProgramError::Cancelled));
             }
             Ok(())
         })),
@@ -248,7 +252,7 @@ enum Mode {
 fn run(mode: Mode, summary: Option<&'static str>) {
     let layered = mode != Mode::DraftOnly;
     let unload_layer = mode == Mode::UnloadLayer;
-    let late_refused = unload_layer.then(|| Arc::new(OnceLock::new()));
+    let late_refused = unload_layer.then(|| Arc::new(Mutex::new(Vec::new())));
     let script = Arc::new(Script {
         summary,
         ..Default::default()
@@ -320,7 +324,7 @@ fn run(mode: Mode, summary: Option<&'static str>) {
     );
     until(&mut host, &|h| seen(h, draft, EventKind::RoundFirstToken));
 
-    let mounted = layered.then(|| {
+    let mut mounted = layered.then(|| {
         // Force the second registration to fail while a peer owns slot 3.
         let peer = host
             .register(
@@ -366,7 +370,20 @@ fn run(mode: Mode, summary: Option<&'static str>) {
         (relay, owner)
     });
     let gate = VoiceGate::local();
-    for id in 1..=2 {
+    let queries = if unload_layer { 3 } else { 2 };
+    let mut forwarded = 0;
+    for id in 1..=queries {
+        if id == 3 {
+            let (relay, owner) = mounted.unwrap();
+            let (new_relay, new_owner) = mount_unique(&mut host, clock.now_us()).unwrap();
+            for (old, new) in [(owner, new_owner), (relay, new_relay)] {
+                assert!(!revoke(&mut host, old));
+                assert!(host.kernel().permits(new, Rights::FIRE));
+            }
+            let stale = script.indicator.lock().unwrap().take().unwrap();
+            assert!(!stale.send(TransportEvent::Completed { usage: None }));
+            mounted = Some((new_relay, new_owner));
+        }
         let now = clock.now_us();
         let query = |seq| {
             gate.query(seq, id, EXCHANGE[id as usize - 1].0, None, now)
@@ -405,17 +422,36 @@ fn run(mode: Mode, summary: Option<&'static str>) {
         let ready = Event::ExternalChannel {
             channel: REPLY_READY.into(),
         };
-        let active = mounted.filter(|_| id == 1 || !unload_layer);
+        let active = mounted.filter(|_| id != 2 || !unload_layer);
+        if id == 3 {
+            // The old completion and the notification sent during the gap
+            // must not start either of the replacement Triggers.
+            let (relay, owner) = active.unwrap();
+            for handle in [relay, owner] {
+                assert_eq!(host.kernel().state(handle).unwrap().fires(), 0);
+            }
+            assert_eq!(device.acts().len(), 1);
+        }
         assert_eq!(
             host.deliver(ready, clock.now_us()),
             usize::from(active.is_some())
         );
         if let Some((relay, owner)) = active {
+            forwarded += 1;
             until(&mut host, &|h| {
-                h.programs_busy() == unload_layer && deliveries.lock().unwrap().len() == id as usize
+                h.programs_busy() == unload_layer && deliveries.lock().unwrap().len() == forwarded
             });
-            if id == 1 {
+            if id == 1 || unload_layer {
                 until(&mut host, &|h| seen(h, owner, EventKind::EffectApplied));
+                if unload_layer {
+                    assert_eq!(
+                        mount_unique(&mut host, clock.now_us()),
+                        Err(MountError::Subscribed(relay))
+                    );
+                    for handle in [relay, owner] {
+                        assert_eq!(host.kernel().state(handle).unwrap().fires(), 1);
+                    }
+                }
                 let round = host
                     .llm_rounds()
                     .iter()
@@ -436,33 +472,29 @@ fn run(mode: Mode, summary: Option<&'static str>) {
                                     == json!({"keys":["Shift"], "buttons":[], "all":false})
                         })
                 });
+                if unload_layer {
+                    let events = host.bus().snapshot(0);
+                    let mut ends = events.iter().filter(|e| {
+                        e.kind == EventKind::ProgramFinished && e.trigger == Some(relay)
+                    });
+                    let end = ends.next().unwrap();
+                    assert_eq!(end.data["status"], "cancelled");
+                    assert_eq!(end.data["confirmed"], true);
+                    assert!(ends.next().is_none());
+                }
             }
         }
         assert_eq!(host.llm_rounds().len(), 1);
         assert_eq!(host.llm_rounds()[0].source, draft);
         assert!(!host.llm_rounds()[0].cancel.is_cancelled());
     }
-    assert_eq!(device.acts().len(), usize::from(layered));
+    assert_eq!(
+        device.acts().len(),
+        usize::from(layered) + usize::from(unload_layer)
+    );
     if let Some(refused) = late_refused {
-        assert_eq!(refused.get(), Some(&true));
-        assert_eq!(*deliveries.lock().unwrap(), [1]);
-        let (relay, owner) = mounted.unwrap();
-        let events = host.bus().snapshot(0);
-        let mut ends = events
-            .iter()
-            .filter(|e| e.kind == EventKind::ProgramFinished && e.trigger == Some(relay));
-        let end = ends.next().unwrap();
-        assert_eq!(end.data["status"], "cancelled");
-        assert_eq!(end.data["confirmed"], true);
-        assert!(ends.next().is_none());
-
-        // Only the Triggers were unloaded. The program revision stays reusable.
-        let (new_relay, new_owner) = mount_unique(&mut host, clock.now_us()).unwrap();
-        for (old, new) in [(owner, new_owner), (relay, new_relay)] {
-            assert!(!revoke(&mut host, old));
-            assert!(host.kernel().permits(new, Rights::FIRE));
-            assert!(revoke(&mut host, new));
-        }
+        assert_eq!(*refused.lock().unwrap(), [true, true]);
+        assert_eq!(*deliveries.lock().unwrap(), [1, 1]);
     } else if layered {
         assert_eq!(*deliveries.lock().unwrap(), [1, 0]);
         let finished = host
@@ -484,7 +516,7 @@ fn run(mode: Mode, summary: Option<&'static str>) {
         .into_iter()
         .filter(|e| e.kind == EventKind::RoundCommitted && e.trigger == Some(inbox))
         .count();
-    assert_eq!(replies, EXCHANGE.len());
+    assert_eq!(replies, queries as usize);
     println!(
         "layered={layered} replies={replies} deliveries={:?} draft=committed",
         deliveries.lock().unwrap()
