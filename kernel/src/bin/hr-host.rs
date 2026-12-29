@@ -1816,106 +1816,6 @@ mod managed_host {
     }
 }
 
-/// The device process tree in a job object that is killed when the host
-/// closes it.
-///
-/// The adapter closes its browser itself. A loaded machine can keep it from
-/// doing so in time, and a killed host cannot do it at all; the job makes
-/// "nothing the device started outlives the host" true in both cases.
-#[cfg(windows)]
-mod device_job {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, SetInformationJobObject,
-    };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
-
-    const TH32CS_SNAPPROCESS: u32 = 2;
-
-    /// `PROCESSENTRY32W` of the Tool Help API.
-    #[repr(C)]
-    struct ProcessEntry32W {
-        dw_size: u32,
-        cnt_usage: u32,
-        th32_process_id: u32,
-        th32_default_heap_id: usize,
-        th32_module_id: u32,
-        cnt_threads: u32,
-        th32_parent_process_id: u32,
-        pc_pri_class_base: i32,
-        dw_flags: u32,
-        sz_exe_file: [u16; 260],
-    }
-
-    unsafe extern "system" {
-        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
-        fn Process32FirstW(h_snapshot: HANDLE, entry: *mut ProcessEntry32W) -> i32;
-        fn Process32NextW(h_snapshot: HANDLE, entry: *mut ProcessEntry32W) -> i32;
-        fn GetCurrentProcessId() -> u32;
-    }
-
-    /// Put the host's child processes whose executable is `name` into one
-    /// job that dies with its handle. Everything they start afterwards
-    /// inherits it. Returns the handle, or `None` when the system refused.
-    pub fn adopt(name: &str) -> Option<isize> {
-        let wanted = name.to_ascii_lowercase();
-        let wanted_exe = format!("{wanted}.exe");
-        // SAFETY: plain calls into kernel32. Every handle is checked, and
-        // each one this function opens is closed before it returns.
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return None;
-            }
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let configured = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                std::mem::size_of_val(&limits) as u32,
-            );
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if configured == 0 || snapshot.is_null() || snapshot as isize == -1 {
-                if snapshot as isize != -1 && !snapshot.is_null() {
-                    CloseHandle(snapshot);
-                }
-                CloseHandle(job);
-                return None;
-            }
-            let me = GetCurrentProcessId();
-            let mut entry: ProcessEntry32W = std::mem::zeroed();
-            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-            let mut more = Process32FirstW(snapshot, &mut entry);
-            while more != 0 {
-                if entry.th32_parent_process_id == me {
-                    let file = String::from_utf16_lossy(&entry.sz_exe_file);
-                    let file = file.trim_end_matches('\0').to_ascii_lowercase();
-                    if file == wanted || file == wanted_exe {
-                        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, entry.th32_process_id);
-                        if !process.is_null() {
-                            AssignProcessToJobObject(job, process);
-                            CloseHandle(process);
-                        }
-                    }
-                }
-                more = Process32NextW(snapshot, &mut entry);
-            }
-            CloseHandle(snapshot);
-            Some(job as isize)
-        }
-    }
-
-    /// Kill whatever is still in the job and close it.
-    pub fn close(job: isize) {
-        // SAFETY: the handle came from `adopt` and is closed exactly once.
-        unsafe {
-            CloseHandle(job as HANDLE);
-        }
-    }
-}
-
 /// What the process started, torn down in reverse order of creation: the
 /// device first, then the panel, then the event pump and its sink. Dropping
 /// the guard tears everything down as well, so an early return cannot leave a
@@ -1926,19 +1826,12 @@ struct Started {
     panel: Option<PanelServer>,
     pump: Option<SinkPump>,
     sink: Option<Arc<JsonlSink>>,
-    /// Job object holding the device process tree, if the system gave one.
-    device_job: Option<isize>,
 }
 
 impl Started {
     fn close(&mut self) {
         if let Some(device) = self.device.take() {
             device.shutdown();
-        }
-        #[cfg(windows)]
-        if let Some(job) = self.device_job.take() {
-            // Whatever the adapter did not manage to close goes with it.
-            device_job::close(job);
         }
         if let Some(mut panel) = self.panel.take() {
             panel.shutdown();
@@ -2860,10 +2753,6 @@ fn run(args: Args) -> i32 {
         Ok(device) => {
             let device = Arc::new(device);
             started.device = Some(device.clone());
-            #[cfg(windows)]
-            if let Some(name) = Path::new(&prepared.node).file_name().and_then(|name| name.to_str()) {
-                started.device_job = device_job::adopt(name);
-            }
             device
         }
         Err(error) => {
