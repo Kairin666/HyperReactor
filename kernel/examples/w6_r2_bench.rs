@@ -11,6 +11,7 @@
 //! This is a single non-interleaved run: use it as an order-of-magnitude check,
 //! not as a controlled before/after comparison. Run:
 //!   cargo run --offline --all-features --example w6_r2_bench -- [samples]
+//! Omit the argument for 60 commits per mode. A supplied count must be positive.
 use hyperreactor_kernel::{
     archive_host::{ArchiveHost, RoundRef},
     inference::Protocol,
@@ -100,8 +101,36 @@ fn bench(label: &str, mut host: ArchiveHost, samples: usize) {
     }
 }
 
+fn parse_samples(mut args: impl Iterator<Item = String>) -> Result<usize, &'static str> {
+    const USAGE: &str = "usage: w6_r2_bench [positive sample count]";
+    let Some(value) = args.next() else {
+        return Ok(60);
+    };
+    let samples = value.parse::<usize>().map_err(|_| USAGE)?;
+    if args.next().is_some() || samples == 0 || samples > isize::MAX as usize / size_of::<f64>() {
+        return Err(USAGE);
+    }
+    Ok(samples)
+}
+
+#[test]
+fn only_an_omitted_count_uses_the_default() {
+    let parse = |args: &[&str]| parse_samples(args.iter().map(|arg| arg.to_string()));
+    assert_eq!(parse(&[]), Ok(60));
+    assert_eq!(parse(&["1"]), Ok(1));
+    assert_eq!(parse(&["200"]), Ok(200));
+    for invalid in ["", "0", "-1", "abc", "1.5", "18446744073709551616"] {
+        assert!(parse(&[invalid]).is_err(), "{invalid:?}");
+    }
+    assert!(parse(&[&usize::MAX.to_string()]).is_err());
+    assert!(parse(&["1", "2"]).is_err());
+}
+
 fn main() {
-    let samples: usize = std::env::args().nth(1).and_then(|value| value.parse().ok()).unwrap_or(60);
+    let samples = parse_samples(std::env::args().skip(1)).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(2);
+    });
     let ephemeral = ArchiveHost::ephemeral().expect("ephemeral archive");
     bench("ephemeral", ephemeral, samples);
     let durable = std::env::temp_dir().join(format!("hyperreact-w6-r2-bench-{}.sqlite", std::process::id()));
