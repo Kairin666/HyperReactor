@@ -199,11 +199,25 @@ impl Turn {
 /// most 64 KiB per string, at most 16 levels of nesting. The outermost
 /// container is the first level, as in the grammar's own depth count.
 pub(crate) fn payload_within_limits(value: &Value) -> bool {
-    if serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
-        > crate::contract::MAX_PATCH_BYTES
-    {
-        return false;
+    struct LimitCounter {
+        written: usize,
+        limit: usize,
     }
+    impl std::io::Write for LimitCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self.written.checked_add(buf.len()) {
+                Some(total) if total <= self.limit => {
+                    self.written = total;
+                    Ok(buf.len())
+                }
+                _ => Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn walk(value: &Value, level: usize) -> bool {
         match value {
             Value::String(text) => text.len() <= crate::contract::validate::MAX_TEXT,
@@ -218,7 +232,14 @@ pub(crate) fn payload_within_limits(value: &Value) -> bool {
             _ => true,
         }
     }
-    walk(value, 1)
+    if !walk(value, 1) {
+        return false;
+    }
+    let mut counter = LimitCounter {
+        written: 0,
+        limit: crate::contract::MAX_PATCH_BYTES,
+    };
+    serde_json::to_writer(&mut counter, value).is_ok()
 }
 
 /// Give a round the payload of a signal and the sender the kernel
@@ -1132,5 +1153,28 @@ mod tests {
         propagate_caller_evidence(&parent_late, &mut child_only, parent_late.evidence_generation());
         assert_eq!(child_only.evidence_deadline_us(), Some(T + 300 * MS));
         assert_eq!(child_only.evidence_generation(), Some(1));
+    }
+
+    #[test]
+    fn payload_within_limits_enforces_string_depth_and_total_wire_bounds() {
+        assert!(payload_within_limits(&serde_json::json!({"ok": [1, "hello"]})));
+
+        let too_long_str = Value::String("x".repeat(crate::contract::validate::MAX_TEXT + 1));
+        assert!(!payload_within_limits(&too_long_str));
+
+        // 16 levels is within MAX_JSON_DEPTH (16); 17 exceeds it.
+        let mut nested = Value::Null;
+        for _ in 0..crate::contract::tg::MAX_JSON_DEPTH {
+            nested = Value::Array(vec![nested]);
+        }
+        assert!(payload_within_limits(&nested));
+        assert!(!payload_within_limits(&Value::Array(vec![nested])));
+
+        // Multiple 32 KiB strings can stay under MAX_TEXT per element yet exceed MAX_PATCH_BYTES.
+        let chunk = "a".repeat(32 * 1024);
+        let at_limit = Value::Array(vec![Value::String(chunk.clone()); 8]);
+        assert!(!payload_within_limits(&at_limit)); // quotes + brackets exceed 256 KiB
+        let under_limit = Value::Array(vec![Value::String(chunk); 7]);
+        assert!(payload_within_limits(&under_limit));
     }
 }
