@@ -1,0 +1,195 @@
+# 2026-12-29 · Linux 适配盘点与验证交接
+
+[测试入口](../TESTING.md) · [路线图](../../ROADMAP.md) · [单命令验证脚本](../../scripts/verify-linux-portability.sh)
+
+**证据等级。** 本报告先在 `main` `3ec81e0d` 上做只读盘点，再把五条已存在的 `origin/codex/linux-*` 分支合入本地 `dsh/linux-portability`，在 Windows 11 的 WSL2 Ubuntu 22.04.5 上做 Linux 用户态的编译和测试。它是 WSL2 实测，不是 Linux 真机、Debian 净室或 GitHub CI 的通过声明。所有实测均为本地合成输入，不使用账号、密钥或付费端点。
+
+## 结论
+
+- **没有找到这五条分支的 PR 或 CI 证据。** `gh api repos/s772Au/HyperReactor/pulls?state=all&head=s772Au:<branch>` 五条均返回 `[]`；每个 head 的 `commits/<sha>/check-runs` 与 `actions/runs?head_sha=<sha>` 的 `total_count` 均为 0，`gh run list --branch <branch>` 也为空。当时的 `Core checks` 只由 push `main`、`pull_request` 和 `workflow_dispatch` 触发；只推分支不会产生运行。`main` `3ec81e0d` 自己的 push 运行成功（[run 52538518379](https://github.com/s772Au/HyperReactor/actions/runs/52538518379)），但它当时只有 `windows-latest`。
+
+- **当前 main 在 Linux 上并非全绿。** WSL2 上 `cargo check --locked --all-features --all-targets` 先在 `managed_lifecycle` 报 `E0432`（unresolved import `hyperreactor_kernel::managed`）；单独 `cargo check --test contract_slots` 有 17 个 `E0599`（`bound_triggers`、`retarget_allowed`、`retarget_program` 只在 `#[cfg(windows)]` 的 `managed.rs` 中定义）。另外 `w7_program_frames` 的 `a_program_with_view_and_no_capture_feed_reads_the_whole_latest_frame` 失败（`VIEW reads the latest published frame`），`w0_process` 的 `w0_3f_exit_refuses_panel_port_and_leaves_no_host_or_adapter_process` 失败（`the host process is in the external snapshot`）。`change_watch` 两条改动用例在本地 main 上也通过，它们的改动是抗时序的加固，不是此处复现的失败。
+
+- **77/102 与 `main` `3ec81e0d` 的 grep 行数一致，但严格计数是源码 77 行、测试 101 行 cfg 属性加 1 行文档注释。** 见下一节。
+
+- **建议采用已有五条分支的组合，而不是重写。** 五条分别可干净 merge 到 main；按 core-support → local-page-urls → frame-probe → browser-fixtures → w0-process-checks 的顺序五次 merge 也全部干净（本地 merge commits `ed613270`、`075301c6`、`561d9fb3`、`6354a515`、`4c293127`）。本分支已包含这些合并，并新增本报告、单命令验证脚本与一小段 Linux CI 接线。未 push、未创建 PR。
+
+- **合并后的 WSL2 结果：** `cargo check --all-features --all-targets` 通过；`npm test` 30 个测试结果行合计 1201 passed / 0 failed；`contract_slots` 15/15、`w0_process` 8/8、`w7_program_frames` 3/3。**缺口：** 没有 `/usr/bin/chromium`，浏览器适配器与 7 个 Chromium host-process 检查没有运行；`acceptance_strict`、`acceptance_wave2` 与 release 的 resident 用例没有运行；Windows 回归没有运行；WSL2 的 Node 是 22.23.1 而不是文档要求的 24。
+
+## 1 · 分支、PR 与 CI 记录
+
+| 分支（`origin/codex/linux-…`） | head | merge-base | 领先 / 落后 main | 提交 | 文件 | 关联 PR | check-runs / workflow runs | 已并入 main？ |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `linux-core-support` | `a827105e` | `09fe66b5` | +1 / −5 | 1 | 7 | 无 | 0 / 0 | 否 |
+| `linux-local-page-urls` | `2b8576cf` | `fb70c797` | +1 / −4 | 1 | 6 | 无 | 0 / 0 | 否 |
+| `linux-frame-probe` | `a9c9bd29` | `fb70c797` | +1 / −4 | 1 | 1 | 无 | 0 / 0 | 否 |
+| `linux-browser-fixtures` | `dca523e0` | `fb70c797` | +4 / −4 | 4 | 10 | 无 | 0 / 0 | 否 |
+| `linux-w0-process-checks` | `755f86ec` | `fb70c797` | +3 / −4 | 3 | 6 | 无 | 0 / 0 | 否 |
+
+核对方法：`git ls-remote origin 'refs/heads/codex/linux-*'` 的五个 head 与本地 remote-tracking ref 一致；`git rev-list --count main..origin/<branch>` 得出领先数；`git merge-base main origin/<branch>` 得出 merge-base；`main` 为 `3ec81e0da23f1aa3dcde5cafa7da24ded7cc26be`。逐条 `git merge-tree --write-tree main origin/<branch>` 均 exit 0；另在临时隔离 clone 中按上述顺序实际 `git merge --no-ff` 五次，全部 exit 0。
+
+PR 与 CI：GitHub API 的 pulls（state=all，按 head=`s772Au:<branch>`）、repository PR 列表、`commits/<head>/check-runs`、`actions/runs?head_sha=<head>` 均无记录。`.github/workflows/ci.yml` 原先的触发条件只包含 push `main`、`pull_request`、`workflow_dispatch`，因此“零运行”不代表测试通过 —— 这些分支没有任何 CI 结果可引用。
+
+## 2 · `cfg(windows)` 实测统计（只统计 `main` `3ec81e0d`）
+
+复核命令：
+
+```sh
+git grep -n -E 'cfg.*windows' 3ec81e0d -- kernel/src kernel/tests
+```
+
+**grep 行数：`kernel/src` = 77，`kernel/tests` = 102。** 与用户给的 77/102 相符。逐行拆分如下：
+
+| 形式 | `kernel/src` 行数 | `kernel/tests` 行数 |
+| --- | ---: | ---: |
+| `#[cfg(windows)]` | 62 | 94 |
+| `#[cfg(not(windows))]` | 12 | 6 |
+| `#[cfg(all(test, windows…))]`（3 条：all(test,windows) ×2；all(test,windows,feature="browser-host") ×1） | 3 | 0 |
+| 文件级内部属性 `#![cfg(windows)]`（`isolation_untrusted.rs:8`） | 0 | 1 |
+| 文档注释中提及 `#[cfg(windows)]`（`managed_lifecycle.rs:4`） | 0 | 1 |
+| **合计** | **77** | **102** |
+
+因此精确的 cfg 属性行数是 **77 / 101**；tests 的第 102 行是文档注释。`kernel/src` 与 `kernel/tests` 中没有 `cfg!(windows)`、`cfg_attr(…windows…)`、`cfg(any(…windows…))` 或 `cfg(target_os = "windows")` 的其他写法（`cfg(target_os="linux"|"unix")` 也不存在）。
+
+> 合入五条分支后，`kernel/src` 仍是 77 行；`kernel/tests` 变成 128 行（core-support 给 `managed_lifecycle.rs` 中原先无门控的 Windows-only helper/test 补了 `#[cfg(windows)]`，其他分支补了少量 `cfg(not(windows))`/`cfg(target_os="linux")`）。上面的 77/102 是 `main` 基线的口径。
+
+### 2.1 `kernel/src`：按功能分类（77 行 / 12 文件）
+
+| 类别 | 文件 · 行数 | 门控的具体内容 | 行号（main） |
+| --- | --- | --- | --- |
+| A · 隔离与受管 worker 的核心边界 | `lib.rs` 7 | `pub mod isolation`、`pub mod managed`（928/930）；`Slot.stop` 及 cancel 中的 stop 请求（329/405）；`Kernel.program_mappings` 字段与初始化（473/512）；`register` 重置 stop（584） | 329, 405, 473, 512, 584, 928, 930 |
+| A · 隔离与受管 worker 的核心边界 | `native.rs` 14 | Windows Job Object 的 `compile_constrained` / `compile_confined`、`label_low_mandatory`、staging、`win` 模块与测试；`toolchain` 的 crt-static 参数、`plain_win32_path`；非 Windows：普通 rustc 参数、no-op `label_low_mandatory`（3 条 `not(windows)`） | 52, 67, 83, 110, 237, 296, 332, 361, 365, 371, 391, 495, 1241, 1346 |
+| A · 隔离与受管 worker 的核心边界 | `wait.rs` 10 | Windows `WaitOnAddress` 原生等待后端与 native 状态；`not(windows)` 走 condvar 回退（198/294/339） | 164, 192, 198, 253, 294, 330, 335, 339, 349, 433 |
+| A · 隔离与受管 worker 的核心边界 | `adapter/stdio.rs` 2 | `CREATE_NO_WINDOW` 常量与 `CommandExt::creation_flags` | 30, 668 |
+| B · 受管 worker 的帧、信号与 ROI | `host/program.rs` 6 | `PublishedFrame.decoded`、`managed_pixels`、`ManagedRunner` 及 `ProgramRunner` impl、`cfg(all(test, windows, feature="browser-host"))` 单测 | 174, 241, 2388, 2393, 2415, 2543 |
+| B · 受管 worker 的帧、信号与 ROI | `signals.rs` 8 | `FrameBody::Detached`、`pool_argument` / `detach_pool_argument`、`attach_managed_input`、`authorized_tile`、managed attach 单测 | 27, 36, 45, 139, 150, 340, 579, 954 |
+| B · 受管 worker 的帧、信号与 ROI | `frames.rs` 9 | `program_roi` / `ProgramMappings`（4/6）、`Frame::from_parts`（155）、Windows `RemoteFrame`/共享内存 `Pixels`/`win` 模块（360–364, 616 测试）；`not(windows)`：堆上 `Pixels`（341/343） | 4, 6, 155, 341, 343, 360, 362, 364, 616 |
+| B · 受管 worker 的帧、信号与 ROI | `roi.rs` 1 | `Roi::intersection`（tile 重组） | 73 |
+| C · 浏览器受管 worker 与主机入口 | `browser.rs` 8 | `worker` 模块（7）、`Command::Program`（57）、`service` 字段（183）、lane service 构造（384）与命令处理（1018/1023）；`not(windows)` 对 Program lane 的拒绝（394） | 7, 57, 183, 384, 394, 459, 1018, 1023 |
+| C · 浏览器受管 worker 与主机入口 | `bin/hr-host.rs` 8 | console 控制事件与安装（462, 2887）、`managed_host` 模块（1012）、`device_job`（1780, 1893）、Windows node basename 检查（2818）、managed 启动分支（2850）；`not(windows)` 的 fail-closed 拒绝（2863） | 462, 1012, 1780, 1893, 2818, 2850, 2863, 2887 |
+| D · 平台探针与存活检测回退 | `host/testing.rs` 2 | `machine_load` 用 WMI 读整机负载（1965）；非 Windows 返回 `None`（1987） | 1965, 1987 |
+| D · 平台探针与存活检测回退 | `checkpoint.rs` 2 | `process_alive` 的 Win32 实现（1158）；`not(windows)` 替代实现（1183） | 1158, 1183 |
+| **合计** | **12 文件 · 77 行** | `#[cfg(windows)]` 62 + `not(windows)` 12 + `all(test,windows…)` 3 | |
+
+归类口径：A=隔离、Job Object、Wait 后端和 Windows 专属控制台/进程标志（33 行：7+14+10+2）；B=受管 worker 的帧、信号、ROI 与内存映射（24 行：6+8+9+1）；C=浏览器 worker 与主机启动入口（16 行：8+8）；D=机器负载/进程存活这类已有非 Windows 回退的平台探针（4 行：2+2）。正门控 65 行（62+3），反向门控 12 行。
+
+### 2.2 `kernel/tests`：按功能分类（102 行 / 11 文件）
+
+| 类别 | 文件 · 行数 | 说明 | 行号（main） |
+| --- | --- | --- | --- |
+| E · Windows 受管 worker 生命周期与部署用例 | `managed_lifecycle.rs` 43 | Windows worker 生命周期/看门狗/配额等测试与 helper 全部 `#[cfg(windows)]`；Linux 只运行 `sha256_matches_known_vectors`（1 个测试） | 548, 568, 589, 623, 649, 720, 763, 801, 861, 900, 932, 963, 990, 1050, 1121, 1196, 1280, 1340, 1394, 1429, 1445, 1494, 1526, 1559, 1589, 1595, 1601, 1616, 1648, 1702, 1758, 1809, 1830, 1856, 1878, 1902, 1919, 1942, 1962, 1986, 2046, 2160, 2181 |
+| E · Windows 受管 worker 生命周期与部署用例 | `host_program.rs` 6 | managed ROI / exclusive / relay 测试与 helper | 3666, 3672, 3678, 3684, 3690, 3708 |
+| E · Windows 受管 worker 生命周期与部署用例 | `verify_resident.rs` 6 | managed worker 源码常量与 `managed_in_process` / `hr_host_process` 模块 | 1511, 1526, 1543, 1560, 1579, 2442 |
+| E · Windows 受管 worker 生命周期与部署用例 | `programs.rs` 2 | 可信源码部署测试 | 92, 164 |
+| F · Windows 进程快照、进程树与等待后端用例 | `host_process.rs` 26 | `#[cfg(windows)]` 24：PowerShell WMI 进程快照、`taskkill`、创建标志、7 个 managed 用例与 helper；`not(windows)` 2：空进程列表回退与 creation_flags 忽略 | 224, 241, 246, 351, 414, 419, 620, 1096, 1450, 1475, 1494, 1535, 1558, 1595, 1641, 1769, 1883, 2028, 2165, 2206, 2249, 2256, 2263, 2270, 2277, 2411 |
+| F · Windows 进程快照、进程树与等待后端用例 | `wait.rs` 7 | WaitOnAddress 原生行为与句柄关闭用例；`not(windows)` 断言 Condvar 后端 | 35, 520, 539, 570, 595, 638, 662 |
+| F · Windows 进程快照、进程树与等待后端用例 | `acceptance_strict.rs` 3 | `taskkill` 树杀（494）、PowerShell 进程快照（554）、`not(windows)` 空回退（553） | 494, 553, 554 |
+| F · Windows 进程快照、进程树与等待后端用例 | `acceptance_wave2.rs` 1 | `kill_tree` 里的 `taskkill` | 351 |
+| F · Windows 进程快照、进程树与等待后端用例 | `w0_process.rs` 5 | Windows PowerShell 进程表 / `processes` helper（3 条）；`not(windows)` 空回退（2 条） | 355, 428, 460, 1743, 1765 |
+| G · 平台专属单测 | `obs.rs` 1 | Windows 文件锁下 JSONL 备份用例（`#[cfg(windows)]`） | 1053 |
+| H · 整个测试 crate 的 Windows 限制 | `isolation_untrusted.rs` 1 | 文件级 `#![cfg(windows)]`，Windows 隔离语义的未受信执行用例在 Linux 完全不编译 | 8 |
+| — · 文档注释提及 | `managed_lifecycle.rs` 1 | 不是属性：doc 里的 `#[cfg(windows)]` 字样 | 4 |
+| **合计** | **11 文件 · 102 行** | 属性 101（94 `#[cfg(windows)]` + 6 `not(windows)` + 1 `#![cfg(windows)]`）+ 注释 1 | |
+
+归类口径：E=受管 worker 生命周期/部署用例（57 行：43+6+6+2）；F=进程快照、进程树、等待后端与验收辅助（42 行：26+7+3+1+5）；G=平台专属文件锁单测（1）；H=整文件 Windows 限制（1）；另有 1 行文档注释。正门控（`#[cfg(windows)]` 94 + 文件级 1）95 行，反向门控 6 行。
+
+### 2.3 分类读法（要点）
+
+- **真正“Linux 上不提供、必须 fail-closed”的功能** 集中在 A/B/C：Windows 受管 worker 的 Job Object 隔离、共享内存帧映射、受管 worker 生命周期与 Windows 服务；Linux 的 `hr-host` 在 `programs.managed` 出现时仍打印 `managed programs need Windows` 并退出 `EXIT_CONFIG`（`hr-host.rs:2863` 的 `not(windows)` 分支），本分支没有放宽它。`isolation` 与 `managed` 模块仍是 `#[cfg(windows)]`。
+- **D 与 F 中的 `not(windows)` 是已有回退路径**：如 `checkpoint::process_alive`、`wait` 的 Condvar、`frames` 的堆 `Pixels`、`host/testing::machine_load` 返回 `None`。五条分支只给 Linux 增加了进程组/pgrep 检查与测试夹具，不改变隔离策略。
+- 其余受管相关项在 Linux 上直接不参与编译，因此不会变成“先放行再拒绝”的半实现。
+
+## 3 · 五条分支的覆盖、改动与实测
+
+### 3.1 `codex/linux-core-support`（a827105e，merge-base 09fe66b5，1 提交 / 7 文件）
+
+- 把 `Slot::routes_to`、`RoutingPlan`、`ContractMove`、`Kernel::{retarget_allowed, retarget_program, prepare_routes, commit_routes, bound_triggers}` 从 `#[cfg(windows)]` 的 `kernel/src/managed.rs` 原样搬到新增的无条件 `kernel/src/routing.rs`，`lib.rs` 加 `mod routing`。这是 `contract_slots` 可在 Linux 编译的关键，不是放宽 managed 隔离。
+- `managed_lifecycle.rs` 给 Windows-only import、fixture、helper、测试逐项加 `#[cfg(windows)]`，把 `Sha256` / `hex` / `sha256` / `sha256_file` 等纯哈希接口留在跨平台区；Linux 上该 suite 只剩 `sha256_matches_known_vectors`。
+- `change_watch.rs` 增加 `advance_with_frames`，两处 `advance_ms` 改为等脚本化帧 `requests == replies` 后再推进（`saturated_shared_watcher…`、`a_waiting_change_coalesces…`）。
+- `.github/workflows/ci.yml` 的 `core` 增加 `windows-latest` + `ubuntu-latest` 矩阵、给 contract 检查加 `--test contract_slots`、Linux 单独跑 `managed_lifecycle`；`docs/TESTING.md` 增加 Linux 段落。
+- **实测：** 该 head 单独 `cargo check --all-features --all-targets` 在 WSL2 通过（37.38s）；合并后 `contract_slots` 15/15、`managed_lifecycle` 1/1、两条 `change_watch` 1/1。
+- **缺口：** 分支自身没有 CI 运行。两条 `change_watch` 在我们这里的 main 上也通过，所以在本机没有复现出它们修复的失败，只能确认改动后仍通过。
+
+### 3.2 `codex/linux-local-page-urls`（2b8576cf，merge-base fb70c797，1 提交 / 6 文件）
+
+- 新增 `kernel/src/adapter/file_url.rs` 与导出 `adapter::local_file_url`：Unix 按 `OsStr` 原始字节 percent-encode（空格、`#`、`%`、`?`、`\`、非 UTF-8 都保留/转义为原文件名语义），Windows 仍走 `to_string_lossy().replace('\\', "/")` 及 `//?/` 处理。
+- `hr-host.rs` 的 `page_url`、`host/testing.rs` 的性能夹具、`host_process.rs` 的 `the_documented_example_runs` 改用该函数；`docs/CONFIG.md` 说明本地文件 URL 写法；新增 `#[cfg(all(test, unix))]` 与 `#[cfg(unix)]` 的 `host_process` 边界测试（用 Node `pathToFileURL` 对照）。
+- **实测：** `--lib file_url` 2/2，`host_process local_page_url_preserves_unix_file_names_at_the_adapter_boundary` 1/1 通过。
+- **缺口：** 未单独编译该分支；其三个 `#[cfg(unix)]` 测试在 Windows 不会运行（预期）。
+
+### 3.3 `codex/linux-frame-probe`（a9c9bd29，merge-base fb70c797，1 提交 / 1 文件）
+
+- `w7_program_frames.rs` 的 `probe_once` 改为先循环 `host.step(NOW)`（最多 500 次、每次 sleep 1ms）直到 `host.scene().observed`，断言场景已观察且 epoch 与 frame 的一致，再 `publish_in_scene(frame, generation)`；后续 500 步用同一个 frame 与 generation。它修的是 Linux 上程序可能在第一次 device scene reply 前运行、旧 epoch 帧被正确拒绝的时序。
+- **实测：** main 上该 suite 2 passed / 1 failed（`a_program_with_view_and_no_capture_feed_reads_the_whole_latest_frame` panel `VIEW reads the latest published frame`）；合并后 3/3 通过。
+- **缺口：** 仅改了测试夹具，没有业务代码变化；未在 Windows 重跑（它保留 `.scene` 与 generation 的语义断言）。
+
+### 3.4 `codex/linux-browser-fixtures`（dca523e0，merge-base fb70c797，4 提交 / 10 文件）
+
+- `browser/adapter.mjs` 仅在 `process.platform === "linux" && channel === "system-chromium"` 时显式 `executablePath: "/usr/bin/chromium"`（临时与持久 profile 都传），其余 channel 仍由 Playwright 解析；不自动切换浏览器。`adapter-launch.test.mjs`（新增）检查 `--channel system-chromium` 的 hello/bye（无 `/usr/bin/chromium` 时 skip）。
+- `adapter.test.mjs` 增加 `HRT_TEST_SYSTEM_CHROMIUM=1` 模式：在 `127.0.0.1` 临时端口 serve 3 个固定本地 HTML，适配器用 `--channel system-chromium`；并加强进程退出/待决请求拒绝、启动错误诊断、键盘日志不推走拖拽目标等测试。`adapter-fixture.html` 固定 `#keys-out` 高度。
+- `package.json` 新增 `test:adapter:linux`、`test:host-process:linux`；`kernel/tests/fixtures/capture_browser.rs` 为 7 个 host-process 用例在 `HRT_TEST_SYSTEM_CHROMIUM=1` 时把 device 改成 `about:blank` + system-chromium，不改其他需要页面内容/导航/点击的用例；`host_process.rs` 对应改用 `viewport_config`，对 `programs.managed` 在非 Windows 期望 `managed programs need Windows`；`recovery_operator_contract.rs` 同样改 viewport。`docs/ADAPTER-PROTOCOL.md`、`docs/TESTING.md` 有说明。
+- **实测：** 无。WSL2 没有 `/usr/bin/chromium`；`node --test browser/adapter-launch.test.mjs` 的可用性判断会 skip。
+- **缺口：** 这一支的浏览器行为完全没有本地证据，也没有 CI；它改动最多（4 个提交/10 文件），风险最高。需要在有 system Chromium 的 Debian/Linux 上跑 `node --test browser/adapter-launch.test.mjs`、`npm run test:adapter:linux`、`npm run test:host-process:linux` 才可声称覆盖。
+
+### 3.5 `codex/linux-w0-process-checks`（755f86ec，merge-base fb70c797，3 提交 / 6 文件）
+
+- 新增 `kernel/tests/fixtures/linux_group.rs`（`process_group(0)` / `pgrep --pgroup`）与 `linux_pids.rs`（带 fail-closed 的 `pgrep` helper：只有 status 1 + 空输出才算“无成员”，否则断言失败）。`w0_process.rs` Linux：`linux_snapshot(host_pid)` 读 `/proc/<pid>/status` 的 `NSpgid`、`exe`、`cmdline`；用私有进程组验证残留；`node_processes` 保留 Windows 路径；非 Windows/Linux 仍空回退。`acceptance_strict.rs` 的 `leftover_processes` 在 Linux 用 `linux_group::members(host_pid)`。`host_process.rs` 新增 `live_devices(marker)`（`pgrep --full /<marker>/` + `/proc/<pid>/exe` basename）与 Linux 并发 profile 隔离测试。`docs/TESTING.md` 增加 Linux `pgrep`/procfs 说明。
+- **实测：** main 上 `w0_3f_exit_refuses_panel_port_and_leaves_no_host_or_adapter_process` 失败（`the host process is in the external snapshot`）；合并后 `w0_process` 8/8 通过（32.33s，`--test-threads=1`），包含 `linux_snapshot_tracks_a_surviving_group_member_without_counting_a_parallel_run`。
+- **缺口：** `acceptance_strict`（resident）与 `acceptance_wave2` 只改了辅助函数，没有在本环境执行；它们需要 release build 且时间较长。
+
+## 4 · 本分支的合并与实测记录
+
+本地 `dsh/linux-portability`（从 `main` `3ec81e0d`）的合并先后：`core-support` → `local-page-urls` → `frame-probe` → `browser-fixtures` → `w0-process-checks`（五个 `--no-ff` merge commits，父提交与上游 head 完整保留）。之后本分支追加：本报告、[scripts/verify-linux-portability.sh](../../scripts/verify-linux-portability.sh)、`.github/workflows/ci.yml` 的 Linux 扩展步骤（见下）。
+
+**环境（WSL2，仅作 Linux 用户态证据）：** Ubuntu 22.04.5 LTS x86_64，Linux 6.6.114.1-microsoft-standard-WSL2，rustc/cargo 1.99.1，gcc 10.5.0，node v22.23.1，npm 10.9.8，pgrep（procps），`/usr/bin/chromium` 不存在。**未使用 Linux 真机或 Debian 机器。**
+
+| 检查（合并后的工作树） | 结果 |
+| --- | --- |
+| `cargo check --locked --manifest-path kernel/Cargo.toml --all-features --all-targets` | 通过（40.92s，0 error） |
+| `cargo test … --all-features --test contract_slots` | 15 passed / 0 failed |
+| `cargo test … --all-features --test managed_lifecycle` | 1 passed / 0 failed（Windows-only 部分按 cfg 不编译） |
+| `cargo test … --all-features --test w7_program_frames` | 3 passed / 0 failed |
+| `cargo test … --all-features --test change_watch saturated_shared_watcher_keeps_the_waiting_peer_ahead_of_newer_changes` | 1 passed |
+| `cargo test … --all-features --test change_watch a_waiting_change_coalesces_without_recharging_and_rechecks_burst_or_revoke` | 1 passed |
+| `cargo test … --all-features --lib file_url` | 2 passed |
+| `cargo test … --all-features --test host_process local_page_url_preserves_unix_file_names_at_the_adapter_boundary` | 1 passed |
+| `cargo test … --all-features --test w0_process -- --test-threads=1` | 8 passed / 0 failed（32.33s） |
+| `npm ci --ignore-scripts --no-audit --no-fund && npm test` | 30 个 `test result: ok` 行，合计 1201 passed / 0 failed，退出 0 |
+
+**没有运行 / 不能算通过的部分：** 任何需要 `/usr/bin/chromium` 的适配器或 host-process 测试；`acceptance_strict` 与 `acceptance_wave2`；`npm run test:resident`；`npm run test:browser` / `npm run test:ring2`；Windows 测试套件；任何 GitHub Actions 运行；任何 Debian 机器。WSL2 的 Node 版本低于文档要求的 24。
+
+## 5 · 本分支追加的最小 CI 接线
+
+`.github/workflows/ci.yml` 在 core-support 已有的 `ubuntu-latest` 矩阵上新增仅 Linux 的 `Check Linux process shutdown and frame fixtures` 步骤，依次运行：
+
+```sh
+cargo test --locked --manifest-path kernel/Cargo.toml --all-features --test w7_program_frames
+cargo test --locked --manifest-path kernel/Cargo.toml --all-features --test host_process local_page_url_preserves_unix_file_names_at_the_adapter_boundary
+cargo test --locked --manifest-path kernel/Cargo.toml --all-features --test w0_process -- --test-threads=1
+```
+
+这三组都在上面的 WSL2 实测中通过，且不需要 Chromium。这样 Linux CI 不只覆盖 `cargo check`、`contract_slots`、`managed_lifecycle` 和 `npm test`，也覆盖了 W7 场景探针、Unix 文件 URL 边界与 W0 进程组关闭检查。**这只是在本地 YAML 中接线，尚未在 GitHub 上执行。** 浏览器夹具仍未接入 CI：它依赖 `/usr/bin/chromium`，本环境没有，无法验证。
+
+## 6 · Debian Codex 的一轮验证
+
+在包含本分支的检出的仓库根目录执行单条命令（脚本会自动定位仓库根）：
+
+```sh
+bash scripts/verify-linux-portability.sh
+```
+
+脚本不安装系统包、不需要账号/密钥、不调用模型。先决条件（Debian）：`sudo apt-get install -y build-essential pkg-config libssl-dev procps git`、stable Rust（rustup）、Node.js 24（文档要求；低于 24 只警告，WSL2 22.23.1 上 `npm test` 通过）、以及挂载的 `/proc`。首次需要访问 Cargo 与 npm registry。
+
+脚本依次：0 环境自检 → 1 `cargo check` 全特性全目标 → 2 `contract_slots` → 3 `managed_lifecycle` → 4 `w7_program_frames` → 5 两条 `change_watch` → 6 `file_url` 单测与 `host_process` Unix URL 边界 → 7 `w0_process` 单线程 → 8 `npm ci` + `npm test` → 若 `/usr/bin/chromium` 可执行，再跑 `HRT_TEST_SYSTEM_CHROMIUM=1 node --test browser/adapter-launch.test.mjs`、`npm run test:adapter:linux`、`npm run test:host-process:linux`；否则明确打印 `SKIPPED`（不可算作通过）。
+
+**报告期望：** 最后一行 `All non-skipped checks finished. SKIPPED lines, if any, are not passes.`；若没有 Chromium，必须把 `SKIPPED: /usr/bin/chromium is not executable` 原样带入结论。若任一步失败，`set -euo pipefail` 会让脚本非零退出并保留失败命令的日志。
+
+**本次 WSL2 预演：** 已在合并后的副本上用同一脚本从 step 0 执行到 `done`，`SCRIPT_EXIT=0`；日志有 38 个 `test result: ok` 行、合计 1233 passed / 0 failed（含前面逐项与 `npm test` 的重复计数），唯一跳过的是 `/usr/bin/chromium` 的浏览器步骤。仍是 WSL2，不是 Debian 机器或 CI。
+
+## 7 · 阻塞项与建议
+
+1. **PR/CI 为空是当前最大阻塞。** 五条分支都没有 PR/CI；建议 lead 复核本分支后由 lead 推送并建 PR（本分支已含五条上游 head 的 merge 与本地追加）。`Core checks` 的自动矩阵（`windows-latest` + `ubuntu-latest`）在 PR 上才会首次运行；Ubuntu 运行结果出来前不要把本报告当作 CI 通过。
+2. **浏览器夹具未验证。** 这是唯一一个完全没跑的较大改动面；需在安装了 system Chromium（`/usr/bin/chromium`）的 Debian 上运行第 3.4 节的三条命令，或在 CI runner 上安装/指向 system Chromium。
+3. **未运行的重型 Linux 用例：** `acceptance_strict` 与 `acceptance_wave2` 的进程清理改动（W0 分支）只做了编译和 `w0_process` 的等价路径验证；`cargo test --release --test acceptance_strict -- --test-threads=1`（resident）应作为下一轮 Linux 验证。
+4. **环境限制：** 所有实测是 WSL2 Ubuntu 22.04.5，不是 Linux 真机/Debian；Node 22.23.1 而非文档的 24；Windows 回归没有在合并后重跑（CI 的 windows-latest 会覆盖 `cargo check` + `npm test` 等，但仍需 PR 运行）。
+5. **后续可选补丁：** 把 Linux 浏览器夹具接到 CI（需要先解决 runner 的 system Chromium 路径），或把 Windows/Linux 都格式化的 `acceptance_strict` 重型用例加入定期运行。当前不扩大范围。
