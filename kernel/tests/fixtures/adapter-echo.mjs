@@ -16,8 +16,11 @@
 //   --refuse-hello      exit with code 3 when hello arrives
 //   --heartbeat <path>  rewrite this file every 20 ms while the process lives
 //   --fail-start        report an estop, write one stderr line, exit with 1
+//   --linger-file PATH  start a helper holding PATH and both output pipes before hello
 import { parseArgs } from "node:util";
-import { writeFileSync } from "node:fs";
+import { openSync, writeFileSync, writeSync } from "node:fs";
+import { fork } from "node:child_process";
+import { once } from "node:events";
 
 const { values } = parseArgs({
   options: {
@@ -30,8 +33,32 @@ const { values } = parseArgs({
     "refuse-hello": { type: "boolean" },
     heartbeat: { type: "string" },
     "fail-start": { type: "boolean" },
+    "linger-file": { type: "string" },
+    "hold-file": { type: "string" },
   },
 });
+
+if (values["hold-file"]) {
+  const marker = openSync(values["hold-file"], "wx");
+  writeSync(marker, "ready");
+  process.send("ready");
+  process.disconnect();
+  // Bound the fixture's lifetime even when the parent fails to clean up.
+  await new Promise((resolve) => setTimeout(resolve, 10000));
+  writeSync(marker, "-expired");
+  process.exit(0);
+}
+if (values["linger-file"]) {
+  const helper = fork(new URL(import.meta.url), ["--hold-file", values["linger-file"]], {
+    stdio: ["ignore", "inherit", "inherit", "ipc"],
+    // Model a helper with its own lifetime. The adapter itself must not
+    // clean it up for us when it exits.
+    detached: true,
+    windowsHide: true,
+  });
+  await once(helper, "message");
+  helper.unref();
+}
 const readDelayMs = Number(values["read-delay-ms"] ?? 0);
 const pauseAfter = Number(values["pause-after"] ?? Infinity);
 const pauseMs = Number(values["pause-ms"] ?? 0);
@@ -199,6 +226,10 @@ async function evaluate(id, msg) {
       return;
     case "exit":
       process.exit(Number(args[0]) || 0);
+      return;
+    case "exit-after-flush":
+      // The last scene response must be in the pipe before the device exits.
+      process.stdout.write("", () => process.exit(7));
       return;
     default:
       break;
