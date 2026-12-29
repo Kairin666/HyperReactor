@@ -535,7 +535,7 @@ process.stdin.on("data", (chunk) => {
     let msg;
     try { msg = JSON.parse(line); } catch { continue; }
     if (msg.type === "hello") {
-      write({ id: msg.id, type: "hello", caps: { device: "probe", version: "1", ops: [], formats: [], scales: [], events: [] }, clock_ns: Number(process.hrtime.bigint()) });
+      write({ id: msg.id, type: "hello", caps: { device: "probe", version: "1", ops: [], formats: [], scales: [], events: [], engine: { channel: "probe", product: "Probe/1.0", version: "1.0" } }, clock_ns: Number(process.hrtime.bigint()) });
     } else if (msg.type === "bye") {
       write({ id: msg.id, type: "bye" });
       process.exit(0);
@@ -1017,6 +1017,27 @@ fn a_model_key_is_not_in_the_adapter_environment() {
     assert!(!env.contains_key("HRT_HOST_TEST_EXTRA") && !text.contains(other));
     assert!(!env.contains_key("HRT_HOST_TEST_KEY"), "the adapter inherited the key variable");
     assert!(!text.contains(secret), "the key value is in the adapter environment");
+    assert_no_leftovers(&dir);
+}
+
+#[test]
+fn the_summary_reports_the_engine_reported_in_hello_caps() {
+    let dir = TempDir::new("engine-summary");
+    let probe = dir.write("probe.mjs", PROBE_ADAPTER);
+    let mut config = base_config(&dir);
+    config["device"]["adapter"] = json!(text(&probe));
+    let path = config_path(&dir, &config);
+    let host = Running::start(&path, &["--self-test", "--panel-port", "0"], &[]);
+    let url = host.panel_url();
+    let (status, _) = post_estop(&url, Some("X-HRt-Estop: 1"));
+    assert_eq!(status, 200);
+    let finished = host.wait();
+    let summary = finished.summary();
+    assert_eq!(
+        summary["device"]["engine"],
+        json!({"channel": "probe", "product": "Probe/1.0", "version": "1.0"}),
+        "{summary}"
+    );
     assert_no_leftovers(&dir);
 }
 
