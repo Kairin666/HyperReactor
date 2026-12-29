@@ -2831,6 +2831,7 @@ fn run(args: Args) -> i32 {
         }
     }
 
+    let mut device_engine = Value::Null;
     let device: Arc<dyn hyperreactor_kernel::adapter::Device> = if args.recovery_check || args.operator_harness {
         // Diagnostic probes/harness: deterministic in-process recording device;
         // no browser/adapter process is started. The real Host, config, static
@@ -2855,8 +2856,14 @@ fn run(args: Args) -> i32 {
         clock.now_us(),
     ) {
         Ok(device) => {
+            let engine = hyperreactor_kernel::adapter::Device::caps(&device)
+                .raw
+                .get("engine")
+                .cloned()
+                .unwrap_or(Value::Null);
             let device = Arc::new(device);
             started.device = Some(device.clone());
+            device_engine = engine;
             device
         }
         Err(error) => {
@@ -3222,6 +3229,9 @@ fn run(args: Args) -> i32 {
         "rounds_aborted": rounds_aborted,
         "model_rounds": model_rounds,
         "model_requests": model_requests,
+        "device": {
+            "engine": device_engine,
+        },
         "model": {
             "rounds": model_rounds,
             "requests": model_requests,
