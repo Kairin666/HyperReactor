@@ -1106,6 +1106,13 @@ pub struct PreRoll {
     ready_readers: HashSet<Handle>,
     /// The next sampling instant of every continuous feed stream.
     live_due: HashMap<LiveKey, u64>,
+    /// The physical region the device reported for the newest accepted frame
+    /// of each continuous feed stream. An adapter snaps a capture request to
+    /// the device pixel grid, so this region can sit up to one device pixel
+    /// away from the requested ROI; live sampling matches the frames the
+    /// stream actually produced, just as prepared blocks sample the region
+    /// their own frames report.
+    live_region: HashMap<LiveKey, Roi>,
     /// The view reservation token whose plans are currently held, per Trigger.
     /// A token change drops every slot, snapshot, prepared block and ready block
     /// of the reserved `VIEW_FEED_ID` for that Trigger before re-planning.
@@ -1171,6 +1178,7 @@ impl PreRoll {
             ready: ReadyStore::new(ready_capacity),
             ready_readers: HashSet::new(),
             live_due: HashMap::new(),
+            live_region: HashMap::new(),
             view_seen: HashMap::new(),
             interactions: VecDeque::new(),
             last_pointer: None,
@@ -1208,6 +1216,7 @@ impl PreRoll {
         self.ready.invalidate(Invalidation::All);
         self.ready_readers.clear();
         self.live_due.clear();
+        self.live_region.clear();
         self.view_seen.clear();
         self.interactions.clear();
         self.last_pointer = None;
@@ -1263,6 +1272,18 @@ impl PreRoll {
                 keep
             })
             .collect();
+        self.live_region.retain(|key, _| {
+            let version_matches = host
+                .kernel()
+                .state(key.trigger)
+                .is_some_and(|state| state.version().get() == key.version);
+            let feed_known = key.feed == crate::prompt::VIEW_FEED_ID
+                || host
+                    .kernel()
+                    .config(key.trigger)
+                    .is_some_and(|config| config.capture.feeds.iter().any(|feed| feed.id == key.feed));
+            version_matches && feed_known
+        });
         let submitted = std::mem::take(&mut self.submitted);
         self.submitted = submitted
             .into_iter()
@@ -1466,6 +1487,8 @@ impl PreRoll {
         self.specs
             .retain(|key, _| !(key.trigger == trigger && key.feed == feed));
         self.live_due
+            .retain(|key, _| !(key.trigger == trigger && key.feed == feed));
+        self.live_region
             .retain(|key, _| !(key.trigger == trigger && key.feed == feed));
         let id: Arc<str> = Arc::from(feed_id.as_str());
         self.ready.invalidate(Invalidation::Feed { trigger, feed_id: id });
@@ -2420,6 +2443,12 @@ impl PreRoll {
         });
     }
 
+    /// Record the physical region the device reported for a frame accepted
+    /// for a live feed whose frames are stored outside the capture slots.
+    pub(crate) fn note_live_region(&mut self, trigger: Handle, version: u64, feed: u32, region: Roi) {
+        self.live_region.insert(LiveKey { trigger, version, feed }, region);
+    }
+
     /// Store the frame of a capture reply. The frame's timestamp is the real
 
     /// Store one raw capture reply from a change watcher into the shared frame
@@ -2704,6 +2733,15 @@ impl PreRoll {
         // give or take the snapping the adapter contract allows, never serves
         // the feed that asked for it.
         let inside = report.is_none_or(|report| snapped(slot.expected, report.region));
+        if slot.live
+            && inside
+            && let Some(report) = report
+        {
+            self.live_region.insert(
+                LiveKey { trigger: slot.trigger, version: slot.version, feed: slot.feed },
+                report.region,
+            );
+        }
         if let Some(report) = report
             && !inside
         {
@@ -2996,7 +3034,13 @@ impl PreRoll {
                 return None;
             }
         };
-        spec.roi = feed_geometry(feed).or(Some(viewport));
+        let live_key = LiveKey { trigger, version, feed: feed.id };
+        spec.roi = self
+            .live_region
+            .get(&live_key)
+            .copied()
+            .or_else(|| feed_geometry(feed))
+            .or(Some(viewport));
         let selection = self.timeline.select_at(&spec, anchor_us, now);
         let planned = selection.samples.len() + selection.missing.len();
         let filled = selection
