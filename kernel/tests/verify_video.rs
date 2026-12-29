@@ -3518,6 +3518,64 @@ fn a_program_running_before_any_frame_reads_none() {
     assert_eq!(fx.dev.captures(), 0, "a program without a capture feed captures nothing");
 }
 
+#[cfg(feature = "browser-host")]
+#[test]
+fn program_region_encoded_samples_stay_inside_the_grant_and_match_the_capture() {
+    for (format, allowed) in [("jpeg", true), ("png", true), ("png", false)] {
+        let grant = Roi::new(12, 16, 32, 32).unwrap();
+        let inside = Roi::new(16, 20, 8, 12).unwrap();
+        let outside = Roi::new(0, 0, 16, 16).unwrap();
+        let log: ProgLog = Arc::new(Mutex::new(Vec::new()));
+        let registry = probe_program(42, "probe", if allowed { inside } else { outside }, log.clone());
+        let plan = DevPlan {
+            encode: Some(if format == "png" { png_sample } else {
+                |_, frame| {
+                    frame.bytes = codec::encode_jpeg(&frame.bytes, frame.w, frame.h, 85).unwrap();
+                    frame.format = "jpeg".into();
+                }
+            }),
+            ..DevPlan::default()
+        };
+        let mut fx = Fixture::with_programs(
+            scene_with(128, 96, 1.0), plan, registry, log.clone(),
+            |config| config.device.capture_format = format.into(),
+        );
+        fx.register(0, frame_source_trigger());
+        // A slow reader sees the full viewport most recently published by the
+        // other Trigger. Both the implicit and the requested crop must be local.
+        let window = FeedWindow { range_ms: Some([-1_000, 0]), fps: Some(1.0), ..Default::default() };
+        let feed = feed_with_roi(5, (12, 16, 32, 32), window, &["raw"]);
+        fx.register(1, program_trigger(10_700, 1_000, 42, "probe", vec![feed]));
+        assert!(fx.run_until(1_500, |f| !f.log.lock().unwrap().is_empty()));
+        let probes = log.lock().unwrap();
+        let latest = probes[0].latest.as_ref().expect("only the granted pixels");
+        assert_eq!(probes[0].roi.is_some(), allowed);
+        let source = fx.host.preroll().timeline().frames().find(|f| f.id == latest.id).unwrap();
+        assert!(source.encoded);
+        assert_eq!((source.width, source.height), (128, 96));
+        let expected = codec::rgba8(source).unwrap();
+        let crop = probes[0].roi.as_ref().map(|frame| (frame, inside));
+        for (sample, region) in std::iter::once((latest, grant)).chain(crop) {
+            assert!(!sample.encoded);
+            assert_eq!(sample.geometry, region);
+            assert_eq!(sample.id, source.id);
+            assert_eq!(sample.captured_us, source.captured_us);
+            assert_eq!(sample.scene, source.scene);
+            assert_eq!(sample.sequence, source.sequence);
+            let (x, y) = region.desktop(0, 0).unwrap();
+            let (w, h) = region.dimensions();
+            assert_eq!((sample.width, sample.height), (w, h));
+            assert_eq!(sample.pixels.len(), (w * h * 4) as usize);
+            for row in 0..h {
+                let start = ((y as u32 + row) * 128 + x as u32) as usize * 4;
+                let offset = (row * w * 4) as usize;
+                let len = w as usize * 4;
+                assert_eq!(&sample.pixels[offset..offset + len], &expected[start..start + len]);
+            }
+        }
+    }
+}
+
 #[test]
 fn program_ctx_reads_the_latest_published_frame_and_crops_inside_it() {
     let log: ProgLog = Arc::new(Mutex::new(Vec::new()));
