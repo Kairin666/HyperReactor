@@ -10,6 +10,7 @@ description = "Trigger-based runtime for real-time and long-running agent tasks"
 base64 = { version = "0.22.1", optional = true }
 foldhash = "0.2.0"
 jpeg-encoder = { version = "0.7", optional = true }
+png = { version = "0.18.1", optional = true }
 rusqlite = { version = "0.44", features = ["bundled", "hooks", "limits"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,7 +25,7 @@ windows-sys = {version="0.61.2", features=["Win32_Foundation","Win32_System_Thre
 default = ["browser-host", "ureq"]
 ureq = ["dep:ureq"]
 sqlite = ["dep:rusqlite"]
-browser-host = ["sqlite","dep:zune-jpeg","dep:base64","dep:jpeg-encoder"]
+browser-host = ["sqlite","dep:zune-jpeg","dep:base64","dep:jpeg-encoder","dep:png"]
 
 [[bin]]
 name = "hr-host"
