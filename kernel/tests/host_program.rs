@@ -603,6 +603,209 @@ fn program_input_cleanup_tracks_actual_hold_and_explicit_release_receipts() {
     }
 }
 
+fn effect_receipt_world(body: ProgramBody, tune: impl FnOnce(&mut HostConfig)) -> (World, Handle) {
+    let worker = ProgramSpec::new(91, limits()).entry(EntrySpec {
+        name: "observe".into(),
+        access: Access::Exclusive,
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(body),
+    });
+    let mut world = World::build(vec![worker], tune);
+    let source = world.register(0, to_function(external("observe"), 91, "observe")).unwrap();
+    (world, source)
+}
+
+fn start_receipt_round(world: &mut World) {
+    let event = Event::ExternalChannel { channel: "observe".into() };
+    assert_eq!(world.host.deliver(event, world.clock.now()), 1);
+}
+
+#[test]
+fn program_device_receipts_survive_reverse_waits_without_event_history() {
+    use hyperreactor_kernel::{
+        checkpoint::DeviceOutcome::{Applied, Rejected, Uncertain},
+        host::{program::EffectReceipt, testing::ActScript},
+        tools::Status::{Failed, Success},
+    };
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let observed = answers.clone();
+    let (mut world, _) = effect_receipt_world(Arc::new(move |ctx| {
+        let mut tickets = Vec::new();
+        for x in [11, 12, 13] {
+            tickets.push(ctx.submit(Action::Move { x, y: 20, restore: false }).unwrap());
+        }
+        for ticket in tickets.into_iter().rev() {
+            let receipt = ctx.wait_effect_receipt(ticket).unwrap();
+            observed.lock().unwrap().push((ticket.id(), receipt));
+        }
+        // Existing callers still get the original kernel status.
+        assert_eq!(ctx.act(Action::Move { x: 14, y: 20, restore: false }), Ok(Failed));
+        Ok(())
+    }), |config| {
+        config.observability.bus_capacity = 1;
+        config.concurrency.receipt_limit = 0;
+    });
+    world.device.script([
+        ActScript::rejected("refused"),
+        ActScript::uncertain("not confirmed"),
+        ActScript::applied(),
+        ActScript::uncertain("legacy"),
+    ]);
+    start_receipt_round(&mut world);
+    pump_until_idle(&mut world);
+    assert_eq!(world.device.acts().len(), 4);
+    assert_eq!(world.host.program_pool_metrics().unwrap().panicked, 0);
+    assert!(world.events(EventKind::EffectRejected).is_empty(), "older events were evicted");
+    assert_eq!(*answers.lock().unwrap(), [
+        (3, EffectReceipt { status: Success, device: Some(Applied) }),
+        (2, EffectReceipt { status: Failed, device: Some(Uncertain) }),
+        (1, EffectReceipt { status: Failed, device: Some(Rejected) }),
+    ]);
+}
+
+#[test]
+fn program_device_receipts_require_a_typed_act_reply_even_with_the_right_ticket() {
+    use hyperreactor_kernel::{
+        adapter::{CaptureReply, DeviceMessage, Failure, Frame, Response, ResponseBody},
+        checkpoint::DeviceOutcome,
+        host::{device_bridge::BridgeEvent, program::EffectReceipt, testing::ActScript},
+        tools::Status,
+    };
+    for body in [
+        ResponseBody::Release(vec![]),
+        ResponseBody::Failed(Failure { code: "other".into(), message: "no act receipt".into() }),
+        ResponseBody::Capture(CaptureReply {
+            frame: Frame { w: 1, h: 1, format: "raw".into(), bytes: vec![0; 4] },
+            geometry: None,
+            started_us: NOW,
+            finished_us: NOW,
+        }),
+    ] {
+        let answer = Arc::new(std::sync::OnceLock::new());
+        let received = answer.clone();
+        let (mut world, _) = effect_receipt_world(Arc::new(move |ctx| {
+            received.set(ctx.act_receipt(Action::Move { x: 9, y: 9, restore: false })).unwrap();
+            Ok(())
+        }), |_| {});
+        world.device.hold_acts(true);
+        start_receipt_round(&mut world);
+        wait_condition("action sent", || {
+            world.pump(1);
+            !world.device.held_tickets().is_empty()
+        });
+        let ticket = world.device.held_tickets()[0];
+        world.device.push(DeviceMessage::Response(Response { ticket, sent_us: world.clock.now(), body }));
+        pump_until_idle(&mut world);
+        assert_eq!(answer.get(), Some(&Ok(EffectReceipt {
+            status: Status::Failed,
+            device: Some(DeviceOutcome::Uncertain),
+        })));
+
+        assert!(world.device.answer_held(ticket, ActScript::applied()));
+        wait_condition("late act reply discarded", || {
+            world.host.poll_device(world.clock.now()).iter().any(|event| {
+                matches!(event, BridgeEvent::Unmatched { ticket: late } if *late == ticket)
+            })
+        });
+        let unknown = world.events(EventKind::EffectUncertain);
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].data["ticket"], ticket.get());
+        assert!(world.events(EventKind::EffectApplied).is_empty());
+        assert!(world.events(EventKind::EffectRejected).is_empty());
+        assert_eq!(world.device.acts().len(), 1);
+    }
+}
+
+#[test]
+fn program_device_receipts_exclude_guard_refusals_bridge_refusals_and_host_outputs() {
+    use hyperreactor_kernel::{entries::Builtin, host::program::EffectReceipt, input::Button, tools::Status};
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let observed = answers.clone();
+    let (mut world, source) = effect_receipt_world(Arc::new(move |ctx| {
+        for action in [
+            Action::Move { x: 1, y: 2, restore: false },
+            Action::HoldButton { button: Button::X1 },
+            Action::Display { text: "local".into() },
+        ] {
+            let receipt = ctx.act_receipt(action).unwrap();
+            observed.lock().unwrap().push(receipt);
+        }
+        Ok(())
+    }), |_| {});
+    assert!(world.host.kernel_mut().set_guard(source, Builtin::Move, |_, p| p.reject("guard")));
+    start_receipt_round(&mut world);
+    pump_until_idle(&mut world);
+    assert!(world.device.acts().is_empty());
+    assert_eq!(*answers.lock().unwrap(), [
+        EffectReceipt { status: Status::ConditionFailed, device: None },
+        EffectReceipt { status: Status::Failed, device: None },
+        EffectReceipt { status: Status::Success, device: None },
+    ]);
+}
+
+#[test]
+fn program_device_receipts_reject_equal_numbers_from_another_round_or_host() {
+    use hyperreactor_kernel::{checkpoint::DeviceOutcome, host::program::ProgramError};
+    let first = Arc::new(std::sync::OnceLock::new());
+    let original = first.clone();
+    let checked = Arc::new(AtomicU64::new(0));
+    let completed = checked.clone();
+    let body: ProgramBody = Arc::new(move |ctx| {
+        let ticket = ctx.submit(Action::Move { x: 1, y: 2, restore: false }).unwrap();
+        assert_eq!(ticket.id(), 1);
+        if let Some(&other) = original.get() {
+            assert_ne!(ticket, other);
+            assert!(matches!(ctx.wait_effect_receipt(other), Err(ProgramError::Refused(_))));
+        } else {
+            original.set(ticket).unwrap();
+        }
+        assert!(matches!(ctx.wait_call(ticket), Err(ProgramError::Refused(_))));
+        assert_eq!(ctx.wait_effect_receipt(ticket).unwrap().device, Some(DeviceOutcome::Applied));
+        completed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    for rounds in [2, 1] {
+        let (mut world, _) = effect_receipt_world(body.clone(), |_| {});
+        for _ in 0..rounds {
+            start_receipt_round(&mut world);
+            pump_until_idle(&mut world);
+        }
+    }
+    assert_eq!(checked.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn program_device_receipts_do_not_fabricate_a_result_on_cancellation() {
+    use hyperreactor_kernel::host::{program::ProgramError, testing::ActScript};
+    let answer = Arc::new(std::sync::OnceLock::new());
+    let received = answer.clone();
+    let (mut world, source) = effect_receipt_world(Arc::new(move |ctx| {
+        let result = ctx.act_receipt(Action::Move { x: 1, y: 2, restore: false });
+        received.set(result).unwrap();
+        Ok(())
+    }), |_| {});
+    world.device.hold_acts(true);
+    start_receipt_round(&mut world);
+    wait_condition("action sent", || {
+        world.pump(1);
+        !world.device.held_tickets().is_empty()
+    });
+    let ticket = world.device.held_tickets()[0];
+    assert!(world.device.start_held(ticket));
+    assert!(world.host.kernel_mut().revoke(None, source, Rights::RUN, |_, _, _| true));
+    wait_condition("worker cancellation", || {
+        world.pump(1);
+        answer.get().is_some()
+    });
+    assert_eq!(answer.get(), Some(&Err(ProgramError::Cancelled)));
+    assert!(world.device.answer_held(ticket, ActScript::uncertain("late")));
+    world.pump_until_event(EventKind::EffectUncertain);
+    pump_until_idle(&mut world);
+    assert_eq!(world.events(EventKind::EffectUncertain).len(), 1);
+    assert_eq!(world.device.acts().len(), 1);
+}
+
 fn input_cleanup_world(worker: ProgramSpec) -> World {
     use hyperreactor_kernel::security::{Mode, Rule};
     World::build(vec![worker], |hc| {

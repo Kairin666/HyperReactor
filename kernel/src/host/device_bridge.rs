@@ -271,6 +271,8 @@ struct Refusal {
 struct LocalEffect {
     stream: Stream,
     input_owner: Option<RoundId>,
+    /// Only a dispatched adapter request can supply this disposition.
+    device: Option<DeviceOutcome>,
 }
 
 /// Direct callers use the bridge as the consumer. Producer requests must
@@ -298,7 +300,7 @@ pub struct DeviceBridge {
     /// Streams of local program effects the bridge collects once they settle.
     local: Vec<LocalEffect>,
     /// Settled local effects a caller has not taken yet.
-    settled: Vec<(Stream, Status)>,
+    settled: Vec<(Stream, Status, Option<DeviceOutcome>)>,
     /// Effect streams whose terminal receipt was an uncertain device outcome.
     /// A macro invocation consumes only its own stream's marker to set the
     /// per-invocation `uncertain` flag on the result it reports.
@@ -645,7 +647,7 @@ impl DeviceBridge {
 
     fn track_effect(&mut self, stream: Stream, input_owner: Option<RoundId>) {
         if !self.local.iter().any(|entry| entry.stream == stream) {
-            self.local.push(LocalEffect { stream, input_owner });
+            self.local.push(LocalEffect { stream, input_owner, device: None });
         }
     }
 
@@ -1349,19 +1351,22 @@ impl DeviceBridge {
                 };
                 (reply.status == ActStatus::Applied, event, Some(reply.detail.clone()))
             }
-            (_, ResponseBody::Capture(_)) => (true, EventKind::EffectApplied, None),
-            (_, ResponseBody::Release(_)) => (true, EventKind::EffectApplied, None),
+            // A matching ticket without an act receipt proves neither
+            // application nor rejection, even for a generic error envelope.
+            (PendingKind::Act, _) => (
+                false,
+                EventKind::EffectUncertain,
+                Some(match &response.body {
+                    ResponseBody::Failed(failure) => failure.message.clone(),
+                    _ => "no readable receipt".to_owned(),
+                }),
+            ),
+            (PendingKind::Capture, ResponseBody::Capture(_))
+            | (PendingKind::Release, ResponseBody::Release(_)) => (true, EventKind::EffectApplied, None),
             (_, ResponseBody::Failed(failure)) => (
                 false,
                 EventKind::EffectRejected,
                 Some(failure.message.clone()),
-            ),
-            // An act always answers with a receipt; anything else in its place
-            // leaves the effect unknown and is never replayed.
-            (PendingKind::Act, _) => (
-                false,
-                EventKind::EffectUncertain,
-                Some("no readable receipt".to_owned()),
             ),
             (_, _) => (
                 false,
@@ -1472,10 +1477,15 @@ impl DeviceBridge {
             self.settle_input(change, &event, now);
         }
         let local_stream = pending.kernel.stream();
-        let is_local = self.local.iter().any(|entry| entry.stream == local_stream);
-        if is_local
-            && matches!(event, EventKind::EffectApplied | EventKind::EffectRejected | EventKind::EffectUncertain)
-        {
+        let outcome = match event {
+            EventKind::EffectApplied => DeviceOutcome::Applied,
+            EventKind::EffectRejected => DeviceOutcome::Rejected,
+            _ => DeviceOutcome::Uncertain,
+        };
+        let local = self.local.iter_mut().find(|entry| entry.stream == local_stream);
+        let is_local = local.is_some();
+        if let Some(entry) = local {
+            entry.device = Some(outcome);
             self.local_events.push((local_stream, event.clone()));
         }
         if kernel.job_done(pending.kernel, success, now).is_err() {
@@ -1492,11 +1502,6 @@ impl DeviceBridge {
         {
             self.unknown_local.push(local_stream);
         }
-        let outcome = match event {
-            EventKind::EffectApplied => DeviceOutcome::Applied,
-            EventKind::EffectRejected => DeviceOutcome::Rejected,
-            _ => DeviceOutcome::Uncertain,
-        };
         if let Some(state) = pending.round.and_then(|id| ctx.rounds.get_mut(id)) {
             if let Some(call) = state.function_effects.get_mut(&pending.effect_id) {
                 call.device = Some(outcome);
@@ -1561,9 +1566,10 @@ impl DeviceBridge {
         now: u64,
     ) -> Vec<(Stream, Status)> {
         let mut settled = Vec::new();
-        self.local.retain(|LocalEffect { stream, .. }| match kernel.collect_local(*stream) {
+        self.local.retain(|LocalEffect { stream, device, .. }| match kernel.collect_local(*stream) {
             Ok(status) => {
                 settled.push((*stream, status));
+                self.settled.push((*stream, status, *device));
                 false
             }
             Err(tools::Error::Busy) => true,
@@ -1614,13 +1620,16 @@ impl DeviceBridge {
                 }
             }
         }
-        self.settled.extend(settled.iter().copied());
         settled
     }
 
     /// Take the settled local effects. A program runner uses this to tell a
     /// program that its effect reached a terminal state.
     pub fn take_settled(&mut self) -> Vec<(Stream, Status)> {
+        self.take_program_receipts().into_iter().map(|(stream, status, _)| (stream, status)).collect()
+    }
+
+    pub(super) fn take_program_receipts(&mut self) -> Vec<(Stream, Status, Option<DeviceOutcome>)> {
         std::mem::take(&mut self.settled)
     }
 }
