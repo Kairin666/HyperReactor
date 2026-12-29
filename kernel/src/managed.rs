@@ -1552,6 +1552,12 @@ pub struct Deployer {
     last_evidence: Option<ManagedInputEvidence>,
 }
 
+enum DispatchStep {
+    Continue,
+    Dispatched(CallId),
+    StopAll,
+}
+
 impl Deployer {
     /// Opt in before submission. Workers see the kernel-selected entry and
     /// must echo the call number. Different responses can arrive out of order.
@@ -2290,143 +2296,181 @@ impl Deployer {
         }
         self.last_event = None;
         self.last_evidence = None;
-        let mut order: Vec<SubmissionId> = self.active.into_iter().collect();
-        order.extend(
-            self.versions
-                .iter()
-                .filter(|(_, v)| v.phase == Phase::Draining)
-                .map(|(id, _)| *id),
-        );
-        for id in order {
-            let Some(v) = self.versions.get_mut(&id) else {
-                continue;
-            };
-            if !matches!(v.phase, Phase::Active | Phase::Draining) {
-                continue;
+        if let Some(active_id) = self.active {
+            match self.try_dispatch_version(active_id, k, now, &mut cancelled, &encode, input) {
+                DispatchStep::Dispatched(call) => return Some(call),
+                DispatchStep::StopAll => return None,
+                DispatchStep::Continue => {}
             }
-            let Some(io) = v.io.as_ref() else {
-                continue;
-            };
-            if self.next_call == u64::MAX
-                || v.calls.iter().filter(|c| c.turn.is_some()).count() >= v.limits.concurrency.get()
-                || io.queued.load(Ordering::Acquire) >= REQUEST_BACKLOG
-            {
-                continue;
+        }
+        if !self.versions.values().any(|v| v.phase == Phase::Draining) {
+            return None;
+        }
+        let draining: Vec<SubmissionId> = self
+            .versions
+            .iter()
+            .filter(|(id, v)| Some(**id) != self.active && v.phase == Phase::Draining)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in draining {
+            match self.try_dispatch_version(id, k, now, &mut cancelled, &encode, input) {
+                DispatchStep::Dispatched(call) => return Some(call),
+                DispatchStep::StopAll => return None,
+                DispatchStep::Continue => {}
             }
-            let Some(mut item) = k.next_program(id.0, now, |event| cancelled(id, event, None)) else {
-                if v.phase == Phase::Draining && !has_live_calls(v) {
-                    v.phase = Phase::Ready;
+        }
+        None
+    }
+
+    fn try_dispatch_version(
+        &mut self,
+        id: SubmissionId,
+        k: &mut Kernel,
+        now: u64,
+        cancelled: &mut impl FnMut(SubmissionId, u64, Option<io::Error>),
+        encode: &impl Fn(&Turn, u64) -> Vec<u8>,
+        input: Option<(&crate::host::program::FrameStore, u64, u64)>,
+    ) -> DispatchStep {
+        let Some(v) = self.versions.get_mut(&id) else {
+            return DispatchStep::Continue;
+        };
+        if !matches!(v.phase, Phase::Active | Phase::Draining) {
+            return DispatchStep::Continue;
+        }
+        let Some(io) = v.io.as_ref() else {
+            return DispatchStep::Continue;
+        };
+        if self.next_call == u64::MAX
+            || v.calls.iter().filter(|c| c.turn.is_some()).count() >= v.limits.concurrency.get()
+            || io.queued.load(Ordering::Acquire) >= REQUEST_BACKLOG
+        {
+            return DispatchStep::Continue;
+        }
+        let Some(mut item) = k.next_program(id.0, now, |event| cancelled(id, event, None)) else {
+            if v.phase == Phase::Draining && !has_live_calls(v) {
+                v.phase = Phase::Ready;
+            }
+            return DispatchStep::Continue;
+        };
+        // Resolve the entry from the admitted kernel target, never from
+        // arguments. A bare program target has no function name.
+        let function = if self.call_protocol {
+            match item.turn.target() {
+                crate::triggers::Target::Program(_) => Some("-".to_owned()),
+                target => {
+                    let Some(name) = k.entry_name(target) else {
+                        k.fail(item.turn);
+                        cancelled(id, item.event, None);
+                        return DispatchStep::Continue;
+                    };
+                    Some(name.to_owned())
                 }
-                continue;
-            };
-            // Resolve the entry from the admitted kernel target, never from
-            // arguments. A bare program target has no function name.
-            let function = if self.call_protocol {
-                match item.turn.target() {
-                    crate::triggers::Target::Program(_) => Some("-".to_owned()),
-                    target => {
-                        let Some(name) = k.entry_name(target) else {
-                            k.fail(item.turn);
-                            cancelled(id, item.event, None);
-                            continue;
-                        };
-                        Some(name.to_owned())
-                    }
+            }
+        } else {
+            None
+        };
+        let mut line = encode(&item.turn, item.event);
+        if line.contains(&b'\n')
+            || (self.call_protocol && line.contains(&b'\r'))
+            || (self.roi_protocol
+                && (line.contains(&b'\r')
+                    || line.starts_with(b"ROI1 ")
+                    || line.starts_with(b"ROI2 ")))
+        {
+            k.fail(item.turn);
+            self.reports.push(Report::Fault {
+                id,
+                detail: "invalid request framing".into(),
+            });
+            return DispatchStep::Continue;
+        }
+        let wants_attached_input = !item.turn.has_frame_argument()
+            && !self.roi_inputs.is_empty()
+            && self.roi_inputs.contains(&item.turn.source());
+        let mut adopted_evidence = None;
+        if wants_attached_input {
+            let attached = match input {
+                Some((store, scene_epoch, scene_generation)) => {
+                    k.attach_managed_input(&mut item.turn, store, scene_epoch, scene_generation, now)
                 }
-            } else {
-                None
+                None => None,
             };
-            let mut line = encode(&item.turn, item.event);
-            if line.contains(&b'\n')
-                || (self.call_protocol && line.contains(&b'\r'))
-                || (self.roi_protocol
-                    && (line.contains(&b'\r')
-                        || line.starts_with(b"ROI1 ")
-                        || line.starts_with(b"ROI2 ")))
+            let Some(adopted) = attached else {
+                // A refused attach makes no evidence update and dispatches
+                // no request: the round cannot be polluted by a stale frame.
+                k.fail(item.turn);
+                cancelled(id, item.event, None);
+                return DispatchStep::Continue;
+            };
+            adopted_evidence = Some(adopted);
+        }
+        // The turn snapshot follows lane reordering, retries and adoption.
+        // Bind before duplicating any handle or queueing worker input.
+        if v.dedicated || item.turn.config().is_some_and(|c| c.target.exclusive_instance) {
+            let binding = v.worker.as_ref()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
+                .and_then(|worker| k.bind_exclusive(&item.turn, worker));
+            if let Err(error) = binding
+                && error.kind() != io::ErrorKind::AlreadyExists
             {
                 k.fail(item.turn);
-                self.reports.push(Report::Fault {
-                    id,
-                    detail: "invalid request framing".into(),
-                });
-                continue;
+                cancelled(id, item.event, Some(error));
+                return DispatchStep::Continue;
             }
-            let wants_attached_input = !item.turn.has_frame_argument()
-                && !self.roi_inputs.is_empty()
-                && self.roi_inputs.contains(&item.turn.source());
-            let mut adopted_evidence = None;
-            if wants_attached_input {
-                let attached = match input {
-                    Some((store, scene_epoch, scene_generation)) => {
-                        k.attach_managed_input(&mut item.turn, store, scene_epoch, scene_generation, now)
-                    }
-                    None => None,
-                };
-                let Some(adopted) = attached else {
-                    // A refused attach makes no evidence update and dispatches
-                    // no request: the round cannot be polluted by a stale frame.
-                    k.fail(item.turn);
-                    cancelled(id, item.event, None);
-                    continue;
-                };
-                adopted_evidence = Some(adopted);
-            }
-            // The turn snapshot follows lane reordering, retries and adoption.
-            // Bind before duplicating any handle or queueing worker input.
-            if v.dedicated || item.turn.config().is_some_and(|c| c.target.exclusive_instance) {
-                let binding = v.worker.as_ref()
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
-                    .and_then(|worker| k.bind_exclusive(&item.turn, worker));
-                if let Err(error) = binding
-                    && error.kind() != io::ErrorKind::AlreadyExists
-                {
-                    k.fail(item.turn);
-                    cancelled(id, item.event, Some(error));
-                    continue;
+            v.dedicated = true;
+        }
+        let mut roi = Vec::new();
+        let has_frame_argument = item.turn.has_frame_argument();
+        if has_frame_argument {
+            let scene_generation = input.map(|(_, _, generation)| generation);
+            let granted =
+                v.worker
+                    .as_ref()
+                    .filter(|_| self.roi_protocol)
+                    .is_some_and(|worker| {
+                        k.grant_managed_roi(
+                            &mut item.turn,
+                            worker,
+                            self.roi_reserve.as_deref(),
+                            self.roi_plan.as_ref(),
+                            &mut roi,
+                            now,
+                            scene_generation,
+                        )
+                        .is_ok()
+                    });
+            if !granted {
+                k.fail(item.turn);
+                cancelled(id, item.event, None);
+                if !roi.is_empty() {
+                    // Partial delivery left handles in the target process.
+                    self.stop(k, id);
+                    return DispatchStep::StopAll;
                 }
-                v.dedicated = true;
+                return DispatchStep::Continue;
             }
-            let mut roi = Vec::new();
-            if item.turn.has_frame_argument() {
-                let scene_generation = input.map(|(_, _, generation)| generation);
-                let granted =
-                    v.worker
-                        .as_ref()
-                        .filter(|_| self.roi_protocol)
-                        .is_some_and(|worker| {
-                            k.grant_managed_roi(
-                                &mut item.turn,
-                                worker,
-                                self.roi_reserve.as_deref(),
-                                self.roi_plan.as_ref(),
-                                &mut roi,
-                                now,
-                                scene_generation,
-                            )
-                            .is_ok()
-                        });
-                if !granted {
-                    k.fail(item.turn);
-                    cancelled(id, item.event, None);
-                    if !roi.is_empty() {
-                        // Partial delivery left handles in the target process.
-                        self.stop(k, id);
-                        return None;
-                    }
-                    continue;
-                }
-                let mut header = if roi.len() == 1 {
-                    b"ROI1 ".to_vec()
+        }
+        let number = self.next_call;
+        if function.is_some() || has_frame_argument {
+            let extra = function.as_ref().map_or(0, |n| 28 + n.len())
+                + if has_frame_argument { 12 + roi.len() * 48 } else { 0 };
+            let mut framed = Vec::with_capacity(extra + line.len());
+            if let Some(name) = function {
+                write!(&mut framed, "CALL1 {number} {name} ").expect("writing to Vec");
+            }
+            if has_frame_argument {
+                if roi.len() == 1 {
+                    framed.extend_from_slice(b"ROI1 ");
                 } else {
-                    format!("ROI2 {} ", roi.len()).into_bytes()
-                };
+                    write!(&mut framed, "ROI2 {} ", roi.len()).expect("writing to Vec");
+                }
                 for grant in &roi {
                     let frame = grant.frame();
                     let bounds = frame.bounds();
                     let (x, y) = bounds.desktop(0, 0).expect("nonempty grant");
                     let (w, h) = bounds.dimensions();
                     write!(
-                        &mut header,
+                        &mut framed,
                         "{} {} {x} {y} {w} {h} {} {} ",
                         grant.ticket(),
                         grant.remote_handle(),
@@ -2435,43 +2479,36 @@ impl Deployer {
                     )
                     .expect("writing to Vec");
                 }
-                header.append(&mut line);
-                line = header;
             }
-            let number = self.next_call;
-            if let Some(name) = function {
-                let mut envelope = format!("CALL1 {number} {name} ").into_bytes();
-                envelope.append(&mut line);
-                line = envelope;
-            }
-            if io.requests.try_send(line).is_err() {
-                k.fail(item.turn);
-                self.reports.push(Report::Fault {
-                    id,
-                    detail: "request line was rejected".into(),
-                });
-                if !roi.is_empty() {
-                    // The duplicated handle is already in this worker.
-                    self.stop(k, id);
-                    return None;
-                }
-                continue;
-            }
-            io.queued.fetch_add(1, Ordering::AcqRel);
-            self.next_call += 1;
-            self.last_event = Some(item.event);
-            self.last_evidence = adopted_evidence;
-            v.calls.push_back(Call {
-                relay: None,
-                id: CallId(number),
-                roi,
-                turn: Some(item.turn),
-                sent_at: Instant::now(),
-                isolated_at: None,
-            });
-            return Some(CallId(number));
+            framed.extend_from_slice(&line);
+            line = framed;
         }
-        None
+        if io.requests.try_send(line).is_err() {
+            k.fail(item.turn);
+            self.reports.push(Report::Fault {
+                id,
+                detail: "request line was rejected".into(),
+            });
+            if !roi.is_empty() {
+                // The duplicated handle is already in this worker.
+                self.stop(k, id);
+                return DispatchStep::StopAll;
+            }
+            return DispatchStep::Continue;
+        }
+        io.queued.fetch_add(1, Ordering::AcqRel);
+        self.next_call += 1;
+        self.last_event = Some(item.event);
+        self.last_evidence = adopted_evidence;
+        v.calls.push_back(Call {
+            relay: None,
+            id: CallId(number),
+            roi,
+            turn: Some(item.turn),
+            sent_at: Instant::now(),
+            isolated_at: None,
+        });
+        DispatchStep::Dispatched(CallId(number))
     }
 
     /// Cancel one running call. The shared worker is not stopped and no other
@@ -2481,10 +2518,10 @@ impl Deployer {
         if !self.accepts_kernel(k) {
             return false;
         }
-        for id in self.versions.keys().copied().collect::<Vec<_>>() {
-            let Some(v) = self.versions.get_mut(&id) else {
-                continue;
-            };
+        let Self {
+            versions, reports, ..
+        } = self;
+        for (&id, v) in versions.iter_mut() {
             let Some(c) = v.calls.iter_mut().find(|c| c.id == call) else {
                 continue;
             };
@@ -2496,7 +2533,7 @@ impl Deployer {
             if c.relay.is_some() {
                 v.calls.retain(|c| c.id != call);
             }
-            self.reports.push(Report::CallIsolated {
+            reports.push(Report::CallIsolated {
                 id,
                 call,
                 reason: IsolateReason::Cancelled,

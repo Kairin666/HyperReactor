@@ -94,8 +94,9 @@ impl Kernel {
     ) -> Option<Turn> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Choice {
-            op: String,
+        struct Choice<'a> {
+            #[serde(borrow)]
+            op: std::borrow::Cow<'a, str>,
         }
         if t.macro_sent
             || args.len() > 256
@@ -105,13 +106,13 @@ impl Kernel {
         {
             return None;
         }
-        let choice: Choice = serde_json::from_str(args).ok()?;
+        let choice: Choice<'_> = serde_json::from_str(args).ok()?;
         let dest = t
             .recipe
             .as_ref()?
             .routes
             .iter()
-            .find(|(name, _)| name == &choice.op)?
+            .find(|(name, _)| name == choice.op.as_ref())?
             .1;
         let child = self.deliver_signal(t, dest, now, authorize, admit_llm)?;
         t.macro_sent = true;
