@@ -11,7 +11,9 @@
 //! Switches: `--samples N` (light metrics), `--long N` (M1, M2, M3, M4 and the
 //! host-asleep arm), `--heavy N`, `--repeats N`, `--stress N`,
 //! `--stage-repeats N`, `--saturate`, `--no-cross`, `--no-load`, `--only PREFIX`,
-//! `--smoke`, `--out PATH` (the complete output, also on disk).
+//! `--smoke`, `--out PATH` (the complete output, also on disk),
+//! `--raw PATH` (one JSON line per measured row). For stage rows, split
+//! `samples_us` by `group_sizes` and omit empty groups from quantiles.
 use hyperreactor_kernel::host::testing::perf::{self, Options, Section};
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -116,6 +118,33 @@ fn render_section(name: &str, section: &Section, out: &mut String) {
     }
 }
 
+// Serialize after measurement, in the same order as the tables.
+fn render_raw(name: &str, section: &Section, out: &mut String) {
+    for row in &section.rows {
+        let line = serde_json::json!({
+            "section": name,
+            "metric": row.metric,
+            "boundary": row.boundary,
+            "definition": row.definition,
+            "note": row.note,
+            "samples_us": row.samples,
+        });
+        writeln!(out, "{line}").expect("a raw sample row serializes");
+    }
+    for stage in &section.stages {
+        let line = serde_json::json!({
+            "section": name,
+            "metric": stage.stage,
+            "boundary": "stage",
+            "definition": stage.workload,
+            "note": stage.note,
+            "samples_us": stage.samples,
+            "group_sizes": stage.group_sizes,
+        });
+        writeln!(out, "{line}").expect("a raw stage row serializes");
+    }
+}
+
 fn main() {
     let mut opts = Options::default();
     let mut out_path: Option<String> = None;
@@ -172,24 +201,40 @@ fn main() {
         println!("输出已写入 {path}");
     }
     if let Some(path) = raw_path {
-        // One JSON object per measured row, with every sample in order. This
-        // is evidence only: the timed bodies never touch these buffers.
         let mut raw = String::new();
         for (name, section) in &sections {
-            for row in &section.rows {
-                let line = serde_json::json!({
-                    "section": name,
-                    "metric": row.metric,
-                    "boundary": row.boundary,
-                    "definition": row.definition,
-                    "note": row.note,
-                    "samples_us": row.samples,
-                });
-                raw.push_str(&serde_json::to_string(&line).expect("a raw sample row serializes"));
-                raw.push('\n');
-            }
+            render_raw(name, section, &mut raw);
         }
         std::fs::write(&path, &raw).unwrap_or_else(|error| panic!("cannot write {path}: {error}"));
         println!("原始样本已写入 {path}");
     }
+}
+
+#[test]
+fn raw_rows_preserve_sample_order_and_stage_group_boundaries() {
+    let mut section = Section::default();
+    section.rows.push(perf::Row::new("metric", "host", "step", &[9, 3]).unwrap());
+    section.stages.push(perf::StageRow {
+        stage: "idle".into(),
+        workload: "eight slots".into(),
+        stats: perf::stats(&[5, 1, 2]).unwrap(),
+        samples: vec![5, 1, 2],
+        group_sizes: vec![2, 0, 1],
+        repeats: 2,
+        p50_median_us: 1,
+        p50_min_us: 1,
+        p50_max_us: 2,
+        p99_median_us: 2,
+        note: String::new(),
+    });
+    let mut out = String::new();
+    render_raw("test", &section, &mut out);
+    let rows: Vec<serde_json::Value> = out.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["samples_us"], serde_json::json!([9, 3]));
+    assert!(rows[0].get("group_sizes").is_none());
+    assert_eq!(rows[1]["metric"], "idle");
+    assert_eq!(rows[1]["definition"], "eight slots");
+    assert_eq!(rows[1]["samples_us"], serde_json::json!([5, 1, 2]));
+    assert_eq!(rows[1]["group_sizes"], serde_json::json!([2, 0, 1]));
 }

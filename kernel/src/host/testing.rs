@@ -872,7 +872,11 @@ pub mod perf {
         pub workload: String,
         /// Every sample of every group, pooled.
         pub stats: Stats,
-        /// Groups this workload ran in.
+        /// Raw microseconds in measurement order, concatenated by group.
+        pub samples: Vec<u64>,
+        /// Length of each group in `samples`, including empty groups.
+        pub group_sizes: Vec<usize>,
+        /// Nonempty groups contributing to the per-group quantiles.
         pub repeats: usize,
         /// Median, smallest and largest P50 over the groups.
         pub p50_median_us: u64,
@@ -5076,7 +5080,7 @@ pub mod perf {
         // Pool the samples of every group and report the median and the range
         // of the per-group P50. A share of the idle step is not reported.
         let mut order: Vec<(String, String)> = Vec::new();
-        let mut pooled: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let mut pooled: BTreeMap<String, (Vec<u64>, Vec<usize>)> = BTreeMap::new();
         let mut p50s: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         let mut p99s: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         let mut notes: BTreeMap<String, String> = BTreeMap::new();
@@ -5086,7 +5090,9 @@ pub mod perf {
                 if !order.iter().any(|(stage, work)| stage == workload.stage && work == workload.workload) {
                     order.push((workload.stage.to_owned(), workload.workload.to_owned()));
                 }
-                pooled.entry(key.clone()).or_default().extend(workload.samples.iter().copied());
+                let (samples, group_sizes) = pooled.entry(key.clone()).or_default();
+                samples.extend_from_slice(&workload.samples);
+                group_sizes.push(workload.samples.len());
                 if let Some(stats) = stats(&workload.samples) {
                     p50s.entry(key.clone()).or_default().push(stats.p50_us);
                     p99s.entry(key.clone()).or_default().push(stats.p99_us);
@@ -5096,7 +5102,8 @@ pub mod perf {
         }
         for (stage, workload) in &order {
             let key = format!("{}\u{1}{}", stage, workload);
-            let Some(pooled_stats) = stats(pooled.get(&key).map_or(&[][..], Vec::as_slice)) else {
+            let (samples, group_sizes) = pooled.remove(&key).unwrap_or_default();
+            let Some(pooled_stats) = stats(&samples) else {
                 section.untested(stage, "没有取到样本");
                 continue;
             };
@@ -5106,6 +5113,8 @@ pub mod perf {
                 stage: stage.clone(),
                 workload: workload.clone(),
                 stats: pooled_stats,
+                samples,
+                group_sizes,
                 repeats: p50.count,
                 p50_median_us: p50.p50_us,
                 p50_min_us: p50.min_us,

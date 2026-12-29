@@ -66,6 +66,10 @@ fn every_measurement_returns_its_metrics_with_a_few_samples() {
             for stage in &section.stages {
                 assert!(stage.stats.count > 0, "{name}: {} has no sample", stage.stage);
                 assert!(!stage.workload.is_empty(), "{name}: {} has a workload", stage.stage);
+                assert_eq!(perf::stats(&stage.samples), Some(stage.stats), "{}", stage.stage);
+                assert_eq!(stage.group_sizes.len(), opts.stage_repeats);
+                assert_eq!(stage.group_sizes.iter().sum::<usize>(), stage.samples.len());
+                assert_eq!(stage.group_sizes.iter().filter(|&&n| n > 0).count(), stage.repeats);
             }
             continue;
         }
