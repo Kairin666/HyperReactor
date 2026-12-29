@@ -29,11 +29,12 @@ const NOW: u64 = 1_000_000;
 const OLD: &str = "data:image/jpeg;base64,AQIDBAUG";
 const NEW: &str = "url:新图/\"quoted\"\\end";
 
-struct Recorder(mpsc::Sender<Value>);
+// Record only the destination and the body. Never copy the authorization header.
+struct Recorder(mpsc::Sender<(String, Value)>);
 impl HttpBackend for Recorder {
     fn open(&self, request: &HttpRequest) -> Result<Box<dyn Read + 'static>, HttpFailure> {
         self.0
-            .send(serde_json::from_str(&request.body).unwrap())
+            .send((request.url.clone(), serde_json::from_str(&request.body).unwrap()))
             .unwrap();
         let done = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n";
         Ok(Box::new(Cursor::new(done)))
@@ -93,7 +94,7 @@ fn urls_and_labels(request: &Value) -> Vec<(&str, &str)> {
 struct GatedHttp {
     host: Host,
     http: HttpTransport,
-    bodies: mpsc::Receiver<Value>,
+    bodies: mpsc::Receiver<(String, Value)>,
     reserved: mpsc::Receiver<()>,
     resume: mpsc::Sender<()>,
 }
@@ -130,6 +131,83 @@ fn gated_http(limits: LaneLimits) -> GatedHttp {
     let mut host = Host::new(config, deps);
     drive_until(&mut host, |h| h.scene().observed);
     GatedHttp { host, http, bodies, reserved, resume }
+}
+
+#[cfg(feature = "browser-host")]
+#[test]
+fn deepseek_preset_delivers_a_real_jpeg_to_the_responses_request_offline() {
+    use hyperreactor_kernel::{
+        adapter::base64_encode, host::config::ResolvedModel, media::codec::encode_jpeg,
+    };
+
+    let (mut config, resolved) = HostConfig::check(
+        r#"{
+            "device": {"url": "page.html"},
+            "model": {
+                "kind": "http", "provider": "deepseek-official",
+                "model": "deepseek-flash", "key_env": "HRT_OFFLINE_FIXTURE"
+            }
+        }"#,
+        NOW,
+    )
+    .unwrap();
+    let Some(ResolvedModel::Http { provider, model, .. }) = resolved.model else {
+        panic!("expected an HTTP preset");
+    };
+    assert_eq!(provider.name, "deepseek-official");
+    // Leave the configured endpoint intact. The only backend is an in-memory
+    // recorder, so no credential is loaded and no connection can be opened.
+    let (posts, received) = mpsc::channel();
+    let http = HttpTransport::with_backend(
+        provider,
+        "offline",
+        Arc::new(move || Box::new(Recorder(posts.clone()))),
+    );
+    let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+    deps.model = Some(Arc::new(http));
+    deps.clock = Arc::new(ManualClock::new(NOW));
+    config.tools.enabled = false;
+    let mut host = Host::new(config, deps);
+    drive_until(&mut host, |h| h.scene().observed);
+    let trigger = perf::model_trigger(
+        None,
+        "screen",
+        Protocol::Functions,
+        &model,
+        vec![perf::latest_feed(0)],
+        1,
+        "look",
+    );
+    let handle = host
+        .register(0, Ring::Reactor, Rights::ALL, Arc::new(trigger), NOW)
+        .unwrap();
+    let jpeg = encode_jpeg(&[170; 32 * 32 * 4], 32, 32, 85).unwrap();
+    let url = format!("data:image/jpeg;base64,{}", base64_encode(&jpeg));
+    host.staged_for_mut(handle)
+        .unwrap()
+        .install(perf::staged_block(vec![image(&url, "sample")], NOW));
+    let event = Event::ExternalChannel { channel: "screen".into() };
+    assert_eq!(host.deliver(event, NOW), 1);
+    drive_until(&mut host, |h| {
+        h.rounds().is_empty() && h.llm_rounds().is_empty()
+    });
+
+    let (endpoint, body) = received.recv_timeout(WAIT).unwrap();
+    assert_eq!(endpoint, "https://api.deepseek.com/responses");
+    assert_eq!(body["model"], "deepseek-flash");
+    assert_eq!(body["stream"], true);
+    let images = urls_and_labels(&body);
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].0, url);
+    assert!(images[0].1.contains("sample"));
+    assert!(body["input"].as_array().unwrap().iter().any(|item| {
+        item["role"] == "user"
+            && item["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|part| part["type"] == "input_image")
+            })
+    }));
+    assert!(received.try_recv().is_err());
+    host.shutdown();
 }
 
 #[test]
@@ -172,7 +250,7 @@ fn http_round_keeps_surviving_snapshot_and_commits_annotations_in_order() {
     reserved.recv_timeout(WAIT).unwrap();
     resume.send(()).unwrap();
     drive_until(&mut host, settled);
-    let first = bodies.recv_timeout(WAIT).unwrap();
+    let (_, first) = bodies.recv_timeout(WAIT).unwrap();
     let before = urls_and_labels(&first);
     assert_eq!(before.len(), 2);
     assert_eq!([before[0].0, before[1].0], [OLD, OLD]);
@@ -182,7 +260,7 @@ fn http_round_keeps_surviving_snapshot_and_commits_annotations_in_order() {
 
     assert_eq!(host.deliver(event(), NOW), 1);
     drive_until(&mut host, settled);
-    let second = bodies.recv_timeout(WAIT).unwrap();
+    let (_, second) = bodies.recv_timeout(WAIT).unwrap();
     let after = urls_and_labels(&second);
     assert_eq!(after.len(), 3);
     assert_eq!(&after[..2], before.as_slice());
@@ -253,7 +331,7 @@ fn cancelling_a_contending_image_round_only_aborts_that_trigger() {
     assert!(http.wait_quiescent(WAIT));
     let stats = http.stats();
     assert_eq!((stats.completed, stats.cancelled, stats.failed), (1, 1, 0));
-    let sent = bodies.recv_timeout(WAIT).unwrap();
+    let (_, sent) = bodies.recv_timeout(WAIT).unwrap();
     let images = urls_and_labels(&sent);
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].0, OLD);
@@ -302,7 +380,7 @@ fn direct_handshake_estimate_reaches_the_next_timing_block_only_after_warming() 
     for n in 0..=20 {
         assert_eq!(host.deliver(Event::ExternalChannel { channel: "test".into() }, NOW), 1);
         drive_until(&mut host, |h| h.rounds().is_empty() && h.llm_rounds().is_empty());
-        let body = bodies.recv_timeout(WAIT).unwrap();
+        let (_, body) = bodies.recv_timeout(WAIT).unwrap();
         assert_eq!(body["input"].to_string().contains("net_rtt_est=9000/9000us"), n == 20);
     }
     let events = host.bus().snapshot(0);
