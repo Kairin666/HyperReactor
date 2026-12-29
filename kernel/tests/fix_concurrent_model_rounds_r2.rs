@@ -214,3 +214,98 @@ fn direct_archive_edit_barrier_rejects_late_plain_round_and_keeps_edited_head() 
     assert!(text.contains("edited-winner"), "edited content retained: {text}");
     assert!(!text.contains("late-plain-output"), "late plain output not committed: {text}");
 }
+
+// Both streams saw the same prefix. The late one tries to publish two edits
+// after the other has committed a descendant. A successful first edit must
+// not make a stale base look current at the subsequent commit check.
+fn late_model_edits(follow: bool, select_descendant: bool) {
+    let (mut h, t, bus) = host();
+    let mut config = external_config();
+    config.context.follow = follow;
+    let handle = h.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), NOW).unwrap();
+    let deliver = |h: &mut Host, at| {
+        assert_eq!(h.deliver(Event::ExternalChannel { channel: "m".to_owned() }, at), 1);
+    };
+    deliver(&mut h, NOW + 1);
+    wait_for(&mut h, NOW + 10, &bus, "prime", || t.streams() == 1);
+    t.complete(0, "prime");
+    wait_for(&mut h, NOW + 10, &bus, "base", || count(&bus, EventKind::RoundCommitted) == 1);
+    assert!(h.archive_mut().await_writes(Duration::from_secs(10)));
+    let base = h.archive().head(Some(handle)).unwrap();
+    if !follow {
+        // Use a nonempty fixed anchor, so that both edits are valid.
+        let prefix = h.archive().prefix(base).unwrap();
+        assert!(h.kernel_mut().retarget_prompt_from(handle, prefix, Some(base)));
+    }
+    deliver(&mut h, NOW + 20);
+    deliver(&mut h, NOW + 21);
+    wait_for(&mut h, NOW + 30, &bus, "overlap", || t.streams() == 3);
+    assert!(t.request_text(1).contains("prime") && t.request_text(2).contains("prime"));
+    t.complete(2, "winner-output");
+    wait_for(&mut h, NOW + 30, &bus, "winner", || count(&bus, EventKind::RoundCommitted) == 2);
+    assert!(h.archive_mut().await_writes(Duration::from_secs(10)));
+    let winner = h.archive().head(Some(handle)).unwrap();
+    assert_ne!(winner, base);
+    assert!(h.archive().chain(winner).unwrap().contains(&base));
+    if select_descendant {
+        h.archive_mut().set_head(Some(handle), winner).unwrap();
+    }
+    for text in ["first-revision", "second-revision"] {
+        assert!(t.sink(1).send(TransportEvent::FunctionArgsDone {
+            call_id: text.into(),
+            name: "edit".into(),
+            arguments: serde_json::json!([{"Keep":1},{"Edit":[1,text]}]).to_string(),
+        }));
+    }
+    t.complete(1, "late-output");
+    wait_for(&mut h, NOW + 40, &bus, "late terminal", || {
+        count(&bus, EventKind::RoundCommitted) + count(&bus, EventKind::RoundAborted) == 3
+    });
+    assert!(h.archive_mut().await_writes(Duration::from_secs(10)));
+    let edited = h.archive_mut().drain_events();
+    let head = h.archive().head(Some(handle)).unwrap();
+    let refused: Vec<_> = bus.snapshot(0).into_iter()
+        .filter(|e| e.kind == EventKind::Other("intent.refused".into()))
+        .collect();
+    if follow || select_descendant {
+        assert!(edited.is_empty(), "published before checking the base: {edited:?}");
+        assert_eq!(head, winner);
+        assert_eq!(refused.len(), 2);
+        assert!(refused.iter().all(|event| {
+            event.data["op"] == "edit"
+                && event.data["reason"].as_str().is_some_and(|why| why.contains("stale edit"))
+        }));
+        assert_eq!(count(&bus, EventKind::RoundAborted), 1);
+    } else {
+        assert_eq!(edited.len(), 2, "a fixed anchor allows a sibling and its second edit");
+        assert_ne!(head, winner);
+        assert!(refused.is_empty());
+        assert_eq!(count(&bus, EventKind::RoundCommitted), 3);
+    }
+    deliver(&mut h, NOW + 50);
+    wait_for(&mut h, NOW + 50, &bus, "next request", || t.streams() == 4);
+    let next = t.request_text(3);
+    assert_eq!(next.contains("winner-output"), follow);
+    assert_eq!(next.contains("second-revision"), !follow && !select_descendant);
+    assert!(!next.contains("first-revision") && !next.contains("late-output"));
+    t.complete(3, "done");
+    wait_for(&mut h, NOW + 60, &bus, "next commit", || {
+        count(&bus, EventKind::RoundCommitted) + count(&bus, EventKind::RoundAborted) == 4
+    });
+    assert_eq!(count(&bus, EventKind::RoundAborted), usize::from(follow || select_descendant));
+}
+
+#[test]
+fn late_model_edit_cannot_replace_a_followed_descendant() {
+    late_model_edits(true, false);
+}
+
+#[test]
+fn late_model_edit_cannot_replace_a_selected_descendant_even_at_a_fixed_anchor() {
+    late_model_edits(false, true);
+}
+
+#[test]
+fn late_model_edit_can_fork_a_fixed_anchor_and_edit_its_own_result() {
+    late_model_edits(false, false);
+}
