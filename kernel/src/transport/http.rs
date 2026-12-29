@@ -28,6 +28,7 @@ use serde_json::json;
 use std::{
     fmt,
     io::{ErrorKind, Read},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -316,6 +317,19 @@ pub trait HttpBackend: Send + Sync + 'static {
     fn interrupt(&self);
 }
 
+// A backend is an extension point. An unwind must leave the request able to
+// return its lane and acknowledge cancellation. Never forward a panic payload
+// to the event stream or reuse a backend that unwound.
+fn backend_call<T>(call: impl FnOnce() -> T) -> Result<T, HttpFailure> {
+    catch_unwind(AssertUnwindSafe(call)).map_err(|_| HttpFailure::other("HTTP backend panicked"))
+}
+
+fn interrupt_backend(backend: Arc<dyn HttpBackend>) {
+    // The lane has already been marked interrupted or removed. A failed
+    // interrupt cannot acknowledge a worker that is still reading.
+    let _ = backend_call(move || backend.interrupt());
+}
+
 pub type BackendFactory = Arc<dyn Fn() -> Box<dyn HttpBackend> + Send + Sync>;
 
 /// Bounds of the lane pool.
@@ -381,6 +395,15 @@ impl Counters {
     fn bump(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
     }
+
+    fn record_end(&self, end: StreamEnd) {
+        match end {
+            StreamEnd::Completed => Self::bump(&self.completed),
+            StreamEnd::Failed(_) => Self::bump(&self.failed),
+            StreamEnd::Cancelled => Self::bump(&self.cancelled),
+            StreamEnd::Closed => {}
+        }
+    }
 }
 
 struct Lane {
@@ -405,6 +428,7 @@ struct Lease {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AcquireError {
     Cancelled,
+    FactoryPanicked,
     Busy { lanes: usize, waited: Duration },
 }
 
@@ -412,6 +436,7 @@ impl AcquireError {
     fn into_transport_error(self) -> TransportError {
         match self {
             Self::Cancelled => TransportError::Backend("cancelled while waiting for a lane".into()),
+            Self::FactoryPanicked => TransportError::Backend("HTTP backend factory panicked".into()),
             Self::Busy { lanes, waited } => TransportError::Busy {
                 lanes,
                 waited_ms: waited.as_millis() as u64,
@@ -464,7 +489,8 @@ impl Lanes {
                     index
                 }
                 None if pool.lanes.len() < pool.limits.max_lanes.max(1) => {
-                    let backend: Arc<dyn HttpBackend> = Arc::from((self.make)());
+                    let backend = backend_call(|| (self.make)()).map_err(|_| AcquireError::FactoryPanicked)?;
+                    let backend: Arc<dyn HttpBackend> = Arc::from(backend);
                     pool.lanes.push(Lane {
                         id: self.next_id.fetch_add(1, Ordering::Relaxed),
                         backend,
@@ -552,7 +578,7 @@ impl Lanes {
         self.freed.notify_all();
         for lane in discard {
             Counters::bump(&self.counters.lanes_discarded);
-            lane.backend.interrupt();
+            interrupt_backend(lane.backend);
         }
     }
 
@@ -714,27 +740,24 @@ impl HttpTransport {
             .lanes
             .acquire(&CancelToken::new())
             .map_err(AcquireError::into_transport_error)?;
-        let result = match lease.backend.open(&post) {
+        let result = backend_call(|| {
             // Read the body to its end: that is what lets the backend keep
             // the connection for the next request.
-            Ok(mut reader) => {
-                let mut scratch = [0u8; 4096];
-                loop {
-                    match reader.read(&mut scratch) {
-                        Ok(0) => break Ok(()),
-                        Ok(_) => {}
-                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                        Err(e)
-                            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
-                        {
-                            break Err(TransportError::Timeout("prewarm read"));
-                        }
-                        Err(e) => break Err(TransportError::Interrupted(format!("{e:?}"))),
+            let mut reader = lease.backend.open(&post)?;
+            let mut scratch = [0u8; 4096];
+            loop {
+                match reader.read(&mut scratch) {
+                    Ok(0) => break Ok(()),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                        break Err(TransportError::Timeout("prewarm read"));
                     }
+                    Err(e) => break Err(TransportError::Interrupted(format!("{e:?}"))),
                 }
             }
-            Err(failure) => Err(failure.into()),
-        };
+        })
+        .unwrap_or_else(|failure| Err(failure.into()));
         drop(lease.backend);
         self.lanes.finish(lease.id, result.is_ok());
         result.map_err(|e| self.authorization.scrub_error(e))
@@ -873,6 +896,18 @@ impl Worker {
         Ok(encoded)
     }
 
+    // Only used for an unwind before an outcome was delivered. Cancellation
+    // can win while the factory is running, before any hook has been armed.
+    fn report_unwind(&self, failure: TransportError, cancel: &CancelToken, sink: &EventSink) -> StreamEnd {
+        let (event, end) = if cancel.is_cancelled() {
+            (TransportEvent::Cancelled, StreamEnd::Cancelled)
+        } else {
+            let error = self.authorization.scrub_error(failure).to_string();
+            (TransportEvent::Failed { error: error.clone() }, StreamEnd::Failed(error))
+        };
+        if sink.send(event) { end } else { StreamEnd::Closed }
+    }
+
     fn run(self, request: DispatchRequest, cancel: CancelToken, sink: EventSink) {
         let counters = &self.lanes.counters;
         Counters::bump(&counters.requests);
@@ -897,6 +932,11 @@ impl Worker {
             Err(AcquireError::Cancelled) => {
                 let _ = sink.send(TransportEvent::Cancelled);
                 Counters::bump(&counters.cancelled);
+                cancel.acknowledge();
+                return;
+            }
+            Err(failure @ AcquireError::FactoryPanicked) => {
+                counters.record_end(self.report_unwind(failure.into_transport_error(), &cancel, &sink));
                 cancel.acknowledge();
                 return;
             }
@@ -927,21 +967,42 @@ impl Worker {
             cancel.acknowledge();
             return;
         };
-        let (end, reusable) = match post.and_then(|post| lease.backend.open(&post)) {
-            Ok(mut reader) => {
-                if let Some(us) = lease.backend.direct_connect_us() {
-                    let tls = self.provider.endpoint.get(..8)
-                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
-                    let _ = cancel.inner.connection.set((us, tls));
+        // A reader can unwind while draining *after* the terminal event.
+        // Preserve that outcome, discard the lane and never send a second one.
+        let mut settled = None;
+        let result = backend_call(|| {
+            let mut reader = post.and_then(|post| lease.backend.open(&post))?;
+            if let Some(us) = lease.backend.direct_connect_us() {
+                let tls = self.provider.endpoint.get(..8)
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+                let _ = cancel.inner.connection.set((us, tls));
+            }
+            Ok::<_, HttpFailure>(pump(&mut reader, &cancel, &self.options, |event| {
+                match &event {
+                    TransportEvent::Completed { .. } => settled = Some(StreamEnd::Completed),
+                    TransportEvent::Failed { error } => settled = Some(StreamEnd::Failed(error.clone())),
+                    TransportEvent::Cancelled => settled = Some(StreamEnd::Cancelled),
+                    _ => {}
                 }
-                let report = pump(&mut reader, &cancel, &self.options, |event| {
-                    sink.send(event)
-                });
-                drop(reader);
+                let accepted = sink.send(event);
+                if !accepted {
+                    // Even a terminal event can be refused by a closed or
+                    // bounded receiver. Preserve pump's Closed outcome.
+                    settled = Some(StreamEnd::Closed);
+                }
+                accepted
+            }))
+        });
+        let (end, reusable) = match result {
+            Ok(Ok(report)) => {
                 let reusable = report.end == StreamEnd::Completed && report.eof;
                 (report.end, reusable)
             }
             Err(failure) => {
+                let end = settled.unwrap_or_else(|| self.report_unwind(failure.into(), &cancel, &sink));
+                (end, false)
+            }
+            Ok(Err(failure)) => {
                 if cancel.is_cancelled() {
                     // The interrupt made the attempt fail: a cancellation,
                     // not a failure.
@@ -961,12 +1022,7 @@ impl Worker {
         // that already holds it is stopped by the lease generation.
         cancel.disarm(hook);
         self.lanes.finish(lease.id, reusable);
-        match &end {
-            StreamEnd::Completed => Counters::bump(&counters.completed),
-            StreamEnd::Failed(_) => Counters::bump(&counters.failed),
-            StreamEnd::Cancelled => Counters::bump(&counters.cancelled),
-            StreamEnd::Closed => {}
-        }
+        counters.record_end(end);
         cancel.acknowledge();
     }
 
@@ -978,7 +1034,7 @@ impl Worker {
         let (id, generation) = (lease.id, lease.lease);
         cancel.arm(move || {
             if lanes.interrupt_current(id, generation) {
-                backend.interrupt();
+                interrupt_backend(backend);
             }
         })
     }

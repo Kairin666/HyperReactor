@@ -197,6 +197,8 @@ HTTP 和路由发送前还会检查工具策略。若 `send_tools=false`，请�
 - 一条 lane 只有在上一个请求的响应体读到 EOF、且没有取消和中断时才保留；否则关闭并丢弃。空闲 lane 超过 `max_idle_lanes` 时关掉最久没用的。
 - lane 数量有上限（`LaneLimits`）：默认 16 条并发、保留 4 条空闲、等待 2 s，可用 `with_lane_limits` 改。到达上限时请求最多等 `acquire_timeout`，等不到就以 `transport busy` 失败；等待期间可以取消，终止事件是 `Cancelled`。
 - ureq 侧空闲连接保留 `idle_connection_age`（预置 90 s）。
+- 在允许栈展开的构建中，HTTP 后端创建、打开或读取时发生 panic，已取得的 lane 会被丢弃。保留已送达的终止事件。缺少终态时，已取消的请求返回取消，其余请求返回失败。接收端拒收的补发事件不计入终态统计。预热返回错误。中断回调发生 panic 时，取消方可返回，只有工作线程实际结束本次读写后才确认取消。
+- 这里假设使用可信的进程内后端。后端仍须能中断阻塞读。事件流不会转发 panic 内容，进程自己的 panic hook 仍可能输出诊断。进程中止或重复 panic 导致的终止不在恢复范围内。
 - 复用是否真的发生只能由 `TransportStats`（`lanes_created` / `lanes_reused` / `lanes_discarded`）观察；本实现没有真实网络测试，真实 socket 的复用没有实测。归档里的 `same_socket` 53/53 是旧 Python 路径的记录，不证明本实现。
 
 `prewarm(model, effort)`：发一条最小请求（`max_output_tokens: 1`、无 tools、输入一条 `{"role":"user","content":"ping"}`），把响应体读到 EOF 后让这条 lane 留热。它是阻塞调用，失败时返回 `TransportError`（包括 `transport busy`）。这个输入形状在官方端点上有旁证（`history_probe.py` 用过字符串 `content` 的 user 项），在网关上没有验证。
@@ -220,14 +222,14 @@ HTTP 和路由发送前还会检查工具策略。若 `send_tools=false`，请�
 
 ## 9. 测试与夹具
 
-`kernel/tests/transport.rs` 共 70 个测试（默认特性下 69 个，feature `ureq` 下多 1 个），全部离线。分类计数由 `documented_test_counts_match_the_test_file` 核对。
+`kernel/tests/transport.rs` 共 79 个测试（默认特性下 78 个，feature `ureq` 下多 1 个），全部离线。分类计数由 `documented_test_counts_match_the_test_file` 核对。
 
 | 分类 | 数量 |
 |---|---:|
 | SSE 解析与映射 | 28 |
 | 逐字节切分 | 4 |
 | 请求体 | 4 |
-| lane 与复用 | 22 |
+| lane 与复用 | 31 |
 | 取消 | 5 |
 | 脚本化传输 | 2 |
 | 归档回放 | 3 |

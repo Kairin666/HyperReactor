@@ -2106,6 +2106,227 @@ fn interrupted_and_failed_requests_discard_their_lane() {
     assert_eq!(shared.lane_ids(), [0, 1]);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BackendFault {
+    Factory,
+    Open,
+    Read,
+    Drain,
+    ReaderDrop,
+}
+
+struct UnwindingReader(&'static [u8]);
+
+impl Read for UnwindingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        assert!(!self.0.is_empty(), "synthetic backend panic");
+        self.0.read(buf)
+    }
+}
+
+struct UnwindingBackend(Option<BackendFault>);
+
+struct DropPanic(&'static [u8]);
+
+impl Read for DropPanic {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Drop for DropPanic {
+    fn drop(&mut self) {
+        panic!("synthetic backend panic");
+    }
+}
+
+impl HttpBackend for UnwindingBackend {
+    fn open(&self, _: &HttpRequest) -> Result<Box<dyn Read>, HttpFailure> {
+        match self.0 {
+            Some(BackendFault::Open) => panic!("synthetic backend panic"),
+            Some(BackendFault::Read) => Ok(Box::new(UnwindingReader(b""))),
+            Some(BackendFault::Drain) => Ok(Box::new(UnwindingReader(fixture("text").as_bytes()))),
+            Some(BackendFault::ReaderDrop) => {
+                Ok(Box::new(DropPanic(b"data: {\"type\":\"response.completed\"}\n\n")))
+            }
+            Some(BackendFault::Factory) => unreachable!(),
+            None => Ok(Box::new(fixture("text").as_bytes())),
+        }
+    }
+
+    fn interrupt(&self) {}
+}
+
+fn faulty_once(fault: BackendFault) -> HttpTransport {
+    let first = AtomicBool::new(true);
+    let make = move || -> Box<dyn HttpBackend> {
+        let fail = first.swap(false, Ordering::AcqRel);
+        if fail && matches!(fault, BackendFault::Factory) {
+            panic!("synthetic backend panic");
+        }
+        Box::new(UnwindingBackend(fail.then_some(fault)))
+    };
+    HttpTransport::with_backend(test_provider(), KEY, Arc::new(make)).with_lane_limits(LaneLimits {
+        max_lanes: 1,
+        max_idle_lanes: 1,
+        acquire_timeout: Duration::ZERO,
+    })
+}
+
+fn assert_http_recovers(fault: BackendFault) {
+    let http = faulty_once(fault);
+    let token = CancelToken::new();
+    let events = testing::collect(http.stream(request(), token.clone()));
+    let idle = http.wait_quiescent(Duration::from_secs(1));
+    let stats = http.stats();
+    let next = testing::collect(http.stream(request(), CancelToken::new()));
+    assert!(
+        token.is_acknowledged() && idle && stats.in_flight == 0 && stats.lanes_busy == 0,
+        "{fault:?} ack={} idle={idle} stats={stats:?} events={events:?} next={next:?}",
+        token.is_acknowledged()
+    );
+    assert_eq!(events.iter().filter(|event| event.is_terminal()).count(), 1);
+    if matches!(fault, BackendFault::Drain) {
+        assert!(matches!(events.last(), Some(TransportEvent::Completed { .. })));
+        assert_eq!((stats.completed, stats.failed), (1, 0));
+    } else {
+        assert!(matches!(&events[..], [TransportEvent::Failed { error }] if !error.contains("synthetic")));
+        assert_eq!((stats.completed, stats.failed), (0, 1));
+    }
+    assert_eq!(stats.lanes_discarded, u64::from(!matches!(fault, BackendFault::Factory)));
+    assert!(matches!(next.last(), Some(TransportEvent::Completed { .. })));
+    assert!(http.wait_quiescent(Duration::from_secs(1)));
+}
+
+#[test]
+fn http_worker_recovers_from_factory_panic() {
+    assert_http_recovers(BackendFault::Factory);
+}
+
+#[test]
+fn http_worker_recovers_from_open_panic() {
+    assert_http_recovers(BackendFault::Open);
+}
+
+#[test]
+fn http_worker_recovers_from_read_panic() {
+    assert_http_recovers(BackendFault::Read);
+}
+
+#[test]
+fn http_worker_keeps_the_single_terminal_on_drain_panic() {
+    assert_http_recovers(BackendFault::Drain);
+}
+
+#[test]
+fn http_worker_closed_receiver_never_counts_a_rejected_panic_outcome() {
+    use hyperreactor_kernel::transport::EventSink;
+    for fault in [BackendFault::Factory, BackendFault::Open, BackendFault::Read, BackendFault::ReaderDrop] {
+        let http = faulty_once(fault);
+        let (sink, rx, _, _) = EventSink::new(|| {});
+        drop(rx);
+        let token = CancelToken::new();
+        http.stream_into(request(), token.clone(), sink);
+        assert!(token.wait_acknowledged(Duration::from_secs(5)));
+        assert!(http.wait_quiescent(Duration::from_secs(1)));
+        let stats = http.stats();
+        assert_eq!((stats.completed, stats.failed, stats.cancelled), (0, 0, 0), "{fault:?}");
+        assert_eq!(stats.lanes_discarded, u64::from(!matches!(fault, BackendFault::Factory)));
+    }
+}
+
+#[test]
+fn http_worker_cancel_during_factory_panic_remains_a_cancellation() {
+    let (entered, started) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let make = move || -> Box<dyn HttpBackend> {
+        entered.send(()).unwrap();
+        wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        panic!("synthetic backend panic");
+    };
+    let http = HttpTransport::with_backend(test_provider(), KEY, Arc::new(make));
+    let token = CancelToken::new();
+    let rx = http.stream(request(), token.clone());
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    token.cancel();
+    assert!(!token.is_acknowledged());
+    resume.send(()).unwrap();
+    assert_eq!(testing::collect(rx), [TransportEvent::Cancelled]);
+    assert!(token.is_acknowledged());
+    assert!(http.wait_quiescent(Duration::from_secs(1)));
+    let stats = http.stats();
+    assert_eq!((stats.completed, stats.failed, stats.cancelled), (0, 0, 1));
+    assert_eq!(stats.lanes_created, 0);
+}
+
+#[test]
+fn http_worker_prewarm_reports_backend_panics_and_returns_the_lane() {
+    for fault in [BackendFault::Factory, BackendFault::Open, BackendFault::Read] {
+        let http = faulty_once(fault);
+        let error = http.prewarm("test-model", None).unwrap_err();
+        assert!(!error.to_string().contains("synthetic"));
+        assert!(http.quiescent());
+        http.prewarm("test-model", None).unwrap();
+    }
+}
+
+#[test]
+fn http_worker_discard_panic_does_not_lose_the_acknowledgement() {
+    let (http, shared) = fake_transport_with_limits(
+        Behavior::Body(fixture("text").as_bytes().to_vec()),
+        LaneLimits { max_idle_lanes: 0, ..LaneLimits::default() },
+    );
+    shared.on_interrupt(0, || panic!("synthetic backend panic"));
+    let token = CancelToken::new();
+    let events = testing::collect(http.stream(request(), token.clone()));
+    assert!(matches!(events.last(), Some(TransportEvent::Completed { .. })));
+    assert!(token.is_acknowledged());
+    assert_eq!(http.stats().completed, 1);
+    assert_eq!(shared.shut_down(), [0]);
+}
+
+#[test]
+fn http_worker_interrupt_panic_does_not_unwind_the_cancelling_thread() {
+    struct Blocked {
+        started: mpsc::Sender<()>,
+        resume: Mutex<Receiver<()>>,
+    }
+    impl HttpBackend for Blocked {
+        fn open(&self, _: &HttpRequest) -> Result<Box<dyn Read>, HttpFailure> {
+            self.started.send(()).unwrap();
+            self.resume.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(Box::new(io::empty()))
+        }
+        fn interrupt(&self) {
+            panic!("synthetic backend panic");
+        }
+    }
+    let (started, entered) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let blocked = Mutex::new(Some(Blocked { started, resume: Mutex::new(resume) }));
+    let make = move || -> Box<dyn HttpBackend> {
+        match blocked.lock().unwrap().take() {
+            Some(first) => Box::new(first),
+            None => Box::new(UnwindingBackend(None)),
+        }
+    };
+    let http = HttpTransport::with_backend(test_provider(), KEY, Arc::new(make))
+        .with_lane_limits(LaneLimits { max_lanes: 1, max_idle_lanes: 1, acquire_timeout: Duration::ZERO });
+    let token = CancelToken::new();
+    let first = http.stream(request(), token.clone());
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    token.cancel();
+    assert!(!token.is_acknowledged());
+    assert_eq!(http.stats().lanes_busy, 1);
+    release.send(()).unwrap();
+    assert_eq!(testing::collect(first), [TransportEvent::Cancelled]);
+    assert!(token.is_acknowledged());
+    let next = testing::collect(http.stream(request(), CancelToken::new()));
+    assert!(matches!(next.last(), Some(TransportEvent::Completed { .. })));
+    assert_eq!(http.stats().lanes_created, 2);
+}
+
 #[test]
 fn dropping_the_receiver_stops_the_request() {
     let (transport, shared) = fake_transport(Behavior::Body(fixture("cancel").as_bytes().to_vec()));
