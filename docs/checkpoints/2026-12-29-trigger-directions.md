@@ -47,6 +47,23 @@
 | Harness 侧 RSI | 将 Trigger 编辑、程序版本和模型选择作为可回滚候选。固定预算并保留独立留出任务，多轮检验改进过程。一次成功或缓存命中不足以证明持续改进。 |
 | 具身接口 | 从模拟传感器和执行器开始。明确时间基准、坐标系、单位、观测时效、停止方式及回执含义。分开记录命令送达、设备确认和传感器观测到的结果。 |
 
+### 离线复验长任务与可选实时层
+
+在仓库根目录运行 `cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness`。[示例](../../kernel/examples/composable_harness.rs)让 Ring0 的脚本模型保持输出流打开。独立的低权限入口通过 `VoiceGate` 接收两条合成文本，核对重复输入、回复提交和第二轮读到的第一轮回复。基础和叠加模式的并发上限分别是 2 和 3，都为语音保留 1 个名额。
+
+```text
+layered=false replies=2 deliveries=[] draft=committed
+layered=true replies=2 deliveries=[1, 0] draft=committed
+```
+
+`Host::register` 每次注册一个 Trigger。叠加模式先让独立任务占用槽位 3。应用装好 Ring1 转发器后，Ring2 监听器注册返回 `Occupied`，应用只撤回本次取得的转发器句柄。此时发送 `reply-ready` 应启动 0 轮，原占槽任务仍能提交。释放槽位后重试成功。示例还核对越级授权和重复装载均被拒绝。
+
+每次回复提交后，应用发送无载荷的 `reply-ready`，Ring1 程序据此发出 `highlight`。第一次信号启动 Ring2 监听器按住模拟 Shift。定向卸载监听器后，示例按原轮次核对 `input.released` 回执。第二次转发仍完成，启动的监听轮数为 0。这里验证同一宿主内的独立任务，未向已打开的模型请求追加用户消息，也未接入麦克风或实际键鼠。
+
+运行 `cargo test --offline --locked --all-features --manifest-path kernel/Cargo.toml --example composable_harness edit_inbox_history_while_drafting`，核对长流期间第二次插话的请求保留可复用的固定输入首项、将首轮答复替换为摘要并附上本轮问题，原归档仍保留首轮答复（仅对照本地前缀，未测云端缓存命中率）。
+
+将上条命令的测试名换成 `unload_both_reactions_while_drafting`，在转发器仍运行时撤销 Ring2 监听器和 Ring1 转发器。第二次插话仍能提交，通知不再启动转发轮。卸载只撤销这两个 Trigger 及其在途工作，程序本体保留，示例会在原槽位重新装载。
+
 ## 平台与性能
 
 Windows、Linux、x86、Arm 分开记录操作系统、目标架构、工具链和启用的特性。同一合成用例交叉复测，共享失败样本的最小描述。RISC-V 和更多系统按可用环境增加验证。先在用户态定位热点，再决定是否需要操作系统层支持，同时比较权限、故障隔离、恢复和维护成本。
