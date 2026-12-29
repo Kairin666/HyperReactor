@@ -623,8 +623,29 @@ pub fn encode(request: &EncodeRequest<'_>) -> Result<EncodedImage, EncodeError> 
     };
     // Only `raw` passes the input alpha through. Every path above writes 255;
     // this assertion catches a future path that forgets.
-    debug_assert!(image.pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
+    debug_assert!(is_opaque_rgba(&image.pixels));
     Ok(image)
+}
+
+// As in the grayscale conversion, use fixed-size pixels. In debug builds this
+// full-frame pass shares the fresh-reply time budget with JPEG encoding.
+fn is_opaque_rgba(data: &[u8]) -> bool {
+    let (pixels, tail) = data.as_chunks::<4>();
+    tail.is_empty() && pixels.iter().all(|pixel| pixel[3] == 255)
+}
+
+#[test]
+fn opacity_requires_complete_pixels_and_checks_each_alpha_byte() {
+    let mut bytes = [0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255];
+    assert!(is_opaque_rgba(&bytes));
+    for index in [3, 7, 11] {
+        bytes[index] = 254;
+        assert!(!is_opaque_rgba(&bytes));
+        bytes[index] = 255;
+    }
+    for len in 9..12 {
+        assert!(!is_opaque_rgba(&bytes[..len]));
+    }
 }
 
 struct Input<'a> {
