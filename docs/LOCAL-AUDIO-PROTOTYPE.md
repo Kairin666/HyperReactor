@@ -1,4 +1,4 @@
-# Local audio streaming prototype (2026-12-29; review fixes 2026-12-30)
+# Local audio streaming prototype (2026-12-29; review fixes and polish 2026-12-30)
 
 Status: **independent, offline prototype tool** on `dsh/local-audio-stream`.
 Not wired into the Host, not a wire format, not part of the default product
@@ -57,13 +57,16 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
 
 ## Verified evidence (details and caveats in README)
 
-- Unit tests: 61 passed (events, gate/state/host mirrors, WAV decode/chunking/
+- Unit tests: 69 passed (events, gate/state/host mirrors, WAV decode/chunking/
   pacing/energy VAD, partial revisions, TTL before gate + at pending admission,
-  queue bound/actual peak, barge-in, revocation, serve-jsonl reuse).
+  queue bound/actual peak, barge-in, revocation, serve-jsonl reuse, control
+  TTL expiry/boundary/replay, worker final TTL before admission, and fake-
+  sounddevice probe tests covering stats-only/no-file/no-raw-sample paths).
 - Real-model tests: 7 passed (GPU tiny en/zh, CPU sherpa, budget refusal,
   explicit device, real CPU and real GPU serve-jsonl two-request reuse);
-  full suite including the Rust probe: 69 passed. Optional real tests skip
-  when the external cache/CUDA libs/probe env are absent.
+  full suite including the Rust probe: 77 passed (69 unit + 7 real + 1 probe).
+  Optional real tests skip when the external cache/CUDA libs/probe env are
+  absent; default pytest never opens a real microphone.
 - GPU: RTX 4060 Laptop 8 GB, driver 610.62, faster-whisper 1.2.1 /
   CTranslate2 4.9.5, tiny float16, budget 3072 MiB. Regenerated post-review
   evidence: synthetic en 3.535 s WAV got 7 partial revisions + final exact in
@@ -82,13 +85,20 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
   `GpuBudgetExceeded(budget_below_required, required_min_mib=512)` before load,
   zero CPU fallback; `SherpaOnlineBackend(device="cuda")` raises
   `gpu_backend_unavailable`.
-- Real Windows microphone: default laptop microphone stream opened and
-  captured 0.5 s (8000 frames, 16 kHz) as **statistics only** (RMS −60.63 dBFS,
-  peak 0.01328); nothing saved, returned or used as ASR evidence. Candidate
-  WDM-KS loopback device failed with "Blocking API not supported yet".
-- Existing Rust `voice_control` suite on this worktree: 25 passed, including
+- Real Windows microphone: default laptop microphone stream opened once during
+  manual evidence capture and captured 0.5 s (8000 frames, 16 kHz) as
+  **statistics only** (RMS −60.63 dBFS, peak 0.01328); nothing saved, returned
+  or used as ASR evidence. Candidate WDM-KS loopback device failed with
+  "Blocking API not supported yet". Default pytest injects a fake sounddevice
+  module (`test_microphone.py`, 5 tests) and never touches real hardware;
+  `probe_microphone` reports `raw_audio_saved: false` on success and failure
+  paths, returning JSON stats only with no frames/samples on any error.
+- Existing Rust `voice_control` suite on merged worktree `de82c09c`: **27
+  passed; 0 failed** (1.68 s), including
   `voice_final_new_rejected_by_queue_full_or_no_fire_never_marks_closure` and
   `voice_pending_queue_merges_partials_once_and_enforces_bounds_and_dedupe`.
+  The pre-merge repair commit `1bd88797` had 25 passed (1.47 s); merging main
+  added two queued-recipient tests to `kernel/tests/voice_control.rs`.
 - Models/samples live in an external cache only; repo has SHA-256/size/URL
   manifest and summaries, never binaries, raw real mic audio or accounts.
 
@@ -134,11 +144,11 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
 
 ## Reproduce / handoff
 
-See README "Reproduce" for unit, real, CLI, JSONL worker and Rust probe
-commands and the three test/runtime variables `HR_LOCAL_AUDIO_CACHE`,
-`HR_AUDIO_CUDA_LIBS_DIR` (CUDA 12 cuBLAS/cuDNN DLLs for CTranslate2; we used
-an existing PyTorch cu126 `torch/lib`, torch is not a project dependency) and
-`HR_AUDIO_GATE_PROBE` (built Rust JSONL probe executable). Environment: Python
-3.14.4, Windows 11 x64, external venv with pins in
-`tools/local_audio/requirements.txt` (now including `av==19.1.0`). Tests are
-runnable from the repo root; runtime commands from `tools/local_audio`.
+See README "Reproduce" for the per-file test matrix (69 unit + 7 optional real
++ 1 optional Rust probe = 77), commands and the three runtime/test variables
+`HR_LOCAL_AUDIO_CACHE`, `HR_AUDIO_CUDA_LIBS_DIR` (CUDA 12 cuBLAS/cuDNN DLLs for
+CTranslate2; we used an existing PyTorch cu126 `torch/lib`, torch is not a
+project dependency) and `HR_AUDIO_GATE_PROBE` (built Rust JSONL probe
+executable). Environment: Python 3.14.4, Windows 11 x64, external venv with
+pins in `tools/local_audio/requirements.txt` (including `av==19.1.0`). Tests
+are runnable from the repo root; runtime commands from `tools/local_audio`.
