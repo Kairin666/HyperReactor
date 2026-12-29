@@ -8276,9 +8276,98 @@ fn inherited_generation_llm_stream_queued_raw_click_expires_on_scene_move() {
     assert!(fixture.host.llm_rounds().iter().any(|round| round.source == llm), "scene expiry marks the waiting call, not by rewriting the open LLM stream deadline");
     fixture.device.start_acts();
     let wall = Instant::now() + Duration::from_secs(20);
+    // W5-1 v13 bounded, read-only failure probe. The first ~16 waiting passes
+    // and the timeout pass report public Host/Kernel/device state plus each bus
+    // event once. It never steps, queues, releases, sleeps differently or
+    // changes the original wall bound, condition, clock progression or pass
+    // count; diagnostics go only to stderr.
+    let mut probe = 0u32;
+    let mut printed_events = 0usize;
     while !fixture.events(&EventKind::EffectRejected).iter().any(|event| event.trigger == Some(llm))
         || !fixture.host.llm_rounds().is_empty()
     {
+        let timed_out = Instant::now() >= wall;
+        if probe < 16 || timed_out {
+            let events = fixture.host.bus().snapshot(0);
+            eprintln!(
+                "[w51-v13-probe] probe={} timed_out={} clock={} host_now={} old_gen={} current_gen={} acts={} held_requests={} llm_rounds={} program_log={:?}",
+                probe,
+                timed_out,
+                clock,
+                fixture.host.now(),
+                old_gen,
+                fixture.host.scene().generation,
+                fixture.acts().len(),
+                fixture.device.held(),
+                fixture.host.llm_rounds().len(),
+                log.lock().unwrap().clone(),
+            );
+            for round in fixture.host.llm_rounds() {
+                let calls = round.calls.iter().map(|call| {
+                    format!(
+                        "id={} effect_id={} seq={} op={} status={:?}",
+                        call.id,
+                        call.effect_id,
+                        call.seq,
+                        call.op,
+                        fixture.host.kernel().status(round.stream, call.id),
+                    )
+                }).collect::<Vec<_>>();
+                eprintln!(
+                    "[w51-v13-probe  llm] id={:?} source={:?} state={:?} stream={:?} calls={:?} next_effect_id={} dispatched={:?} settled={:?} held_len={} deferred_len={} after_deferred_len={} barrier={:?} pending_calls={} pending_macros={}",
+                    round.id,
+                    round.source,
+                    round.state,
+                    round.stream,
+                    calls,
+                    round.next_effect_id,
+                    round.dispatched_effects,
+                    round.settled_effects,
+                    round.held.len(),
+                    round.deferred.len(),
+                    round.after_deferred.len(),
+                    round.barrier,
+                    round.pending_calls.len(),
+                    round.pending_macros.len(),
+                );
+            }
+            for state in fixture.host.rounds().iter() {
+                // RoundState derives Debug; its generation field is pub(super),
+                // so surface that already-public rendering without adding any
+                // production accessor or reading it directly from this test.
+                let debug = format!("{:?}", state);
+                let inherited_generation = debug
+                    .split("evidence_generation: ")
+                    .nth(1)
+                    .and_then(|tail| tail.split(',').next())
+                    .unwrap_or("<not found in Debug>");
+                eprintln!(
+                    "[w51-v13-probe  round] id={:?} source={:?} phase={:?} target={:?} stream={:?} evidence_us={:?} evidence_deadline_us={:?} evidence_generation={} ledger={:?}",
+                    state.id,
+                    state.source,
+                    state.phase,
+                    state.target,
+                    state.stream,
+                    state.evidence_us,
+                    state.evidence_deadline_us,
+                    inherited_generation,
+                    state.ledger,
+                );
+            }
+            for event in events.iter().skip(printed_events) {
+                eprintln!(
+                    "[w51-v13-probe  event] seq={} at_us={} kind={:?} trigger={:?} round={:?} data={}",
+                    event.seq,
+                    event.at_us,
+                    event.kind,
+                    event.trigger,
+                    event.round,
+                    event.data,
+                );
+            }
+            printed_events = printed_events.max(events.len());
+        }
+        probe = probe.saturating_add(1);
         assert!(Instant::now() < wall, "the stale LLM click did not reject and let its stream finish normally");
         fixture.host.step(clock);
         clock += 1_000;
