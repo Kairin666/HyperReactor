@@ -6,7 +6,10 @@
 //! data URL, format/ROI/window/timing/source come from the note the host
 //! places directly behind the view image, and history/payload isolation is
 //! checked against the next committed prefixes.
-use base64::Engine as _;
+//!
+//! Only `browser-host` can put a JPEG in the request. Tests that require
+//! successful view delivery (including subsequent pure-view rounds) need
+//! that feature. Refusals, expiration and missing frames also run without it.
 use hyperreactor_kernel::{
     Handle, Rights, Ring,
     adapter::{
@@ -23,7 +26,6 @@ use hyperreactor_kernel::{
         config::HostConfig,
         testing::{RecordingDevice, scene},
     },
-    media::codec::decode_jpeg,
     obs::{EventBus, EventKind, ObsEvent},
     security::{Mode, Policy, Rule},
     transport::{
@@ -274,6 +276,7 @@ impl Fixture {
         Self::build(small_scene(), scripts)
     }
 
+    #[cfg(feature = "browser-host")]
     fn with_dpr(dpr: f64, scripts: Vec<Vec<Step>>) -> Self {
         Self::build(small_scene_at(dpr), scripts)
     }
@@ -474,6 +477,7 @@ fn suffix_images(content: &[Value]) -> Vec<String> {
 }
 
 /// The note the host puts after an image (the `Image annotations ...` text).
+#[cfg(feature = "browser-host")]
 fn note_after(content: &[Value], image_index: usize) -> String {
     let mut texts = Vec::new();
     for part in &content[image_index + 1..] {
@@ -486,35 +490,96 @@ fn note_after(content: &[Value], image_index: usize) -> String {
     texts.join("\n")
 }
 
-fn decode(url: &str) -> (Vec<u8>, Vec<u8>) {
+#[cfg(feature = "browser-host")]
+fn decoded_at(url: &str, width: u32, height: u32, x: u32, y: u32) -> [u8; 3] {
+    use base64::Engine as _;
+    use hyperreactor_kernel::media::codec::decode_jpeg;
+
     let raw = url
         .strip_prefix("data:image/jpeg;base64,")
         .expect("a JPEG data URL");
     let jpeg = base64::engine::general_purpose::STANDARD
         .decode(raw)
         .expect("base64 decodes");
-    (jpeg.clone(), jpeg)
-}
-
-fn decoded_at(url: &str, width: u32, height: u32, x: u32, y: u32) -> [u8; 3] {
-    let (jpeg, _) = decode(url);
     let rgba = decode_jpeg(&jpeg, width, height).expect("the view JPEG decodes at its advertised size");
     let i = 4 * (y as usize * width as usize + x as usize);
     [rgba[i], rgba[i + 1], rgba[i + 2]]
 }
 
+#[cfg(feature = "browser-host")]
 fn close(a: u8, b: u8, tol: u8) -> bool {
     a.abs_diff(b) <= tol
 }
 
+#[cfg(feature = "browser-host")]
 fn content_json(request: &ModelRequest) -> String {
     serde_json::to_string(&request.input).unwrap()
+}
+
+#[cfg(not(feature = "browser-host"))]
+fn assert_encoding_miss(fixture: &Fixture, round: &ObsEvent, feed: u32) {
+    assert!(round.round.is_some());
+    let missing = fixture.events(EventKind::FrameMissing);
+    assert!(missing.iter().any(|event| {
+        event.round == round.round && event.trigger == round.trigger
+            && event.data["feed"] == feed && event.data["count"] == 1
+            && event.data["reason"] == "the prepared block could not be encoded for a request"
+    }), "missing encoding failure for feed {feed} in {:?}: {missing:?}", round.round);
+}
+
+fn assert_default_feed(fixture: &Fixture, content: &[Value]) {
+    let rounds = fixture.events(EventKind::RoundAssembled);
+    let round = rounds.last().expect("next request assembled");
+    assert_eq!(round.data["media"][0]["feed"], 1);
+    assert_eq!(round.data["media"][0]["filled"], 1);
+    let images = suffix_images(content);
+    #[cfg(feature = "browser-host")]
+    {
+        assert_eq!(images.len(), 1, "only the configured feed is sent");
+        let rgb = decoded_at(&images[0], W, H, 1, 1);
+        assert!(close(rgb[0], 40, 8) && close(rgb[1], 40, 8) && close(rgb[2], 70, 8),
+            "default full viewport: {rgb:?}");
+    }
+    #[cfg(not(feature = "browser-host"))]
+    {
+        assert!(images.is_empty());
+        assert_encoding_miss(fixture, round, 1);
+    }
+}
+
+#[cfg(not(feature = "browser-host"))]
+#[test]
+fn an_accepted_view_without_a_jpeg_encoder_aborts_instead_of_sending_a_substitute() {
+    let mut fixture = Fixture::new(vec![
+        vec![call("v1", "view", r#"{"mode":"roi","roi":{"x":40,"y":30,"w":32,"h":24},"window":{"kind":"latest","count":1,"max_age_ms":500}}"#), completed()],
+        vec![text("must not be sent"), completed()],
+    ]);
+    let due = first_due_ms(&fixture);
+    fixture.register(Ring::Reactor, periodic_config(due, 1_000, true));
+    let first = fixture.rounds(1);
+    assert_default_feed(&fixture, &suffix_content(&first[0]));
+    assert_eq!(fixture.named("view.armed").len(), 1);
+    assert!(fixture.until(|f| !f.events(EventKind::RoundAborted).is_empty() && f.host.rounds().is_empty(), 2000));
+    let aborted = fixture.events(EventKind::RoundAborted);
+    assert_eq!(aborted.len(), 1);
+    assert!(aborted[0].data["reason"].as_str().unwrap().contains("ViewUnavailable"));
+    // Serving binds the reservation to a round before encoding and assembly.
+    let served = fixture.named("view.served");
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].round, aborted[0].round);
+    assert!(fixture.device.captures().iter().any(|(request, _)| {
+        request.roi == Some(Rect { x: 40, y: 30, width: 32, height: 24 })
+    }));
+    assert_encoding_miss(&fixture, &aborted[0], VIEW_FEED_ID);
+    assert_eq!(fixture.events(EventKind::RoundAssembled).len(), 1);
+    assert_eq!(fixture.transport.requests().len(), 1);
 }
 
 // ---------------------------------------------------------------------------
 // 1. ROI: pixels, format, time, source and ephemeral isolation
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "browser-host")]
 #[test]
 fn a_roi_view_reaches_the_next_actual_request_and_never_enters_the_committed_branch() {
     let mut fixture = Fixture::new(vec![
@@ -612,6 +677,7 @@ fn a_roi_view_reaches_the_next_actual_request_and_never_enters_the_committed_bra
 // 2. Flow over a pre-rolled window: encoded image, FPS, times, source
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "browser-host")]
 #[test]
 fn a_flow_view_with_a_preroll_window_delivers_the_encoded_temporal_image_and_its_times() {
     let mut fixture = Fixture::new(vec![
@@ -767,10 +833,7 @@ fn invalid_view_requests_are_explicitly_refused_and_never_arm_or_change_the_next
     let last = fixture.rounds(1);
     let content = suffix_content(&last[0]);
     assert!(!suffix_text(&content).contains("view observation"), "a refused view never leaves a note or image");
-    let images = suffix_images(&content);
-    assert_eq!(images.len(), 1, "only the configured feed is in the suffix");
-    let rgb = decoded_at(&images[0], W, H, 1, 1);
-    assert!(close(rgb[0], 40, 8) && close(rgb[1], 40, 8), "it is the default full-viewport frame: {rgb:?}");
+    assert_default_feed(&fixture, &content);
     assert!(!suffix_text(&content).contains("mode=roi"), "no view metadata leaked into the trailing payload");
 }
 
@@ -806,12 +869,10 @@ fn a_view_past_its_ttl_decays_to_the_default_recipe_and_the_next_request_proves_
     let second = fixture.rounds(1);
     let content = suffix_content(&second[0]);
     assert!(!suffix_text(&content).contains("view observation"));
-    let images = suffix_images(&content);
-    assert_eq!(images.len(), 1);
-    let rgb = decoded_at(&images[0], W, H, 1, 1);
-    assert!(close(rgb[0], 40, 8) && close(rgb[1], 40, 8), "default full-viewport recipe resumed: {rgb:?}");
+    assert_default_feed(&fixture, &content);
 }
 
+#[cfg(feature = "browser-host")]
 #[test]
 fn consecutive_pure_view_rounds_are_cut_off_until_the_model_acts() {
     let mut fixture = Fixture::new(vec![
@@ -900,6 +961,7 @@ fn a_revoked_view_permission_decays_the_reservation_and_stops_the_next_round_bef
     assert!(fixture.named("view.served").is_empty(), "the revoked view was never served");
 }
 
+#[cfg(feature = "browser-host")]
 #[test]
 fn view_is_not_offered_or_executable_when_config_disables_it_and_other_triggers_are_untouched() {
     let mut fixture = Fixture::new(vec![
@@ -975,6 +1037,7 @@ fn request_has_tool(request: &ModelRequest, name: &str) -> bool {
         .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
 }
 
+#[cfg(feature = "browser-host")]
 #[test]
 fn ring_two_can_use_the_dedicated_view_tool_only_for_its_own_trigger() {
     let mut fixture = Fixture::new(vec![
@@ -1080,6 +1143,7 @@ fn a_text_only_route_refuses_view_before_arming_it() {
     assert!(reason.contains("declares no image input"), "the refusal names the missing capability: {reason}");
 }
 
+#[cfg(feature = "browser-host")]
 #[test]
 fn a_range_window_at_ten_fps_serves_three_instants_and_ttl_turns_two_serves_exactly_two_rounds() {
     let mut fixture = Fixture::new(vec![
@@ -1213,13 +1277,11 @@ fn a_configuration_version_change_after_arming_decays_the_view_and_restores_the_
     );
     let second = fixture.rounds(1);
     let content = suffix_content(&second[0]);
-    let images = suffix_images(&content);
-    assert_eq!(images.len(), 1);
-    let rgb = decoded_at(&images[0], W, H, 1, 1);
-    assert!(close(rgb[0], 40, 8) && close(rgb[1], 40, 8), "the new version's configured frame is used: {rgb:?}");
+    assert_default_feed(&fixture, &content);
     assert!(!suffix_text(&content).contains("view observation"));
     assert!(fixture.named("view.served").is_empty());
 }
+#[cfg(feature = "browser-host")]
 #[test]
 fn a_roi_view_at_dpr_two_keeps_physical_pixels_and_requests_the_css_capture_rect() {
     let mut fixture = Fixture::with_dpr(
@@ -1264,6 +1326,7 @@ fn a_roi_view_at_dpr_two_keeps_physical_pixels_and_requests_the_css_capture_rect
         .expect("the host converted the physical ROI (40,30,32,24) to the CSS rect (20,15,16,12) at DPR 2");
     assert_eq!(capture.scale, adapter::Scale::Device, "the feed still requests physical-scale capture");
 }
+#[cfg(feature = "browser-host")]
 #[test]
 fn a_roi_view_at_fractional_dpr_serves_the_frame_the_device_snapped_to_its_pixel_grid() {
     let mut fixture = Fixture::with_dpr(
@@ -1345,12 +1408,10 @@ fn a_constructed_view_call_is_refused_when_core_tools_are_disabled() {
     let content = suffix_content(&second[0]);
     assert!(!suffix_text(&content).contains("view observation"), "the unoffered call must not change the next payload");
     assert!(fixture.named("view.served").is_empty());
-    let images = suffix_images(&content);
-    assert_eq!(images.len(), 1, "only the configured default feed is sent");
-    let rgb = decoded_at(&images[0], W, H, 1, 1);
-    assert!(close(rgb[0], 40, 8) && close(rgb[1], 40, 8) && close(rgb[2], 70, 8), "default full viewport: {rgb:?}");
+    assert_default_feed(&fixture, &content);
 }
 
+#[cfg(feature = "browser-host")]
 #[test]
 fn a_refused_management_call_does_not_reset_the_pure_view_fuse() {
     let mut fixture = Fixture::new(vec![
@@ -1383,6 +1444,7 @@ fn a_refused_management_call_does_not_reset_the_pure_view_fuse() {
     assert!(last_reason.contains("pure view round limit reached"), "round 4 view is still refused: {last_reason}");
 }
 
+#[cfg(feature = "browser-host")]
 #[test]
 fn a_plain_text_round_does_not_reset_the_pure_view_fuse() {
     let mut fixture = Fixture::new(vec![
@@ -1407,6 +1469,7 @@ fn a_plain_text_round_does_not_reset_the_pure_view_fuse() {
     assert!(last_reason.contains("pure view round limit reached"), "round 4 view stays refused after a text-only round: {last_reason}");
 }
 
+#[cfg(feature = "browser-host")]
 #[test]
 fn a_refused_action_does_not_reset_the_pure_view_fuse() {
     let mut fixture = Fixture::new(vec![
