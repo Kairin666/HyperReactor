@@ -288,6 +288,29 @@ fn ok_envelope(op: &str, data: Value, truncated: bool, audit: &Value) -> Value {
     })
 }
 
+fn json_within_limit(value: &Value, limit: usize) -> bool {
+    struct LimitCounter {
+        written: usize,
+        limit: usize,
+    }
+    impl std::io::Write for LimitCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self.written.checked_add(buf.len()) {
+                Some(total) if total <= self.limit => {
+                    self.written = total;
+                    Ok(buf.len())
+                }
+                _ => Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = LimitCounter { written: 0, limit };
+    serde_json::to_writer(&mut counter, value).is_ok()
+}
+
 /// Serialize a list op and enforce the byte cap. If the envelope is too large,
 /// drop trailing items and mark the result truncated. Order is never changed.
 fn bounded_items(
@@ -299,18 +322,19 @@ fn bounded_items(
 ) -> Value {
     loop {
         let mut data = Map::new();
-        data.insert(key.to_owned(), Value::Array(items.clone()));
-        let out = ok_envelope(op, Value::Object(data), truncated, audit);
-        if serde_json::to_vec(&out)
-            .map(|bytes| bytes.len() <= MAX_RESULT_BYTES)
-            .unwrap_or(false)
-        {
+        data.insert(key.to_owned(), Value::Array(items));
+        let mut out = ok_envelope(op, Value::Object(data), truncated, audit);
+        if json_within_limit(&out, MAX_RESULT_BYTES) {
             return out;
         }
-        if items.is_empty() {
+        let Value::Array(mut trimmed) = out["data"][key].take() else {
+            return reject("trace: result exceeds byte limit");
+        };
+        if trimmed.is_empty() {
             return reject("trace: result exceeds byte limit");
         }
-        items.pop();
+        trimmed.pop();
+        items = trimmed;
         truncated = true;
     }
 }
@@ -696,20 +720,17 @@ fn round_receipt(host: &Host, viewer: &Viewer, round: u64) -> Value {
         matched.push(record_json(record));
     }
     let data = json!({"round": round, "events": matched});
-    let out = ok_envelope("round", data, truncated, &audit);
-    if serde_json::to_vec(&out)
-        .map(|bytes| bytes.len() > MAX_RESULT_BYTES)
-        .unwrap_or(true)
-    {
-        let items = out["data"]["events"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+    let mut out = ok_envelope("round", data, truncated, &audit);
+    if json_within_limit(&out, MAX_RESULT_BYTES) {
+        out
+    } else {
+        let items = match out["data"]["events"].take() {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        };
         let mut bounded = bounded_items("round", "events", items, true, &audit);
         bounded["data"]["round"] = json!(round);
         bounded
-    } else {
-        out
     }
 }
 
@@ -727,14 +748,13 @@ fn failure_receipt(
         Ok(filter) => filter,
         Err(error) => return error,
     };
-    let owners: HashMap<u64, Handle> = HashMap::new();
     let mut items = Vec::new();
     let mut truncated = false;
     for record in &records {
         if !record.failure || record.seq <= since {
             continue;
         }
-        let Some(owner) = record_owner(record, &owners) else {
+        let Some(owner) = record.trigger.map(|trigger| trigger.to_handle()) else {
             continue;
         };
         match &filter {
@@ -772,14 +792,13 @@ fn config_changes_receipt(
         Ok(filter) => filter,
         Err(error) => return error,
     };
-    let owners: HashMap<u64, Handle> = HashMap::new();
     let mut items = Vec::new();
     let mut truncated = false;
     for record in &records {
         if !record.config_change {
             continue;
         }
-        let Some(owner) = record_owner(record, &owners) else {
+        let Some(owner) = record.trigger.map(|trigger| trigger.to_handle()) else {
             continue;
         };
         match &filter {
