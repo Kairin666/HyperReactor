@@ -18,6 +18,8 @@ pub mod history;
 pub mod host;
 pub mod inference;
 pub mod input;
+/// Independent local OCR operator bridge (CUDA-only Python worker).
+pub mod local_ocr;
 pub mod macros;
 pub mod media;
 pub mod native;

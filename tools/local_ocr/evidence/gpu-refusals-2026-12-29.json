@@ -1,0 +1,70 @@
+{
+  "evidence": "local_ocr_worker_explicit_refusals",
+  "generated_at_utc": "2026-12-29T15:45:44Z",
+  "note": "Real worker runs on the RTX 4060 Laptop GPU; no CPU fallback is attempted. Messages are the worker output verbatim.",
+  "cases": [
+    {
+      "case": "oom_at_model_load_budget_64mib",
+      "budget_mib": 64,
+      "exit_code": 6,
+      "elapsed_ms": 11723.6,
+      "response": {
+        "type": "error",
+        "code": "cuda_oom",
+        "message": "CUDA out of memory. Tried to allocate 18.00 MiB. GPU 0 has a total capacity of 8.00 GiB of which 6.88 GiB is free. 64.00 MiB allowed; Of the allocated memory 48.07 MiB is allocated by PyTorch, and 13.93 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for M",
+        "details": {
+          "budget_mib": 64,
+          "phase": "model_load"
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "case": "oom_at_inference_budget_256mib",
+      "budget_mib": 256,
+      "exit_code": 6,
+      "elapsed_ms": 7117.0,
+      "response": {
+        "type": "error",
+        "code": "cuda_oom",
+        "message": "CUDA out of memory. Tried to allocate 128.00 MiB. GPU 0 has a total capacity of 8.00 GiB of which 6.68 GiB is free. 256.00 MiB allowed; Of the allocated memory 236.82 MiB is allocated by PyTorch, and 15.18 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation fo",
+        "details": {
+          "budget_mib": 256,
+          "phase": "inference",
+          "run": 0
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "case": "budget_above_free_vram",
+      "budget_mib": 100000,
+      "exit_code": 3,
+      "elapsed_ms": 11395.1,
+      "response": {
+        "type": "error",
+        "code": "vram_insufficient",
+        "message": "free VRAM 7106.0 MiB is below the declared budget 100000 MiB",
+        "details": {
+          "budget_mib": 100000,
+          "free_mib": 7106.0,
+          "total_mib": 8187.5
+        }
+      },
+      "stderr_tail": ""
+    },
+    {
+      "case": "cuda_hidden_from_torch",
+      "budget_mib": 1024,
+      "exit_code": 2,
+      "elapsed_ms": 2336.3,
+      "response": {
+        "type": "error",
+        "code": "cuda_unavailable",
+        "message": "torch.cuda.is_available() is false; CPU OCR fallback is not permitted",
+        "details": {}
+      },
+      "stderr_tail": ""
+    }
+  ]
+}
