@@ -538,6 +538,11 @@ struct Ledger {
     /// Workers blocked on their condition variable right now.
     short_idle: usize,
     long_idle: usize,
+    /// Idle workers already promised to a submitted job. A wake consumes one
+    /// of these before looking for the next job, so a burst of submits cannot
+    /// all hand work to the same parked worker. Always claimed <= idle.
+    short_claimed: usize,
+    long_claimed: usize;
     /// Long threads that exist. Never decreases, except when a thread could
     /// not be created after all.
     long_threads: usize,
@@ -586,6 +591,8 @@ impl Shared {
                 long_queue: VecDeque::new(),
                 short_idle: 0,
                 long_idle: 0,
+                short_claimed: 0,
+                long_claimed: 0,
                 long_threads: 0,
                 tickets: HashMap::new(),
                 shutdown: false,
@@ -773,8 +780,21 @@ fn next_job(shared: &Shared, lane: Lane) -> Option<Job> {
         }
         ledger = cv.wait(ledger).unwrap_or_else(PoisonError::into_inner);
         match lane {
-            Lane::Short => ledger.short_idle -= 1,
-            Lane::Long => ledger.long_idle -= 1,
+            Lane::Short => {
+                ledger.short_idle -= 1;
+                // Consume only a reservation made by submit while this worker
+                // was parked. A spurious wake or shutdown without one has no
+                // credit to return, and must not underflow or rewrite history.
+                if ledger.short_claimed > 0 {
+                    ledger.short_claimed -= 1;
+                }
+            }
+            Lane::Long => {
+                ledger.long_idle -= 1;
+                if ledger.long_claimed > 0 {
+                    ledger.long_claimed -= 1;
+                }
+            }
         }
     }
 }
@@ -959,23 +979,30 @@ impl Pool {
 
         let admitted = match lane {
             Lane::Short => {
-                let idle = ledger.short_idle > 0;
-                if !idle && ledger.short_queue.len() >= inner.config.short_queue {
-                    None
-                } else {
+                if ledger.short_idle > ledger.short_claimed {
+                    // Reserve this parked worker under the lock with the job
+                    // push. A burst therefore reserves distinct idle workers.
+                    ledger.short_claimed += 1;
                     ledger.tickets.insert(id, Entry::queued(lane, token));
                     ledger.short_queue.push_back(job);
-                    if idle {
-                        shared.short_cv.notify_one();
-                    }
+                    shared.short_cv.notify_all();
                     Some(())
+                } else if ledger.short_queue.len() < inner.config.short_queue {
+                    ledger.tickets.insert(id, Entry::queued(lane, token));
+                    ledger.short_queue.push_back(job);
+                    Some(())
+                } else {
+                    None
                 }
             }
             Lane::Long => {
-                if ledger.long_idle > 0 {
+                if ledger.long_idle > ledger.long_claimed {
+                    // The parked worker is already committed to this job. Do
+                    // not let another submit count the same idle as available.
+                    ledger.long_claimed += 1;
                     ledger.tickets.insert(id, Entry::queued(lane, token));
                     ledger.long_queue.push_back(job);
-                    shared.long_cv.notify_one();
+                    shared.long_cv.notify_all();
                     Some(())
                 } else if ledger.long_threads < inner.config.long_workers {
                     ledger.long_threads += 1;

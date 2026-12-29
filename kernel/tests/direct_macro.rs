@@ -2044,10 +2044,6 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
     // mutex: the log is an assertion record, not a cross-thread wake-up.
     let wait_entered = Arc::new(AtomicUsize::new(0));
     let log_progress = Arc::new(AtomicUsize::new(0));
-    // W5-1 v23 read-only early-entry probes: incremented at the very first
-    // statement of each registered thread body, before any context/log work.
-    let worker_body_entered = Arc::new(AtomicUsize::new(0));
-    let waiter_body_entered = Arc::new(AtomicUsize::new(0));
     let target_status = Arc::new(Mutex::new(Vec::<String>::new()));
     let limits = ProgramLimits {
         concurrency: NonZeroUsize::MAX,
@@ -2058,9 +2054,7 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
     let mut programs = ProgramRegistry::new();
     let parent_log = log.clone();
     let parent_progress = log_progress.clone();
-    let parent_body_probe = worker_body_entered.clone();
     let parent = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
-        parent_body_probe.fetch_add(1, Ordering::Relaxed);
         if ctx.latest_frame().is_none() {
             return Err("the tainted Program could not read the fresh latest frame".to_owned());
         }
@@ -2089,11 +2083,7 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
     let wait_gate = gate.clone();
     let waiter_progress = log_progress.clone();
     let waiter_entered = wait_entered.clone();
-    let waiter_body_probe = worker_body_entered.clone();
-    let waiter_early_probe = waiter_body_entered.clone();
     let waiter = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
-        waiter_body_probe.fetch_add(1, Ordering::Relaxed);
-        waiter_early_probe.fetch_add(1, Ordering::Relaxed);
         {
             let mut record = wait_log.lock().unwrap();
             record.push("wait:enter".to_owned());
@@ -2230,46 +2220,13 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
     assert_eq!(rig.start_delivery("go"), 1, "the tainted Program starts");
     let deadline = captured_us + 1_000 * MS;
     let wall = Instant::now() + Duration::from_secs(20);
-    // W5-1 v23 read-only, bounded diagnostics for the serial relay stall. They
-    // do not change the Host stepping, injected clock, atomic progress, grace,
-    // sleeps, waits or assertions.
-    let diagnostic_initial_log = log.lock().unwrap().clone();
-    eprintln!(
-        "[w51-v23-relay] start tick=0 rig_now={} host_now={} deadline={} captured_us={} wall_remaining_ms={} wait_entered={} waiter_body_entered={} worker_body_entered={} log_progress={} pool={:?} log={:?}",
-        rig.now,
-        rig.host.now(),
-        deadline,
-        captured_us,
-        wall.saturating_duration_since(Instant::now()).as_millis(),
-        wait_entered.load(Ordering::SeqCst),
-        waiter_body_entered.load(Ordering::Relaxed),
-        worker_body_entered.load(Ordering::Relaxed),
-        log_progress.load(Ordering::SeqCst),
-        rig.host.program_pool_metrics(),
-        diagnostic_initial_log,
-    );
-    let diagnostic_started = Instant::now();
-    let mut diagnostic_tick = 0usize;
     while wait_entered.load(Ordering::SeqCst) < 2 {
-        let diagnostic_before_now = rig.now;
         assert!(Instant::now() < wall, "both Macro first steps did not reach the holding Program");
         assert!(rig.now < deadline, "the first Macro relay must start before the inherited deadline");
         let seen = log_progress.load(Ordering::SeqCst);
         // Host pumps are needed to carry the parent's worker request into the
         // two Macro starts, so advance the injected clock one normal Rig tick.
         rig.step();
-        diagnostic_tick += 1;
-        let diagnostic_after_step = Instant::now();
-        let diagnostic_should_report_step = diagnostic_tick <= 20
-            || diagnostic_tick % 50 == 0
-            || rig.now.saturating_add(20 * MS) >= deadline
-            || wall.saturating_duration_since(diagnostic_after_step) <= Duration::from_millis(50);
-        // Snapshot right after the Host pump, before any grace, on report ticks.
-        let diagnostic_pool_after_step = if diagnostic_should_report_step {
-            rig.host.program_pool_metrics()
-        } else {
-            None
-        };
         // A tick woke real workers (parent read, signal fan-out, Pool long
         // threads). Give them bounded real time to publish atomic progress
         // before consuming another millisecond of the inherited validity window.
@@ -2277,121 +2234,16 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
         // worker makes progress; OS scheduling alone must not race the deadline.
         // Only atomics are polled here; the assertion log is locked after exit.
         let grace_until = (Instant::now() + Duration::from_millis(10)).min(wall);
-        let diagnostic_grace_started = Instant::now();
-        let mut diagnostic_grace_polls = 0usize;
-        let mut diagnostic_break = "unknown";
         loop {
-            diagnostic_grace_polls += 1;
-            if wait_entered.load(Ordering::SeqCst) >= 2 {
-                diagnostic_break = "wait_enter";
-                break;
-            }
-            if log_progress.load(Ordering::SeqCst) > seen {
-                diagnostic_break = "progress";
-                break;
-            }
-            if Instant::now() >= grace_until {
-                diagnostic_break = "timeout";
+            if wait_entered.load(Ordering::SeqCst) >= 2
+                || log_progress.load(Ordering::SeqCst) > seen
+                || Instant::now() >= grace_until
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        let diagnostic_after = Instant::now();
-        let diagnostic_wall_left = wall.saturating_duration_since(diagnostic_after);
-        let diagnostic_tail = rig.now.saturating_add(20 * MS) >= deadline;
-        let diagnostic_report = diagnostic_tick <= 20
-            || diagnostic_tick % 50 == 0
-            || diagnostic_tail
-            || diagnostic_wall_left <= Duration::from_millis(50);
-        if diagnostic_report {
-            let current_log = log.lock().unwrap().clone();
-            let wait_log_count = current_log.iter().filter(|line| line.as_str() == "wait:enter").count();
-            let all_events = rig.host.bus().snapshot(0);
-            let count_kind = |kind: EventKind| all_events.iter().filter(|event| event.kind == kind).count();
-            let invoked_events = rig.events("macro.invoked");
-            let finished_events = rig.events("macro.finished");
-            let event_tail = all_events.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev()
-                .map(|event| format!("{}@{} r{:?} t{:?}", event.kind.as_str(), event.at_us, event.round, event.trigger))
-                .collect::<Vec<_>>();
-            let rounds = rig.host.rounds().iter().take(8).map(|state| format!(
-                "id={:?} source={:?} phase={:?} target={:?} ledger={:?} turn={}",
-                state.id, state.source, state.phase, state.target, state.ledger, state.turn.is_some(),
-            )).collect::<Vec<_>>();
-            let mut handles = rig.handles.iter().collect::<Vec<_>>();
-            handles.sort_by_key(|(label, _)| label.as_str());
-            let handle_states = handles.into_iter().take(10).map(|(label, handle)| format!(
-                "{label}: state={:?} target={:?}",
-                rig.host.kernel().state(*handle).map(|state| (state.status(), state.inflight(), state.fires())),
-                rig.host.kernel().target(*handle),
-            )).collect::<Vec<_>>();
-            let macro_ids = rig.host.macro_runner().invocations();
-            let macro_outcomes = macro_ids.iter().take(16).map(|id| format!(
-                "{id:?}={:?}", rig.host.macro_runner().outcome(*id),
-            )).collect::<Vec<_>>();
-            let diagnostic_pool_end = rig.host.program_pool_metrics();
-            eprintln!(
-                "[w51-v23-relay] tick={} pre_now={} rig_now={} host_now={} deadline={} captured_us={} wall_elapsed_ms={} wall_left_ms={} seen_log_progress={} wait_entered={} waiter_body_entered={} worker_body_entered={} log_progress={} log_len={} wait_log_count={} grace_ms={} grace_polls={} grace_break={} log={:?}",
-                diagnostic_tick,
-                diagnostic_before_now,
-                rig.now,
-                rig.host.now(),
-                deadline,
-                captured_us,
-                diagnostic_started.elapsed().as_millis(),
-                diagnostic_wall_left.as_millis(),
-                seen,
-                wait_entered.load(Ordering::SeqCst),
-                waiter_body_entered.load(Ordering::Relaxed),
-                worker_body_entered.load(Ordering::Relaxed),
-                log_progress.load(Ordering::SeqCst),
-                current_log.len(),
-                wait_log_count,
-                diagnostic_grace_started.elapsed().as_millis(),
-                diagnostic_grace_polls,
-                diagnostic_break,
-                current_log,
-            );
-            eprintln!(
-                "[w51-v23-relay detail] tick={} pool_after_step={:?} pool_end={:?} acts={} held={} target_status={:?} events_total={} macro_invoked={} macro_finished={} effect_queued={} effect_dispatched={} effect_applied={} effect_rejected={} effect_uncertain={} program_started={} rounds={:?} handles={:?} macro_outcomes={:?} event_tail={:?} invoked_data={:?} finished_data={:?}",
-                diagnostic_tick,
-                diagnostic_pool_after_step,
-                diagnostic_pool_end,
-                rig.acts().len(),
-                rig.device.held(),
-                target_status.lock().unwrap().clone(),
-                all_events.len(),
-                invoked_events.len(),
-                finished_events.len(),
-                count_kind(EventKind::EffectQueued),
-                count_kind(EventKind::EffectDispatched),
-                count_kind(EventKind::EffectApplied),
-                count_kind(EventKind::EffectRejected),
-                count_kind(EventKind::EffectUncertain),
-                count_kind(EventKind::ProgramStarted),
-                rounds,
-                handle_states,
-                macro_outcomes,
-                event_tail,
-                invoked_events.iter().take(8).map(|event| &event.data).collect::<Vec<_>>(),
-                finished_events.iter().take(8).map(|event| &event.data).collect::<Vec<_>>(),
-            );
-        }
     }
-    let diagnostic_exit_log = log.lock().unwrap().clone();
-    eprintln!(
-        "[w51-v23-relay] exit tick={} rig_now={} host_now={} deadline={} wall_elapsed_ms={} wait_entered={} waiter_body_entered={} worker_body_entered={} log_progress={} pool={:?} log={:?}",
-        diagnostic_tick,
-        rig.now,
-        rig.host.now(),
-        deadline,
-        diagnostic_started.elapsed().as_millis(),
-        wait_entered.load(Ordering::SeqCst),
-        waiter_body_entered.load(Ordering::Relaxed),
-        worker_body_entered.load(Ordering::Relaxed),
-        log_progress.load(Ordering::SeqCst),
-        rig.host.program_pool_metrics(),
-        diagnostic_exit_log,
-    );
     let before = log.lock().unwrap().clone();
     assert!(before.iter().any(|line| line == "parent:read"), "parent read frame evidence: {before:?}");
     assert!(before.iter().any(|line| line == "parent:signal:2"), "both Macro subscribers received the tainted Program signal: {before:?}");

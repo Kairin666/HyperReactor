@@ -18,7 +18,7 @@ use hyperreactor_kernel::pool::{
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Barrier, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -1137,4 +1137,307 @@ fn usage_parallel_runs_every_submission_at_once() {
     }
     assert_eq!(peak.load(Ordering::SeqCst), 4);
     pool.shutdown();
+}
+
+#[test]
+fn idle_long_reservations_cover_a_burst_and_keep_the_cap_bounded() {
+    let pool = Pool::new(config(1, 1, 3)).expect("pool");
+    let warm = pool
+        .spawn_long(|_| 7u32, CancelToken::new())
+        .expect("warm spawn");
+    assert_eq!(done(&pool, warm).into_value::<u32>(), Some(7));
+
+    let park_deadline = Instant::now() + LONG;
+    while pool.metrics().long_idle < 1 {
+        assert!(Instant::now() < park_deadline, "the warm long worker never parked");
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let gate = Gate::new();
+    let (started_tx, started_rx) = mpsc::channel();
+    let mut held_tickets = Vec::new();
+    let mut held_errors = Vec::new();
+    for id in 0..3usize {
+        let gate = gate.clone();
+        let started_tx = started_tx.clone();
+        match pool.spawn_long(
+            move |_| {
+                let _ = started_tx.send(id);
+                gate.hold();
+                id
+            },
+            CancelToken::new(),
+        ) {
+            Ok(ticket) => held_tickets.push(ticket),
+            Err(error) => held_errors.push(format!("{error:?}")),
+        }
+    }
+    drop(started_tx);
+    let start_deadline = Instant::now() + LONG;
+    let mut entered = Vec::new();
+    while entered.len() < held_tickets.len() {
+        let remaining = start_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match started_rx.recv_timeout(remaining) {
+            Ok(id) => entered.push(id),
+            Err(_) => break,
+        }
+    }
+    let holding = pool.metrics();
+    gate.open();
+    let held_states = held_tickets
+        .iter()
+        .map(|ticket| {
+            pool.wait(*ticket, LONG)
+                .expect("ticket belongs to this pool")
+                .map(|outcome| outcome.state())
+        })
+        .collect::<Vec<_>>();
+    let after = pool.metrics();
+    pool.shutdown();
+
+    assert!(
+        held_errors.is_empty(),
+        "burst submissions were refused: {held_errors:?}"
+    );
+    entered.sort_unstable();
+    assert_eq!(
+        entered,
+        vec![0, 1, 2],
+        "every accepted burst task must reach its real body; tickets={held_tickets:?}, metrics={holding:?}"
+    );
+    assert!(
+        held_states.iter().all(|state| *state == Some(State::Finished)),
+        "burst tasks did not finish: {held_states:?}"
+    );
+    assert_eq!(
+        holding.long_queued, 0,
+        "a reserved job must not be left behind: {holding:?}"
+    );
+    assert_eq!(holding.queued, 0);
+    assert_eq!(
+        holding.started, 4,
+        "the warm task and all three burst tasks reached a worker: {holding:?}"
+    );
+    assert_eq!(
+        holding.finished, 1,
+        "only the warm task finished while the three burst tasks were held: {holding:?}"
+    );
+    assert!(
+        holding.long_threads_created >= 2,
+        "a burst larger than the idle set needs a new long worker: {holding:?}"
+    );
+    assert_eq!(holding.panicked, 0);
+    assert_eq!(holding.rejected_full, 0);
+    assert_eq!(after.finished, 4);
+    assert_eq!(after.long_queued, 0);
+    assert_eq!(after.panicked, 0);
+
+    // A saturated long lane still refuses concurrent arrivals at its cap.
+    let bounded = Pool::new(config(1, 1, 2)).expect("bounded pool");
+    let full_gate = Gate::new();
+    let (full_tx, full_rx) = mpsc::channel();
+    let mut full_tickets = Vec::new();
+    let mut full_submit_errors = Vec::new();
+    for id in 0..2usize {
+        let full_gate = full_gate.clone();
+        let full_tx = full_tx.clone();
+        match bounded.spawn_long(
+            move |_| {
+                let _ = full_tx.send(id);
+                full_gate.hold();
+                id
+            },
+            CancelToken::new(),
+        ) {
+            Ok(ticket) => full_tickets.push(ticket),
+            Err(error) => full_submit_errors.push(format!("{error:?}")),
+        }
+    }
+    drop(full_tx);
+    let full_deadline = Instant::now() + LONG;
+    let mut full_entered = Vec::new();
+    while full_entered.len() < full_tickets.len() {
+        let remaining = full_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match full_rx.recv_timeout(remaining) {
+            Ok(id) => full_entered.push(id),
+            Err(_) => break,
+        }
+    }
+    let full_holding = bounded.metrics();
+    let barrier = Arc::new(Barrier::new(4));
+    let mut submitters = Vec::new();
+    for _ in 0..4 {
+        let submitter = bounded.clone();
+        let barrier = barrier.clone();
+        submitters.push(thread::spawn(move || {
+            barrier.wait();
+            match submitter.spawn_long(|| (), CancelToken::new()) {
+                Err(SubmitError::PoolFull {
+                    lane: Lane::Long,
+                    workers: 2,
+                    queued: 0,
+                }) => Ok(()),
+                Err(error) => Err(format!("unexpected submit error: {error:?}")),
+                Ok(ticket) => {
+                    let state = submitter
+                        .wait(ticket, LONG)
+                        .ok()
+                        .flatten()
+                        .map(|outcome| outcome.state());
+                    Err(format!("unexpected accepted task ended as {state:?}"))
+                }
+            }
+        }));
+    }
+    let refusal_results = submitters
+        .into_iter()
+        .map(|thread| thread.join().expect("submitter thread"))
+        .collect::<Vec<_>>();
+    let full_refused = bounded.metrics();
+    full_gate.open();
+    let full_states = full_tickets
+        .iter()
+        .map(|ticket| {
+            bounded
+                .wait(*ticket, LONG)
+                .expect("ticket belongs to this pool")
+                .map(|outcome| outcome.state())
+        })
+        .collect::<Vec<_>>();
+    let full_after = bounded.metrics();
+    bounded.shutdown();
+
+    assert!(
+        full_submit_errors.is_empty(),
+        "held submissions were refused: {full_submit_errors:?}"
+    );
+    full_entered.sort_unstable();
+    assert_eq!(
+        full_entered,
+        vec![0, 1],
+        "both held tasks must reach a real worker: {full_holding:?}"
+    );
+    assert!(
+        full_states
+            .iter()
+            .all(|state| *state == Some(State::Finished)),
+        "held tasks did not finish: {full_states:?}"
+    );
+    assert!(
+        refusal_results.iter().all(|result| result.is_ok()),
+        "all concurrent arrivals beyond the cap must report PoolFull: {refusal_results:?}"
+    );
+    assert_eq!(full_holding.submitted, 2);
+    assert_eq!(full_holding.started, 2);
+    assert_eq!(full_holding.long_threads_created, 2);
+    assert_eq!(full_holding.long_queued, 0);
+    assert_eq!(full_holding.queued, 0);
+    assert_eq!(full_holding.finished, 0);
+    assert_eq!(full_holding.rejected_full, 0);
+    assert_eq!(full_holding.panicked, 0);
+    assert_eq!(full_refused.submitted, 2);
+    assert_eq!(full_refused.started, 2);
+    assert_eq!(full_refused.long_threads_created, 2);
+    assert_eq!(full_refused.long_queued, 0);
+    assert_eq!(full_refused.rejected_full, 4);
+    assert_eq!(full_refused.panicked, 0);
+    assert_eq!(full_after.finished, 2);
+    assert_eq!(full_after.long_queued, 0);
+    assert_eq!(full_after.panicked, 0);
+}
+
+#[test]
+fn idle_short_reservations_give_the_full_resident_burst_real_workers() {
+    let workers = 2usize;
+    let pool = Pool::new(config(workers, 2, 1)).expect("pool");
+    let park_deadline = Instant::now() + LONG;
+    while pool.metrics().short_idle < workers as u64 {
+        assert!(
+            Instant::now() < park_deadline,
+            "the resident short workers never parked: {:?}",
+            pool.metrics()
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let parked = pool.metrics();
+    assert_eq!(parked.short_threads_created, workers as u64);
+    assert_eq!(parked.long_threads_created, 0);
+
+    let gate = Gate::new();
+    let (started_tx, started_rx) = mpsc::channel();
+    let mut tickets = Vec::new();
+    let mut submit_errors = Vec::new();
+    for id in 0..workers {
+        let gate = gate.clone();
+        let started_tx = started_tx.clone();
+        match pool.submit_short(
+            move |_| {
+                let _ = started_tx.send(id);
+                gate.hold();
+                id
+            },
+            CancelToken::new(),
+        ) {
+            Ok(ticket) => tickets.push(ticket),
+            Err(error) => submit_errors.push(format!("{error:?}")),
+        }
+    }
+    drop(started_tx);
+    let start_deadline = Instant::now() + LONG;
+    let mut entered = Vec::new();
+    while entered.len() < tickets.len() {
+        let remaining = start_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match started_rx.recv_timeout(remaining) {
+            Ok(id) => entered.push(id),
+            Err(_) => break,
+        }
+    }
+    let holding = pool.metrics();
+    gate.open();
+    let states = tickets
+        .iter()
+        .map(|ticket| {
+            pool.wait(*ticket, LONG)
+                .expect("ticket belongs to this pool")
+                .map(|outcome| outcome.state())
+        })
+        .collect::<Vec<_>>();
+    let after = pool.metrics();
+    pool.shutdown();
+
+    assert!(
+        submit_errors.is_empty(),
+        "resident burst submissions were refused: {submit_errors:?}"
+    );
+    entered.sort_unstable();
+    assert_eq!(
+        entered,
+        (0..workers).collect::<Vec<_>>(),
+        "every resident short worker must reach its own held task; tickets={tickets:?}, metrics={holding:?}"
+    );
+    assert!(
+        states.iter().all(|state| *state == Some(State::Finished)),
+        "short burst tasks did not finish: {states:?}"
+    );
+    assert_eq!(holding.submitted, workers as u64);
+    assert_eq!(holding.started, workers as u64);
+    assert_eq!(holding.finished, 0);
+    assert_eq!(holding.short_queued, 0);
+    assert_eq!(holding.long_queued, 0);
+    assert_eq!(holding.queued, 0);
+    assert_eq!(holding.short_idle, 0);
+    assert_eq!(holding.short_threads_created, workers as u64);
+    assert_eq!(holding.panicked, 0);
+    assert_eq!(after.finished, workers as u64);
+    assert_eq!(after.short_queued, 0);
+    assert_eq!(after.panicked, 0);
 }
