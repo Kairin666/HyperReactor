@@ -1504,8 +1504,8 @@ fn write_body(
     }
     buf.push(b']');
     if let Some(max_output) = frame.max_output {
-        buf.extend_from_slice(b",\"max_output_tokens\":");
-        buf.extend_from_slice(max_output.to_string().as_bytes());
+        use std::io::Write as _;
+        let _ = write!(buf, ",\"max_output_tokens\":{max_output}");
     }
     buf.extend_from_slice(b",\"model\":");
     push_json_string(buf, frame.model);
@@ -1552,9 +1552,14 @@ fn estimate_of(kind: SegmentKind, values: &[Value], limits: &ModelLimits, bytes:
     };
     match kind {
         SegmentKind::Tools => {
+            let mut wire_buf = Vec::new();
             for value in values {
-                let wire = value.to_string();
-                let text = rule.text_tokens(&wire);
+                wire_buf.clear();
+                serde_json::to_writer(&mut wire_buf, value)
+                    .expect("serializing a JSON tool value into memory cannot fail");
+                let wire = std::str::from_utf8(&wire_buf)
+                    .expect("serde_json outputs valid UTF-8");
+                let text = rule.text_tokens(wire);
                 estimate.text_tokens = estimate.text_tokens.saturating_add(text);
                 estimate.envelope_tokens = estimate.envelope_tokens.saturating_add(rule.per_tool);
                 estimate.tokens = estimate
@@ -1749,7 +1754,8 @@ pub fn assemble(
         }
     }
     let empty_segments = selection.items.len() - item_fragments.len();
-    let tool_fragments: Vec<&str> = tools.map(|tools| tools.fragment().as_ref()).into_iter().collect();
+    let single_tool = tools.map(|tools| tools.fragment().as_ref());
+    let tool_fragments: &[&str] = single_tool.as_slice();
 
     if item_fragments.is_empty() && kept.is_empty() {
         return Err(AssemblyError::Empty);
@@ -1780,7 +1786,7 @@ pub fn assemble(
         &mut bytes,
         &Frame::from(parts),
         &item_fragments,
-        &tool_fragments,
+        tool_fragments,
         &kept,
     );
 
