@@ -112,10 +112,20 @@ pub enum ProgramRequest {
 }
 
 // Keep the public ProgramRequest enum compatible with exhaustive matches.
-// A change sample is available only on this in-process channel.
+// A change sample and media/voice bridges are available only on this in-process channel.
 enum WorkerRequest {
     Program(ProgramRequest),
     ChangeFrame { call: u64 },
+    StageAudio {
+        call: u64,
+        audio: crate::media::audio::CapturedAudio,
+        feed: u32,
+        captured_us: u64,
+    },
+    VoiceIndication {
+        call: u64,
+        indication: crate::voice::VoiceIndication,
+    },
 }
 
 /// What the host sends back to a program thread.
@@ -136,6 +146,10 @@ pub enum ProgramResponse {
     /// The latest frame, if the host has one.
     Frame { call: u64, frame: Option<Arc<StoredFrame>>, generation: Option<u64> },
     Tiles { call: u64, tiles: Option<Vec<Arc<StoredFrame>>> },
+    /// Audio staging count (`Ok(count)`) or refusal reason (`Err`).
+    StageAudio { call: u64, result: Result<usize, String> },
+    /// Host voice pipeline acknowledgement (`Ok(ack)`) or refusal reason (`Err`).
+    VoiceIndication { call: u64, result: Result<crate::voice::VoiceAck, String> },
     /// The round was cancelled; a blocked program must return.
     Cancelled,
 }
@@ -490,6 +504,50 @@ impl ProgramCtx {
         }).ok().flatten()
     }
 
+    /// Stage a decoded canonical PCM16 audio chunk for live Triggers whose
+    /// `input.blocks` declare an enabled `BlockKind::Audio` feed at `feed`
+    /// naming this `program:<id>.<function>` source and holding Harness read
+    /// permission on this producer. Returns the number of Trigger scopes updated.
+    pub fn stage_audio(
+        &mut self,
+        audio: crate::media::audio::CapturedAudio,
+        feed: u32,
+        captured_us: u64,
+    ) -> Result<usize, ProgramError> {
+        let call = self.next_ticket();
+        self.send_worker(WorkerRequest::StageAudio {
+            call,
+            audio,
+            feed,
+            captured_us,
+        })?;
+        match self.wait_for(call, |response| match response {
+            ProgramResponse::StageAudio { call: id, result } if id == call => Some(result),
+            _ => None,
+        })? {
+            Ok(staged) => Ok(staged),
+            Err(reason) => Err(ProgramError::Refused(reason)),
+        }
+    }
+
+    /// Submit a gate-constructed voice indication (`Query`, `QueryFinal`,
+    /// `Redirect`, or `Stop`) directly into `Host::voice_indication` and
+    /// receive the host's authoritative [`VoiceAck`]. Requires live `Rights::SIGNAL`.
+    pub fn voice_indication(
+        &mut self,
+        indication: crate::voice::VoiceIndication,
+    ) -> Result<crate::voice::VoiceAck, ProgramError> {
+        let call = self.next_ticket();
+        self.send_worker(WorkerRequest::VoiceIndication { call, indication })?;
+        match self.wait_for(call, |response| match response {
+            ProgramResponse::VoiceIndication { call: id, result } if id == call => Some(result),
+            _ => None,
+        })? {
+            Ok(ack) => Ok(ack),
+            Err(reason) => Err(ProgramError::Refused(reason)),
+        }
+    }
+
     /// Submit one effect and return its ticket. The round stays in flight,
     /// sharing its configured output limit across all accepted effects.
     pub fn submit(&mut self, action: Action) -> Result<Ticket, ProgramError> {
@@ -639,7 +697,9 @@ fn response_matches(response: &ProgramResponse, call: u64) -> bool {
         | ProgramResponse::CallReturned { call: id, .. }
         | ProgramResponse::CallFailed { call: id, .. }
         | ProgramResponse::Tiles { call: id, .. }
-        | ProgramResponse::Frame { call: id, .. } => *id == call,
+        | ProgramResponse::Frame { call: id, .. }
+        | ProgramResponse::StageAudio { call: id, .. }
+        | ProgramResponse::VoiceIndication { call: id, .. } => *id == call,
         ProgramResponse::Cancelled => false,
     }
 }
@@ -1055,7 +1115,7 @@ impl Host {
                 .is_none_or(|generation| generation == self.scene.generation)
     }
 
-    fn program_evidence_live(&self, id: super::RoundId, turn: &crate::Turn, now: u64) -> bool {
+    pub(crate) fn program_evidence_live(&self, id: super::RoundId, turn: &crate::Turn, now: u64) -> bool {
         self.turn_frame_evidence_live(turn, now) && !self.change_sample_moved(id)
     }
 }
@@ -1718,6 +1778,51 @@ impl InProcRunner {
                     .and_then(|turn| host.program_change_frame(running.round, turn, now));
                 let generation = running.turn.as_ref().and_then(|turn| turn.evidence_generation());
                 let _ = running.tx.send(ProgramResponse::Frame { call, frame, generation });
+                return;
+            }
+            WorkerRequest::StageAudio {
+                call,
+                audio,
+                feed,
+                captured_us,
+            } => {
+                let result = if !accepting {
+                    Err("the program round is cancelled".to_owned())
+                } else {
+                    match running.turn.as_ref() {
+                        Some(turn) if host.kernel().can_execute(turn) => host.stage_program_audio(
+                            running.source,
+                            running.program,
+                            &running.function,
+                            running.round,
+                            turn,
+                            &audio,
+                            feed,
+                            captured_us,
+                            now,
+                        ),
+                        _ => Err("the round cannot execute".to_owned()),
+                    }
+                };
+                let _ = running
+                    .tx
+                    .send(ProgramResponse::StageAudio { call, result });
+                return;
+            }
+            WorkerRequest::VoiceIndication { call, indication } => {
+                let result = if !accepting {
+                    Err("the program round is cancelled".to_owned())
+                } else {
+                    match running.turn.as_ref() {
+                        Some(turn) if host.kernel().can_execute(turn) => {
+                            host.program_voice_indication(running.source, turn, indication, now)
+                        }
+                        _ => Err("the round cannot execute".to_owned()),
+                    }
+                };
+                let _ = running
+                    .tx
+                    .send(ProgramResponse::VoiceIndication { call, result });
                 return;
             }
         };
