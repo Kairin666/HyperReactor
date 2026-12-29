@@ -14,6 +14,15 @@ fn mode() -> String {
     })
 }
 
+/// Device pixel ratio requested by the test environment, or 1.0.
+fn test_scale_factor() -> f64 {
+    std::env::var("HRT_TEST_DEVICE_SCALE_FACTOR")
+        .ok()
+        .and_then(|raw| raw.parse::<f64>().ok())
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(1.0)
+}
+
 fn chrome_device(config: &mut Value, page: &str) {
     let assets = assets();
     config["device"]["adapter"] = json!(text(&assets.join("tee-adapter.mjs")));
@@ -436,7 +445,11 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
         let mut s1 = tool_call(0, "view", &view_args); s1.push(completed_event());
         // Dispatch the real click while streaming. Do not end this dependent
         // turn on the click acknowledgement alone: navigation is asynchronous.
-        let mut s2 = tool_call(1, "click", &json!({"x": 170, "y": 148}));
+        // Kernel action coordinates are physical viewport pixels; the Next
+        // button centre is at CSS (170, 148).
+        let dpr = test_scale_factor();
+        let next = json!({"x": (170.0 * dpr).round() as i64, "y": (148.0 * dpr).round() as i64});
+        let mut s2 = tool_call(1, "click", &next);
         s2[0] = s2[0].clone().before(&evidence.path("red-view.gate"));
         s2.push(completed_event().before(&navigated));
         let mut s3 = tool_call(2, "view", &view_args); s3.push(completed_event());

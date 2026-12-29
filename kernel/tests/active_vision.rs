@@ -1264,6 +1264,52 @@ fn a_roi_view_at_dpr_two_keeps_physical_pixels_and_requests_the_css_capture_rect
         .expect("the host converted the physical ROI (40,30,32,24) to the CSS rect (20,15,16,12) at DPR 2");
     assert_eq!(capture.scale, adapter::Scale::Device, "the feed still requests physical-scale capture");
 }
+#[test]
+fn a_roi_view_at_fractional_dpr_serves_the_frame_the_device_snapped_to_its_pixel_grid() {
+    let mut fixture = Fixture::with_dpr(
+        1.5,
+        vec![
+            vec![
+                call(
+                    "v1",
+                    "view",
+                    r#"{"mode":"roi","roi":{"x":40,"y":30,"w":32,"h":24},"window":{"kind":"latest","count":1,"max_age_ms":600}}"#,
+                ),
+                completed(),
+            ],
+            vec![text("dpr1.5 sees the physical ROI"), completed()],
+        ],
+    );
+    let due = first_due_ms(&fixture);
+    fixture.register(Ring::Reactor, periodic_config(due, 1_000, true));
+    fixture.rounds(1);
+    let second = fixture.rounds(1);
+    let content = suffix_content(&second[0]);
+    let images = suffix_images(&content);
+    assert_eq!(images.len(), 1, "the accepted ROI view is served even when the adapter snaps its origin by one device pixel");
+    let index = content.iter().position(|part| part["image_url"].is_string()).unwrap();
+    let note = note_after(&content, index);
+    assert!(note.contains("mode=roi; format=raw; window=latest(count=1,max_age_ms=600)"), "note: {note}");
+    assert!(note.contains("ephemeral=true"), "note: {note}");
+    assert!(note.contains("bbox=x=0 y=0 w=32 h=24"), "the encoder's base annotation covers the physical 32x24 ROI image: {note}");
+    assert!(note.contains("planned=1; filled=1; complete=true"), "note: {note}");
+    // The faithful synthetic adapter snaps the CSS capture rect (27,20,21,16)
+    // at DPR 1.5 to device origin (41,30) and a 32x24 frame: one device pixel
+    // right of the requested (40,30). The host serves that frame instead of
+    // aborting the round for a missing block.
+    let rgb = decoded_at(&images[0], 32, 24, 1, 1);
+    assert!(close(rgb[0], 163, 8) && close(rgb[1], 100, 8) && close(rgb[2], 70, 8), "snapped ROI pixels at DPR 1.5: {rgb:?}");
+    let capture = fixture
+        .device
+        .captures()
+        .into_iter()
+        .map(|(request, _)| request)
+        .find(|request| request.roi == Some(Rect { x: 27, y: 20, width: 21, height: 16 }))
+        .expect("the host converted physical ROI (40,30,32,24) to CSS rect (27,20,21,16) at DPR 1.5");
+    assert_eq!(capture.scale, adapter::Scale::Device);
+    let served = fixture.named("view.served");
+    assert_eq!(served.len(), 1, "{served:?}");
+}
 // ---------------------------------------------------------------------------
 // r2 formal regressions: menu offer gate and pure-observation fuse honesty
 // ---------------------------------------------------------------------------
