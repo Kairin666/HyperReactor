@@ -752,7 +752,6 @@ fn start_at(host: &mut Host, id: RoundId, now: u64, compaction_depth: u8) {
     }
     let protocol = turn.profile().protocol;
     let recipe = turn.recipe.clone();
-    let caller_twin = turn.twin();
     let (parser, symbols, unmappable) = match parser_for(protocol, recipe.as_deref()) {
         Ok(parser) => parser,
         Err(error) => {
@@ -823,6 +822,11 @@ fn start_at(host: &mut Host, id: RoundId, now: u64, compaction_depth: u8) {
         return;
     }
     turn.set_evidence(evidence_us, evidence_deadline_us);
+    // Intent dispatch must use the same evidence as the stream Turn: the model's
+    // own assembled images can tighten or add evidence after begin_round, so
+    // capture this twin only after the merged bounds (and inherited generation)
+    // are on the Turn. This includes macros started by a later model intent.
+    let caller_twin = turn.twin();
     let stream = match host.kernel_mut().open_stream(turn, now) {
         Ok(stream) => stream,
         Err(turn) => {

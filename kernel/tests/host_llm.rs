@@ -8001,3 +8001,117 @@ fn request_cache_shadow_requires_the_transport_to_declare_its_tool_policy() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn own_image_llm_macro_intent_is_refused_after_its_evidence_deadline() {
+    use hyperreactor_kernel::{
+        contract::perm::Level,
+        macros::{MacroDef, Principal},
+    };
+    let transport = ManualTransport::default();
+    let mut fixture = Fixture::manual(transport.clone(), Arc::new(ManualClock::new(NOW)));
+    let t0 = (fixture.now + 200_000) / 1_000 * 1_000;
+    let mut config = once_test_config(t0 / 1_000);
+    config.capture.feeds = vec![feed()];
+    config.input.blocks.push(BlockSpec {
+        kind: BlockKind::Image,
+        source: Some("feed:0".to_owned()),
+        max_age_ms: Some(50),
+        ..Default::default()
+    });
+    config.validity.max_age_ms = Some(1_000);
+    let handle = fixture.register(0, Ring::Reactor, config);
+    let definition: MacroDef = serde_json::from_value(json!({
+        "id": "90", "version": 1, "name": "90", "description": "post-deadline click probe",
+        "owner": "T1", "ring": "supervisor", "params": [], "returns": "bool",
+        "steps": [
+            {"id": "click", "after": [], "rights": ["hid"], "body": {"kind": "effect", "op": "click", "args": {"x": 21, "y": 22}, "resources": ["hid"], "high_risk": false}},
+            {"id": "ret", "after": ["click"], "rights": [], "body": {"kind": "return", "value": true}}
+        ],
+        "effects": {"actions": ["click"], "resources": ["hid"], "max_effects": 1, "allow_high_risk": false},
+        "data_scope": {"services": [], "origins": ["https://example.com"], "denied_origins": [], "read_only": false},
+        "budget": {"max_model_rounds": 2, "max_program_calls": 2, "max_effects": 2, "max_wall_ms": 5000, "max_steps": 8},
+        "lifetime": {}, "required_rights": ["hid"]
+    })).expect("valid clicking MacroDef");
+    fixture.host.macro_runner_mut().publish_approved(definition, fixture.now).expect("publish probe");
+    fixture.host.macro_runner_mut().grant(None, Principal::Trigger(handle), "90", 1, Level::Use, fixture.now).expect("use grant");
+    let generation = fixture.host.scene().generation;
+    fixture.host.staged_for_mut(handle).expect("live Trigger staging").install(PreparedBlock {
+        feed: capture_feed_key(0),
+        sample: PreparedSample::Images(vec![PreparedImage {
+            url: "data:image/jpeg;base64,VEwtT1dOLUlNQUdF".to_owned(),
+            width: 8, height: 8, pinned: false, captured_us: t0, annotations: Vec::new(),
+        }]),
+        prepared_us: t0,
+        generation,
+    });
+    fixture.now = t0;
+    fixture.host.step(t0);
+    let sink = transport.sink(0);
+    let active = fixture.host.rounds().iter().find(|round| round.source == handle).expect("real model round started from its own image");
+    assert_eq!(active.evidence_us, Some(t0), "the model actually assembled its own image into evidence");
+    assert_eq!(active.evidence_deadline_us, Some(t0 + 50_000), "own image block supplied the tight evidence deadline");
+    assert_eq!(active.action_deadline_us(), Some(t0 + 50_000), "the image deadline precedes the looser validity window");
+    assert!(sink.send(TransportEvent::FunctionArgsDone {
+        call_id: "late-macro".to_owned(), name: "macro".to_owned(),
+        arguments: r#"{"id":"90"}"#.to_owned(),
+    }));
+    assert!(sink.send(TransportEvent::Completed { usage: None }));
+    let action_at = t0 + 50_000;
+    for _ in 0..64 {
+        fixture.host.step(action_at);
+        if !fixture.events(&EventKind::Other("intent.refused".to_owned())).is_empty() && fixture.host.llm_rounds().is_empty() { break; }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let refused = fixture.events(&EventKind::Other("intent.refused".to_owned()));
+    assert_eq!(refused.len(), 1, "the expired own-image Macro intent has one refusal: {refused:?}");
+    assert_eq!(refused[0].data["reason"], json!("stale_frame_evidence"), "the refreshed model twin supplies the actual own-image deadline: {}", refused[0].data);
+    assert!(fixture.events(&EventKind::Other("macro.invoked".to_owned())).is_empty(), "no Macro invocation may start from the stale own-image model");
+    assert!(fixture.events(&EventKind::Other("macro.finished".to_owned())).is_empty());
+    assert!(fixture.acts().is_empty(), "the stale own-image model Macro cannot dispatch its click");
+    cancel_all_manual_rounds(&mut fixture);
+}
+
+#[test]
+fn validity_only_expired_llm_can_still_call_and_signal() {
+    let transport = ManualTransport::default();
+    let mut fixture = Fixture::manual(transport.clone(), Arc::new(ManualClock::new(NOW)));
+    let t0 = (fixture.now + 200_000) / 1_000 * 1_000;
+    let mut sender = model(Protocol::Functions);
+    sender.input.tools.core = false;
+    sender.input.tools.tail = vec!["signal".to_owned(), "call".to_owned()];
+    sender.validity.max_age_ms = Some(10);
+    let sender_handle = fixture.register(0, Ring::Reactor, sender);
+    let mut listener = model(Protocol::Functions);
+    listener.source.kind = SourceKind::Signal;
+    listener.source.external = None;
+    listener.source.signal = Some(SignalSpec { name: "wake".to_owned() });
+    let listener_handle = fixture.register(1, Ring::Reactor, listener);
+    fixture.host.harness_mut().allow(sender_handle, listener_handle, "signal").expect("sender may call target T2");
+    fixture.now = t0;
+    assert_eq!(fire(&mut fixture.host, t0), 1, "the evidence-free model round starts");
+    fixture.host.step(t0);
+    let sink = transport.sink(0);
+    let active = fixture.host.rounds().iter().find(|round| round.source == sender_handle).expect("active text-only model");
+    assert!(active.evidence_us.is_none() && active.evidence_deadline_us.is_none(), "text-only model has no frame evidence");
+    assert_eq!(active.action_deadline_us(), Some(t0 + 10_000), "validity alone supplies an action deadline");
+    let after_validity = t0 + 10_000;
+    assert!(sink.send(TransportEvent::FunctionArgsDone {
+        call_id: "s1".to_owned(), name: "signal".to_owned(),
+        arguments: r#"{"to":"wake","payload":{"ordinary":true}}"#.to_owned(),
+    }));
+    assert!(sink.send(TransportEvent::FunctionArgsDone {
+        call_id: "c1".to_owned(), name: "call".to_owned(),
+        arguments: r#"{"to":"T2","args":{"ordinary":true}}"#.to_owned(),
+    }));
+    assert!(sink.send(TransportEvent::Completed { usage: None }));
+    for _ in 0..64 {
+        fixture.host.step(after_validity);
+        if transport.streams() >= 3 { break; }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let refused = fixture.events(&EventKind::Other("intent.refused".to_owned()));
+    assert!(refused.iter().all(|event| event.data["reason"] != json!("stale_frame_evidence")), "validity alone never becomes a frame-evidence refusal: {refused:?}");
+    assert_eq!(transport.streams(), 3, "the text-only model signal and call started their T2 listener children after validity elapsed");
+    cancel_all_manual_rounds(&mut fixture);
+}

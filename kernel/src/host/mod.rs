@@ -1594,7 +1594,7 @@ impl Host {
         payload: serde_json::Value,
         now: u64,
     ) -> Option<(RoundId, crate::signals::Reply)> {
-        if !self.turn_frame_evidence_live(caller, now) {
+        if caller.has_frame_evidence() && !self.turn_frame_evidence_live(caller, now) {
             return None;
         }
         let handle = self.tool_handle(name)?;

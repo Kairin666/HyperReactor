@@ -194,19 +194,26 @@ the same minima through every Target kind: Program, Function and Kernel builtin 
 receive the caller's earliest evidence anchor, absolute action deadline and issued
 generation before `dispatch_turn` starts, and Macro or LLM turns retain and relay those
 values instead of laundering or overwriting them. Macro's program and signal steps check
-the inherited deadline and current scene generation before kernel delivery; LLM assembly
-takes minima with any inherited bounds and its outbound call/signal intents check the
-same gate. A grandchild inherits through its own call or signal, taking minima only: it
-can neither revive an older ancestor's provenance nor extend it with a later frame.
-Evidence-free Programs, Macro/LLM children and periodic RPC/model paths remain unchanged.
-A replacement of a change-frame sample within the same scene generation is not itself a
-generation move; the absolute captured deadline still bounds all outbound egress.
+the inherited deadline and current scene generation before kernel delivery or any effect.
+LLM assembly takes minima of its own images and any inherited bounds; after merging it
+refreshes the caller twin used by model intents. An expired model `macro`/`define`/
+`publish` intent is refused with `stale_frame_evidence` before invocation or publication,
+and Macro effect steps check the same evidence predicate. A grandchild inherits through
+its own call or signal, taking minima only: it can neither revive an older ancestor's
+provenance nor extend it with a later frame. These new gates only apply to turns that
+actually carry frame evidence; validity alone on an evidence-free LLM or Macro turn
+still follows its prior call/signal/effect path and is not labelled `stale_frame_evidence`.
+Evidence-free Programs and periodic RPC/model paths remain unchanged. A replacement of
+a change-frame sample within the same scene generation is not itself a generation move;
+the absolute captured deadline still bounds all outbound egress.
 
-When the host detects a new scene generation, it expires program input still waiting
-for dispatch. A program that read the old change sample also gets `Stale` for new
-input based on that invocation, even if the page returns to its previous URL. A DOM
-revision alone does not change the generation. In-flight actions keep their actual
-receipts. Output and explicit key or button releases keep their existing checks.
+When the host detects a new scene generation, it expires program input and local
+Macro/LLM effect rounds carrying an inherited generation that are still waiting for
+dispatch; queued Macro effects expire even though their target is not a Program. A
+program that read the old change sample also gets `Stale` for new input based on that
+invocation, even if the page returns to its previous URL. A DOM revision alone does
+not change the generation. In-flight actions keep their actual receipts. Output and
+explicit key or button releases keep their existing checks.
 
 Ordinary captures continue to supply `latest_frame()`. Watcher samples remain in the
 bounded media timeline and never replace the program publisher. A program that needs
