@@ -317,13 +317,19 @@ impl Selector {
                         ));
                     }
                     let mut ids = Vec::with_capacity(array.len());
+                    let mut seen = (array.len() > 8)
+                        .then(|| std::collections::HashSet::with_capacity(array.len()));
                     for id in array {
                         let Some(id) = id.as_u64().filter(|id| *id > 0) else {
                             return Err(
                                 "selector.ids must hold positive integers".to_owned()
                             );
                         };
-                        if ids.contains(&id) {
+                        let dup = match seen.as_mut() {
+                            Some(set) => !set.insert(id),
+                            None => ids.contains(&id),
+                        };
+                        if dup {
                             return Err(format!("selector.ids repeats object {id}"));
                         }
                         ids.push(id);
@@ -409,7 +415,7 @@ pub struct ToolState {
     /// name, keyed by (binding name, algorithm name, algorithm version). The
     /// primary binding stays addressable via track() for legacy callers; a
     /// selected algorithm never mutates or replaces another binding.
-    algorithm_tracks: BTreeMap<(String, String, u32), TrackRef>,
+    algorithm_tracks: BTreeMap<String, Vec<(String, u32, TrackRef)>>,
     /// The view pool a tracked click validates against.
     view: Option<Arc<Mutex<FramePool>>>,
     /// Viewport bounds (CSS/viewport coordinates) the current view pool was
@@ -685,9 +691,16 @@ impl ToolState {
                 clip.width, clip.height, clip.x, clip.y, viewport.w, viewport.h
             )));
         }
-        let mut ids = std::collections::BTreeSet::new();
-        for item in &observation.items {
-            if item.object_id == 0 || !ids.insert(item.object_id) {
+        let mut ids =
+            (observation.items.len() > 8).then(|| std::collections::HashSet::with_capacity(observation.items.len()));
+        for (idx, item) in observation.items.iter().enumerate() {
+            let duplicate = match ids.as_mut() {
+                Some(set) => !set.insert(item.object_id),
+                None => observation.items[..idx]
+                    .iter()
+                    .any(|prev| prev.object_id == item.object_id),
+            };
+            if item.object_id == 0 || duplicate {
                 return Err(CandidateReject::Malformed(format!(
                     "candidate object id {} is zero or repeated",
                     item.object_id
@@ -779,15 +792,37 @@ impl ToolState {
 
     /// Publish an algorithm-specific binding for a configured track name.
     pub fn bind_track_algorithm(&mut self, name: &str, algorithm: &crate::host::tracking::TrackAlgorithmId, track: TrackRef) {
-        self.algorithm_tracks.insert((name.to_owned(), algorithm.name.clone(), algorithm.version), track);
+        if let Some(entries) = self.algorithm_tracks.get_mut(name) {
+            if let Some((_, _, slot)) = entries
+                .iter_mut()
+                .find(|(algo, ver, _)| algo == &algorithm.name && *ver == algorithm.version)
+            {
+                *slot = track;
+            } else {
+                entries.push((algorithm.name.clone(), algorithm.version, track));
+            }
+        } else {
+            self.algorithm_tracks.insert(
+                name.to_owned(),
+                vec![(algorithm.name.clone(), algorithm.version, track)],
+            );
+        }
     }
 
     /// The binding for exactly this chosen algorithm. A primary binding whose
     /// metadata says it uses this algorithm is also returned; a different or
     /// legacy (metadata-free) primary is never silently substituted.
     pub fn track_for_algorithm(&self, name: &str, algorithm: &crate::host::tracking::TrackAlgorithmId) -> Option<TrackRef> {
-        if let Some(track) = self.algorithm_tracks.get(&(name.to_owned(), algorithm.name.clone(), algorithm.version))
-            .filter(|track| track.algorithm_is_live()) {
+        if let Some(track) = self
+            .algorithm_tracks
+            .get(name)
+            .and_then(|entries| {
+                entries.iter().find_map(|(algo, ver, track)| {
+                    (algo == &algorithm.name && *ver == algorithm.version && track.algorithm_is_live())
+                        .then_some(track)
+                })
+            })
+        {
             return Some(track.clone());
         }
         self.tracks.get(name).filter(|track| track.algorithm().as_ref() == Some(algorithm) && track.algorithm_is_live()).cloned()
@@ -803,7 +838,7 @@ impl ToolState {
     /// scene resets and explicit unbind_track compatibility calls.
     pub fn unbind_track(&mut self, name: &str) {
         self.tracks.remove(name);
-        self.algorithm_tracks.retain(|(binding, _, _), _| binding != name);
+        self.algorithm_tracks.remove(name);
     }
 
     /// Revocation cleanup: remove only bindings for this algorithm id whose
@@ -812,9 +847,13 @@ impl ToolState {
     /// fast disable→re-enable before the next vision frame) is never removed
     /// by cleanup of the older tracker.
     pub fn unbind_track_revoked(&mut self, name: &str, algorithm: &crate::host::tracking::TrackAlgorithmId) {
-        let key = (name.to_owned(), algorithm.name.clone(), algorithm.version);
-        if self.algorithm_tracks.get(&key).is_some_and(|track| !track.algorithm_is_live()) {
-            self.algorithm_tracks.remove(&key);
+        if let Some(entries) = self.algorithm_tracks.get_mut(name) {
+            entries.retain(|(algo, ver, track)| {
+                !(algo == &algorithm.name && *ver == algorithm.version && !track.algorithm_is_live())
+            });
+            if entries.is_empty() {
+                self.algorithm_tracks.remove(name);
+            }
         }
         if self.tracks.get(name).is_some_and(|track| track.algorithm().as_ref() == Some(algorithm) && !track.algorithm_is_live()) {
             self.tracks.remove(name);
@@ -826,7 +865,12 @@ impl ToolState {
     pub fn unbind_track_exact(&mut self, name: &str, algorithm: Option<&crate::host::tracking::TrackAlgorithmId>) {
         match algorithm {
             Some(algorithm) => {
-                self.algorithm_tracks.remove(&(name.to_owned(), algorithm.name.clone(), algorithm.version));
+                if let Some(entries) = self.algorithm_tracks.get_mut(name) {
+                    entries.retain(|(algo, ver, _)| !(algo == &algorithm.name && *ver == algorithm.version));
+                    if entries.is_empty() {
+                        self.algorithm_tracks.remove(name);
+                    }
+                }
                 if self.tracks.get(name).and_then(TrackRef::algorithm).as_ref() == Some(algorithm) {
                     self.tracks.remove(name);
                 }
@@ -1342,5 +1386,53 @@ fn payload_extra_resources(
         None => Ok(Vec::new()),
         Some(value) => serde_json::from_value::<Vec<crate::host::intent::Resource>>(value.clone())
             .map_err(|_| "`extra_resources` must list kernel resource classes".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selector_and_candidate_duplicate_checks_cover_large_batches() {
+        let ok_ids: Vec<u64> = (1..=12).collect();
+        let parsed = Selector::parse(Some(&json!({"ids": ok_ids}))).unwrap();
+        assert_eq!(parsed.ids.as_ref().map(Vec::len), Some(12));
+
+        let dup = Selector::parse(Some(&json!({"ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 3]}))).unwrap_err();
+        assert!(dup.contains("repeats object 3"));
+
+        let mut state = ToolState::new();
+        let dup_candidates: Vec<adapter::Candidate> = (1..=10)
+            .map(|idx| adapter::Candidate {
+                object_id: if idx == 10 { 2 } else { idx },
+                kind: "button".into(),
+                label: "ok".into(),
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 10,
+                selected: false,
+                generation: 1,
+            })
+            .collect();
+        let err = state
+            .publish_candidates(&CandidateObservation {
+                items: dup_candidates,
+                namespace: 1,
+                epoch: 1,
+                revision: 1,
+                captured_us: 100,
+                dpr: 1.0,
+                viewport: adapter::Viewport { w: 100, h: 100, dpr: 1.0 },
+                roi: None,
+                request: 1,
+                generation: 1,
+                issuer: None,
+                required: Rights::VIEW | Rights::HID,
+                origin: CandidateOrigin::Injected,
+            })
+            .unwrap_err();
+        assert!(matches!(err, CandidateReject::Malformed(_)));
     }
 }
