@@ -151,7 +151,10 @@ class VoiceBridge:
                     BridgeResult("gate_rejected", error.code, kind, utid, event.revision, None, None, now)
                 )
             self._last_revision[utid] = event.revision
-            ack = self.host.voice_indication(indication, now)
+            # Carry the accepted event's half-open valid_until into the
+            # prototype Host mirror so queued pending text is rechecked at
+            # actual admission (local stricter guard; Rust Host lacks it).
+            ack = self.host.voice_indication(indication, now, valid_until_us=event.valid_until_us)
             if event.is_final and ack.kind != "Rejected":
                 self._close(utid)
             elif event.is_final and ack.reason == "utterance_finalized":

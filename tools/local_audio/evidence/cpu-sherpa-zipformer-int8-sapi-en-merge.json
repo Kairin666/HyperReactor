@@ -13,7 +13,7 @@
     "duration_us": 3535000,
     "kind": "wav_file_chunks",
     "paced": false,
-    "provenance": "synthetic local SAPI TTS or public-domain sample; never a real microphone recording"
+    "provenance": "synthetic local SAPI TTS (Windows SAPI, 16 kHz mono PCM16); SHA-256 and construction in evidence/model-manifest.json; caller-asserted, not a microphone recording"
   },
   "run": {
     "asr": "sherpa",
@@ -32,7 +32,7 @@
     "barge_in_mode": "none",
     "vad": "silero"
   },
-  "wall_ms": 183.788,
+  "wall_ms": 172.462,
   "event_counts": {
     "partial": 8,
     "final": 1
@@ -53,8 +53,8 @@
       "confidence": null,
       "audio_start_us": 138000,
       "audio_end_us": 767937,
-      "created_at_us": 291511213692,
-      "valid_until_us": 291512713692
+      "created_at_us": 299781746172,
+      "valid_until_us": 299783246172
     },
     {
       "utterance_id": 1001,
@@ -63,8 +63,8 @@
       "confidence": null,
       "audio_start_us": 138000,
       "audio_end_us": 1087937,
-      "created_at_us": 291511227021,
-      "valid_until_us": 291512727021
+      "created_at_us": 299781758267,
+      "valid_until_us": 299783258267
     },
     {
       "utterance_id": 1001,
@@ -73,8 +73,8 @@
       "confidence": null,
       "audio_start_us": 138000,
       "audio_end_us": 1407937,
-      "created_at_us": 291511242024,
-      "valid_until_us": 291512742024
+      "created_at_us": 299781771835,
+      "valid_until_us": 299783271835
     },
     {
       "utterance_id": 1001,
@@ -83,8 +83,8 @@
       "confidence": null,
       "audio_start_us": 138000,
       "audio_end_us": 1727937,
-      "created_at_us": 291511259566,
-      "valid_until_us": 291512759566
+      "created_at_us": 299781790865,
+      "valid_until_us": 299783290865
     },
     {
       "utterance_id": 1001,
@@ -93,8 +93,8 @@
       "confidence": null,
       "audio_start_us": 138000,
       "audio_end_us": 2047937,
-      "created_at_us": 291511279020,
-      "valid_until_us": 291512779020
+      "created_at_us": 299781809402,
+      "valid_until_us": 299783309402
     },
     {
       "utterance_id": 1001,
@@ -103,8 +103,8 @@
       "confidence": null,
       "audio_start_us": 138000,
       "audio_end_us": 2367937,
-      "created_at_us": 291511300446,
-      "valid_until_us": 291512800446
+      "created_at_us": 299781829306,
+      "valid_until_us": 299783329306
     },
     {
       "utterance_id": 1001,
@@ -113,8 +113,8 @@
       "confidence": null,
       "audio_start_us": 138000,
       "audio_end_us": 2687937,
-      "created_at_us": 291511323616,
-      "valid_until_us": 291512823616
+      "created_at_us": 299781849817,
+      "valid_until_us": 299783349817
     },
     {
       "utterance_id": 1001,
@@ -123,8 +123,8 @@
       "confidence": null,
       "audio_start_us": 138000,
       "audio_end_us": 3007937,
-      "created_at_us": 291511348312,
-      "valid_until_us": 291512848312
+      "created_at_us": 299781872029,
+      "valid_until_us": 299783372029
     }
   ],
   "finals": [
@@ -135,8 +135,8 @@
       "confidence": null,
       "audio_start_us": 138000,
       "audio_end_us": 3039937,
-      "created_at_us": 291511358861,
-      "valid_until_us": 291521358861
+      "created_at_us": 299781881610,
+      "valid_until_us": 299791881610
     }
   ],
   "results": [
@@ -297,7 +297,7 @@
   "stats": {
     "schema": "hyperreactor.local_audio.worker_stats/1",
     "worker": "local-audio-python-prototype",
-    "worker_uptime_s": 0.252,
+    "worker_uptime_s": 0.237,
     "source": {
       "kind": "wav_file_chunks",
       "id": "sapi-en-open-settings.wav",
@@ -323,30 +323,30 @@
       "applicable": false,
       "reason": "explicit_cpu"
     },
-    "load_ms": 894.158,
+    "load_ms": 752.422,
     "latency_ms": {
       "partial": {
         "count": 85,
-        "last_ms": 0.065,
-        "mean_ms": 0.891,
-        "p50_ms": 0.051,
-        "p95_ms": 6.831,
-        "max_ms": 22.268
+        "last_ms": 0.044,
+        "mean_ms": 0.873,
+        "p50_ms": 0.046,
+        "p95_ms": 6.637,
+        "max_ms": 21.694
       },
       "final": {
         "count": 1,
-        "last_ms": 7.072,
-        "mean_ms": 7.072,
-        "p50_ms": 7.072,
-        "p95_ms": 7.072,
-        "max_ms": 7.072
+        "last_ms": 6.452,
+        "mean_ms": 6.452,
+        "p50_ms": 6.452,
+        "p95_ms": 6.452,
+        "max_ms": 6.452
       }
     },
     "process": {
-      "pid": 43848,
-      "rss_mib": 145.4,
-      "cpu_user_s": 1.531,
-      "cpu_system_s": 0.328,
+      "pid": 38992,
+      "rss_mib": 145.73,
+      "cpu_user_s": 1.359,
+      "cpu_system_s": 0.25,
       "num_threads": 30,
       "python_version": "3.14.4"
     },
@@ -371,31 +371,31 @@
         "applicable": false,
         "reason": "explicit_cpu"
       },
-      "load_ms": 894.158,
+      "load_ms": 752.422,
       "latency_ms": {
         "partial": {
           "count": 85,
-          "last_ms": 0.065,
-          "mean_ms": 0.891,
-          "p50_ms": 0.051,
-          "p95_ms": 6.831,
-          "max_ms": 22.268
+          "last_ms": 0.044,
+          "mean_ms": 0.873,
+          "p50_ms": 0.046,
+          "p95_ms": 6.637,
+          "max_ms": 21.694
         },
         "final": {
           "count": 1,
-          "last_ms": 7.072,
-          "mean_ms": 7.072,
-          "p50_ms": 7.072,
-          "p95_ms": 7.072,
-          "max_ms": 7.072
+          "last_ms": 6.452,
+          "mean_ms": 6.452,
+          "p50_ms": 6.452,
+          "p95_ms": 6.452,
+          "max_ms": 6.452
         }
       },
       "inference_failures": 0,
       "process": {
-        "pid": 43848,
-        "rss_mib": 145.4,
-        "cpu_user_s": 1.531,
-        "cpu_system_s": 0.328,
+        "pid": 38992,
+        "rss_mib": 145.73,
+        "cpu_user_s": 1.359,
+        "cpu_system_s": 0.25,
         "num_threads": 30,
         "python_version": "3.14.4"
       },
@@ -426,7 +426,7 @@
     "queue": {
       "max_events": 64,
       "current_len": 0,
-      "max_len_observed": 64,
+      "max_len_observed": 1,
       "counters": {
         "offered": 9,
         "queued": 9,
@@ -478,7 +478,8 @@
         "renew"
       ],
       "max_pending": 8,
-      "max_utterance_bytes": 8192
+      "max_utterance_bytes": 8192,
+      "expired_pending": 0
     },
     "barge_in_events": [],
     "queue_refusals": 0
@@ -500,7 +501,7 @@
       "bytes_utf8": 53,
       "original_bytes": 53,
       "truncated": false,
-      "at_us": 291511358861
+      "at_us": 299781881610
     }
   ]
 }

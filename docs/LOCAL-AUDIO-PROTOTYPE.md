@@ -1,4 +1,4 @@
-# Local audio streaming prototype (2026-12-29)
+# Local audio streaming prototype (2026-12-29; review fixes 2026-12-30)
 
 Status: **independent, offline prototype tool** on `dsh/local-audio-stream`.
 Not wired into the Host, not a wire format, not part of the default product
@@ -22,8 +22,12 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
 
 - `tools/local_audio/local_audio/`: frozen typed `TranscriptEvent` and
   `ControlEvent` with revision, source, backend provenance, audio-span and
-  monotonic validity (default partial 1.5 s / final 10 s, half-open, enforced
-  at the trusted front end before gate construction and on queue drain).
+  monotonic validity (default partial 1.5 s / final 10 s, half-open). Checked
+  at the trusted front end before gate construction, on queue drain, and — a
+  prototype-local extension stricter than current Rust Host — rechecked by the
+  Python Host mirror before pending admission/dispatch. Expired pending items
+  are typed dropped (`stale_event`), never dispatched and cannot block later
+  valid items; the admission guard is not Rust Host behavior/equivalent.
 - `SileroVad` (real ONNX via sherpa-onnx CPU) and test-only `EnergyVad`.
 - `FasterWhisperBackend` (explicit CUDA float16 or explicit CPU, mandatory
   positive GPU budget and pre-load refusal; growing-buffer re-decoding
@@ -31,7 +35,8 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
   zipformer decoder state). CUDA is never silently replaced by CPU.
 - `LocalAudioWorker`: chunk input -> pipeline -> bounded
   `BoundedTranscriptQueue` (latest-wins partial coalescing, oldest-partial
-  eviction, explicit `QueueFullError` when all finals) -> `VoiceBridge`
+  eviction, explicit `QueueFullError` when all finals; `stats()` reports the
+  actual `max_len_observed` high-water mark, not capacity) -> `VoiceBridge`
   (TTL/revision/final guards, strictly increasing seq) -> `VoiceGateMirror`
   -> `VoiceHostMirror` subset with acks. VAD speech onset while a voice round
   or pending utterance is outstanding emits Redirect (default) or Stop.
@@ -52,22 +57,26 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
 
 ## Verified evidence (details and caveats in README)
 
-- Unit tests: 50 passed (events, gate/state/host mirrors, WAV decode/chunking/
-  pacing/energy VAD, partial revisions, TTL, queue bound, barge-in, revocation).
-- Real-model tests: 5 passed (GPU tiny en/zh, CPU sherpa, budget refusal,
-  explicit device); full suite with Rust probe 56 passed.
+- Unit tests: 61 passed (events, gate/state/host mirrors, WAV decode/chunking/
+  pacing/energy VAD, partial revisions, TTL before gate + at pending admission,
+  queue bound/actual peak, barge-in, revocation, serve-jsonl reuse).
+- Real-model tests: 7 passed (GPU tiny en/zh, CPU sherpa, budget refusal,
+  explicit device, real CPU and real GPU serve-jsonl two-request reuse);
+  full suite including the Rust probe: 69 passed. Optional real tests skip
+  when the external cache/CUDA libs/probe env are absent.
 - GPU: RTX 4060 Laptop 8 GB, driver 610.62, faster-whisper 1.2.1 /
-  CTranslate2 4.9.5, tiny float16, budget 3072 MiB. Synthetic en 3.535 s WAV:
-  7 partial revisions + final exact in 884 ms unpaced (wall 3.501 s paced),
-  partial p50 53 ms / p95 301 ms, final 70.5 ms, load 1.65 s, VRAM delta load
-  177–186 MiB / observed peak 216–236 MiB across committed runs, RSS ~780 MiB.
-  zh synthetic two segments got two correct final texts in Traditional script.
+  CTranslate2 4.9.5, tiny float16, budget 3072 MiB. Regenerated post-review
+  evidence: synthetic en 3.535 s WAV got 7 partial revisions + final exact in
+  652 ms unpaced (paced wall 3.501 s), partial p50 29 ms / p95 282 ms, final
+  58 ms, load 4.33 s; VRAM delta load 178–186 MiB / observed peak 228–236 MiB
+  across committed runs (baseline 1071–1078 MiB), RSS 773–776 MiB. zh synthetic
+  two segments got two correct final texts in Traditional script.
   Two-turn synthetic WAV demonstrated Redirect (`Redirected`, supersedes
   [1001], cancelled round [1], new utterance round 2) and Stop (`Stopped`
   reason `voice_stop`, one estop, later speech `Rejected(estopped)`).
-- CPU: sherpa streaming zipformer small bilingual zh-en int8 loaded in 0.894 s,
-  CPU-only explicitly; single en sentence exact (uppercase), wall 184 ms for
-  3.535 s audio, RSS 145 MiB; quality on short second segment/zh probes is
+- CPU: sherpa streaming zipformer small bilingual zh-en int8 loaded in 0.752 s,
+  CPU-only explicitly; single en sentence exact (uppercase), wall 172 ms for
+  3.535 s audio, RSS 145.7 MiB; quality on short second segment/zh probes is
   weaker and reported.
 - Budget: `check_gpu_budget("tiny", 64)` / constructor raises
   `GpuBudgetExceeded(budget_below_required, required_min_mib=512)` before load,
@@ -104,16 +113,32 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
   turns. Confidence from exp(avg_logprob) is uncalibrated; sherpa confidence
   is null. Linear resampling, 60 s/64 MiB WAV cap, 20 s utterance feeding cap
   are prototype bounds.
-- Trusted local front end only: events carry no authority; TTL checking is in
-  this tool, not a new gate/Host rule; no grants are cached. Open PRs #207/#201
-  were inspected only; no push/PR from this branch.
+- Trusted local front end only: events carry no authority; TTL checking lives
+  in this Python tool and prototype Host mirror, not in Rust `VoiceGate`/
+  `Host`. Current Rust pending items have no `valid_until` and are not
+  rechecked at admission; the Python mirror adds that guard locally (documented
+  and tested), so equivalence with Rust is explicitly not claimed. No grants
+  are cached. Open PRs #207/#201 were inspected only; no push/PR from this
+  branch.
+- Transcript text is not written to disk by the worker, but process memory
+  retains it: bridge history is bounded (2048), known/finalized history is
+  bounded by the state mirror, while `HostMirror.dispatched`, `rounds` and
+  `barge_in_events` grow without a cap during one long-lived worker session.
+  `serve-jsonl` creates a fresh worker per request, bounding cross-request
+  retention. A product service should cap these before untrusted content.
+- Summary `provenance` is a caller assertion via `--provenance` (default:
+  unverified); the six evidence runs pass an explicit synthetic-TTS label and
+  their WAV hashes match the committed manifest. Summaries also contain the
+  host-local `process.pid`, not a path or account. Upstream licenses are
+  recorded in the manifest and README with provenance caveats.
 
 ## Reproduce / handoff
 
 See README "Reproduce" for unit, real, CLI, JSONL worker and Rust probe
-commands. Environment: Python 3.14.4, Windows 11 x64, external venv with pins
-in `tools/local_audio/requirements.txt`; `HR_LOCAL_AUDIO_CACHE` and, for CUDA
-CTranslate2, `HR_AUDIO_CUDA_LIBS_DIR` pointing at CUDA 12 cuBLAS/cuDNN DLLs
-(we used an existing PyTorch cu126 `torch/lib`; torch is not a project
-dependency). Tests are runnable from the repo root; runtime commands from
-`tools/local_audio`.
+commands and the three test/runtime variables `HR_LOCAL_AUDIO_CACHE`,
+`HR_AUDIO_CUDA_LIBS_DIR` (CUDA 12 cuBLAS/cuDNN DLLs for CTranslate2; we used
+an existing PyTorch cu126 `torch/lib`, torch is not a project dependency) and
+`HR_AUDIO_GATE_PROBE` (built Rust JSONL probe executable). Environment: Python
+3.14.4, Windows 11 x64, external venv with pins in
+`tools/local_audio/requirements.txt` (now including `av==19.1.0`). Tests are
+runnable from the repo root; runtime commands from `tools/local_audio`.

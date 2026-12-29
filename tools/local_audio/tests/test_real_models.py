@@ -272,3 +272,61 @@ def test_real_serve_jsonl_two_transcribes_same_resident_sherpa_backend():
     assert [a["ack_kind"] for a in first["acks"]][-1] == "Finalized"
     # Backend latency counters accumulate across the two requests (resident model).
     assert second["stats"]["backend_snapshot"]["latency_ms"]["final"]["count"] >= 2
+
+
+@pytest.mark.skipif(not CUDA_LIBS or not os.path.isdir(CUDA_LIBS or ""), reason="HR_AUDIO_CUDA_LIBS_DIR not set")
+def test_real_gpu_serve_jsonl_two_transcribes_reuse_resident_model():
+    """The observed second-request defect on the real CLI + faster-whisper CUDA.
+
+    One long-lived serve-jsonl subprocess keeps its loaded model/VRAM across
+    two complete transcribe requests; both must succeed with equal results.
+    """
+    cache = _require_cache()
+    silero = cache / "models" / "silero" / "silero_vad.onnx"
+    download_root = cache / "models" / "faster-whisper"
+    if not silero.is_file() or not (download_root / "models--Systran--faster-whisper-tiny").is_dir():
+        pytest.skip("real GPU models not present in external cache")
+    wav_path = _sapi_en_sample(cache)
+    tool_dir = Path(__file__).resolve().parents[1]
+    cmd = [
+        sys.executable, "-m", "local_audio", "serve-jsonl",
+        "--asr", "faster-whisper", "--device", "cuda", "--model", "tiny",
+        "--gpu-budget-mib", "3072", "--cache-dir", str(cache),
+        "--cuda-libs-dir", CUDA_LIBS, "--language", "en",
+        "--admission", "closed", "--partial-interval-ms", "300",
+        "--partial-min-audio-ms", "500", "--local-files-only",
+    ]
+    transcribe = json.dumps({"op": "transcribe", "wav": str(wav_path), "chunk_ms": 100})
+    payload = transcribe + "\n" + transcribe + "\n" + json.dumps({"op": "shutdown"}) + "\n"
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["HR_AUDIO_CUDA_LIBS_DIR"] = CUDA_LIBS
+    proc = subprocess.run(
+        cmd, input=payload, cwd=str(tool_dir), env=env,
+        capture_output=True, text=True, encoding="utf-8", timeout=180,
+    )
+    assert proc.returncode == 0, (proc.returncode, proc.stderr[-1500:], proc.stdout[-1500:])
+    records = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    assert [r["event"] for r in records] == ["ready", "transcribe_result", "transcribe_result", "bye"]
+    ready, first, second = records[0], records[1], records[2]
+    assert ready["stats"]["asr"] == "faster-whisper" and ready["stats"]["device"] == "cuda"
+    assert ready["stats"]["device_policy"] == "explicit_selection_no_fallback"
+    assert ready["stats"]["gpu_budget_mib"] == 3072
+    assert first["stats"]["load_ms"] == ready["stats"]["load_ms"] == second["stats"]["load_ms"]
+    assert first["stats"]["process"]["pid"] == second["stats"]["process"]["pid"] == ready["stats"]["process"]["pid"]
+    assert first["stats"]["pipeline"]["final_events"] == 1
+    assert second["stats"]["pipeline"]["final_events"] == 1
+    assert first["event_counts"] == second["event_counts"]
+    assert first["event_counts"]["partial"] >= 4 and first["event_counts"]["final"] == 1
+    assert first["finals"] == second["finals"] and len(first["finals"]) == 1
+    assert _norm(first["finals"][0]["text"]) == "please open the settings and check the network status"
+    assert first["acks"] == second["acks"]
+    assert first["acks"][0]["ack_kind"] == "Queued" and first["acks"][-1]["ack_kind"] == "Finalized"
+    # Same resident backend accumulates latency counters; VRAM must not double.
+    assert second["stats"]["backend_snapshot"]["latency_ms"]["final"]["count"] >= 2
+    first_vram = first["stats"]["vram"]
+    second_vram = second["stats"]["vram"]
+    assert first_vram["applicable"] is True and first_vram["delta_load_mib"] > 0
+    assert second_vram["delta_load_mib"] == first_vram["delta_load_mib"]
+    assert second_vram["delta_peak_observed_mib"] is not None
+    assert second_vram["delta_peak_observed_mib"] <= 3072
