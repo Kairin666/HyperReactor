@@ -926,6 +926,8 @@ pub struct Host {
     sql_registry: Option<crate::history::SqlRegistry>,
     rounds: RoundTable,
     scene: SceneState,
+    /// Last device version for which a superseded scene reply caused a retry.
+    scene_retry: Option<(u64, u64)>,
     bridge: DeviceBridge,
     preroll: PreRoll,
     bus: EventBus,
@@ -1354,6 +1356,7 @@ impl Host {
             sql_registry: None,
             rounds: RoundTable::new(),
             scene: SceneState::new(),
+            scene_retry: None,
             bridge,
             preroll,
             bus,
@@ -4046,9 +4049,28 @@ impl Host {
         for event in &events {
             match event {
                 BridgeEvent::Scene(info) => {
+                    if self.scene.stale_reply(info) {
+                        // A priority event may contain only a revision. Fetch
+                        // the matching full scene once, never spin on a device
+                        // that repeatedly returns the same outdated snapshot.
+                        let current = (self.scene.epoch, self.scene.revision);
+                        if self.scene_retry != Some(current)
+                            && !self.bridge.is_estopped()
+                            && self.bridge.request_scene(now).is_some()
+                        {
+                            self.scene_retry = Some(current);
+                        }
+                        continue;
+                    }
+                    self.scene_retry = None;
                     self.observe_device_scene(now, |scene| scene.observe(info, now));
                 }
                 BridgeEvent::Event(adapter_event) => {
+                    // An old input cannot become a glyph or anchor in the
+                    // current generation, even when its payload looks valid.
+                    if self.scene.stale_event(adapter_event) {
+                        continue;
+                    }
                     self.observe_device_scene(now, |scene| scene.observe_event(adapter_event, now));
                     // Real user input from the trusted device link feeds the
                     // glyph overlay of later captures. Recorded after the

@@ -202,6 +202,16 @@ impl Fixture {
 
     fn with_config(
         scripts: Vec<Vec<Step>>,
+        config: HostConfig,
+        device: RecordingDevice,
+    ) -> Self {
+        let mut fixture = Self::before_scene(scripts, config, device);
+        fixture.observe();
+        fixture
+    }
+
+    fn before_scene(
+        scripts: Vec<Vec<Step>>,
         mut config: HostConfig,
         device: RecordingDevice,
     ) -> Self {
@@ -222,17 +232,14 @@ impl Fixture {
                 clock: Arc::new(ManualClock::new(NOW)),
             },
         );
-        let mut fixture = Self {
+        // The initial scene reply is queued but the host has not folded it yet.
+        Self {
             host,
             device,
             output,
             transport,
             now: NOW,
-        };
-        // The host asks the device for the scene once before it has any work;
-        // the pump answers on its own thread.
-        fixture.observe();
-        fixture
+        }
     }
 
     /// A fixture whose transport is `transport`, driven by the test.
@@ -438,6 +445,69 @@ fn text(delta: &str) -> Step {
 
 fn fire(host: &mut Host, now: u64) -> usize {
     host.deliver(Event::External, now)
+}
+
+#[test]
+fn a_priority_mutation_ahead_of_the_first_scene_reply_refreshes_the_action_revision() {
+    use hyperreactor_kernel::adapter;
+
+    let device = RecordingDevice::default();
+    // Events have priority over replies in Device::poll. The first scene
+    // reply carries revision 1, but the next request will see revision 2.
+    device.push(adapter::DeviceMessage::Event(adapter::Event {
+        kind: adapter::EventKind::Other("mutation".into()),
+        epoch: Some(1),
+        revision: Some(2),
+        data: json!({"kind": "mutation"}),
+    }));
+    let mut fixture = Fixture::before_scene(
+        vec![vec![call("go", "move", r#"{"x":20,"y":30}"#), completed()]],
+        HostConfig::default(),
+        device,
+    );
+    let mut latest = hyperreactor_kernel::host::testing::scene("https://example.com/app", 1, 2);
+    latest.title = "fresh".into();
+    fixture.device.set_scene(latest);
+    fixture.observe();
+    let mut config = model(Protocol::Functions);
+    single_round(&mut config);
+    fixture.now += 500_000;
+    fixture.register(0, Ring::Reactor, config);
+    assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+    fixture.settle();
+    let acts = fixture.device.acts();
+    assert_eq!(acts.len(), 1);
+    assert_eq!((acts[0].epoch, acts[0].revision), (1, Some(2)));
+    assert_eq!(fixture.host.scene().title.as_deref(), Some("fresh"));
+}
+
+#[test]
+fn a_priority_navigation_cannot_revive_an_older_scene_or_poll_forever() {
+    use hyperreactor_kernel::adapter;
+
+    let device = RecordingDevice::new(hyperreactor_kernel::host::testing::scene(
+        "https://example.com/old", 1, 99,
+    ));
+    device.push(adapter::DeviceMessage::Event(adapter::Event {
+        kind: adapter::EventKind::Navigation,
+        epoch: Some(2),
+        revision: Some(1),
+        data: json!({"kind": "navigation", "cause": "script"}),
+    }));
+    let mut fixture = Fixture::before_scene(vec![], HostConfig::default(), device);
+    assert!(fixture.until(|f| f.host.bridge().outstanding() == 0));
+    let current = fixture.host.scene();
+    assert!(!current.observed);
+    assert_eq!((current.epoch, current.revision), (2, 1));
+    assert!(current.url.is_none());
+    let requests = fixture.device.requests();
+    assert_eq!(requests.iter().filter(|(_, req, _)| matches!(req, DeviceRequest::Scene)).count(), 2);
+    fixture.device.set_scene(hyperreactor_kernel::host::testing::scene(
+        "https://example.com/new", 2, 1,
+    ));
+    fixture.host.bridge_mut().request_scene(fixture.now).unwrap();
+    fixture.observe();
+    assert_eq!(fixture.host.scene().url.as_deref(), Some("https://example.com/new"));
 }
 
 // ---------------------------------------------------------------------------
