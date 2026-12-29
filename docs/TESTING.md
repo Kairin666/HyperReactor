@@ -123,6 +123,27 @@ git diff -- docs/CONTRACT.md
 
 Write down the first failure before retrying. Record host start, Trigger registration, due time, capture start and completion, observation age, request dispatch, action receipt and stream completion. Distinguish a startup offset from a slow capture and from stale policy. The local fixture grants extra lead time to a static page. Re-evaluate that tradeoff for moving targets. Report P50/P95/P99, sample count and throughput per class for performance comparisons.
 
+### Check pre-roll timing on a wall clock
+
+Run the real host and encoder with synthetic 1280×720 frames and a scripted model.
+This short run asks for three rounds at 100 ms intervals.
+
+```sh
+cargo run --locked --release --manifest-path kernel/Cargo.toml --all-features --example w45_wall_clock -- \
+  --rounds 3 --period-ms 100 --window-ms 20 --fps 10 --modes raw --delay-us 0
+```
+
+For each mode and frame rate, count the `W45ROUND` lines and compare with
+`assembled` in `W45WALL`. The requested `rounds` caps the number of fires.
+Keep the actual `started`, `committed`, `aborted`, `complete_rounds` and
+`missing` counts. A committed round can have missing frames. If the event
+reader falls behind the ring, the diagnostic exits with an error.
+
+Omit all example arguments to run both `raw` and `raw+flow` at 10, 20, 30
+and 50 FPS. The host limits capture lead to half a frame period. At 50 FPS
+that gives at most 10 ms for the default 15 ms synthetic delay. Check
+`W45STAGES` and `W45REASONS` for late preparation and missing frames.
+
 ## Offline HTTP image delivery
 
 To check what reaches the HTTP backend, run the real host and serializer with

@@ -2,12 +2,12 @@
 //! acceptance suite). It drives the real `Host` with `MonotonicClock`, a
 //! synthetic 720p device that delivers raw frames after a real capture
 //! latency, and the real encoder pool (JPEG/Base64, plus flow when asked).
-//! It prints one W45ROUND line per assembled round and one W45WALL summary
-//! line per (fps, format group). Missing/aborted rounds are printed as they
-//! happen; the tool never lowers the requested FPS or hides a failure.
+//! After each (fps, format group), it prints one W45ROUND per assembled
+//! round and a W45WALL summary including missing samples and aborted rounds.
 //! The last 300 ms let outstanding work settle without starting extra rounds.
 //!
-//! cargo run --offline --release --all-features --example w45_wall_clock -- \
+//! Run this command from the repository root.
+//! cargo run --locked --release --manifest-path kernel/Cargo.toml --all-features --example w45_wall_clock -- \
 //!   --rounds 12 --lead-us 30000 --delay-us 15000 --window-ms 200 --period-ms 400
 use hyperreactor_kernel::{
     Rights, Ring,
