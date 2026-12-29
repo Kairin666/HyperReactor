@@ -151,6 +151,10 @@ fn simple_stop_sse() -> Vec<u8> {
     )
 }
 
+fn responses_completed_sse() -> Vec<u8> {
+    b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":null}}\n\n".to_vec()
+}
+
 fn reply_of(events: &[TransportEvent]) -> &'static str {
     match events.last() {
         Some(TransportEvent::Completed { .. }) => "completed",
@@ -170,7 +174,7 @@ fn chat_wire_maps_text_image_audio_and_http_bytes_equal_build_body() {
     let input = vec![
         json!({"role": "system", "content": "system rule"}),
         json!({"role": "user", "content": [{"type": "input_text", "text": "earlier"}]}),
-        json!({"role": "assistant", "content": [{"type": "output_text", "text": "prior answer"}]}),
+        json!({"role": "assistant", "content": [{"type": "output_text", "text": "prior answer", "annotations": []}]}),
         json!({"role": "user", "content": [
             {"type": "input_text", "text": "What is in the image and clip?"},
             {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "high"},
@@ -426,6 +430,48 @@ fn chat_stream_unsupported_or_malformed_shapes_fail_closed() {
             },
             "quota exceeded",
         ),
+        (
+            "late content after finish_reason stop is a protocol failure",
+            sse(
+                &[
+                    chunk(json!({"role": "assistant"}), None),
+                    chunk(json!({"content": "answer"}), None),
+                    chunk(json!({}), Some("stop")),
+                    chunk(json!({"content": "LATE"}), None),
+                ],
+                true,
+            ),
+            "chat delta content after finish_reason",
+        ),
+        (
+            "late reasoning after finish_reason stop is a protocol failure",
+            sse(
+                &[
+                    chunk(json!({"role": "assistant"}), None),
+                    chunk(json!({"content": "answer"}), None),
+                    chunk(json!({}), Some("stop")),
+                    chunk(json!({"reasoning_content": "LATE"}), None),
+                ],
+                true,
+            ),
+            "reasoning delta after finish_reason",
+        ),
+        (
+            "a truncated trailing frame after stop is an incomplete stream, not Completed",
+            {
+                let mut reply = sse(
+                    &[
+                        chunk(json!({"role": "assistant"}), None),
+                        chunk(json!({"content": "answer"}), None),
+                        chunk(json!({}), Some("stop")),
+                    ],
+                    false,
+                );
+                reply.extend_from_slice(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"usage\":");
+                reply
+            },
+            "connection closed inside an event",
+        ),
     ];
     for (name, reply, needle) in cases {
         let provider = chat_provider();
@@ -624,6 +670,157 @@ fn per_modality_capabilities_allow_image_but_still_refuse_audio() {
     hostless_shutdown(&http);
 }
 
+#[test]
+fn chat_wire_refuses_non_empty_annotations_and_empty_shapes_in_preflight() {
+    let mut non_empty = ModelRequest::text("qwen-vl", "local-chat", "hi");
+    non_empty.input.push(json!({"role": "assistant", "content": [
+        {"type": "output_text", "text": "cited", "annotations": [{"type": "url_citation", "url": "https://example.invalid/a"}]}
+    ]}));
+    assert_chat_rejected(non_empty, "no extra fields");
+
+    let mut input_annotations = ModelRequest::text("qwen-vl", "local-chat", "hi");
+    input_annotations.input = vec![json!({"role": "user", "content": [
+        {"type": "input_text", "text": "hi", "annotations": []}
+    ]})];
+    assert_chat_rejected(input_annotations, "no extra fields");
+
+    let empty_input = ModelRequest::new("qwen-vl", "local-chat", vec![]);
+    assert_chat_rejected(empty_input, "at least one message");
+
+    let mut empty_content = ModelRequest::text("qwen-vl", "local-chat", "hi");
+    empty_content.input = vec![json!({"role": "user", "content": []})];
+    assert_chat_rejected(empty_content, "non-empty message content");
+
+    // output_text with an empty annotations array is accepted; mapping stays text-only.
+    let mut edited_history = ModelRequest::text("qwen-vl", "local-chat", "continue");
+    edited_history.input = vec![
+        json!({"role": "user", "content": "start"}),
+        json!({"role": "assistant", "content": [{"type": "output_text", "text": "previous", "annotations": []}]}),
+        json!({"role": "user", "content": "continue"}),
+    ];
+    let provider = chat_provider();
+    let body = build_body(&provider, &edited_history).expect("empty annotations metadata does not block Chat history");
+    assert_eq!(body["messages"], json!([
+        {"role": "user", "content": "start"},
+        {"role": "assistant", "content": "previous"},
+        {"role": "user", "content": "continue"}
+    ]));
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Nested modality scanning (the router backstop must see every shape).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nested_media_is_refused_on_a_text_only_route_with_zero_inner_calls() {
+    let provider = responses_provider();
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("function_call_output.output array image", json!({"type":"function_call_output","call_id":"c","output":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}), "image"),
+        ("user content object image", json!({"role":"user","content":{"type":"input_image","image_url":"data:image/png;base64,AAAA"}}), "image"),
+        ("custom_tool_call_output.output object audio", json!({"type":"custom_tool_call_output","call_id":"c","output":{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}}), "audio"),
+        ("computer_call_output.output array image", json!({"type":"computer_call_output","call_id":"c","output":[{"type":"input_text","text":"x"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}), "image"),
+        ("chat-shaped image_url nested in output", json!({"type":"function_call_output","call_id":"c","output":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}), "image"),
+        ("deeply nested media in object content", json!({"role":"user","content":{"type":"input_text","text":"x","extra":{"parts":[{"nested":[{"kind":"x","type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]}}}), "image"),
+    ];
+    for (name, item, modality) in cases {
+        let (http, received, opens) = transport(provider.clone(), simple_stop_sse());
+        let router = router_for(provider.clone(), ModelCapabilities::text_only(), &http);
+        let mut request = ModelRequest::text("m", "responses-test", "hi");
+        request.input.push(item);
+        let checked = router.check_request(&request).expect_err("nested media must be refused in preflight");
+        let expected = format!("declares no {modality} input");
+        assert!(checked.contains(&expected), "{name}: {checked}");
+        let events = collect(router.stream(request, CancelToken::new()));
+        match events.last() {
+            Some(TransportEvent::Failed { error }) => assert!(error.contains(&expected), "{name}: {error}"),
+            other => panic!("{name}: expected Failed, got {other:?}"),
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "{name}: the inner transport must not be called");
+        assert!(received.try_recv().is_err(), "{name}: no request may reach the backend");
+        assert_eq!(http.stats().requests, 0);
+        hostless_shutdown(&http);
+    }
+}
+
+#[test]
+fn deeply_nested_modality_shapes_are_scanned_iteratively_without_false_positives() {
+    let provider = responses_provider();
+    let (http, received, opens) = transport(provider.clone(), simple_stop_sse());
+    let router = router_for(provider.clone(), ModelCapabilities::text_only(), &http);
+    let mut leaf = json!({"type":"input_image","image_url":"data:image/png;base64,AAAA"});
+    for _ in 0..512 { leaf = json!({"layer": [leaf]}); }
+    let mut request = ModelRequest::text("m", "responses-test", "hi");
+    request.input.push(json!({"role":"user","content":{"wrapped":leaf}}));
+    let checked = router.check_request(&request).expect_err("deep nested image is refused");
+    assert!(checked.contains("declares no image input"), "{checked}");
+    let events = collect(router.stream(request, CancelToken::new()));
+    assert!(matches!(events.last(), Some(TransportEvent::Failed { error }) if error.contains("declares no image input")), "{events:?}");
+    assert_eq!(opens.load(Ordering::SeqCst), 0);
+
+    // Plain text and ordinary type fields nested just as deeply stay allowed.
+    let mut plain = json!({"type":"output_text","text":"just text"});
+    for _ in 0..512 { plain = json!({"layer": [plain]}); }
+    let mut ok = ModelRequest::text("m", "responses-test", "hi");
+    ok.input.push(json!({"type":"function_call_output","call_id":"c","output":plain}));
+    ok.input.push(json!({"role":"user","content":"plain"}));
+    ok.input.push(json!({"role":"user","content":"with schema","extra":{"tools":[{"type":"function","name":"click","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}]}}));
+    router.check_request(&ok).expect("plain text and non-media type fields are allowed");
+    assert_eq!(opens.load(Ordering::SeqCst), 0);
+    assert!(received.try_recv().is_err());
+    hostless_shutdown(&http);
+}
+
+#[test]
+fn declared_image_and_audio_capabilities_accept_nested_media() {
+    let provider = responses_provider();
+    let cases: Vec<(&str, Value)> = vec![
+        ("nested image in function output", json!({"type":"function_call_output","call_id":"c","output":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]})),
+        ("image in object content", json!({"role":"user","content":{"type":"input_image","image_url":"data:image/png;base64,AAAA"}})),
+        ("nested audio in output", json!({"type":"function_call_output","call_id":"c","output":[{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}]})),
+        ("chat-shaped image nested in computer output", json!({"type":"computer_call_output","call_id":"c","output":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]})),
+    ];
+    for (name, item) in cases {
+        let (http, received, opens) = transport(provider.clone(), responses_completed_sse());
+        let router = router_for(provider.clone(), ModelCapabilities::all(), &http);
+        let mut request = ModelRequest::text("m", "responses-test", "hi");
+        request.input.push(item);
+        router.check_request(&request).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let events = collect(router.stream(request, CancelToken::new()));
+        assert_eq!(reply_of(&events), "completed", "{name}: {events:?}");
+        assert!(received.recv_timeout(WAIT).is_ok(), "{name}: the request reached the transport");
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "{name}");
+        hostless_shutdown(&http);
+    }
+}
+
+#[test]
+fn a_text_only_route_still_allows_plain_text_and_textual_receipts() {
+    let provider = responses_provider();
+    let (http, received, opens) = transport(provider.clone(), responses_completed_sse());
+    let router = router_for(provider.clone(), ModelCapabilities::text_only(), &http);
+    let mut requests = vec![("plain text", ModelRequest::text("m", "responses-test", "hi"))];
+    let mut string_receipt = ModelRequest::text("m", "responses-test", "hi");
+    string_receipt.input.push(json!({"type":"function_call_output","call_id":"c","output":"tool result: {\"type\":\"input_image\"} is literal text"}));
+    requests.push(("string tool receipt mentioning a media type", string_receipt));
+    let mut output_text_receipt = ModelRequest::text("m", "responses-test", "hi");
+    output_text_receipt.input.push(json!({"type":"function_call_output","call_id":"c","output":[{"type":"output_text","text":"done"}]}));
+    requests.push(("content array of output_text receipt", output_text_receipt));
+    let mut edited_history = ModelRequest::text("m", "responses-test", "hi");
+    edited_history.input.push(json!({"role":"assistant","content":[{"type":"output_text","text":"previous","annotations":[]}]}));
+    requests.push(("edited output_text history", edited_history));
+    let mut ordinary_types = ModelRequest::text("m", "responses-test", "hi");
+    ordinary_types.input.push(json!({"role":"user","content":"hi","extra":{"tools":[{"type":"function","name":"click","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}]}}));
+    requests.push(("ordinary nested type fields", ordinary_types));
+    for (name, request) in requests {
+        router.check_request(&request).unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+    assert_eq!(opens.load(Ordering::SeqCst), 0, "preflight opens nothing");
+    let events = collect(router.stream(ModelRequest::text("m", "responses-test", "hi"), CancelToken::new()));
+    assert_eq!(reply_of(&events), "completed", "{events:?}");
+    assert!(received.recv_timeout(WAIT).is_ok());
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    hostless_shutdown(&http);
+}
 // ---------------------------------------------------------------------------
 // 5. Pluggable custom wire adapter.
 // ---------------------------------------------------------------------------

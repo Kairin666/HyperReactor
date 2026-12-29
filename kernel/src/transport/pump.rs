@@ -130,8 +130,10 @@ pub fn pump<R: Read>(
             // A decoder may still owe a terminal event at EOF (Chat after
             // finish_reason "stop" when no [DONE] arrived). Responses emits
             // nothing here and keeps its original incomplete-stream failure.
+            // A dangling partial frame is still a truncated stream: never
+            // turn a clean finish_reason into Completed alongside torn bytes.
             out.clear();
-            if mapper.eof(&mut out) == MapStatus::Terminal {
+            if mapper.eof(&mut out) == MapStatus::Terminal && !parser.has_pending() {
                 let terminal_end = match out.last() {
                     Some(TransportEvent::Failed { error }) => StreamEnd::Failed(error.clone()),
                     _ => StreamEnd::Completed,
@@ -143,6 +145,7 @@ pub fn pump<R: Read>(
                 }
                 break terminal_end;
             }
+            out.clear();
             let detail = if parser.has_pending() {
                 "connection closed inside an event"
             } else {

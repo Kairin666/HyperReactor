@@ -425,7 +425,11 @@ cargo run --locked --manifest-path kernel/Cargo.toml --bin hr-host -- --config l
 
 此例假设端点已经验证支持 Responses 函数调用，显式打开 `model.send_tools`。这个字段只控制发送，不授予工具权限，也不证明任何在线端点的能力。AMR 预设仍默认关闭。若端点只支持文本动作，保留关闭并为对应 Trigger 选择 `compact` 或有绑定的 `symbols`，不要给它分配需要发布宏的 Functions 任务。启用前先在可信端点验证工具定义、参数流与回执。
 
-若端点是本地或远程的 OpenAI-compatible `/v1/chat/completions` 服务，可用 `model.wire: "chat-completions"` 选择有界 Chat Completions 线（自定义 provider 同时给 `base_url`；回环地址可用 http）。当前这条线只覆盖**无工具的多模态文本请求**：system/developer/user/assistant 消息、`input_image` → `image_url`（可选 `detail` auto/low/high）、wav/mp3 data URL 的 `input_audio` → `{data, format}`，以及文本流式 SSE 与 usage。它**不发送工具菜单**：`tools` 非空且 `tool_choice` 非 `"none"`、任意非 `none` 的 `tool_choice`、或历史含 `function_call`/`function_call_output`/`reasoning` 等条目，都会在预检被 typed `Unsupported` 拒绝，不会静默丢弃；Chat 流式工具调用是后续 PR。因此 Functions 协议的活跃工具菜单不能配这条线，当前请用 `compact`/`symbols` 或不带工具的触发。默认 `model.wire` 缺省为 `responses`，两个 Responses 预设的字节、预检与编码体缓存行为不变。
+若端点是本地或远程的 OpenAI-compatible `/v1/chat/completions` 服务，可用 `model.wire: "chat-completions"` 选择有界 Chat Completions 线（自定义 provider 同时给 `base_url` 指向该 Chat 端点；回环地址可用 http）。当前这条线只覆盖**无工具的多模态文本请求**：system/developer/user/assistant 消息、`input_image` → `image_url`（可选 `detail` auto/low/high）、wav/mp3 data URL 的 `input_audio` → `{data, format}`（或直接 Chat 形状的 `input_audio`），以及文本流式 SSE 与 usage。它**不发送工具菜单**：`tools` 非空且 `tool_choice` 非 `"none"`、任意非 `none` 的 `tool_choice`、或历史含 `function_call`/`function_call_output`/`reasoning` 等条目，都会在预检被 typed `Unsupported` 拒绝，不会静默丢弃；Chat 流式工具调用是后续 PR。因此 Functions 协议的活跃工具菜单不能配这条线，当前请用 `compact`/`symbols` 或不带工具的触发。默认 `model.wire` 缺省为 `responses`，两个 Responses 预设的字节、预检与编码体缓存行为不变。
+
+**Chat 线与宿主能力声明（重要）：** 主 `model` 路由在 `hr-host::prepare_models` 中固定使用 `ModelCapabilities::legacy()`——text/image/video 为 true、**audio 为 false**；`model_routes[].capabilities.audio` 缺省也为 false，`HttpTransport` 自身不声明能力。因此只给主 `model` 写 `wire: "chat-completions"` 时，文本与图像可用，但**主路由不能直接发送音频**：音频 feed 会在宿主组装阶段被省略/拒绝，不会到达 HTTP（wire 编码器本身支持 `input_audio` 只是必要条件）。要在宿主端使用 Chat 音频，需在 `model_routes` 另配一条带自身 `model.wire:"chat-completions"`、独立 provider/模型（及 `base_url`）、并显式声明 `capabilities.audio: true` 的附加路由，再把对应 Trigger 指向该路由。
+
+**历史兼容边界：** Chat wire 对 assistant/任意角色的 `output_text` 历史额外容忍空的 `annotations: []`（或 `null`；Responses 编辑/产出常见元数据，映射为纯文本并忽略空列表）。**非空 `annotations`**（引用/注释）及其他额外字段仍以 typed `Unsupported` 拒绝，不会静默丢弃引用；空 `content` 数组与空消息列表同样在预检拒绝。
 
 <!-- example -->
 ```json

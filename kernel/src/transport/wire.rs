@@ -289,6 +289,8 @@ const CHAT_IMAGE_PART_UNSUPPORTED: &str = "chat-completions wire input_image req
 const CHAT_AUDIO_PART_UNSUPPORTED: &str = "chat-completions wire input_audio requires a base64 data URL (wav or mp3) or {input_audio:{data,format}}";
 const CHAT_MEDIA_ROLE_UNSUPPORTED: &str = "chat-completions wire only allows input_image and input_audio in user messages";
 const CHAT_PART_UNSUPPORTED: &str = "chat-completions wire only supports input_text, output_text, input_image and input_audio content parts";
+const CHAT_EMPTY_MESSAGES_UNSUPPORTED: &str = "chat-completions wire requires at least one message";
+const CHAT_EMPTY_CONTENT_UNSUPPORTED: &str = "chat-completions wire requires non-empty message content";
 
 const fn chat_unsupported(message: &'static str) -> TransportError {
     TransportError::Unsupported(message)
@@ -388,11 +390,28 @@ fn is_text_part_kind(kind: &str) -> bool {
 fn text_part<'a>(
     object: &'a serde_json::Map<String, Value>,
 ) -> Result<Option<&'a str>, TransportError> {
-    if !object.get("type").and_then(Value::as_str).is_some_and(is_text_part_kind) {
+    let Some(kind) = object.get("type").and_then(Value::as_str).filter(|kind| is_text_part_kind(kind)) else {
         return Ok(None);
-    }
-    if object.keys().any(|key| key != "type" && key != "text") {
+    };
+    // Responses output_text history may carry the empty annotations array
+    // written by archive field edits (and other Responses producers). It is
+    // metadata only and dropping an empty list loses nothing. Non-empty
+    // annotations carry citations or content we cannot faithfully put on the
+    // Chat wire, so they stay fail-closed, as do all other extra fields.
+    let annotations_allowed = kind == "output_text";
+    if object.keys().any(|key| {
+        key != "type"
+            && key != "text"
+            && !(annotations_allowed && key == "annotations")
+    }) {
         return Err(chat_unsupported(CHAT_TEXT_PART_UNSUPPORTED));
+    }
+    if annotations_allowed {
+        match object.get("annotations") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) if items.is_empty() => {}
+            Some(_) => return Err(chat_unsupported(CHAT_TEXT_PART_UNSUPPORTED)),
+        }
     }
     match object.get("text") {
         Some(Value::String(text)) => Ok(Some(text)),
@@ -490,6 +509,9 @@ fn plan_content<'a>(
     match content {
         Value::String(text) => Ok(ChatContentPlan::Text(text)),
         Value::Array(parts) => {
+            if parts.is_empty() {
+                return Err(chat_unsupported(CHAT_EMPTY_CONTENT_UNSUPPORTED));
+            }
             if parts.len() == 1
                 && let Some(object) = parts[0].as_object()
                 && let Some(text) = text_part(object)?
@@ -570,6 +592,9 @@ fn plan_messages<'a>(input: &'a [Value], instructions: Option<&'a str>) -> Resul
             Some("reasoning") => return Err(chat_unsupported(CHAT_REASONING_HISTORY_UNSUPPORTED)),
             _ => return Err(chat_unsupported(CHAT_INPUT_ITEM_UNSUPPORTED)),
         }
+    }
+    if messages.is_empty() {
+        return Err(chat_unsupported(CHAT_EMPTY_MESSAGES_UNSUPPORTED));
     }
     Ok(messages)
 }
@@ -707,6 +732,10 @@ const CHAT_MAX_ERROR_CHARS: usize = 300;
 ///   function_call, unknown) -> Failed (terminal).
 /// * Tool-call deltas, refusals, audio deltas, non-assistant roles or
 ///   non-zero choice indexes are protocol failures, never dropped content.
+/// * Any non-empty content or reasoning delta after finish_reason "stop" is
+///   a protocol failure, not extra text appended to a completed answer.
+/// * Empty message lists and empty content arrays are refused in preflight;
+///   output_text history may carry only an empty annotations array (ignored).
 #[derive(Debug, Default)]
 pub struct ChatStreamMapper {
     counts: BTreeMap<String, u64>,
@@ -838,6 +867,9 @@ impl ChatStreamMapper {
                     Value::Null => {}
                     Value::String(text) => {
                         if !text.is_empty() {
+                            if self.finish_reason.is_some() {
+                                return Some(MapStatus::Invalid("chat delta content after finish_reason"));
+                            }
                             out.push(TransportEvent::TextDelta(text.clone()));
                         }
                     }
@@ -847,6 +879,9 @@ impl ChatStreamMapper {
                     Value::Null => {}
                     Value::String(text) => {
                         if !text.is_empty() {
+                            if self.finish_reason.is_some() {
+                                return Some(MapStatus::Invalid("chat reasoning delta after finish_reason"));
+                            }
                             out.push(TransportEvent::ReasoningDelta(text.clone()));
                         }
                     }

@@ -256,24 +256,43 @@ impl ModelRouter {
 /// history, direct construction or a custom caller. Rejection is typed and
 /// happens in preflight (`check_request`/`check_dispatch`) and again before
 /// the inner transport's `stream_dispatch`; nothing reaches the endpoint.
+///
+/// The scan is iterative over every nested JSON object and array in the input
+/// items: message `content` as an array or a single object, `output` arrays or
+/// objects of tool/computer result items, and any deeper nesting. Strings are
+/// never parsed, so a JSON-encoded text receipt is text rather than a hidden
+/// media container. Only an object whose own `type` is a media part counts
+/// (`input_image` or Chat-shaped `image_url` for image; `input_audio` for
+/// audio); ordinary `type` fields such as `message`, `output_text`, `function`
+/// or a JSON-schema type are not mistaken for media. The explicit stack keeps
+/// the walk independent of input nesting depth (no recursion on untrusted
+/// shapes).
 fn declared_modalities(route: &ModelRoute, request: &ModelRequest) -> Result<(), TransportError> {
     let mut images = 0usize;
     let mut audio = 0usize;
-    for item in &request.input {
-        if let Some(parts) = item.get("content").and_then(Value::as_array) {
-            for part in parts {
-                match part.get("type").and_then(Value::as_str) {
-                    Some("input_image") => images += 1,
+    let mut stack: Vec<&Value> = request.input.iter().collect();
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(object) => {
+                match object.get("type").and_then(Value::as_str) {
+                    Some("input_image" | "image_url") => images += 1,
                     Some("input_audio") => audio += 1,
                     _ => {}
                 }
+                for child in object.values() {
+                    if matches!(child, Value::Object(_) | Value::Array(_)) {
+                        stack.push(child);
+                    }
+                }
             }
-        } else if let Some(kind) = item.get("type").and_then(Value::as_str) {
-            match kind {
-                "input_image" => images += 1,
-                "input_audio" => audio += 1,
-                _ => {}
+            Value::Array(items) => {
+                for child in items {
+                    if matches!(child, Value::Object(_) | Value::Array(_)) {
+                        stack.push(child);
+                    }
+                }
             }
+            _ => {}
         }
     }
     if images > 0 && !route.capabilities.image {
@@ -288,3 +307,49 @@ fn declared_modalities(route: &ModelRoute, request: &ModelRequest) -> Result<(),
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{Wire, dispatch::DispatchRequest};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct CountingTransport {
+        calls: AtomicUsize,
+    }
+
+    impl ModelTransport for CountingTransport {
+        fn stream_into(&self, _req: ModelRequest, _cancel: CancelToken, _sink: EventSink) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn dummy_provider() -> ProviderConfig {
+        ProviderConfig {
+            name: "dummy".into(),
+            endpoint: "http://127.0.0.1:9/unused".into(),
+            wire: Wire::responses(),
+            ..ProviderConfig::deepseek_official()
+        }
+    }
+
+    #[test]
+    fn check_dispatch_refuses_nested_media_before_the_inner_transport() {
+        let inner = Arc::new(CountingTransport::default());
+        let router = ModelRouter::new(vec![ModelRoute::new(dummy_provider(), ModelCapabilities::text_only(), inner.clone())]);
+        for item in [
+            serde_json::json!({"type":"function_call_output","call_id":"c","output":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}),
+            serde_json::json!({"role":"user","content":{"type":"input_image","image_url":"data:image/png;base64,AAAA"}}),
+            serde_json::json!({"type":"custom_tool_call_output","call_id":"c","output":{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}}),
+        ] {
+            let mut request = ModelRequest::text("m", "dummy", "hi");
+            request.input.push(item);
+            let mut dispatch = DispatchRequest::from(request);
+            let error = router.check_dispatch(&mut dispatch).expect_err("nested media must be refused by check_dispatch");
+            assert!(error.contains("declares no image input") || error.contains("declares no audio input"), "{error}");
+        }
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 0, "the inner transport must not be called");
+    }
+}
+
