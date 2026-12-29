@@ -728,6 +728,40 @@ fn standalone_operator_commands_refuse_storage_without_echoing_arguments() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn local_page_url_preserves_unix_file_names_at_the_adapter_boundary() {
+    let dir = TempDir::new("local-page");
+    let name = r"page #100% 测试?\literal.html";
+    let page = dir.write(name, "<title>fixture</title>");
+    // Compare the actual --url argument with Node's conversion of the same
+    // path. Use the echo adapter so this check needs no installed browser.
+    let echo = text(&repo().join("kernel/tests/fixtures/adapter-echo.mjs"));
+    let probe = format!(
+        r#"import {{ writeFileSync }} from "node:fs";
+import {{ pathToFileURL }} from "node:url";
+const actual = process.argv[process.argv.indexOf("--url") + 1];
+const expected = pathToFileURL({}).href;
+writeFileSync(new URL("./urls.json", import.meta.url), JSON.stringify({{actual, expected}}));
+process.argv.length = 2;
+await import(pathToFileURL({}));
+"#,
+        json!(text(&page)), json!(echo)
+    );
+    dir.write("device.mjs", &probe);
+    let mut config = base_config(&dir);
+    config["device"] = json!({"adapter": "device.mjs", "url": name});
+    let path = config_path(&dir, &config);
+    let finished = Running::start(
+        &path,
+        &["--self-test", "--panel-port", "0"],
+        &[("HRT_SELF_TEST_SECONDS", "1")],
+    ).wait();
+    assert_eq!(finished.code, EXIT_OK, "{}", finished.stderr);
+    let urls: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("urls.json")).unwrap()).unwrap();
+    assert_eq!(urls["actual"], urls["expected"]);
+}
+
 #[test]
 fn a_pure_program_configuration_runs_and_stops_gracefully() {
     let dir = TempDir::new("pure");
@@ -1368,8 +1402,8 @@ fn the_documented_example_runs() {
     // The example names `browser/adapter.mjs`; this directory holds a
     // one-line module that runs the repository's adapter, and the fixture
     // page it opens.
-    let adapter = repo().join("browser/adapter.mjs").to_string_lossy().replace('\\', "/");
-    dir.write("browser/adapter.mjs", &format!("import \"file:///{adapter}\";\n"));
+    let adapter = hyperreactor_kernel::adapter::local_file_url(&repo().join("browser/adapter.mjs")).unwrap();
+    dir.write("browser/adapter.mjs", &format!("import \"{adapter}\";\n"));
     std::fs::copy(
         repo().join("browser/adapter-fixture.html"),
         dir.path().join("browser/adapter-fixture.html"),
