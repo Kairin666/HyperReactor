@@ -262,12 +262,21 @@ pub struct ModelRound {
 }
 
 impl ModelRound {
+    fn owner_revoked(&self, kernel: &crate::Kernel) -> bool {
+        self.aborted.is_none()
+            && self.state != ModelState::Done
+            && kernel.lookup(self.source).is_some_and(|slot| slot.fully_revoked)
+    }
+
     /// Whether the next step has something to do for this round without an
     /// outside event: a drain that can collect its stream, or a commit that
     /// can run. A round that waits for a transport event, a call reply or a
     /// device receipt has nothing to offer here; those producers wake the
     /// loop themselves.
     pub fn can_advance(&self, kernel: &crate::Kernel) -> bool {
+        if self.owner_revoked(kernel) {
+            return true;
+        }
         if matches!(self.state, ModelState::Streaming | ModelState::Draining)
             && (intents::can_resume_effects(kernel, self) || self.barrier_clear(kernel))
         {
@@ -1108,6 +1117,13 @@ fn pump_round(host: &mut Host, id: RoundId, now: u64) {
         cancel_detached(host, round, now);
         return;
     }
+    if round.owner_revoked(host.kernel()) {
+        abort(host, &mut round, "trigger revoked", now);
+        if !end_aborted(host, &mut round, now) {
+            host.llm_rounds.push(round);
+        }
+        return;
+    }
     match round.state {
         ModelState::Streaming => {
             // One bounded drain per round per step: a stream with a backlog
@@ -1887,12 +1903,20 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
         // returns to the prefix the cycle started from instead of following
         // the newest commit. The committed branch itself stays archived and
         // immutable; only the next prefix changes.
+        let mut next_node = None;
         let mut next = match (
             round.config.as_ref().and_then(|config| config.context.rewind_after),
             base_point,
         ) {
             (Some(turns), Some(base)) => {
-                host.rewind_next(round.source, base, point.clone(), turns)
+                let selected = host.rewind_next(round.source, base, point.clone(), turns);
+                if !Arc::ptr_eq(&selected, &point) {
+                    // A rewind chooses this cycle's ancestor, not a descendant
+                    // whose origin retarget_prompt can infer. Keep the fired
+                    // recipe's provenance so the next request rechecks Read.
+                    next_node = turn.recipe.as_ref().and_then(|recipe| recipe.anchor_node);
+                }
+                selected
             }
             _ => point,
         };
@@ -1900,16 +1924,15 @@ fn commit(host: &mut Host, round: &mut ModelRound, now: u64) {
         // a new immutable node; the committed branch and its parent are not
         // rewritten. An edit that does not apply leaves the prefix unedited and
         // is reported with `context.edit.refused`.
-        let mut edited_node: Option<i64> = None;
         if let Some(config) = round.config.as_ref()
             && !config.context.edit.is_empty()
             && let Some((edited, node)) =
                 edited_context_point(host, round.source, &next, &config.context.edit, now)
         {
             next = edited;
-            edited_node = node;
+            next_node = node;
         }
-        let moved = match edited_node {
+        let moved = match next_node {
             Some(node) => host
                 .kernel_mut()
                 .retarget_prompt_from(round.source, next, Some(node)),

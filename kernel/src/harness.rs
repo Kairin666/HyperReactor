@@ -271,6 +271,8 @@ fn effort_back(effort: config::Effort) -> Effort {
 /// the ids a new instance may take.
 struct Bridge<'a> {
     kernel: &'a mut Kernel,
+    /// The vacancy selected under this command's exclusive Harness borrow.
+    child_id: Option<String>,
     now: u64,
     /// The slot a `set` or `extend` replaces, so admission replaces its load.
     editing: Option<Handle>,
@@ -312,18 +314,7 @@ impl Host for Bridge<'_> {
         }
     }
     fn allocate_id(&mut self) -> Option<String> {
-        let mut vacant = self
-            .kernel
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.state == State::Vacant);
-        let (slot, generation) = vacant.find_map(|(i, s)| Some((i, s.generation.checked_add(1)?)))?;
-        Some(id(Handle {
-            kernel: self.kernel.id,
-            slot,
-            generation,
-        }))
+        self.child_id.take()
     }
     fn allocate_generation(&mut self, old: &str) -> Option<String> {
         // Only an instance with no round in flight can hand its slot on. The
@@ -894,6 +885,8 @@ impl History {
 
 pub struct Harness {
     kernel: Kernel,
+    /// Host registrations still waiting for their program. No instance yet.
+    pending_slots: BTreeSet<usize>,
     perms: PermStore,
     /// Versioned configuration of every instance this harness manages, by id.
     configs: BTreeMap<String, ConfigStore>,
@@ -919,6 +912,7 @@ impl Harness {
     pub fn new(kernel: Kernel) -> Self {
         Self {
             kernel,
+            pending_slots: BTreeSet::new(),
             perms: PermStore::new(),
             configs: BTreeMap::new(),
             states: BTreeMap::new(),
@@ -937,6 +931,17 @@ impl Harness {
     }
     pub fn kernel_mut(&mut self) -> &mut Kernel {
         &mut self.kernel
+    }
+    /// Keep a vacant slot out of dynamic child allocation until the host
+    /// installs or abandons its planned Trigger. This never creates a Handle,
+    /// consumes a generation, or changes an existing Trigger.
+    pub fn set_registration_pending(&mut self, slot: usize, pending: bool) -> bool {
+        if pending {
+            self.kernel.slots.get(slot).is_some_and(|s| s.state == State::Vacant)
+                && self.pending_slots.insert(slot)
+        } else {
+            self.pending_slots.remove(&slot)
+        }
     }
     /// The archive history anchors are resolved against, if one is attached.
     #[cfg(feature = "sqlite")]
@@ -1895,7 +1900,7 @@ impl Harness {
             patch["v"] = json!(store.version().get());
         }
         // Everything a creation needs is settled before the reducer runs.
-        let prepared = self.prepare(t, &command, &me, now)?;
+        let mut prepared = self.prepare(t, &command, &me, now)?;
         self.sync_states();
 
         let before = self.configs.clone();
@@ -1921,6 +1926,7 @@ impl Harness {
             } = self;
             let mut bridge = Bridge {
                 kernel,
+                child_id: prepared.child_id.take(),
                 now,
                 editing,
                 operator: me.clone(),
@@ -2050,7 +2056,7 @@ impl Harness {
                 }
                 validate_inherited_policy(prepared.policy, &candidate, prepared.point.is_some())
                     .map_err(|_| Invalid)?;
-                self.free_id().ok_or(Capacity)?;
+                prepared.child_id = Some(self.free_id().ok_or(Capacity)?);
             }
             TgCommand::Sleep { delay_ms, patch } => {
                 // Sleep is authorized as `new self` (NEW + COMMIT) plus the
@@ -2087,7 +2093,7 @@ impl Harness {
                 prepared.anchor = binding;
                 validate_inherited_policy(prepared.policy, &candidate, true)
                     .map_err(|_| Invalid)?;
-                self.free_id().ok_or(Capacity)?;
+                prepared.child_id = Some(self.free_id().ok_or(Capacity)?);
             }
             TgCommand::Copy { target, patch } => {
                 for verb in [Verb::Read, Verb::New, Verb::Copy] {
@@ -2136,7 +2142,7 @@ impl Harness {
                 if !self.kernel.can_admit(&candidate, now, None, true) {
                     return Err(Capacity);
                 }
-                self.free_id().ok_or(Capacity)?;
+                prepared.child_id = Some(self.free_id().ok_or(Capacity)?);
             }
             TgCommand::Reincarnate { target, patch } => {
                 self.authorized(me, target, Right::whole(Verb::Reincarnate))?;
@@ -2292,8 +2298,7 @@ impl Harness {
         }
         Ok(())
     }
-    /// The id a new instance would take: the first vacant slot, unless a
-    /// grant still names that id.
+    /// The first unreserved vacancy, unless a grant still names that id.
     fn free_id(&self) -> Option<String> {
         if self.fault == Some(HarnessFault::Slot) {
             return None;
@@ -2303,7 +2308,7 @@ impl Harness {
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.state == State::Vacant)
+            .filter(|(slot, s)| s.state == State::Vacant && !self.pending_slots.contains(slot))
             .find_map(|(i, s)| Some((i, s.generation.checked_add(1)?)))?;
         let text = id(Handle {
             kernel: self.kernel.id,
@@ -3140,6 +3145,7 @@ fn apply_inherited_policy(kernel: &mut Kernel, handle: Handle, policy: Inherited
 /// What a creation command settled before the reducer ran.
 #[derive(Default)]
 struct Prepared {
+    child_id: Option<String>,
     /// The prefix a model instance is bound to.
     point: Option<Arc<CachePoint>>,
     /// The history anchor that prefix was taken from.

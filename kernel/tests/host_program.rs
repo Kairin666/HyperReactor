@@ -603,6 +603,209 @@ fn program_input_cleanup_tracks_actual_hold_and_explicit_release_receipts() {
     }
 }
 
+fn effect_receipt_world(body: ProgramBody, tune: impl FnOnce(&mut HostConfig)) -> (World, Handle) {
+    let worker = ProgramSpec::new(91, limits()).entry(EntrySpec {
+        name: "observe".into(),
+        access: Access::Exclusive,
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(body),
+    });
+    let mut world = World::build(vec![worker], tune);
+    let source = world.register(0, to_function(external("observe"), 91, "observe")).unwrap();
+    (world, source)
+}
+
+fn start_receipt_round(world: &mut World) {
+    let event = Event::ExternalChannel { channel: "observe".into() };
+    assert_eq!(world.host.deliver(event, world.clock.now()), 1);
+}
+
+#[test]
+fn program_device_receipts_survive_reverse_waits_without_event_history() {
+    use hyperreactor_kernel::{
+        checkpoint::DeviceOutcome::{Applied, Rejected, Uncertain},
+        host::{program::EffectReceipt, testing::ActScript},
+        tools::Status::{Failed, Success},
+    };
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let observed = answers.clone();
+    let (mut world, _) = effect_receipt_world(Arc::new(move |ctx| {
+        let mut tickets = Vec::new();
+        for x in [11, 12, 13] {
+            tickets.push(ctx.submit(Action::Move { x, y: 20, restore: false }).unwrap());
+        }
+        for ticket in tickets.into_iter().rev() {
+            let receipt = ctx.wait_effect_receipt(ticket).unwrap();
+            observed.lock().unwrap().push((ticket.id(), receipt));
+        }
+        // Existing callers still get the original kernel status.
+        assert_eq!(ctx.act(Action::Move { x: 14, y: 20, restore: false }), Ok(Failed));
+        Ok(())
+    }), |config| {
+        config.observability.bus_capacity = 1;
+        config.concurrency.receipt_limit = 0;
+    });
+    world.device.script([
+        ActScript::rejected("refused"),
+        ActScript::uncertain("not confirmed"),
+        ActScript::applied(),
+        ActScript::uncertain("legacy"),
+    ]);
+    start_receipt_round(&mut world);
+    pump_until_idle(&mut world);
+    assert_eq!(world.device.acts().len(), 4);
+    assert_eq!(world.host.program_pool_metrics().unwrap().panicked, 0);
+    assert!(world.events(EventKind::EffectRejected).is_empty(), "older events were evicted");
+    assert_eq!(*answers.lock().unwrap(), [
+        (3, EffectReceipt { status: Success, device: Some(Applied) }),
+        (2, EffectReceipt { status: Failed, device: Some(Uncertain) }),
+        (1, EffectReceipt { status: Failed, device: Some(Rejected) }),
+    ]);
+}
+
+#[test]
+fn program_device_receipts_require_a_typed_act_reply_even_with_the_right_ticket() {
+    use hyperreactor_kernel::{
+        adapter::{CaptureReply, DeviceMessage, Failure, Frame, Response, ResponseBody},
+        checkpoint::DeviceOutcome,
+        host::{device_bridge::BridgeEvent, program::EffectReceipt, testing::ActScript},
+        tools::Status,
+    };
+    for body in [
+        ResponseBody::Release(vec![]),
+        ResponseBody::Failed(Failure { code: "other".into(), message: "no act receipt".into() }),
+        ResponseBody::Capture(CaptureReply {
+            frame: Frame { w: 1, h: 1, format: "raw".into(), bytes: vec![0; 4] },
+            geometry: None,
+            started_us: NOW,
+            finished_us: NOW,
+        }),
+    ] {
+        let answer = Arc::new(std::sync::OnceLock::new());
+        let received = answer.clone();
+        let (mut world, _) = effect_receipt_world(Arc::new(move |ctx| {
+            received.set(ctx.act_receipt(Action::Move { x: 9, y: 9, restore: false })).unwrap();
+            Ok(())
+        }), |_| {});
+        world.device.hold_acts(true);
+        start_receipt_round(&mut world);
+        wait_condition("action sent", || {
+            world.pump(1);
+            !world.device.held_tickets().is_empty()
+        });
+        let ticket = world.device.held_tickets()[0];
+        world.device.push(DeviceMessage::Response(Response { ticket, sent_us: world.clock.now(), body }));
+        pump_until_idle(&mut world);
+        assert_eq!(answer.get(), Some(&Ok(EffectReceipt {
+            status: Status::Failed,
+            device: Some(DeviceOutcome::Uncertain),
+        })));
+
+        assert!(world.device.answer_held(ticket, ActScript::applied()));
+        wait_condition("late act reply discarded", || {
+            world.host.poll_device(world.clock.now()).iter().any(|event| {
+                matches!(event, BridgeEvent::Unmatched { ticket: late } if *late == ticket)
+            })
+        });
+        let unknown = world.events(EventKind::EffectUncertain);
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].data["ticket"], ticket.get());
+        assert!(world.events(EventKind::EffectApplied).is_empty());
+        assert!(world.events(EventKind::EffectRejected).is_empty());
+        assert_eq!(world.device.acts().len(), 1);
+    }
+}
+
+#[test]
+fn program_device_receipts_exclude_guard_refusals_bridge_refusals_and_host_outputs() {
+    use hyperreactor_kernel::{entries::Builtin, host::program::EffectReceipt, input::Button, tools::Status};
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let observed = answers.clone();
+    let (mut world, source) = effect_receipt_world(Arc::new(move |ctx| {
+        for action in [
+            Action::Move { x: 1, y: 2, restore: false },
+            Action::HoldButton { button: Button::X1 },
+            Action::Display { text: "local".into() },
+        ] {
+            let receipt = ctx.act_receipt(action).unwrap();
+            observed.lock().unwrap().push(receipt);
+        }
+        Ok(())
+    }), |_| {});
+    assert!(world.host.kernel_mut().set_guard(source, Builtin::Move, |_, p| p.reject("guard")));
+    start_receipt_round(&mut world);
+    pump_until_idle(&mut world);
+    assert!(world.device.acts().is_empty());
+    assert_eq!(*answers.lock().unwrap(), [
+        EffectReceipt { status: Status::ConditionFailed, device: None },
+        EffectReceipt { status: Status::Failed, device: None },
+        EffectReceipt { status: Status::Success, device: None },
+    ]);
+}
+
+#[test]
+fn program_device_receipts_reject_equal_numbers_from_another_round_or_host() {
+    use hyperreactor_kernel::{checkpoint::DeviceOutcome, host::program::ProgramError};
+    let first = Arc::new(std::sync::OnceLock::new());
+    let original = first.clone();
+    let checked = Arc::new(AtomicU64::new(0));
+    let completed = checked.clone();
+    let body: ProgramBody = Arc::new(move |ctx| {
+        let ticket = ctx.submit(Action::Move { x: 1, y: 2, restore: false }).unwrap();
+        assert_eq!(ticket.id(), 1);
+        if let Some(&other) = original.get() {
+            assert_ne!(ticket, other);
+            assert!(matches!(ctx.wait_effect_receipt(other), Err(ProgramError::Refused(_))));
+        } else {
+            original.set(ticket).unwrap();
+        }
+        assert!(matches!(ctx.wait_call(ticket), Err(ProgramError::Refused(_))));
+        assert_eq!(ctx.wait_effect_receipt(ticket).unwrap().device, Some(DeviceOutcome::Applied));
+        completed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    for rounds in [2, 1] {
+        let (mut world, _) = effect_receipt_world(body.clone(), |_| {});
+        for _ in 0..rounds {
+            start_receipt_round(&mut world);
+            pump_until_idle(&mut world);
+        }
+    }
+    assert_eq!(checked.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn program_device_receipts_do_not_fabricate_a_result_on_cancellation() {
+    use hyperreactor_kernel::host::{program::ProgramError, testing::ActScript};
+    let answer = Arc::new(std::sync::OnceLock::new());
+    let received = answer.clone();
+    let (mut world, source) = effect_receipt_world(Arc::new(move |ctx| {
+        let result = ctx.act_receipt(Action::Move { x: 1, y: 2, restore: false });
+        received.set(result).unwrap();
+        Ok(())
+    }), |_| {});
+    world.device.hold_acts(true);
+    start_receipt_round(&mut world);
+    wait_condition("action sent", || {
+        world.pump(1);
+        !world.device.held_tickets().is_empty()
+    });
+    let ticket = world.device.held_tickets()[0];
+    assert!(world.device.start_held(ticket));
+    assert!(world.host.kernel_mut().revoke(None, source, Rights::RUN, |_, _, _| true));
+    wait_condition("worker cancellation", || {
+        world.pump(1);
+        answer.get().is_some()
+    });
+    assert_eq!(answer.get(), Some(&Err(ProgramError::Cancelled)));
+    assert!(world.device.answer_held(ticket, ActScript::uncertain("late")));
+    world.pump_until_event(EventKind::EffectUncertain);
+    pump_until_idle(&mut world);
+    assert_eq!(world.events(EventKind::EffectUncertain).len(), 1);
+    assert_eq!(world.device.acts().len(), 1);
+}
+
 fn input_cleanup_world(worker: ProgramSpec) -> World {
     use hyperreactor_kernel::security::{Mode, Rule};
     World::build(vec![worker], |hc| {
@@ -755,6 +958,77 @@ fn check_program_input_cleanup(exit: &'static str) {
 }
 
 #[test]
+fn program_input_cleanup_on_estop_and_shutdown_accounts_for_both_releases() {
+    check_stop_release_receipts(|host| {
+        host.estop("operator stop");
+        host.shutdown();
+    });
+}
+
+#[test]
+fn program_input_cleanup_on_stop_handle_accounts_for_both_releases_before_run_returns() {
+    check_stop_release_receipts(|host| {
+        host.stop_handle().stop();
+        host.run();
+    });
+}
+
+fn check_stop_release_receipts(stop: impl FnOnce(&mut Host)) {
+    use hyperreactor_kernel::adapter::{DeviceRequest, ReleaseRequest};
+
+    let worker = ProgramSpec::new(91, limits()).entry(EntrySpec {
+        name: "hold".into(),
+        access: Access::Exclusive,
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(Arc::new(|ctx: &mut ProgramCtx| {
+            ctx.act(Action::HoldKey { code: 0x10 })
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(())
+        })),
+    });
+    let mut world = input_cleanup_world(worker);
+    world.register(0, to_function(external("go"), 91, "hold")).unwrap();
+    let event = Event::ExternalChannel { channel: "go".into() };
+    assert_eq!(world.host.deliver(event, world.clock.now()), 1);
+    // RecordingDevice queues the reply inside send. Stop at the first
+    // scoped request, without giving the host a separate drain step.
+    wait_condition("program release sent", || {
+        world.pump(1);
+        !input_releases(&world).is_empty()
+    });
+    let shift = ReleaseRequest::keys(&["Shift"]);
+    assert_eq!(input_releases(&world), [shift.clone()]);
+    let round = world.events(EventKind::RoundFinished)[0].round.unwrap();
+    stop(&mut world.host);
+
+    // A pump poll alone cannot satisfy this test. Each ticket needs its
+    // own terminal observation, even when the device lifted no real keys.
+    let releases: Vec<_> = world.device.requests().into_iter().filter_map(|(ticket, request, _)| {
+        match request {
+            DeviceRequest::Release(scope) => Some((ticket.get(), scope)),
+            _ => None,
+        }
+    }).collect();
+    assert_eq!(releases.len(), 2);
+    assert_eq!(releases[0].1, shift);
+    assert_eq!(releases[1].1, ReleaseRequest::all());
+    assert_ne!(releases[0].0, releases[1].0);
+    let receipts = world.events(EventKind::Other("input.released".into()));
+    assert!(world.events(EventKind::Other("input.release_failed".into())).is_empty());
+    assert_eq!(receipts.len(), 2, "requests {releases:?}, receipts {receipts:?}");
+    for (ticket, owner, purpose) in [
+        (releases[0].0, Some(round), "release"),
+        (releases[1].0, None, "estop"),
+    ] {
+        let receipt = receipts.iter().find(|e| e.data["ticket"] == ticket).expect("release ticket");
+        assert_eq!(receipt.round, owner);
+        assert_eq!(receipt.data["purpose"], purpose);
+        assert_eq!(receipt.data["requested"]["all"], owner.is_none());
+    }
+}
+
+#[test]
 fn program_input_cleanup_only_releases_the_finishing_programs_inputs() {
     for reject_second in [true, false] {
         check_overlapping_programs(reject_second);
@@ -842,6 +1116,165 @@ fn check_overlapping_programs(reject_second: bool) {
     assert_eq!(releases[0].buttons, Some(vec![MouseButton::Right]));
     assert_eq!(releases[1].keys, Some(vec!["Shift".to_owned()]));
     assert_eq!(releases[1].buttons, Some(vec![MouseButton::Left]));
+}
+
+#[test]
+fn program_input_cleanup_on_focus_loss_while_the_worker_is_alive() {
+    check_program_focus_loss(HoldChange::Blur);
+}
+
+#[test]
+fn program_input_cleanup_on_focus_loss_with_a_late_hold_receipt() {
+    check_program_focus_loss(HoldChange::Late);
+}
+
+#[test]
+fn program_input_cleanup_withdraws_queued_holds_and_handles_fast_refocus() {
+    check_program_focus_loss(HoldChange::Queued);
+    check_program_focus_loss(HoldChange::Refocus);
+}
+
+#[test]
+fn program_input_cleanup_distinguishes_target_loss_from_navigation_and_resize() {
+    check_program_focus_loss(HoldChange::Hidden);
+    check_program_focus_loss(HoldChange::NavigationBlur);
+    check_program_focus_loss(HoldChange::Epoch);
+    check_program_focus_loss(HoldChange::Resize);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HoldChange { Blur, Late, Queued, Refocus, Hidden, NavigationBlur, Epoch, Resize }
+
+fn check_program_focus_loss(change: HoldChange) {
+    use hyperreactor_kernel::{
+        adapter::{self, DeviceMessage, MouseButton, ReleaseRequest},
+        host::testing::ActScript,
+        input::Button,
+        tools::Status,
+    };
+    let late = change == HoldChange::Late;
+    let queued = change == HoldChange::Queued;
+    let mouse = matches!(
+        change, HoldChange::Hidden | HoldChange::NavigationBlur | HoldChange::Epoch | HoldChange::Resize
+    );
+    let accepted = Arc::new(AtomicBool::new(false));
+    let receipt = accepted.clone();
+    let finish = Arc::new(AtomicBool::new(false));
+    let gate = finish.clone();
+    let worker = ProgramSpec::new(91, limits()).entry(EntrySpec {
+        name: "hold".into(),
+        access: Access::Exclusive,
+        default: Policy::Ordered,
+        rights: Rights::ALL,
+        body: Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+            let action = if mouse {
+                Action::HoldButton { button: Button::Left }
+            } else {
+                Action::HoldKey { code: 0x10 }
+            };
+            let status = ctx.act(action).map_err(|e| format!("{e:?}"))?;
+            receipt.store(status == Status::Success, Ordering::SeqCst);
+            wait_condition("worker exit", || {
+                gate.load(Ordering::SeqCst) || ctx.cancelled()
+            });
+            Ok(())
+        })),
+    });
+    let mut world = input_cleanup_world(worker);
+    world
+        .register(0, to_function(external("go"), 91, "hold"))
+        .unwrap();
+    world.device.hold_acts(true);
+    let event = Event::ExternalChannel { channel: "go".into() };
+    assert_eq!(world.host.deliver(event, world.clock.now()), 1);
+    wait_condition("hold sent", || {
+        world.pump(1);
+        !world.device.held_tickets().is_empty()
+    });
+    let ticket = world.device.held_tickets()[0];
+    if !queued { assert!(world.device.start_held(ticket)); }
+    let op = if mouse { adapter::ActOp::HoldButton } else { adapter::ActOp::HoldKey };
+    assert_eq!(world.device.acts()[0].op, op);
+    let acknowledge = |world: &mut World| {
+        assert!(world.device.answer_held(ticket, ActScript::applied()));
+        wait_condition("successful hold receipt", || {
+            world.pump(1);
+            accepted.load(Ordering::SeqCst)
+        });
+    };
+    if !late && !queued {
+        acknowledge(&mut world);
+    }
+    assert!(world.host.scene().foreground);
+    assert!(input_releases(&world).is_empty());
+    if mouse {
+        let mut info = scene(world.host.scene().url.as_deref().unwrap(), 1, 2);
+        match change {
+            HoldChange::Hidden => info.visible = false,
+            HoldChange::NavigationBlur => {
+                info.epoch += 1;
+                info.foreground = false;
+            }
+            HoldChange::Epoch => info.epoch += 1,
+            HoldChange::Resize => info.viewport.w += 1,
+            _ => unreachable!(),
+        }
+        world.device.set_scene(info);
+        world.host.bridge_mut().request_scene(world.clock.now()).unwrap();
+        wait_condition("scene reply", || {
+            world.pump(1);
+            world.host.scene().revision == 2
+        });
+    } else {
+        let focus = |foreground: bool, revision| DeviceMessage::Event(adapter::Event {
+            kind: adapter::EventKind::Scene,
+            epoch: Some(1),
+            revision: Some(revision),
+            data: json!({"foreground": foreground}),
+        });
+        world.device.push(focus(false, 2));
+        let refocus = change == HoldChange::Refocus;
+        if refocus { world.device.push(focus(true, 3)); }
+        wait_condition("focus update", || {
+            world.pump(1);
+            world.host.scene().revision == if refocus { 3 } else { 2 }
+        });
+        assert_eq!(world.host.scene().foreground, refocus);
+    }
+    let at_loss = input_releases(&world);
+    if late {
+        acknowledge(&mut world);
+    }
+    // An ordinary release on program exit must not satisfy either check.
+    world.pump(2);
+    assert!(world.host.programs_busy());
+    let before_exit = input_releases(&world);
+    finish.store(true, Ordering::SeqCst);
+    pump_until_idle(&mut world);
+    let after_exit = input_releases(&world);
+    let release = if mouse {
+        ReleaseRequest::buttons(&[MouseButton::Left])
+    } else {
+        ReleaseRequest::keys(&["Shift"])
+    };
+    if queued {
+        assert!(world.device.cancels().iter().any(|batch| batch.contains(&ticket)));
+        assert!(world.device.held_tickets().is_empty());
+        assert!(!accepted.load(Ordering::SeqCst));
+    }
+    if matches!(change, HoldChange::Resize | HoldChange::Epoch) {
+        assert!(at_loss.is_empty() && before_exit.is_empty());
+        assert_eq!(after_exit, [release]);
+        return;
+    }
+    assert_eq!(
+        at_loss,
+        [release.clone()],
+        "{change:?}, before exit: {before_exit:?}, after exit: {after_exit:?}"
+    );
+    assert_eq!(before_exit, vec![release; if late { 2 } else { 1 }]);
+    assert_eq!(after_exit, before_exit);
+    assert_eq!(world.device.acts().len(), 1);
 }
 
 #[test]

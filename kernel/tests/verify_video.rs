@@ -4,9 +4,8 @@
 //! clock, a scripted model transport, a recording device and synthetic frames.
 //! No browser, no network, no real model, no dependency on the main repository.
 //!
-//! Defects found while writing these tests keep their failing assertions here;
-//! product sources are never modified. `docs/VERIFY-VIDEO.md` maps every case
-//! to the scope of the brief and records the defects and the observed gaps.
+//! The capture and encoding contracts are documented in `docs/ENCODINGS.md`.
+//! Exercise the request as well as the intermediate timeline and prepared blocks.
 
 use hyperreactor_kernel::{
     Handle, Rights, Ring,
@@ -99,6 +98,8 @@ struct DevPlan {
     failed_captures: Vec<usize>,
     /// Capture request indices that are never answered.
     dropped_captures: Vec<usize>,
+    /// Change the wire encoding without changing the sample or its geometry.
+    encode: Option<fn(usize, &mut Frame)>,
 }
 
 impl Default for DevPlan {
@@ -109,6 +110,7 @@ impl Default for DevPlan {
             held_captures: Vec::new(),
             failed_captures: Vec::new(),
             dropped_captures: Vec::new(),
+            encode: None,
         }
     }
 }
@@ -365,13 +367,16 @@ impl Device for Dev {
                         .copied()
                         .unwrap_or(now_us);
                     let scene = state.scene.clone();
-                    let (frame, geometry, started) = build_capture(
+                    let (mut frame, geometry, started) = build_capture(
                         &state.plan.geometry,
                         &request,
                         &scene,
                         index,
                         started,
                     );
+                    if let Some(encode) = state.plan.encode {
+                        encode(index, &mut frame);
+                    }
                     ResponseBody::Capture(CaptureReply {
                         frame,
                         geometry,
@@ -1275,6 +1280,117 @@ fn full_chain_once_trigger_delivers_its_prepared_block() {
 const ALL_FORMATS: [&str; 9] = [
     "raw", "flow", "rgb", "rank", "slit", "boxes", "glyph", "trail", "grid",
 ];
+
+#[cfg(feature = "browser-host")]
+fn png_sample(_: usize, frame: &mut Frame) {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, frame.w, frame.h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.write_header().unwrap().write_image_data(&frame.bytes).unwrap();
+    frame.format = "png".to_owned();
+    frame.bytes = bytes;
+}
+
+#[cfg(feature = "browser-host")]
+#[test]
+fn png_captures_keep_the_original_samples_and_reach_the_model_as_jpeg() {
+    let due = 11_000 * MS;
+    let plan = DevPlan { encode: Some(png_sample), ..DevPlan::default() };
+    let mut fx = Fixture::with_tune(plan, |config| config.device.capture_format = "png".into());
+    let feed = feed_cfg(1, preroll_window(200, 10.0), &["raw", "flow"]);
+    fx.register(0, model_trigger_cfg(due / MS, Some(1_000), vec![feed]));
+    let block = fx.wait_block(due, 600).expect("prepare PNG samples before the deadline");
+    assert_eq!(block.frames.len(), 3);
+    assert_eq!(block.images.len(), 2, "{:?}", block.missing);
+    assert!(block.missing.is_empty());
+    let requests = fx.dev.capture_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request.format == "png"));
+    let frames: Vec<_> = fx.host.preroll().timeline().frames().collect();
+    assert_eq!(frames.len(), 3);
+    for (index, frame) in frames.into_iter().enumerate() {
+        assert!(frame.encoded && frame.pixels.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let expected = synthetic_pixels(frame.width, frame.height, index as u64 + 2, frame.captured_us);
+        assert_eq!(codec::rgba8(frame).unwrap().as_ref(), expected);
+        if index == 2 {
+            assert_eq!(block.images[0].pixels, expected);
+        }
+    }
+    let expected = block_urls(&block);
+    assert!(fx.fire_round(due, 300));
+    let requests = fx.transport.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(content_images(&requests[0]), expected);
+    for url in expected {
+        w46_decode(&url, 64, 48);
+    }
+}
+
+#[cfg(feature = "browser-host")]
+#[test]
+fn png_label_mismatches_do_not_replace_valid_samples_or_stall_the_round() {
+    let due = 11_000 * MS;
+    let plan = DevPlan {
+        encode: Some(|index, frame| {
+            if index == 3 {
+                frame.bytes = codec::encode_jpeg(&frame.bytes, frame.w, frame.h, 80).unwrap();
+                frame.format = "png".into();
+            } else {
+                png_sample(index, frame);
+                if index == 2 {
+                    frame.format = "jpeg".into();
+                }
+            }
+        }),
+        ..DevPlan::default()
+    };
+    let mut fx = Fixture::with_tune(plan, |config| config.device.capture_format = "png".into());
+    let feed = feed_cfg(1, preroll_window(300, 10.0), &["raw"]);
+    fx.register(0, model_trigger_cfg(due / MS, Some(1_000), vec![feed]));
+    fx.step_until(due + 20 * MS);
+    let _ = fx.settle(200);
+    assert_eq!(fx.host.preroll().timeline().frames().count(), 2);
+    let missing = fx.events(EventKind::FrameMissing);
+    let mismatches = missing.iter().filter(|event| {
+        event.data["detail"] == "capture format disagrees with PNG signature"
+    });
+    assert_eq!(mismatches.count(), 2);
+    let requests = fx.transport.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(content_images(&requests[0]).len(), 1);
+}
+
+#[cfg(feature = "browser-host")]
+#[test]
+fn png_capture_geometry_mismatch_is_rejected_before_publication() {
+    // A custom Device can return a reply without passing through the wire
+    // parser. The PNG and frame agree, but the reported image is half as wide.
+    let due = 11_000 * MS;
+    let plan = DevPlan {
+        encode: Some(|index, frame| {
+            if index == 2 {
+                frame.w *= 2;
+                frame.bytes = synthetic_pixels(frame.w, frame.h, index as u64 + 1, 0);
+            }
+            png_sample(index, frame);
+        }),
+        ..DevPlan::default()
+    };
+    let mut fx = Fixture::with_tune(plan, |config| config.device.capture_format = "png".into());
+    let feed = feed_cfg(1, preroll_window(200, 10.0), &["raw"]);
+    fx.register(0, model_trigger_cfg(due / MS, Some(1_000), vec![feed]));
+    fx.step_until(due + 20 * MS);
+    let _ = fx.settle(200);
+    let frames: Vec<_> = fx.host.preroll().timeline().frames().collect();
+    assert_eq!(frames.len(), 2);
+    assert!(frames.iter().all(|frame| (frame.width, frame.height) == (64, 48)));
+    assert!(fx.events(EventKind::FrameMissing).iter().any(|event| {
+        event.data["detail"] == "capture image size disagrees with geometry"
+    }));
+    let requests = fx.transport.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(content_images(&requests[0]).len(), 1);
+}
 
 #[test]
 fn all_nine_formats_from_one_feed_reach_the_request_in_config_order() {
@@ -3402,6 +3518,64 @@ fn a_program_running_before_any_frame_reads_none() {
     assert_eq!(fx.dev.captures(), 0, "a program without a capture feed captures nothing");
 }
 
+#[cfg(feature = "browser-host")]
+#[test]
+fn program_region_encoded_samples_stay_inside_the_grant_and_match_the_capture() {
+    for (format, allowed) in [("jpeg", true), ("png", true), ("png", false)] {
+        let grant = Roi::new(12, 16, 32, 32).unwrap();
+        let inside = Roi::new(16, 20, 8, 12).unwrap();
+        let outside = Roi::new(0, 0, 16, 16).unwrap();
+        let log: ProgLog = Arc::new(Mutex::new(Vec::new()));
+        let registry = probe_program(42, "probe", if allowed { inside } else { outside }, log.clone());
+        let plan = DevPlan {
+            encode: Some(if format == "png" { png_sample } else {
+                |_, frame| {
+                    frame.bytes = codec::encode_jpeg(&frame.bytes, frame.w, frame.h, 85).unwrap();
+                    frame.format = "jpeg".into();
+                }
+            }),
+            ..DevPlan::default()
+        };
+        let mut fx = Fixture::with_programs(
+            scene_with(128, 96, 1.0), plan, registry, log.clone(),
+            |config| config.device.capture_format = format.into(),
+        );
+        fx.register(0, frame_source_trigger());
+        // A slow reader sees the full viewport most recently published by the
+        // other Trigger. Both the implicit and the requested crop must be local.
+        let window = FeedWindow { range_ms: Some([-1_000, 0]), fps: Some(1.0), ..Default::default() };
+        let feed = feed_with_roi(5, (12, 16, 32, 32), window, &["raw"]);
+        fx.register(1, program_trigger(10_700, 1_000, 42, "probe", vec![feed]));
+        assert!(fx.run_until(1_500, |f| !f.log.lock().unwrap().is_empty()));
+        let probes = log.lock().unwrap();
+        let latest = probes[0].latest.as_ref().expect("only the granted pixels");
+        assert_eq!(probes[0].roi.is_some(), allowed);
+        let source = fx.host.preroll().timeline().frames().find(|f| f.id == latest.id).unwrap();
+        assert!(source.encoded);
+        assert_eq!((source.width, source.height), (128, 96));
+        let expected = codec::rgba8(source).unwrap();
+        let crop = probes[0].roi.as_ref().map(|frame| (frame, inside));
+        for (sample, region) in std::iter::once((latest, grant)).chain(crop) {
+            assert!(!sample.encoded);
+            assert_eq!(sample.geometry, region);
+            assert_eq!(sample.id, source.id);
+            assert_eq!(sample.captured_us, source.captured_us);
+            assert_eq!(sample.scene, source.scene);
+            assert_eq!(sample.sequence, source.sequence);
+            let (x, y) = region.desktop(0, 0).unwrap();
+            let (w, h) = region.dimensions();
+            assert_eq!((sample.width, sample.height), (w, h));
+            assert_eq!(sample.pixels.len(), (w * h * 4) as usize);
+            for row in 0..h {
+                let start = ((y as u32 + row) * 128 + x as u32) as usize * 4;
+                let offset = (row * w * 4) as usize;
+                let len = w as usize * 4;
+                assert_eq!(&sample.pixels[offset..offset + len], &expected[start..start + len]);
+            }
+        }
+    }
+}
+
 #[test]
 fn program_ctx_reads_the_latest_published_frame_and_crops_inside_it() {
     let log: ProgLog = Arc::new(Mutex::new(Vec::new()));
@@ -4429,8 +4603,8 @@ fn w46_user_input(fx: &mut Fixture, now: u64, mut payload: Value) -> bool {
     let before = fx.host.preroll().recorded_interactions();
     fx.dev.push(DeviceMessage::Event(adapter::Event {
         kind: adapter::EventKind::UserInput,
-        epoch: Some(1),
-        revision: Some(1),
+        epoch: Some(fx.host.scene().epoch),
+        revision: Some(fx.host.scene().revision),
         data: payload,
     }));
     for _ in 0..100 {
@@ -4955,7 +5129,19 @@ fn w46_interactions_do_not_cross_a_scene_change_and_new_scene_events_do() {
     // the 11.60 s round and must be drawn at its new-scene coordinates.
     let new_click = NOW + 1_300 * MS;
     fx.step_until(new_click);
+    assert_eq!((fx.host.scene().epoch, fx.host.scene().revision), (2, 2));
+    let generation = fx.host.scene().generation;
+    // A delayed event from the first document arrives in the same glyph
+    // window. The following fresh event is also a fence for the device queue.
+    fx.dev.push(DeviceMessage::Event(adapter::Event {
+        kind: adapter::EventKind::UserInput,
+        epoch: Some(1),
+        revision: Some(1),
+        data: json!({"type":"event", "kind":"user_input", "input":"pointerdown", "button":0, "x":20, "y":12}),
+    }));
     assert!(w46_user_input(&mut fx, new_click, json!({"input": "pointerdown", "button": 0, "x": 25, "y": 15})));
+    assert_eq!(fx.host.scene().generation, generation);
+    assert_eq!(fx.host.preroll().recorded_interactions(), 1);
 
     let block = fx.wait_block(second_due, 1_200).unwrap_or_else(|| {
         panic!(

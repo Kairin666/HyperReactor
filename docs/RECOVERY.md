@@ -8,6 +8,10 @@
 
 一次重启为每个可恢复的 Trigger 代次设置一次恢复暂停。`resume_recovered` 或 `resume_all_recovered` 成功后就消耗这次暂停。恢复报告保留启动时的记录，重复调用只计入仍在等待恢复的实例。后续的 `tg pause` 需要正常的 `tg resume`，新建代次也不能通过恢复接口启用。
 
+若保存时还有等待旧轮排空的配置编辑，恢复会保留生效中的配置，撤回尚未生效的编辑。检查点给这次撤回分配最后受理版本的下一版。例如第 1 版运行时先后受理第 2、3 版，重启后 `tg get` 读到第 1 版的内容和版本号 4。重新保存、打开不会再次递增。写入方应重新读取版本，再决定是否提交。保存不改变运行中实例的版本或待生效配置。
+
+若待生效版本已达 `u64::MAX`，导出失败，持久宿主按写入失败处理并保留上一份有效检查点。这个修正沿用原有版本字段，旧检查点无法推断已丢弃的编辑版本。恢复旧文件后请先核对目标与内容，重新批准编辑，勿重放恢复前的回滚指令。
+
 重启时没有旧轮次能再归还许可。已用完次数的实例按 `exhausted` 结算，已发射的 `renew_mode=once` 实例自然结束。两者都释放槽位，已结束的内置工具也不再绑定。`lifecycle.grace=true` 的来源轮同样计入次数，末轮中断时也按此规则结算。单独执行过 `stop fire` 的实例保留槽位。
 
 可选字段 `naturally_ended` 只在自然结束且没有终态的槽位写入。检查点保留旧代次，复用槽位时分配新代次。旧数据中单独的 `stopped` 无法区分自然结束和 `stop fire`，读取时保守地保留槽位。旧版读取器会拒绝含 `naturally_ended` 的记录，升级前请为回退保留旧版检查点及配套归档。直接构造 Rust `SlotCheckpoint` 的调用方需补充该字段，新实例填 `false`，复制记录时保留原值。
@@ -130,6 +134,16 @@ hr-host --config <你的durable配置.json> --recovery-check --recovery-receipts
 - `abandoned`：旧 Program 轮次/调用未结束（例如程序请求描述符 `program_request` 或 `program:round:N`）；恢复只报告，不把它当作存活轮次继续。动态 Trigger 仍保留为暂停状态，旧轮次本身不恢复为运行中。
 - `uncertain` 包括派发前的保守记录（`device_request`）和等待设备回执的动作（`device_effect`）。候选可能因资源冲突、依赖或守卫未通过而未发出。重启不重放动作，已经发生的物理效果不能回滚。轮次归属与设备所有权分别记录，详见 [OBSERVABILITY.md](OBSERVABILITY.md)。
 - `interrupted`：在途模型/模型请求等被中断的工作；同样报告一次，不把旧模型请求重放。`pending.dispatches` 中仍有 live 粒度的描述符会覆盖对应的粗粒度描述符；恢复报告不是设备收据。
+
+**组合崩溃窗口（真实子进程硬杀）。** 两个重叠模型轮与真实设备动作并存时，恢复只读 durable 文件且不重放；五个回归分别核对：
+
+- winner 的点击已 Applied 且归档分支已提交、迟到轮只有 Pending 设备票据：winner 前缀保留，迟到轮的 Pending 收据恢复为 `uncertain` 并保留原 `action_id`/票据/轮次/归属（`kernel/tests/recovery_process/combined_winner_late.rs`）。
+- winner 的点击已 Applied 且归档分支已提交、迟到轮也已 Applied 但模型流未结束且未 abort 时被硬杀：两条收据都保持 `Applied`，`uncertain` 为空，`interrupted` 仅报告一条迟到 `model_request`（`kernel/tests/recovery_process/combined_late_applied.rs`）。
+- winner 的点击已 Applied 且归档分支已提交、迟到轮已完成模型流并 Applied、停在 `Committing` 等待下一次 step 的归档冲突拒绝时被硬杀：两条收据保持 `Applied`，迟到轮的完成输出未进入归档，`interrupted` 仅报告一条粗粒度 `model_round`（流完成时已清除粒度 `model_request` 描述符），`uncertain` 与 `abandoned` 为空（`kernel/tests/recovery_process/combined_conflict_commit.rs`）。
+- winner 已提交、迟到轮 Applied 且其过期基线已被归档冲突检查实际拒绝（`RoundAborted`，原因含 `archive commit conflict` / `stale archive commit`）并结束轮次后硬杀：两条收据保持 `Applied` 与归属，`pending` 中不再残留 `model_round`/`model_request`/`device_effect` 描述符，报告三类待处理项均为空（`kernel/tests/recovery_process/combined_recovery_edges.rs`）。
+- winner 已提交、迟到轮的点击仍被设备适配器持有为 Pending（未应答）时其模型流完成并进入 `Draining` 后硬杀：winner 收据保持 `Applied`、迟到收据恢复为 `Uncertain`，`uncertain` 仅一条 `device_effect`，`interrupted` 仅一条粗粒度 `model_round`（`round:1`），`abandoned` 为空，迟到输出不进入归档（`kernel/tests/recovery_process/combined_recovery_edges.rs`）。
+
+这些窗口都断言恢复后 Trigger 为 paused、显式 resume 不发出动作或模型请求、新交付只携带 winner 已提交前缀、新动作分配比旧 lineage 更大的 `action_id.session`；不模拟操作系统掉电或磁盘损坏。
 
 **跨重启核对动作。** 持久模式下，按派发或终态事件的 `action_id` 在 `Host::device_receipts()` 中查找。最近 256 条历史和当前未完成的票据随检查点保存。崩溃时以最后一次成功保存为准。已返回票据但无终态的动作恢复为 `uncertain`，只有派发前证据的候选保留为 `possible`。两者均不可重放。历史记录没有设备操作权。字段、保留范围与降级限制见 [OBSERVABILITY.md](OBSERVABILITY.md)。
 

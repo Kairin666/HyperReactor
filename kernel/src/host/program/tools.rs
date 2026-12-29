@@ -152,8 +152,8 @@ impl CandidateSnapshot {
         let members = items
             .iter()
             .filter_map(|item| {
-                let (x, y) = (scale(item.x, dpr), scale(item.y, dpr));
-                let (w, h) = (scale_u32(item.w, dpr), scale_u32(item.h, dpr));
+                let (x, w) = candidate_span(item.x, item.w, dpr)?;
+                let (y, h) = candidate_span(item.y, item.h, dpr)?;
                 let bounds = Roi::new(x, y, w, h)?;
                 Some(Member {
                     id: Identity {
@@ -201,8 +201,18 @@ impl CandidateSnapshot {
             observation.captured_us,
             observation.dpr,
         );
+        let viewport = observation.viewport;
+        let region = Roi::new(
+            0, 0, scale_u32(viewport.w, viewport.dpr)?, scale_u32(viewport.h, viewport.dpr)?,
+        )?;
         if observation.items.len() != snapshot.members.len() {
             return None;
+        }
+        // The CSS listing has already been checked against its requested ROI.
+        // A viewport that rounds down has one fewer addressable device column
+        // or row than the CSS interval alone would allow.
+        for member in &mut snapshot.members {
+            member.bounds = region.intersection(member.bounds)?;
         }
         snapshot.revision = observation.revision;
         snapshot.viewport = Some(observation.viewport);
@@ -360,22 +370,27 @@ impl Selector {
     }
 }
 
-fn scale(value: i32, dpr: f64) -> i32 {
-    let scaled = (f64::from(value) * dpr).round();
-    if scaled.is_finite() && scaled >= f64::from(i32::MIN) && scaled <= f64::from(i32::MAX) {
-        scaled as i32
-    } else {
-        value
+/// All integer device points that the bridge maps into [start, start + len).
+fn candidate_span(start: i32, len: u32, dpr: f64) -> Option<(i32, u32)> {
+    if !dpr.is_finite() || dpr <= 0.0 {
+        return None;
     }
+    // Find the first device point at or beyond each CSS edge. Compare using
+    // the bridge's division: e.g. 33 / 1.1 is slightly below 30.
+    let edge = |css: f64| {
+        let nearest = (css * dpr).round();
+        let first = if nearest / dpr < css { nearest + 1.0 } else { nearest };
+        (first >= f64::from(i32::MIN) && first <= f64::from(i32::MAX) + 1.0)
+            .then_some(first as i64)
+    };
+    let lo = edge(f64::from(start))?;
+    let hi = edge(f64::from(start) + f64::from(len))?;
+    (hi > lo).then_some((i32::try_from(lo).ok()?, u32::try_from(hi - lo).ok()?))
 }
 
-fn scale_u32(value: u32, dpr: f64) -> u32 {
+fn scale_u32(value: u32, dpr: f64) -> Option<u32> {
     let scaled = (f64::from(value) * dpr).round();
-    if scaled.is_finite() && scaled >= 1.0 && scaled <= f64::from(u32::MAX) {
-        scaled as u32
-    } else {
-        value.max(1)
-    }
+    (scaled >= 1.0 && scaled <= f64::from(u32::MAX)).then_some(scaled as u32)
 }
 
 /// Everything the tool programs need from the host.
@@ -634,9 +649,9 @@ impl ToolState {
                 got: observation.generation,
             });
         }
-        if !observation.dpr.is_finite() || observation.dpr < 1.0 {
+        if !observation.dpr.is_finite() || observation.dpr <= 0.0 || observation.dpr != observation.viewport.dpr {
             return Err(CandidateReject::BadGeometry(format!(
-                "dpr {} is not a finite number at least 1",
+                "dpr {} must be positive, finite and match the listing viewport",
                 observation.dpr
             )));
         }

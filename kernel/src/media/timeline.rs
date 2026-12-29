@@ -431,7 +431,7 @@ impl Timeline {
     /// Declares the current viewport in physical pixels and its device pixel
     /// ratio. Feeds with `roi: null` match frames of this geometry; feeds with
     /// `scale: css` are resolved against the ratio. A ratio that is not finite
-    /// or is below 1 counts as unknown.
+    /// or is not positive counts as unknown.
     pub fn set_viewport(&mut self, geometry: Roi, dpr: f64) {
         self.viewport = Some(Viewport { geometry, dpr });
     }
@@ -1164,17 +1164,25 @@ fn clamp_i64(value: i128) -> i64 {
 }
 
 fn usable_ratio(dpr: &f64) -> bool {
-    dpr.is_finite() && *dpr >= 1.0
+    dpr.is_finite() && *dpr > 0.0
 }
 
-/// Device-scale frames have one pixel per physical pixel. CSS-scale frames have
-/// `physical / dpr` pixels, give or take one CSS pixel of rounding.
+/// Device-scale frames have one pixel per physical pixel. Below unity, match
+/// the host's rounded physical extent: a half physical pixel can span multiple
+/// CSS pixels. Otherwise keep the existing one-CSS-pixel rounding allowance.
 fn scale_fits(scale: Scale, frame: &StoredFrame, ratio: Option<f64>) -> bool {
     let (width, height) = frame.geometry.dimensions();
     match (scale, ratio) {
         (Scale::Device, _) => frame.width == width && frame.height == height,
         (Scale::Css, Some(dpr)) => {
-            let fits = |pixels: u32, physical: u32| (f64::from(pixels) * dpr - f64::from(physical)).abs() <= dpr + 1e-6;
+            let fits = |pixels: u32, physical: u32| {
+                let scaled = f64::from(pixels) * dpr;
+                if dpr < 1.0 {
+                    scaled.round() == f64::from(physical)
+                } else {
+                    (scaled - f64::from(physical)).abs() <= dpr + 1e-6
+                }
+            };
             fits(frame.width, width) && fits(frame.height, height)
         }
         (Scale::Css, None) => false,

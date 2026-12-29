@@ -988,6 +988,15 @@ pub fn export_kernel(kernel: &crate::Kernel) -> Result<KernelCheckpoint, Checkpo
     let mut slots = Vec::new();
     for (index, slot) in kernel.slots.iter().enumerate() {
         let Some(config) = &slot.config else { continue };
+        // Recovery discards a parked replacement. Give that cancellation
+        // its own revision so a pre-restart writer cannot target a different
+        // edit with the same version. The live slot is still draining.
+        let version = match &slot.pending {
+            Some((_, latest)) => latest.next().ok_or_else(|| {
+                CheckpointError::Corrupt("cannot cancel pending edit: config version overflow".into())
+            })?,
+            None => slot.version,
+        };
         let runtime = &slot.runtime;
         // Interrupt a started confirmation without replaying it. If its
         // fire budget is already spent, the ordinary final-turn settlement
@@ -997,7 +1006,7 @@ pub fn export_kernel(kernel: &crate::Kernel) -> Result<KernelCheckpoint, Checkpo
         let mut saved = SlotCheckpoint {
             slot: index, generation: slot.generation, ring: ring_checkpoint(slot.ring), rights: slot.rights.bits(),
             denied_entries: entry_denials(kernel, slot)?,
-            config: config.to_value(), version: slot.version.get(), fires: slot.fires, last_fire_us: slot.last_fire_us,
+            config: config.to_value(), version: version.get(), fires: slot.fires, last_fire_us: slot.last_fire_us,
             created_at_us: slot.created_at_us, updated_at_us: slot.updated_at_us,
             paused: slot.paused,
             pending_grace: slot.state == crate::State::PendingGrace,
