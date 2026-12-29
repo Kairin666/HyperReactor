@@ -152,12 +152,18 @@ try {
 if (!options.url) usage("--url is required");
 const headless = options.headless ?? false;
 const channel = options.channel ?? "chrome";
-const deviceScaleFactor = Number(options["device-scale-factor"] ?? 1);
-if (!Number.isFinite(deviceScaleFactor) || deviceScaleFactor <= 0) {
+// Playwright requires deviceScaleFactor to be unset for a native viewport
+// in both temporary and persistent contexts. The scene reports the real DPR.
+const nativeViewport = options.viewport === "native";
+if (nativeViewport && options["device-scale-factor"] !== undefined) {
+  usage("--viewport native uses the browser's scale and cannot be combined with --device-scale-factor");
+}
+const deviceScaleFactor = nativeViewport ? undefined : Number(options["device-scale-factor"] ?? 1);
+if (!nativeViewport && (!Number.isFinite(deviceScaleFactor) || deviceScaleFactor <= 0)) {
   usage("--device-scale-factor must be a positive number");
 }
 let viewport = { width: 1280, height: 720 };
-if (options.viewport === "native") viewport = null;
+if (nativeViewport) viewport = null;
 else if (options.viewport !== undefined) {
   const match = /^(\d+)x(\d+)$/.exec(options.viewport);
   if (!match || Number(match[1]) < 1 || Number(match[2]) < 1) {

@@ -152,8 +152,12 @@ fn event_counts(events: &[Value]) -> Value {
 }
 
 #[test]
-#[ignore = "requires installed Chrome and locked npm dependencies"]
+#[ignore = "requires the selected Chromium channel and locked npm dependencies"]
 fn wave2_physical_edges_reach_only_the_intended_page_pixels() {
+    let channel = std::env::var("HRT_TEST_CHANNEL")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "chrome".to_owned());
     let mut passed = true;
     for (case, viewport, dpr, x, y) in [
         // 643 * .75 = 482.25: physical x=482 projects inside CSS but outside the raster.
@@ -186,7 +190,6 @@ fn wave2_physical_edges_reach_only_the_intended_page_pixels() {
             config["device"]["headless"] = json!(true);
             config["device"]["viewport"] = json!(viewport);
             config["device"]["device_scale_factor"] = json!(dpr);
-            config["device"]["channel"] = json!("chrome");
             let finished = start_wave2(evidence, &config, "2").wait(PATIENCE);
             assert_eq!(finished.code, 0, "{}", finished.stderr);
             let events = read_jsonl(&evidence.path("obs/events.jsonl"));
@@ -199,8 +202,18 @@ fn wave2_physical_edges_reach_only_the_intended_page_pixels() {
             }), "unexpected refusal: {rejected:?}");
             assert_eq!(count_kind(&events, "effect.applied"), 2);
             let log = wire(evidence);
+            let hello = wire_from_adapter(&log).into_iter().find(|m| m["type"] == "hello")
+                .expect("browser adapter handshake");
+            let engine = &hello["caps"]["engine"];
+            assert_eq!(engine["channel"], channel);
+            let product = engine["product"].as_str().unwrap_or_default();
+            match channel.as_str() {
+                "msedge" => assert!(product.starts_with("Edg/"), "{engine}"),
+                "chrome" => assert!(product.starts_with("Chrome/"), "{engine}"),
+                _ => {}
+            }
             let acts = wire_acts_sent(&log);
-            assert_eq!(acts.len(), 2, "only the valid drag and following move should reach Chrome");
+            assert_eq!(acts.len(), 2, "only the valid drag and following move should reach the browser");
             assert_eq!(acts[0]["op"], "drag");
             assert_eq!(acts[1]["op"], "move");
             let css = |px| f64::from(px) / dpr;

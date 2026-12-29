@@ -1436,7 +1436,7 @@ pub static FIELDS: &[FieldDoc] = &[
     field("device.user_data_dir", Kind::NullableString, "null", "持久化浏览器配置目录"),
     field("device.channel", Kind::NullableString, "null", "适配器启动的浏览器通道（`chrome`、`msedge` 等）"),
     field("device.viewport", Kind::NullableString, "null", "适配器请求的视口：`native` 或 `WxH`（两边为正整数）；`null` 表示适配器默认 1280x720"),
-    field("device.device_scale_factor", Kind::NullableNumber, "null", "适配器请求的设备像素比（显示缩放）；`null` 表示适配器默认 1，必须是正的有限数"),
+    field("device.device_scale_factor", Kind::NullableNumber, "null", "设备像素比，指定时须为正的有限数。随附适配器在固定视口下默认使用 1，`native` 下须留为 `null` 并使用浏览器实际值"),
     field("device.capture_format", Kind::String, "\"jpeg\"", "`capture` 请求的图像格式"),
     field("device.capture_quality", Kind::Uint, "90", "`capture` 请求的 JPEG 质量"),
     field("device.scene_max_age_us", Kind::Uint, "0", "场景观测可用于规划效果的最长微秒数；0 表示总是用最近一次观测"),

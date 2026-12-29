@@ -2021,6 +2021,10 @@ mod managed_host {
                 args.windows(2).any(|pair| pair[0] == "--device-scale-factor" && pair[1] == "1.5"),
                 "{args:?}"
             );
+            let args = prepared(json!({"viewport": "native"}));
+            assert!(args.windows(2).any(|pair| pair[0] == "--viewport" && pair[1] == "native"));
+            assert!(!args.iter().any(|arg| arg == "--device-scale-factor"), "{args:?}");
+            // Custom adapters decide which combinations they can support.
             let args = prepared(json!({"viewport": "native", "device_scale_factor": 2}));
             assert!(
                 args.windows(2).any(|pair| pair[0] == "--viewport" && pair[1] == "native"),
