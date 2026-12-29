@@ -139,9 +139,17 @@ class Adapter {
     this.pending = new Map();
     this.messages = [];
     this.stderr = "";
-    this.exited = new Promise((resolve) =>
-      child.once("exit", (code, signal) => resolve({ code, signal })),
-    );
+    // The close event follows the last stdout/stderr bytes, including a
+    // startup estop or the final reply to bye.
+    this.exited = new Promise((resolve) => {
+      child.once("close", (code, signal) => {
+        const reason = this.messages.find((msg) => msg.type === "estop")?.reason ?? this.stderr.trim();
+        this.exitError = new Error(`adapter exited (${signal ?? code}) ${reason}`.trim());
+        for (const pending of this.pending.values()) pending.reject(this.exitError);
+        this.pending.clear();
+        resolve({ code, signal });
+      });
+    });
     child.stderr.on("data", (chunk) => {
       this.stderr += chunk;
     });
@@ -161,7 +169,7 @@ class Adapter {
       const pending = this.pending.get(msg.id);
       if (pending) {
         this.pending.delete(msg.id);
-        pending(msg);
+        pending.resolve(msg);
       } else {
         this.messages.push(msg);
       }
@@ -183,7 +191,10 @@ class Adapter {
   reserve() {
     const id = this.nextId++;
     const reply = withTimeout(
-      new Promise((resolve) => this.pending.set(id, resolve)),
+      new Promise((resolve, reject) => {
+        if (this.exitError) reject(this.exitError);
+        else this.pending.set(id, { resolve, reject });
+      }),
       `request ${id}`,
     ).then((msg) => {
       checkReceipt(msg);
@@ -263,6 +274,7 @@ class Adapter {
         for (;;) {
           const found = this.messages.find(predicate);
           if (found) return found;
+          if (this.exitError) throw this.exitError;
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
       })(),
@@ -1299,6 +1311,10 @@ test("estop rejects queued acts, interrupts the running one and releases held in
   } finally {
     await device.stop();
   }
+});
+
+test("a startup exit rejects hello with the adapter diagnostic", async () => {
+  await assert.rejects(Adapter.start(["--viewport", "invalid"]), /--viewport must look like/);
 });
 
 test("a failed start reports an estop with the reason", async () => {
