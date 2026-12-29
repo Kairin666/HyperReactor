@@ -243,6 +243,10 @@ Preparing → Executing → Draining → Committing → Finished
 
 **接管轮次的运行器要清掉宿主的排队条目。** 运行器接管一个程序轮次（托管部署器从出队起拥有 `Turn`）时调用 `Host::forget_queued_round` 与 `Host::forget_exclusive_pending`，否则紧停会为每个历史托管轮次各发一条 `program.cancelled`。
 
+`hr-host` 的托管运行器先尝试出队，再结算工作进程的回执。前一轮交还许可时，同一来源的有序后继可能还在内核排队。运行器按程序、来源代次和队列事件核对后继，唤醒宿主重新尝试出队，仍由内核检查现行权限。
+
+每个已接管的托管轮次都有一条带轮次和来源的 `program.finished` 或 `program.cancelled`，对应 `round.finished` 或 `round.aborted`。程序回执记录 `program`、`function` 和队列 `event`。已派发的调用在 `program.started` 和回执中使用相同的 `call`，未派发的取消没有调用号。无轮次的部署、进程和迟到回复报告单独保留。急停取消表示宿主已中止该轮，工作进程是否已退出要看部署器的退出报告。
+
 ## 6. 预卷
 
 调度器用 `Kernel::next_pre_roll_us` 给出开始准备的时刻（`next_due_us − 最大预卷量`）。从那一刻起，宿主对每个带 `window.preroll_ms` + `fps` 的 `capture.feeds[i]`：

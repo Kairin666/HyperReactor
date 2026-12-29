@@ -2889,6 +2889,65 @@ fn main(){
         programs
     }
 
+    // Check each adopted invocation against the program and round terminals.
+    // Deployment reports have no round and cannot stand in for a receipt.
+    fn managed_receipts(events: &[Value], rounds: &BTreeSet<u64>) -> usize {
+        let mut calls = BTreeSet::new();
+        let mut tickets = BTreeSet::new();
+        for round in rounds {
+            let matching = |kind: &str| {
+                events
+                    .iter()
+                    .filter(|e| e["round"] == *round && e["kind"] == kind)
+                    .collect::<Vec<_>>()
+            };
+            let queued = matching("program.enqueued");
+            let started = matching("program.started");
+            let finished = matching("program.finished");
+            let cancelled = matching("program.cancelled");
+            assert_eq!(queued.len(), 1);
+            assert_eq!(
+                finished.len() + cancelled.len(),
+                1,
+                "receipt for round {round}"
+            );
+            let end = if let Some(end) = cancelled.first() {
+                let aborted = matching("round.aborted");
+                assert_eq!(aborted.len(), 1);
+                assert_eq!(end["data"]["reason"], aborted[0]["data"]["reason"]);
+                *end
+            } else {
+                assert_eq!(matching("round.finished").len(), 1);
+                assert_eq!(started.len(), 1);
+                finished[0]
+            };
+            assert_eq!(end["trigger"], queued[0]["trigger"]);
+            assert_eq!(end["data"]["program"], MANAGED);
+            assert_eq!(end["data"]["function"], queued[0]["data"]["function"]);
+            assert!(tickets.insert(end["data"]["event"].as_u64().expect("queue event")));
+            if let Some(start) = started.first() {
+                assert_eq!(started.len(), 1);
+                assert!(calls.insert(start["data"]["call"].as_u64().expect("call id")));
+                assert_eq!(start["trigger"], end["trigger"]);
+                for field in ["program", "event", "function", "call"] {
+                    assert_eq!(end["data"][field], start["data"][field]);
+                }
+            } else {
+                assert!(end["data"].get("call").is_none());
+            }
+        }
+        let starts = events
+            .iter()
+            .filter(|e| e["kind"] == "program.started")
+            .count();
+        assert_eq!(
+            calls.len(),
+            starts,
+            "every dispatched call belongs to an adopted round"
+        );
+        calls.len()
+    }
+
     #[test]
     fn x1_the_host_process_drains_an_in_flight_managed_round_at_a_graceful_stop() {
         let (dir, config) = setup(
@@ -2926,6 +2985,7 @@ fn main(){
             "a managed round started before the stop"
         );
         let (finished_ids, aborted_ids) = terminal_rounds(&events, &started_ids);
+        assert_eq!(managed_receipts(&events, &started_ids), started_ids.len());
         assert!(
             aborted_ids.is_empty(),
             "a graceful stop did not abort a round"
@@ -2961,8 +3021,16 @@ fn main(){
         assert_no_leftovers(&dir);
     }
 
+    fn ordered_pair() -> Value {
+        let mut triggers = periodic_managed_trigger(200, 2);
+        triggers[0]["schedule"] = json!({"max_inflight": 2});
+        triggers[0]["target"]["policy"] = json!("ordered");
+        triggers
+    }
+
     #[test]
     fn x2_a_panel_estop_cancels_an_in_flight_managed_round_and_leaves_no_child() {
+        // One ordered call is running and the next has a queue event only.
         let (dir, config) = setup(
             "x2",
             WORKER_SLOW_5000,
@@ -2972,7 +3040,7 @@ fn main(){
                 "runtime": "trusted_low_integrity",
                 "submissions": [{"source": "", "language": "rust", "trust": "trusted"}],
             }}),
-            periodic_managed_trigger(200, 1000),
+            ordered_pair(),
         );
         let host = Process::start(&config, &["--panel-port", "0"], &[]);
         let url = host.panel_url();
@@ -2983,12 +3051,18 @@ fn main(){
             let events: Value = serde_json::from_str(&body).expect("the event list is JSON");
             let list = events["events"].as_array().expect("an event array");
             let ids = rounds_started(list);
-            if !ids.is_empty() && list.iter().any(|event| event["kind"] == "program.started") {
+            if list
+                .iter()
+                .filter(|e| e["kind"] == "program.enqueued")
+                .count()
+                >= 2
+                && list.iter().any(|event| event["kind"] == "program.started")
+            {
                 break ids;
             }
             assert!(
                 Instant::now() < deadline,
-                "no managed round started; stderr: {}",
+                "the ordered pair did not reach the lane; stderr: {}",
                 host.stderr()
             );
             std::thread::sleep(Duration::from_millis(50));
@@ -3025,11 +3099,73 @@ fn main(){
             round_aborted, log_started,
             "every started round aborted once"
         );
+        assert_eq!(log_started.len(), 2);
+        assert_eq!(managed_receipts(&events, &log_started), 1);
         for event in &events {
             if event["kind"] == "round.aborted" {
                 assert_eq!(event["data"]["reason"], json!("panel: test"));
             }
         }
+        assert_no_leftovers(&dir);
+    }
+
+    #[test]
+    fn x5_an_ordered_successor_survives_the_pass_that_settles_its_predecessor() {
+        let (dir, config) = setup(
+            "x5",
+            WORKER_SLOW_2000,
+            json!({"managed": {
+                "root": "",
+                "id_base": MANAGED,
+                "runtime": "trusted_low_integrity",
+                "submissions": [{"source": "", "language": "rust", "trust": "trusted"}],
+            }}),
+            ordered_pair(),
+        );
+        let host = Process::start(&config, &["--panel-port", "0"], &[]);
+        let url = host.panel_url();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let (status, body) = get(&url, "/events");
+            assert_eq!(status, 200);
+            let events: Value = serde_json::from_str(&body).unwrap();
+            let list = events["events"].as_array().unwrap();
+            if list
+                .iter()
+                .filter(|e| e["kind"] == "round.finished" || e["kind"] == "round.aborted")
+                .count()
+                >= 2
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ordered rounds stalled: {}",
+                host.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(post_estop(&url).0, 200);
+        let finished = host.wait();
+        assert_eq!(finished.code, 3, "stderr: {}", finished.stderr);
+        let events = jsonl(&dir.path().join("obs/events.jsonl"));
+        let rounds = rounds_started(&events);
+        assert_eq!(rounds.len(), 2);
+        let (completed, aborted) = terminal_rounds(&events, &rounds);
+        assert!(aborted.is_empty(), "an ordered round was lost: {aborted:?}");
+        assert_eq!(completed, rounds);
+        assert_eq!(managed_receipts(&events, &rounds), 2);
+        let first = *rounds.first().unwrap();
+        let second = *rounds.last().unwrap();
+        let position = |id: u64, kind: &str| {
+            events
+                .iter()
+                .position(|e| e["round"] == id && e["kind"] == kind)
+                .unwrap()
+        };
+        let release = position(first, "program.finished");
+        assert!(position(second, "program.enqueued") < release);
+        assert!(release < position(second, "program.started"));
         assert_no_leftovers(&dir);
     }
 
@@ -3071,6 +3207,7 @@ fn main(){
         let (round_finished, round_aborted) = terminal_rounds(&events, &started_ids);
         assert!(round_finished.is_empty());
         assert_eq!(round_aborted, started_ids);
+        assert_eq!(managed_receipts(&events, &started_ids), 1);
         let aborted = events
             .iter()
             .find(|event| event["kind"] == "round.aborted")
@@ -3114,6 +3251,7 @@ fn main(){
         let (round_finished, round_aborted) = terminal_rounds(&events, &started_ids);
         assert_eq!(round_finished, started_ids, "the fast round finished once");
         assert!(round_aborted.is_empty());
+        assert_eq!(managed_receipts(&events, &started_ids), 1);
         assert_eq!(
             events
                 .iter()

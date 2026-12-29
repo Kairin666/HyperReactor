@@ -1045,8 +1045,19 @@ mod managed_host {
         /// (an ordered source is skipped while it runs, for example), so the
         /// released call is matched to its round by this reference.
         event: u64,
+        function: String,
         /// The deadline already asked the deployer to cancel the call.
         cancelling: bool,
+    }
+
+    impl OpenRound {
+        fn receipt(&self, program: u64) -> serde_json::Value {
+            let mut data = json!({"program": program, "event": self.event, "function": self.function});
+            if let Some(call) = self.call {
+                data["call"] = json!(call.0);
+            }
+            data
+        }
     }
 
     pub struct ManagedHost {
@@ -1310,11 +1321,8 @@ mod managed_host {
                         let replaced: Vec<_> = self.open.iter()
                             .filter(|prior| prior.call.is_none() && prior.source == round.source
                                 && !host.kernel().pending_invocation(self.program, prior.source, prior.event))
-                            .map(|prior| (prior.id, prior.event)).collect();
-                        for (old, prior) in replaced {
-                            host.bus().emit(now, EventKind::ProgramCancelled, Some(round.source),
-                                Some(old.get()), json!({"program": self.program, "event": prior,
-                                    "reason": "superseded by latest"}));
+                            .map(|prior| prior.event).collect();
+                        for prior in replaced {
                             self.end_event(host, now, prior, "superseded by latest");
                         }
                     }
@@ -1329,6 +1337,7 @@ mod managed_host {
                         since: now,
                         call: None,
                         event,
+                        function: host.kernel().entry_name(round.target).unwrap_or_default().to_owned(),
                         cancelling: false,
                     });
                     self.state.open.fetch_add(1, Ordering::SeqCst);
@@ -1351,6 +1360,15 @@ mod managed_host {
             host.bus().emit(now, kind, Some(round.source), Some(round.id.get()), data);
         }
 
+        // A dropped invocation or hard stop may have no per-call deployer
+        // report. End it on the same identifiers we adopted from the host.
+        fn cancel_round(&mut self, host: &mut Host, now: u64, round: OpenRound, reason: &str) {
+            let mut data = round.receipt(self.program);
+            data["reason"] = json!(reason);
+            host.bus().emit(now, EventKind::ProgramCancelled, Some(round.source), Some(round.id.get()), data);
+            self.end(host, now, round, false, reason);
+        }
+
         // A call number belongs to one deployer. Resolve it once, while
         // the original round and Trigger generation are still available.
         fn take_call(&mut self, call: CallId) -> Option<OpenRound> {
@@ -1365,7 +1383,7 @@ mod managed_host {
             for round in std::mem::take(&mut self.open) {
                 if left > 0 && round.call.is_none() {
                     left -= 1;
-                    self.end(host, now, round, false, reason);
+                    self.cancel_round(host, now, round, reason);
                 } else {
                     kept.push_back(round);
                 }
@@ -1383,19 +1401,20 @@ mod managed_host {
                 return;
             };
             if let Some(round) = self.open.remove(index) {
-                self.end(host, now, round, false, reason);
+                self.cancel_round(host, now, round, reason);
             }
         }
 
         fn end_all(&mut self, host: &mut Host, now: u64, reason: &str) {
             while let Some(round) = self.open.pop_front() {
-                self.end(host, now, round, false, reason);
+                self.cancel_round(host, now, round, reason);
             }
         }
 
-        /// Apply what the deployer reported since the last pump.
-        fn settle(&mut self, host: &mut Host, now: u64) {
+        /// Apply deployer reports and indicate whether a call returned its permit.
+        fn settle(&mut self, host: &mut Host, now: u64) -> bool {
             let reports = self.runner.pump(host);
+            let mut released = false;
             for report in reports {
                 let terminal = match &report {
                     Report::Completed { id, call } => Some((*id, *call, None)),
@@ -1413,7 +1432,11 @@ mod managed_host {
                     });
                     let finished = isolation.is_none();
                     let kind = if finished { EventKind::ProgramFinished } else { EventKind::ProgramCancelled };
-                    let mut data = json!({"program": id.0, "call": call.0, "report": format!("{report:?}")});
+                    let mut data = round.as_ref().map_or_else(
+                        || json!({"program": id.0, "call": call.0}),
+                        |round| round.receipt(id.0),
+                    );
+                    data["report"] = json!(format!("{report:?}"));
                     if let Some(reason) = &reason {
                         data["reason"] = json!(reason);
                     }
@@ -1422,6 +1445,7 @@ mod managed_host {
                         data,
                     );
                     if let Some(round) = round {
+                        released = true;
                         self.end(host, now, round, finished, reason.as_deref().unwrap_or_default());
                     }
                     continue;
@@ -1447,6 +1471,7 @@ mod managed_host {
                     _ => {}
                 }
             }
+            released
         }
     }
 
@@ -1484,9 +1509,8 @@ mod managed_host {
             }
             self.adopt(host, now);
             // Dequeue one invocation and pump the deployer exactly once.
-            // T04's `ManagedRunner::poll` pumps a second time and takes the
-            // reports with it, so a call that finishes inside this step would
-            // never reach `settle`; this runner pumps instead of delegating.
+            // The adopted queue belongs to this runner, so match each
+            // release or refusal here before settling the reports.
             let mut dropped = Vec::new();
             let call = self
                 .runner
@@ -1498,11 +1522,6 @@ mod managed_host {
             for (event, error) in dropped {
                 if let Some(error) = error {
                     let reason = format!("exclusive instance unavailable: {error}");
-                    let round = self.open.iter().find(|r| r.event == event && r.call.is_none());
-                    host.bus().emit(
-                        now, EventKind::ProgramCancelled, round.map(|r| r.source), round.map(|r| r.id.get()),
-                        json!({"program": self.program, "event": event, "reason": reason}),
-                    );
                     self.end_event(host, now, event, &reason);
                 } else {
                     self.end_event(host, now, event, "dropped from the lane");
@@ -1515,7 +1534,7 @@ mod managed_host {
                     round.call.is_none() && event.is_some_and(|event| round.event == event)
                 }) {
                     round.call = Some(call);
-                    dispatched = Some((round.source, round.id.get()));
+                    dispatched = Some((round.source, round.id.get(), round.receipt(self.program)));
                 }
                 if dispatched.is_none() {
                     // The lane released an invocation whose round is not here.
@@ -1537,24 +1556,36 @@ mod managed_host {
                 host.bus().emit(
                     now,
                     EventKind::ProgramStarted,
-                    dispatched.map(|(source, _)| source),
-                    dispatched.map(|(_, id)| id),
-                    json!({"program": self.program, "call": call.0}),
+                    dispatched.as_ref().map(|(source, _, _)| *source),
+                    dispatched.as_ref().map(|(_, id, _)| *id),
+                    dispatched.map_or_else(
+                        || json!({"program": self.program, "call": call.0}),
+                        |(_, _, data)| data,
+                    ),
                 );
             }
-            self.settle(host, now);
-            // Nothing was released, nothing was dropped and nothing is in
-            // flight: the lane holds no invocation, so every round still open
-            // here lost its turn (drained as unrouted, for instance). A call
-            // this step cancels still holds its turn at this point, so it is
-            // judged before the deadlines run.
-            let inflight = self
-                .runner
-                .deployer()
-                .status(SubmissionId(self.program))
-                .map_or(0, |status| status.inflight);
-            if call.is_none() && dropped_count == 0 && inflight == 0 && !self.open.is_empty() {
-                self.end_all(host, now, "dropped from the lane");
+            let released = self.settle(host, now);
+            // Dequeue ran before settlement. A returned permit can unblock
+            // a successor whose adopted entry is no longer in Host::queued.
+            if released && self.open.iter().any(|round| round.call.is_none()) {
+                host.wake();
+            } else if call.is_none() && dropped_count == 0 && !self.open.is_empty()
+                && self.runner.deployer().status(SubmissionId(self.program))
+                    .is_none_or(|status| status.inflight == 0)
+            {
+                // Only reconcile a stalled lane. Even then a round is lost
+                // only if its specific invocation has disappeared.
+                let mut index = 0;
+                while let Some(round) = self.open.get(index) {
+                    if round.call.is_none()
+                        && host.kernel().pending_invocation(self.program, round.source, round.event)
+                    {
+                        index += 1;
+                    } else {
+                        let lost = self.open.remove(index).expect("observed open round");
+                        self.cancel_round(host, now, lost, "dropped from the lane");
+                    }
+                }
             }
             // A call that outlives the round's deadline is cancelled in the
             // deployer; its `CallIsolated` report ends the round.
