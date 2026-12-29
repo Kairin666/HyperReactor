@@ -2073,36 +2073,46 @@ impl Host {
         if let Some(reason) = self.harness.kernel().budget_refusal(&config, None, now) {
             return Err(RegisterError::Budget(reason));
         }
-        let handle = self
-            .harness
-            .kernel_mut()
-            .register_config(slot, ring, rights, config.clone(), now)?;
-        self.apply_budget(handle, &config, now, now);
-        // A model instance needs an immutable prefix before its first round.
-        if assembly::is_model(&config) {
-            // Only tools this Trigger may actually use under its Ring and
-            // protocol enter its prefix; the live core_allowed filter then
-            // removes `macro` until the Trigger holds a usable use grant.
-            let protocol = assembly::protocol_of(&config);
+        let protocol = assembly::protocol_of(&config);
+        let prefix = if assembly::is_model(&config) {
             let names = assembly::core_tool_names_for(self, ring, protocol);
-            let allowed = assembly::allowed_core_names(self, handle, ring, protocol);
-            if let Some(point) = assembly::prefix_for_names(&config, &names) {
-                // The archive stamps this exact Arc's `storage` with (key, node id).
-                // Binding a different equal-valued Arc would make the first commit
-                // re-save the whole initial prefix as a second root.
+            assembly::prefix_for_names(&config, &names)
+        } else {
+            None
+        };
+        let handle = self.harness.kernel_mut().register_config_with(
+            slot,
+            ring,
+            rights,
+            config.clone(),
+            now,
+            |_next| {
+                // Persist the exact Arc we will bind. A failed save must leave
+                // neither a live subscription nor a budget owner behind.
                 #[cfg(feature = "sqlite")]
-                if self.archive.is_wired() {
+                if let Some(point) = &prefix
+                    && self.archive.is_wired()
+                {
                     self.archive
-                        .save(Some(handle), &point)
+                        .save(Some(_next), point)
                         .map_err(|error| RegisterError::Archive(error.to_string()))?;
-                    self.archive_owned.insert(handle);
                 }
-                self.harness
-                    .kernel_mut()
-                    .bind_config_prompt_with_core(handle, point, Arc::new(allowed));
-                #[cfg(feature = "sqlite")]
-                self.ensure_archive_grants();
+                Ok(())
+            },
+        )?;
+        self.apply_budget(handle, &config, now, now);
+        if let Some(point) = prefix {
+            #[cfg(feature = "sqlite")]
+            if self.archive.is_wired() {
+                self.archive_owned.insert(handle);
             }
+            // The live filter needs the installed Trigger's actual grants.
+            let allowed = assembly::allowed_core_names(self, handle, ring, protocol);
+            self.harness
+                .kernel_mut()
+                .bind_config_prompt_with_core(handle, point, Arc::new(allowed));
+            #[cfg(feature = "sqlite")]
+            self.ensure_archive_grants();
         }
         // Bind the effective declarative guards before returning the handle.
         // Missing/unusable program entries are installed as fail-closed checks

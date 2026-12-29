@@ -522,6 +522,95 @@ fn two_voice_or_burst_owners_are_refused_by_config_while_normal_plus_voice_resol
     assert_eq!(parse_doc(one_burst).resolve(NOW).expect("one burst is allowed").triggers.len(), 2);
 }
 
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_failed_live_mount_cannot_receive_input_or_take_the_reserved_lane() {
+    use hyperreactor_kernel::triggers::RegisterError;
+
+    let transport = Arc::new(ManualTransport::default());
+    let doc = json!({
+        "model": model_section(),
+        "kernel": {"slots": 8, "admission": {"base_rpm": 6, "hard_rpm": 7, "voice_rpm": 1, "concurrency": 2, "voice_slots": 1}},
+        "triggers": [system_manager(external_trigger("task", Value::Null))]
+    });
+    let (mut host, handles) = boot(doc, transport.clone());
+    let task = handles[0];
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("task"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    assert!(transport.sinks.lock().unwrap()[0].send(TransportEvent::TextDelta("working".into())));
+    pump(&mut host, &mut now, |host| {
+        host.bus().snapshot(0).iter().any(|event| {
+            event.trigger == Some(task) && event.kind == EventKind::RoundFirstToken
+        })
+    });
+
+    // Mount a second listener while the first task is still streaming.
+    let mut listener = host.kernel().config(task).unwrap().as_ref().clone();
+    listener.source.external = Some(ExternalSpec { channel: "input".into() });
+    listener.limits.budget.rpm_class = RpmClass::Voice;
+    let listener = Arc::new(listener);
+    let slot = (task.slot() + 1) % 8;
+    let task_head = host.archive().head(Some(task)).unwrap();
+    let db = rusqlite::Connection::open(host.archive().location().unwrap()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_mount BEFORE INSERT ON checkpoints BEGIN
+         SELECT RAISE(ABORT, 'injected prefix failure'); END;",
+    )
+    .unwrap();
+    host.kernel_mut().drain_events();
+    assert_eq!(
+        host.register(task.slot(), Ring::Reactor, Rights::FIRE, listener.clone(), now),
+        Err(RegisterError::Occupied),
+    );
+    assert!(matches!(
+        host.register(slot, Ring::Reactor, Rights::FIRE, listener.clone(), now),
+        Err(RegisterError::Archive(_))
+    ));
+    db.execute_batch("DROP TRIGGER reject_mount").unwrap();
+    drop(db);
+    assert_eq!(host.archive().head(Some(task)), Some(task_head));
+    let created = host.kernel_mut().drain_events().len();
+    let started = host.deliver(channel_event("input"), now);
+    assert_eq!(
+        (created, started, host.kernel().voice_binding()),
+        (0, 0, None)
+    );
+    assert_eq!(host.kernel().admission_charges(), (1, 0));
+
+    let owner = host
+        .register(slot, Ring::Reactor, Rights::FIRE, listener, now)
+        .unwrap();
+    assert_eq!(host.kernel().voice_binding(), Some(owner));
+    let owner_head = host.archive().head(Some(owner)).unwrap();
+    assert_ne!(owner_head, task_head);
+    assert_eq!(host.deliver(channel_event("input"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 2);
+    transport.complete(1);
+    let finished = |host: &Host| {
+        host.bus()
+            .snapshot(0)
+            .into_iter()
+            .filter(|event| event.kind == EventKind::RoundFinished)
+            .map(|event| event.trigger.unwrap())
+            .collect::<Vec<_>>()
+    };
+    pump(&mut host, &mut now, |host| !finished(host).is_empty());
+    assert_eq!(finished(&host), [owner]);
+    assert_eq!(host.llm_rounds().len(), 1);
+    transport.complete(0);
+    pump(&mut host, &mut now, |host| {
+        host.rounds().is_empty() && host.llm_rounds().is_empty()
+    });
+    assert_eq!(finished(&host), [owner, task]);
+    assert!(host.archive().await_writes(Duration::from_secs(2)));
+    for (handle, root) in [(owner, owner_head), (task, task_head)] {
+        let head = host.archive().head(Some(handle)).unwrap();
+        assert_eq!(host.archive().branch_root(head).unwrap(), root);
+    }
+    host.shutdown();
+}
+
 #[test]
 fn runtime_register_and_replace_refuse_a_second_owner_and_revocation_allows_rebinding() {
     // Voice: normal + voice boots; a second voice register or an edit of the
