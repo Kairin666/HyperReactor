@@ -271,7 +271,7 @@ pub enum DeviceKind {
 }
 
 /// How the host starts the device adapter and how it drives it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceConfig {
     /// Adapter family. Only `browser` exists.
@@ -289,6 +289,12 @@ pub struct DeviceConfig {
     pub user_data_dir: Option<String>,
     /// Browser channel the adapter launches (`chrome`, `msedge`, ...).
     pub channel: Option<String>,
+    /// Viewport the adapter asks the browser for: `WxH` with positive sides or
+    /// `native`. `None` leaves the adapter default (1280x720).
+    pub viewport: Option<String>,
+    /// Device scale factor (display scaling) the adapter asks the browser for.
+    /// `None` leaves the adapter default (1).
+    pub device_scale_factor: Option<f64>,
     /// Image format asked for in `capture` requests.
     pub capture_format: String,
     /// JPEG quality asked for in `capture` requests.
@@ -322,6 +328,8 @@ impl Default for DeviceConfig {
             headless: true,
             user_data_dir: None,
             channel: None,
+            viewport: None,
+            device_scale_factor: None,
             capture_format: "jpeg".to_owned(),
             capture_quality: 90,
             scene_max_age_us: 0,
@@ -1330,6 +1338,7 @@ pub enum Kind {
     StringArray,
     NullableString,
     NullableUint,
+    NullableNumber,
     /// Checked by the type that owns the field, not by the table.
     Any,
     /// `null`, or an object with a `kind` of `http` or `script`.
@@ -1352,6 +1361,7 @@ impl Kind {
             Self::StringArray => "string[]",
             Self::NullableString => "string|null",
             Self::NullableUint => "uint|null",
+            Self::NullableNumber => "number|null",
             Self::Any => "any",
             Self::Model => "null | {kind: http|script, …}",
             Self::Triggers => "array",
@@ -1361,6 +1371,7 @@ impl Kind {
     fn accepts(self, value: &Value) -> bool {
         match self {
             Self::Uint | Self::NullableUint => value.is_u64() || (value.is_null() && matches!(self, Self::NullableUint)),
+            Self::NullableNumber => value.is_number() || value.is_null(),
             Self::String | Self::NullableString => {
                 value.is_string() || (value.is_null() && matches!(self, Self::NullableString))
             }
@@ -1418,6 +1429,8 @@ pub static FIELDS: &[FieldDoc] = &[
     field("device.headless", Kind::Bool, "true", "无窗口运行浏览器"),
     field("device.user_data_dir", Kind::NullableString, "null", "持久化浏览器配置目录"),
     field("device.channel", Kind::NullableString, "null", "适配器启动的浏览器通道（`chrome`、`msedge` 等）"),
+    field("device.viewport", Kind::NullableString, "null", "适配器请求的视口：`native` 或 `WxH`（两边为正整数）；`null` 表示适配器默认 1280x720"),
+    field("device.device_scale_factor", Kind::NullableNumber, "null", "适配器请求的设备像素比（显示缩放）；`null` 表示适配器默认 1，必须是正的有限数"),
     field("device.capture_format", Kind::String, "\"jpeg\"", "`capture` 请求的图像格式"),
     field("device.capture_quality", Kind::Uint, "90", "`capture` 请求的 JPEG 质量"),
     field("device.scene_max_age_us", Kind::Uint, "0", "场景观测可用于规划效果的最长微秒数；0 表示总是用最近一次观测"),
@@ -2264,6 +2277,30 @@ impl HostConfig {
         }
         if self.device.url.trim().is_empty() {
             errors.push(ConfigError::new("device.url", "the page the adapter opens must be named"));
+        }
+        if let Some(viewport) = &self.device.viewport {
+            let size = viewport.split_once('x').is_some_and(|(w, h)| {
+                let positive = |side: &str| {
+                    !side.is_empty()
+                        && side.bytes().all(|byte| byte.is_ascii_digit())
+                        && side.parse::<u32>().is_ok_and(|value| value > 0)
+                };
+                positive(w) && positive(h)
+            });
+            if viewport != "native" && !size {
+                errors.push(ConfigError::new(
+                    "device.viewport",
+                    "the viewport must be `native` or look like `1280x720` with positive sides",
+                ));
+            }
+        }
+        if let Some(scale) = self.device.device_scale_factor {
+            if !scale.is_finite() || scale <= 0.0 {
+                errors.push(ConfigError::new(
+                    "device.device_scale_factor",
+                    "the device scale factor must be a positive finite number",
+                ));
+            }
         }
     }
 
@@ -3423,9 +3460,38 @@ mod tests {
         assert_eq!(config.concurrency.receipt_limit, 1024);
         assert_eq!(config.device.capture_format, "jpeg");
         assert!(config.device.headless);
+        assert!(config.device.viewport.is_none());
+        assert!(config.device.device_scale_factor.is_none());
         assert!(config.model.is_none());
         assert_eq!(config.security.policy, security::Policy::default());
         assert_eq!(config.panel.port, DEFAULT_PANEL_PORT);
+    }
+
+    #[test]
+    fn device_viewport_and_scale_are_checked() {
+        let config = parse(r#"{"device":{"viewport":"1024x768","device_scale_factor":1.5}}"#);
+        assert_eq!(config.device.viewport.as_deref(), Some("1024x768"));
+        assert_eq!(config.device.device_scale_factor, Some(1.5));
+        assert!(config.resolve(0).is_ok());
+        let native = parse(r#"{"device":{"viewport":"native","device_scale_factor":2}}"#);
+        assert_eq!(native.device.viewport.as_deref(), Some("native"));
+        assert_eq!(native.device.device_scale_factor, Some(2.0));
+        assert!(native.resolve(0).is_ok());
+        for (text, path) in [
+            (r#"{"device":{"viewport":"1280"}}"#, "device.viewport"),
+            (r#"{"device":{"viewport":"0x720"}}"#, "device.viewport"),
+            (r#"{"device":{"viewport":"1280x0"}}"#, "device.viewport"),
+            (r#"{"device":{"viewport":"1280X720"}}"#, "device.viewport"),
+            (r#"{"device":{"viewport":"Native"}}"#, "device.viewport"),
+            (r#"{"device":{"device_scale_factor":0}}"#, "device.device_scale_factor"),
+            (r#"{"device":{"device_scale_factor":-1.5}}"#, "device.device_scale_factor"),
+        ] {
+            let errors = parse(text).resolve(0).unwrap_err();
+            assert!(
+                errors.iter().any(|error| error.path == path),
+                "{text} should fail at {path}: {errors:?}"
+            );
+        }
     }
 
     #[test]

@@ -815,6 +815,14 @@ fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prep
         adapter_args.push("--channel".to_owned());
         adapter_args.push(channel.clone());
     }
+    if let Some(viewport) = &config.device.viewport {
+        adapter_args.push("--viewport".to_owned());
+        adapter_args.push(viewport.clone());
+    }
+    if let Some(scale) = config.device.device_scale_factor {
+        adapter_args.push("--device-scale-factor".to_owned());
+        adapter_args.push(scale.to_string());
+    }
 
     let model = match prepare_models(resolved, base) {
         Ok(model) => model,
@@ -1767,6 +1775,43 @@ mod managed_host {
             let rounds = [(7, true), (7, false)];
             assert_eq!(pending_open_round(rounds, 7), Some(1));
             assert_eq!(pending_open_round([(7, true)], 7), None);
+        }
+
+        #[test]
+        fn prepare_passes_viewport_and_device_scale_factor_to_the_adapter() {
+            use crate::prepare;
+            use hyperreactor_kernel::host::config::HostConfig;
+            use serde_json::{Value, json};
+            let adapter = concat!(env!("CARGO_MANIFEST_DIR"), "/../browser/adapter.mjs");
+            let prepared = |extra: Value| {
+                let mut device = json!({"adapter": adapter, "url": adapter});
+                for (key, value) in extra.as_object().unwrap() {
+                    device[key] = value.clone();
+                }
+                let config = HostConfig::from_json_str(&json!({"device": device}).to_string()).unwrap();
+                let resolved = config.resolve(0).unwrap();
+                prepare(&config, &resolved, std::path::Path::new(".")).unwrap().adapter_args
+            };
+            let args = prepared(json!({}));
+            assert!(!args.iter().any(|arg| arg == "--viewport" || arg == "--device-scale-factor"), "{args:?}");
+            let args = prepared(json!({"viewport": "1024x768", "device_scale_factor": 1.5}));
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--viewport" && pair[1] == "1024x768"),
+                "{args:?}"
+            );
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--device-scale-factor" && pair[1] == "1.5"),
+                "{args:?}"
+            );
+            let args = prepared(json!({"viewport": "native", "device_scale_factor": 2}));
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--viewport" && pair[1] == "native"),
+                "{args:?}"
+            );
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--device-scale-factor" && pair[1] == "2"),
+                "{args:?}"
+            );
         }
     }
 }
