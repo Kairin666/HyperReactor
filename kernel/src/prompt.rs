@@ -2197,10 +2197,11 @@ fn checkpoint_tg_grammar(g: TgGrammar) -> &'static str { match g { TgGrammar::Fu
 fn parse_checkpoint_protocol(s: &str) -> Option<Protocol> { match s { "functions" => Some(Protocol::Functions), "compact" => Some(Protocol::Compact), "symbols" => Some(Protocol::Symbols), _ => None } }
 fn parse_checkpoint_tg_grammar(s: &str) -> Option<TgGrammar> { match s { "full" => Some(TgGrammar::Full), "ring_default" => Some(TgGrammar::RingDefault), "renew_only" => Some(TgGrammar::RenewOnly), _ => None } }
 impl Recipe {
-    pub(crate) fn checkpoint_export(&self) -> crate::checkpoint::RecipeCheckpoint {
-        let anchored = self.anchor_node.is_some();
+    pub(crate) fn checkpoint_export(&self, stored: Option<i64>) -> crate::checkpoint::RecipeCheckpoint {
+        let anchored = stored.is_some() || self.anchor_node.is_some();
         crate::checkpoint::RecipeCheckpoint {
             anchor_node: self.anchor_node,
+            prefix_node: stored.filter(|node| Some(*node) != self.anchor_node),
             routes: self.routes.iter().map(|(name, h)| (name.clone(), crate::checkpoint::HandleCheckpoint { kernel: h.kernel, slot: h.slot, generation: h.generation })).collect(),
             advanced_tg: self.advanced_tg,
             macro_only: self.macro_only,

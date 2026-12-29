@@ -129,6 +129,24 @@ hr-host --config <你的durable配置.json> --recovery-check --recovery-receipts
 
 未保存绑定的旧快照仍可读取。宿主不会凭槽位推断绑定。嵌入方若需要恢复旧工具，应先核实原定义和权限，再用 `Host::bind_tool_handle` 显式绑定。旧版读取器会拒绝带新字段的文件，回退时使用升级前同一时点的检查点和归档备份。
 
+### 2.4 恢复父子 Trigger 的交接点
+
+父轮通过 `new self` 或 `sleep` 创建子 Trigger 时，子任务接收父轮这一次提交的内容，包括配对的工具调用与回执。父任务随后继续运行，也不会把子任务移到新的分支头。重启后仍需显式恢复子任务，`sleep` 沿用原定的唤醒时刻。
+
+启用持久检查点后，需要跟随提交或激活子任务的模型轮会让归档写入线程先保存该点。等待期间，宿主可继续推进其他轮次。检查点保留上一次已发布的头节点，尚未发布的子任务在重启时撤销。写入完成后，宿主重新核对提交条件，在同一步内切换头节点并更新提示词。取消、等待超时或编辑冲突都不会让子任务取得这次交接。归档中可能留有未被采用的不可变节点。
+
+配方的 `anchor_node` 记录原始绑定。实际前缀与绑定不同时，可选的 `prefix_node` 指向配方所用的归档节点。已归档的交接内容不会复制进 `fresh_items`。读取旧文件时，缺少新字段的配方仍按原绑定或初始定义恢复。旧版读取器会拒绝含新字段的文件，回退时请使用升级前配套保存的检查点和归档。
+
+直接调用 `Kernel::commit_branch` 或按预算裁剪历史，可能得到尚未归档的独立前缀。此时只读的 `build_payload` 会报错。用 `Host::checkpoint_now` 保存时，宿主先归档该前缀，再记录水位，不改变父任务的分支头。裁剪掉的内容不会在重启后重新进入模型输入。
+
+新子任务所需的逐节点读取权限由运行中的宿主在绑定时处理。恢复只检查归档中的现行权限，旧检查点也不能补发已撤销的读取权限。若旧版本尚未完成首次授权就保存，恢复后需要由有权限的调用方核实并显式授权。使用 Rust 结构体字面量的嵌入方请补上 `RecipeCheckpoint.prefix_node` 和启用 SQLite 时的 `ModelRound.pending_publication`，新建状态均可填 `None`。
+
+在仓库根目录可复验延迟写入、取消、计时唤醒、裁剪、撤销及旧格式兼容。
+
+```sh
+cargo test --offline --locked --all-features --manifest-path kernel/Cargo.toml --test notice_tests --test host_recovery --test content_classes -- handoff:: durable_restart_preserves rewind_gate_recovers archive_own_branch_read_revoke
+```
+
 ## 3. 报告里三类旧工作与不重放边界
 
 - `abandoned`：旧 Program 轮次/调用未结束（例如程序请求描述符 `program_request` 或 `program:round:N`）；恢复只报告，不把它当作存活轮次继续。动态 Trigger 仍保留为暂停状态，旧轮次本身不恢复为运行中。

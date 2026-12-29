@@ -881,10 +881,9 @@ pub struct Host {
     /// not receive automatic Edit grants on the source branch.
     #[cfg(feature = "sqlite")]
     archive_owned: HashSet<Handle>,
-    /// Last recipe-point node for which a dynamic (model-created) Trigger was
-    /// given node-level read access to the context it authored. Kept separate
-    /// from archive_owned so dynamic triggers stay read-only on inherited
-    /// branches while their own continuation remains readable.
+    /// Per-handle, per-node bootstrap attempts already completed. Membership
+    /// never proves access. A restored prefix has already had its opportunity
+    /// and only live archive rows can authorize it.
     #[cfg(feature = "sqlite")]
     archive_prefix_reads: HashSet<(Handle, i64)>,
     /// Archive ACL rows created by this host and their live authorization
@@ -3513,52 +3512,47 @@ impl Host {
                 _ => {}
             }
         }
-        // A model-created Trigger is not archive_owned (so it never gets the
-        // automatic branch Edit grant above). Its own authored continuation and
-        // any trimmed derived root must still be readable by that Trigger; grant
-        // only that exact node Read, once per new recipe-point node. Category
-        // and clearance masks remain checked at read time.
-        let dynamic: Vec<(Handle, i64)> = {
-            let kernel = self.harness.kernel();
-            kernel
-                .slots
-                .iter()
-                .enumerate()
-                .filter_map(|(index, slot)| {
-                    let recipe = slot.recipe.as_ref()?;
-                    let node = self.archive.node_of(&recipe.point)?;
-                    Some((Handle { kernel: kernel.id, slot: index, generation: slot.generation }, node))
-                })
-                .filter(|(handle, _)| !self.archive_owned.contains(handle))
-                .collect()
-        };
-        for (handle, node) in dynamic {
-            let Ok(chain) = self.archive.chain(node) else { continue; };
-            let holder = crate::harness::id(handle);
-            for prefix_node in chain {
-                let key = (handle, prefix_node);
-                if self.archive_prefix_reads.contains(&key) {
-                    continue;
-                }
-                if self
-                    .archive
-                    .grant(
-                        &crate::history::Principal::host(),
-                        &holder,
-                        crate::history::Verb::Read,
-                        crate::history::Scope::Node,
-                        prefix_node,
-                        None,
-                    )
-                    .is_ok()
-                {
-                    self.archive_prefix_reads.insert(key);
-                }
-            }
+        for (handle, node) in self.new_dynamic_prefixes() {
+            // Retry an incomplete chain on the next step. Other independent
+            // Triggers can still proceed.
+            let _ = self.bind_dynamic_prefix(handle, node);
         }
         // P08: carry still-live delegated branch reads onto a new committed
         // archive branch after recovery before stale reads are withdrawn.
         self.extend_archive_acl_lineage();
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn new_dynamic_prefixes(&self) -> Vec<(Handle, i64)> {
+        let kernel = self.harness.kernel();
+        kernel.slots.iter().enumerate().filter_map(|(index, slot)| {
+            let recipe = slot.recipe.as_ref()?;
+            let handle = Handle { kernel: kernel.id, slot: index, generation: slot.generation };
+            // A restored static owner whose grant was withdrawn is still a
+            // static owner. Never bootstrap it as a new dynamic child.
+            if self.archive_owned.contains(&handle) || self.archive_grants.contains_key(&handle) {
+                return None;
+            }
+            let node = self.archive.node_of(&recipe.point)?;
+            (!self.archive_prefix_reads.contains(&(handle, node))).then_some((handle, node))
+        }).collect()
+    }
+
+    /// A dynamic Trigger gets exact node reads for its own continuation or
+    /// trimmed root, never branch Edit. The chain runs oldest first, so the
+    /// tip is recorded only after all required nodes were handled once.
+    #[cfg(feature = "sqlite")]
+    fn bind_dynamic_prefix(&mut self, handle: Handle, node: i64) -> Result<(), crate::archive_host::Error> {
+        use crate::history::{Principal, Scope, Verb};
+        let holder = crate::harness::id(handle);
+        for prefix_node in self.archive.chain(node)? {
+            let key = (handle, prefix_node);
+            if !self.archive_prefix_reads.contains(&key) {
+                self.archive.grant(&Principal::host(), &holder, Verb::Read, Scope::Node, prefix_node, None)?;
+                self.archive_prefix_reads.insert(key);
+            }
+        }
+        Ok(())
     }
 
     /// Subscriptions of every live Trigger's enabled `sql:` input blocks, with
@@ -5853,6 +5847,16 @@ impl Host {
         // advanceable inside the step that ended, and nothing outside the host
         // will wake the loop for it.
         for round in &self.llm_rounds {
+            #[cfg(feature = "sqlite")]
+            if let Some(llm::PendingPublication { point, deadline }) = &round.pending_publication {
+                // Normally the writer wakes us. Check the stamp as well in
+                // case that wake raced with the end of the preceding step.
+                offer(if self.archive.node_of(point).is_some() {
+                    now.saturating_add(1)
+                } else {
+                    *deadline
+                });
+            }
             if round.can_advance(self.harness.kernel()) {
                 offer(now.saturating_add(1));
                 break;
