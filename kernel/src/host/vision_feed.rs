@@ -9,11 +9,11 @@ use crate::{
     host::{program::tools, tracking::TrackAlgorithmId},
     roi::Roi,
     tracking::{ClickEvidence, Identity, IdentitySource, Policy as TrackPolicy, Tracker},
-    vision::Icon,
+    vision::{Detection, Icon},
 };
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Instant;
 
 // Follow the change watcher: embedded devices supply tightly packed RGBA8
@@ -42,15 +42,14 @@ fn listing_deadline(
     (snapshot.captured_us <= now && now <= until).then_some(until)
 }
 
-fn confirms_center(snapshot: &tools::CandidateSnapshot, identity: Identity, center: (i32, i32)) -> bool {
-    snapshot.scene.namespace == identity.namespace
-        && snapshot.scene.epoch == identity.generation
-        && snapshot.items.iter().any(|item| {
-            item.object_id == identity.object
-                && item.generation == identity.generation
-                && i64::from(item.x) + i64::from(item.w / 2) == i64::from(center.0)
-                && i64::from(item.y) + i64::from(item.h / 2) == i64::from(center.1)
-        })
+fn listed_center(snapshot: &tools::CandidateSnapshot, identity: Identity) -> Option<(i32, i32)> {
+    if snapshot.scene.namespace != identity.namespace || snapshot.scene.epoch != identity.generation {
+        return None;
+    }
+    let item = snapshot.items.iter().find(|item| {
+        item.object_id == identity.object && item.generation == identity.generation
+    })?;
+    Some((item.x.checked_add((item.w / 2) as i32)?, item.y.checked_add((item.h / 2) as i32)?))
 }
 
 /// Observable accounting of the adapter-view producer.
@@ -111,7 +110,7 @@ struct TrackTemplate {
     icon: Arc<Icon>,
     bounds: Roi,
     frame: Frame,
-    center: (i32, i32),
+    last: Detection,
     dpr: f64,
     policy: TrackPolicy,
     source: Option<IdentitySource>,
@@ -122,7 +121,32 @@ struct TrackTemplate {
 
 impl std::fmt::Debug for TrackTemplate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TrackTemplate").field("name", &self.name).field("center", &self.center).finish()
+        f.debug_struct("TrackTemplate").field("name", &self.name).field("center", &self.center()).finish()
+    }
+}
+
+impl TrackTemplate {
+    /// A listing directs a bounded patch check. Only pixels can advance the
+    /// last measurement, including while the original algorithm is disabled.
+    fn observe(&mut self, frame: &Frame, snapshot: Option<&tools::CandidateSnapshot>) {
+        self.frame = frame.clone();
+        let Some((x, y)) = snapshot.and_then(|s| listed_center(s, self.identity)) else { return; };
+        let (w, h) = self.last.bounds.dimensions();
+        let Some(left) = x.checked_sub((w / 2) as i32) else { return; };
+        let Some(top) = y.checked_sub((h / 2) as i32) else { return; };
+        let Some(patch) = Roi::new(left, top, w, h) else { return; };
+        let Some(hit) = Detection::mint(frame, patch) else { return; };
+        if hit.pool_id == self.last.pool_id && hit.frame > self.last.frame
+            && self.policy.reaches(self.last, hit)
+            && self.icon.recheck(hit, frame, hit.captured_us, 0).is_some()
+        {
+            self.last = hit;
+        }
+    }
+
+    fn center(&self) -> Option<(i32, i32)> {
+        (self.last.pool_id == self.frame.pool_id && self.last.frame == self.frame.sequence())
+            .then(|| self.last.center())
     }
 }
 
@@ -527,10 +551,17 @@ impl Host {
             json!({"ticket": ticket.get(), "captured_us": captured_us, "age_us": age, "width": frame.bounds().dimensions().0, "height": frame.bounds().dimensions().1, "sequence": frame.sequence()}),
         );
 
-        // Templates always point at the newest granted frame so a later
-        // explicit algorithm selection starts a fresh tracker on fresh pixels.
+        // Pair each frame with the selection of this identity at publication.
+        // A new algorithm must independently measure the icon at that center,
+        // even if the previous algorithm has since been disabled.
+        let cell = self.tools.candidate_cell();
+        let candidate_age = self.candidate_max_age_us();
+        let snapshot = cell.try_lock().ok().and_then(|guard| guard.clone()).filter(|snapshot| {
+            snapshot.scene.epoch == self.scene.epoch && !snapshot.items.is_empty()
+                && listing_deadline(self.kernel(), snapshot, publish_now, candidate_age).is_some()
+        });
         for template in self.vision.templates.values_mut() {
-            template.frame = frame.clone();
+            template.observe(&frame, snapshot.as_ref());
         }
 
         // Update existing trackers on this exact frame; publish their state.
@@ -563,18 +594,7 @@ impl Host {
         // Bind configured tracks that are not bound yet on this frame.
         {
             let track_handle = pending.issuer.handle;
-            let cell = self.tools.candidate_cell();
-            let snapshot = {
-                let guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.clone()
-            };
             let Some(snapshot) = snapshot else { return; };
-            let candidate_age = self.candidate_max_age_us();
-            if snapshot.scene.epoch != self.scene.epoch || snapshot.items.is_empty()
-                || listing_deadline(self.kernel(), &snapshot, publish_now, candidate_age).is_none()
-            {
-                return;
-            }
             let default_chosen = self.tracking.default_resolved().ok().map(|resolved| resolved.id);
             for binding in &cfg.tracks {
                 let Some(chosen) = default_chosen.clone() else {
@@ -610,10 +630,22 @@ impl Host {
                 if cx - half < fx || cy - half < fy || cx - half + binding.icon_px as i32 > fx + frame_bounds.dimensions().0 as i32 || cy - half + binding.icon_px as i32 > fy + frame_bounds.dimensions().1 as i32 {
                     continue;
                 }
-                let Some(rows) = frame.rows(patch) else { continue; };
-                let patch_pixels: Vec<u8> = rows.flatten().copied().collect();
-                let Some(icon) = Icon::bgra(binding.icon_px, binding.icon_px, patch_pixels, 18).map(Arc::new) else { continue; };
                 let identity = Identity { namespace: snapshot.scene.namespace, object: item.object_id, generation: item.generation };
+                // Revoking or losing the default must not erase the physical
+                // bound or gradually change the icon by resampling it.
+                let (last, icon) = match self.vision.templates.get(&binding.name) {
+                    Some(previous) if previous.identity == identity => {
+                        if previous.center() != Some((cx, cy)) { continue; }
+                        (previous.last, previous.icon.clone())
+                    }
+                    _ => {
+                        let Some(last) = Detection::mint(&frame, patch) else { continue; };
+                        let Some(rows) = frame.rows(patch) else { continue; };
+                        let pixels: Vec<u8> = rows.flatten().copied().collect();
+                        let Some(icon) = Icon::bgra(binding.icon_px, binding.icon_px, pixels, 18) else { continue; };
+                        (last, Arc::new(icon))
+                    }
+                };
                 let source_cell = cell.clone();
                 let source = Arc::new(move |frame: &Frame, hit: Roi| -> Option<Identity> {
                     let guard = source_cell.try_lock().ok()?;
@@ -622,7 +654,7 @@ impl Host {
                         return None;
                     }
                     let center = hit.desktop(hit.dimensions().0 / 2, hit.dimensions().1 / 2)?;
-                    confirms_center(snapshot, identity, center).then_some(identity)
+                    (listed_center(snapshot, identity) == Some(center)).then_some(identity)
                 });
                 // The listing can change between image observations, including
                 // while a click waits for the pointer. A newer observation of
@@ -632,7 +664,7 @@ impl Host {
                     let guard = evidence_cell.try_lock().ok()?;
                     let snapshot = guard.as_ref()?;
                     let until = listing_deadline(kernel, snapshot, now, candidate_age)?;
-                    confirms_center(snapshot, identity, center).then_some(until)
+                    (listed_center(snapshot, identity) == Some(center)).then_some(until)
                 });
                 let policy = TrackPolicy {
                     speed_px_s: binding.speed_px_s,
@@ -673,7 +705,7 @@ impl Host {
                     icon,
                     bounds,
                     frame: frame.clone(),
-                    center: (cx, cy),
+                    last,
                     dpr: pending.dpr,
                     policy,
                     source: Some(source),
@@ -700,12 +732,14 @@ impl Host {
         if now < captured || now.saturating_sub(captured) > template.policy.max_age_us {
             return Err("stale_view_frame");
         }
+        let center = template.center().ok_or("target_not_visible")?;
+        (template.evidence)(self.kernel(), now, center).ok_or("target_not_visible")?;
         let (predictor, live) = self.tracking.instantiate(algorithm).map_err(|error| match error {
             super::tracking::TrackAlgorithmError::Unknown => "unknown_algorithm",
             super::tracking::TrackAlgorithmError::Disabled => "algorithm_disabled",
             super::tracking::TrackAlgorithmError::Unavailable => "algorithm_unavailable",
         })?;
-        let Some(mut tracker) = Tracker::start_with_prediction_check(template.handle, template.icon.clone(), template.bounds, &template.frame, template.center, template.policy, predictor, template.source.clone()) else {
+        let Some(mut tracker) = Tracker::start_with_prediction_check(template.handle, template.icon.clone(), template.bounds, &template.frame, center, template.policy, predictor, template.source.clone()) else {
             return Err("target_not_visible");
         };
         let state = tracker.observe(&template.frame);
@@ -729,7 +763,7 @@ impl Host {
             crate::obs::EventKind::Other("vision.track_bound".to_owned()),
             template.handle.into(),
             None,
-            json!({"name": name, "label": template.label, "namespace": template.identity.namespace, "object": template.identity.object, "generation": template.identity.generation, "center": [template.center.0, template.center.1], "frame_us": captured, "algorithm": {"name": algorithm.name, "version": algorithm.version}, "materialized": true}),
+            json!({"name": name, "label": template.label, "namespace": template.identity.namespace, "object": template.identity.object, "generation": template.identity.generation, "center": [center.0, center.1], "frame_us": captured, "algorithm": {"name": algorithm.name, "version": algorithm.version}, "materialized": true}),
         );
         self.vision.stats.track_bound += 1;
         self.vision.active.push(ActiveTrack { name: name.to_owned(), chosen: algorithm.clone(), identity: template.identity, tracker });

@@ -499,23 +499,41 @@ fn tracked_world() -> World {
 }
 
 fn tracked_world_with(candidates: CandidateFeedConfig, view_refresh_ms: u64) -> World {
+    tracked_frames(candidates, view_refresh_ms, [Some((100, 70)); 4])
+}
+
+fn tracked_frames(
+    candidates: CandidateFeedConfig,
+    view_refresh_ms: u64,
+    frames: impl IntoIterator<Item = Option<(i32, i32)>>,
+) -> World {
+    tracked_frames_with_limits(candidates, view_refresh_ms, frames, 1_200, 1_000_000)
+}
+
+fn tracked_frames_with_limits(
+    candidates: CandidateFeedConfig,
+    view_refresh_ms: u64,
+    frames: impl IntoIterator<Item = Option<(i32, i32)>>,
+    speed_px_s: u32,
+    max_gap_us: u64,
+) -> World {
     let device = RecordingDevice::new(scene_at(1, 1, 1.0));
     device.set_candidate_items(vec![item(1, "Go", 80, 60, 40, 20, 1)]);
-    for _ in 0..4 {
-        device.script_capture(tracking_frame(Some((100, 70)), 1.0));
+    for center in frames {
+        device.script_capture(tracking_frame(center, 1.0));
     }
     let vision = VisionConfig {
         enabled: true,
         refresh_ms: view_refresh_ms,
         timeout_ms: 200,
-        max_age_ms: 1_000,
+        max_age_ms: max_gap_us / 1_000,
         roi: Some(CandidateRoi { x: 0, y: 0, width: 200, height: 150 }),
         tracks: vec![VisionTrackConfig {
             name: "go".to_owned(),
             label: "Go".to_owned(),
             icon_px: 9,
-            speed_px_s: 1_200,
-            max_gap_us: 1_000_000,
+            speed_px_s,
+            max_gap_us,
             max_error_px: 48,
         }],
     };
@@ -723,6 +741,194 @@ fn track_evidence_is_checked_again_after_waiting_for_the_pointer() {
             }));
         }
     }
+}
+
+#[test]
+fn switching_algorithms_uses_the_current_measured_center_after_motion() {
+    use hyperreactor_kernel::signals::Poll;
+    for second in [Some((116, 70)), None] {
+        let mut world = tracked_frames(feed(true), 100, [Some((100, 70)), second]);
+        assert!(world.pump_until(|w| w.host.tools().track("go").is_some()));
+        let primary = world.host.tools().track("go").unwrap();
+        assert_eq!(primary.position(world.clock.now()), Some((100, 70)));
+        // The listing follows the object in both cases. A new measurement
+        // exists only when the second frame also contains the icon.
+        world.device.set_candidate_items(vec![item(1, "Go", 96, 60, 40, 20, 1)]);
+        assert!(world.pump_until(|w| w.host.vision_stats().published == 2));
+        assert_eq!(primary.position(world.clock.now()), second);
+        let turn = world.turn();
+        let (round, reply) = world
+            .host
+            .signal_tool(
+                "track",
+                &turn,
+                json!({"track":"go","algorithm":"constant_velocity"}),
+                world.clock.now(),
+            )
+            .unwrap();
+        assert!(world.pump_until(|w| w.host.rounds().get(round).is_none()));
+        let bound: Vec<_> = world
+            .events("vision.track_bound")
+            .into_iter()
+            .filter(|e| e.data["materialized"] == true)
+            .collect();
+        let acts = world.device.acts();
+        let response = reply.poll(world.host.kernel(), &turn);
+        if second.is_some() {
+            assert_eq!(acts.len(), 1, "the newly selected algorithm should follow the moved object");
+            let at = acts[0].at.unwrap();
+            assert_eq!((at.x, at.y), (116.0, 70.0));
+            assert_eq!(bound.len(), 1);
+            assert_eq!(bound[0].data["center"], json!([116, 70]));
+            assert_eq!(bound[0].data["frame_us"], json!(world.host.vision_stats().last_frame_us.unwrap()));
+            assert!(matches!(response, Poll::Returned(_)));
+        } else {
+            assert!(acts.is_empty() && bound.is_empty());
+            assert_eq!(response, Poll::Cancelled);
+        }
+        assert_eq!(primary.position(world.clock.now()), second);
+        world.host.kernel_mut().fail(turn);
+    }
+}
+
+#[test]
+fn switching_algorithms_can_measure_after_the_previous_algorithm_is_disabled() {
+    use hyperreactor_kernel::signals::Poll;
+    let mut world = tracked_frames(feed(true), 100, [Some((100, 70)); 2]);
+    assert!(world.pump_until(|w| w.host.tools().track("go").is_some()));
+    let primary = world.host.tools().track("go").unwrap();
+    assert!(world.host.set_tracking_algorithm_enabled("last_position", 1, false));
+    assert!(world.pump_until(|w| w.host.vision_stats().published == 2));
+    assert!(!primary.algorithm_is_live());
+    assert!(world.host.tools().track("go").is_none());
+    let turn = world.turn();
+    let (round, reply) = world
+        .host
+        .signal_tool("track", &turn, json!({"track":"go","algorithm":"constant_velocity"}), world.clock.now())
+        .unwrap();
+    assert!(world.pump_until(|w| w.host.rounds().get(round).is_none()));
+    let acts = world.device.acts();
+    assert_eq!(acts.len(), 1, "an independent enabled algorithm can verify the latest icon");
+    let at = acts[0].at.unwrap();
+    assert_eq!((at.x, at.y), (100.0, 70.0));
+    assert!(matches!(reply.poll(world.host.kernel(), &turn), Poll::Returned(_)));
+    assert!(!primary.algorithm_is_live());
+    world.host.kernel_mut().fail(turn);
+}
+
+#[test]
+fn switching_algorithms_keeps_the_motion_limit_after_revocation() {
+    check_rebinding_limits(true, 116, 1_000_000);
+}
+
+#[test]
+fn switching_algorithms_cannot_reseed_the_default_on_an_unreachable_icon() {
+    check_rebinding_limits(false, 116, 1_000_000);
+}
+
+#[test]
+fn switching_algorithms_cannot_bridge_an_expired_observation_gap() {
+    check_rebinding_limits(true, 100, 75_000);
+    check_rebinding_limits(false, 100, 75_000);
+}
+
+fn check_rebinding_limits(disable: bool, x: i32, gap: u64) {
+    use hyperreactor_kernel::signals::Poll;
+    let mut world = tracked_frames_with_limits(feed(true), 100, [Some((100, 70)), Some((x, 70))], 10, gap);
+    assert!(world.pump_until(|w| w.host.tools().track("go").is_some()));
+    let first = world.host.vision_stats().last_frame_us.unwrap();
+    if disable {
+        assert!(world.host.set_tracking_algorithm_enabled("last_position", 1, false));
+    }
+    world.device.set_candidate_items(vec![item(1, "Go", x - 20, 60, 40, 20, 1)]);
+    assert!(world.pump_until(|w| w.host.vision_stats().published == 2));
+    let dt = world.host.vision_stats().last_frame_us.unwrap() - first;
+    assert!(dt > gap || u64::from(x.abs_diff(100)) > (10 * dt).div_ceil(1_000_000));
+    assert!(world.host.tools().track("go").is_none(), "default re-seeded at {x} after {dt} us");
+    let turn = world.turn();
+    let (round, reply) = world
+        .host
+        .signal_tool("track", &turn, json!({"track":"go","algorithm":"constant_velocity"}), world.clock.now())
+        .unwrap();
+    assert!(world.pump_until(|w| w.host.rounds().get(round).is_none()));
+    assert!(world.device.acts().is_empty(), "new algorithm clicked at {x} after {dt} us");
+    assert_eq!(reply.poll(world.host.kernel(), &turn), Poll::Cancelled);
+    assert_eq!(world.host.vision_stats().track_bound, 1);
+    assert_eq!(world.events("track.algorithm.rejected")[0].data["code"], "target_not_visible");
+    world.host.kernel_mut().fail(turn);
+}
+
+#[test]
+fn switching_algorithms_advances_limits_only_on_a_measured_intermediate_icon() {
+    use hyperreactor_kernel::signals::Poll;
+    // After a real observation at 116, returning to 84 in one frame is
+    // too fast. Without it, 84 is reachable from 100. Conversely, a short
+    // gap budget needs the middle icon to continue on to 132.
+    for (middle, x, gap, allowed) in [
+        (None, 84, 1_000_000, true),
+        (Some((116, 70)), 84, 1_000_000, false),
+        (None, 132, 180_000, false),
+        (Some((116, 70)), 132, 180_000, true),
+    ] {
+        let mut world =
+            tracked_frames_with_limits(feed(true), 100, [Some((100, 70)), middle, Some((x, 70))], 180, gap);
+        assert!(world.pump_until(|w| w.host.tools().track("go").is_some()));
+        assert!(world.host.set_tracking_algorithm_enabled("last_position", 1, false));
+        world.device.set_candidate_items(vec![item(1, "Go", 96, 60, 40, 20, 1)]);
+        assert!(world.pump_until(|w| w.host.vision_stats().published == 2));
+        let second = world.host.vision_stats().last_frame_us.unwrap();
+        world.device.set_candidate_items(vec![item(1, "Go", x - 20, 60, 40, 20, 1)]);
+        assert!(world.pump_until(|w| w.host.vision_stats().published == 3));
+        let dt = world.host.vision_stats().last_frame_us.unwrap() - second;
+        assert!((16..32).contains(&(180 * dt).div_ceil(1_000_000)));
+        let turn = world.turn();
+        let (round, reply) = world
+            .host
+            .signal_tool(
+                "track",
+                &turn,
+                json!({"track":"go","algorithm":"constant_velocity"}),
+                world.clock.now(),
+            )
+            .unwrap();
+        assert!(world.pump_until(|w| w.host.rounds().get(round).is_none()));
+        let acts = world.device.acts();
+        assert_eq!(acts.len(), usize::from(allowed), "middle {middle:?}, final {x}");
+        let response = reply.poll(world.host.kernel(), &turn);
+        if allowed {
+            let at = acts[0].at.unwrap();
+            assert_eq!((at.x, at.y), (f64::from(x), 70.0));
+            assert!(matches!(response, Poll::Returned(_)));
+        } else {
+            assert_eq!(response, Poll::Cancelled);
+            assert_eq!(world.host.vision_stats().track_bound, 1);
+        }
+        world.host.kernel_mut().fail(turn);
+    }
+}
+
+#[test]
+fn switching_algorithms_refuses_an_expired_listing_before_creating_a_binding() {
+    use hyperreactor_kernel::signals::Poll;
+    let mut candidates = feed(true);
+    candidates.max_age_ms = 100;
+    let mut world = tracked_world_with(candidates, 500);
+    assert!(world.pump_until(|w| w.host.tools().track("go").is_some()));
+    world.device.hold_candidates(true);
+    let captured = world.host.tools().candidates().unwrap().captured_us;
+    world.clock.advance(captured + 100_001 - world.clock.now());
+    let turn = world.turn();
+    let (round, reply) = world
+        .host
+        .signal_tool("track", &turn, json!({"track":"go","algorithm":"constant_velocity"}), world.clock.now())
+        .unwrap();
+    assert!(world.pump_until(|w| w.host.rounds().get(round).is_none()));
+    assert_eq!(reply.poll(world.host.kernel(), &turn), Poll::Cancelled);
+    assert_eq!(world.host.vision_stats().track_bound, 1, "only the initial primary exists");
+    assert!(world.events("track.algorithm.selected").is_empty());
+    assert_eq!(world.events("track.algorithm.rejected")[0].data["code"], "target_not_visible");
+    assert!(world.device.acts().is_empty());
+    world.host.kernel_mut().fail(turn);
 }
 
 #[test]

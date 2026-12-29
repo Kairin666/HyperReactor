@@ -43,6 +43,18 @@ pub struct Policy {
     pub max_error_px: u32,
 }
 
+impl Policy {
+    /// The same physical bound applies to continuous observations and to
+    /// selection of an existing identity under a different predictor.
+    pub(crate) fn reaches(self, from: Detection, to: Detection) -> bool {
+        let Some(dt) = to.captured_us.checked_sub(from.captured_us) else {
+            return false;
+        };
+        let radius = (u128::from(self.speed_px_s) * u128::from(dt)).div_ceil(1_000_000);
+        dt <= self.max_gap_us && u128::from(distance(from.center(), to.center())) <= radius
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct History {
     pub previous: Option<Detection>,
@@ -404,10 +416,7 @@ impl Tracker {
     fn associate(&mut self, frame: &Frame, s: Snapshot) -> Result<Detection, State> {
         let now_us = frame.captured_us();
         let last = s.last;
-        let radius = (u128::from(self.policy.speed_px_s) * u128::from(now_us - last.captured_us))
-            .div_ceil(1_000_000);
-        let reachable =
-            |a: Detection, b: Detection| u128::from(distance(a.center(), b.center())) <= radius;
+        let reachable = |a, b| self.policy.reaches(a, b);
         let mut eligible = self
             .current
             .iter()
