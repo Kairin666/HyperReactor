@@ -16,9 +16,11 @@
 
 ### 1. 浏览器和桌面键鼠
 
-[现有适配器](../../browser/adapter.mjs)通过 Playwright 启动 Chromium，默认通道为 Chrome。它使用 CDP。换一个通道不能证明跨引擎兼容。[设备协议](../ADAPTER-PROTOCOL.md)已有按键、指针、滚轮、拖动和释放操作，坐标以视口 CSS 像素表示。
+[宿主配置](../CONFIG.md)中可用 `device.channel` 选择已安装的浏览器通道，默认使用 Chrome。`device.viewport` 可指定宽高或 `native`，后者沿用浏览器实际缩放，需省略 `device.device_scale_factor`。当前[浏览器适配器](../../browser/adapter.mjs)使用 Playwright 和 CDP，Chrome 与 Edge 同属 Chromium。其他引擎还需各自验证。
 
-下一步让用户选择浏览器和配置，适配器声明支持的能力。先用同一个本地页面验证两个实现，记录导航后场景失效、元素命中和拒绝原因。桌面适配单独验证目标窗口、焦点、显示器缩放、键盘布局、组合键、按住和松开。拖动时切换窗口、撤权或急停后，检查谁仍持有按键和指针，不能把后续动作交给新窗口。
+在已安装依赖和相应浏览器的环境运行 `npm run test:ring2`。按[测试指南](../TESTING.md)切换 `HRT_TEST_CHANNEL=msedge`，用同一页面复测。先看 `BROWSER` 行的请求通道、实际产品和版本，再核对 `panel_applied_before_completion=true`。新增适配器时，按[设备协议](../ADAPTER-PROTOCOL.md)比对操作能力、坐标、导航后场景失效、元素命中与拒绝回执。
+
+在 `device.kind` 选择 `stdio` 时，宿主可通过 `device.command` 启动受信任的设备进程。运行 `npm run test:desktop`，可在[内存窗口](../../desktop/README.md)中验证键鼠、动作拒绝和松开回执。[Windows 隐藏窗口](../../kernel/examples/desktop_window.rs)单独验证自有窗口的几何与生命周期。原生桌面输入仍需在受控窗口验证目标、焦点、多屏缩放、键盘布局和组合键。拖动时切换窗口或急停后，检查谁仍持有按键和指针，不能把后续动作交给新窗口。
 
 ### 2. 动态屏幕与视听输入
 
@@ -27,7 +29,7 @@
 [模型路由](../TRANSPORT.md)让宿主按能力选择输入。图像 API 的检查分三步。
 
 1. 查[配置解析](../../kernel/src/host/config.rs)与[请求预设](../../kernel/src/transport/request.rs)。`deepseek-official` 预设指向 Responses 端点。[官方图像说明](https://api-docs.deepseek.com/zh-cn/guides/vision/)列出 `deepseek-flash` 的 `input_image` 用法。
-2. 检查序列化后的模型名、消息角色、图片、标注和顺序。[现有 HTTP 用例](../../kernel/tests/http_image_delivery.rs)替换了端点和后端，可离线读取请求体。还要验证纯文本路由的拒绝或降级行为，以及编辑对下一请求的影响。
+2. 检查序列化后的模型名、消息角色、图片、标注和顺序。[现有 HTTP 用例](../../kernel/tests/http_image_delivery.rs)中的 `deepseek_preset_delivers_a_real_jpeg_to_the_responses_request_offline` 通过正式预设组装请求，用本地接收端检查 JPEG 与标注。还要逐个验证纯文本路由的拒绝或降级行为，以及编辑对下一请求的影响。
 3. 真实账号能否接受该请求、如何计费与复用缓存，需另有授权和限额才能实测。保留各供应商的能力差异，不把一个模型的结论推广到所有端点。
 
 音频已有[本地 WAV 到脚本模型请求](../AUDIO-FORMAL-REQUEST.md)的离线例子。先做流式 ASR 文本和视频转图，带上时间戳、来源和有效期，测试转写修订、打断、权限撤回与积压。单独核对采集、留存和外发权限。原生视听研究可比较约 1B 到 8B 的全双工决策模型，沿用同一输入和动作集，衡量误动作、打断延迟、任务成功率和资源开销。模型训练尚属研究计划。
@@ -39,6 +41,14 @@
 检测、跟踪、语音合成、外部记忆检索和围棋等专用引擎可沿用这条路径。简单程序应能直接完成操作。跨程序共享资源由内核裁决，程序内部同步由程序负责，桥接层按需接入。
 
 ## 在共同底座上组合上层模块
+
+在仓库根目录运行 `npm run test:infra`，可以一起执行下文三个离线示例的测试与 [Trigger 集成测试](../../kernel/tests/trigger_wiring.rs)。修改宿主时先查三项行为。
+
+| 场景 | 测试名称或筛选词 | 预期结果 |
+| --- | --- | --- |
+| 唯一模型槽被长流占用 | `ordered_program_receipts_progress_while_a_supervisor_holds_the_only_model_slot` | 程序仍按序推进，回执与各自票据匹配 |
+| 程序切到模型 | `first_model_after_program_` | 首轮使用生效配置，后续保留历史。锚点无法解析时拒绝替换成其他前缀 |
+| 在回绕周期中重启 | [`rewind_after_restart_`](../../kernel/tests/trigger_wiring/rewind.rs) | 继续原先的计数，回到正确的历史分支 |
 
 | 方向 | 可验收的下一步 |
 | --- | --- |
@@ -139,6 +149,9 @@ cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features -
 cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test actions_extended --test ring_autonomy --test w7_program_frames
 cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test active_vision --test media_encode --test http_image_delivery --test docs_model_routes
 cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test audio_formal_request_cli
+cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test voice_control -- queued_recipient_change_
 ```
+
+最后一组使用脚本提供的转写文本，核对接收者变化后旧文本不会转交给新任务。语音识别质量和在线模型接收情况需要单独测量。
 
 提交前核对当前主线、在途分支和 PR。写明受益者、已验证的调用路径、受影响的并行任务、反例和回退条件。只共享必要的合成复现材料。

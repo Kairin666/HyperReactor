@@ -9,19 +9,20 @@ Run these commands from the repository root. Use a recent Rust toolchain, a C/C+
 | `npm test` | Library, contract, model rounds, streaming, input, transport, concurrent archive selection and checkpoint recovery | Each active suite passes |
 | `npm run test:infra` | Part of `npm test`. Runs the `composable_harness`, `evaluate_program_routes` and `compare_context_policies` example tests with the infrastructure suites | Check reaction remounts, program rollback and the actual model inputs after context edits |
 | `npm run test:resident` | Release host processes with local model and device fixtures | 11 active cases. Browser cases are marked ignored |
-| `npm run test:ring2` | Local Chrome page and one streaming action | `panel_applied_before_completion=true` |
-| `npm run test:browser` | All ignored browser cases from both Chrome modules | 15 cases including pixel-only canvas changes, physical edge mapping and active vision |
+| `npm run test:ring2` | One streaming action on the local page in the selected browser | Check the `BROWSER` line for channel, product and version, then `panel_applied_before_completion=true` |
+| `npm run test:browser` | Ignored browser cases in the selected channel | Check pixel-only canvas changes, physical edge mapping and active vision |
 
-The browser checks require Google Chrome. They use an isolated test page. Some cases send keyboard or pointer input to the browser fixture. Keep the default headless mode during other work. Do not pass private paths or real API keys.
+Install the browser you want to test. Chrome is the default. Both Chrome and Microsoft Edge exercise the Chromium adapter. The checks use an isolated test page. Some cases send keyboard or pointer input to the browser fixture. Keep the default headless mode during other work. Do not pass private paths or real API keys.
 
 Set `HRT_TEST_CHANNEL=msedge` to run the same page and cases against the installed Microsoft Edge instead of the default Chrome channel (in PowerShell, set `$env:HRT_TEST_CHANNEL='msedge'` first):
 
 ```sh
 HRT_TEST_CHANNEL=msedge node --test browser/adapter.test.mjs
+HRT_TEST_CHANNEL=msedge npm run test:ring2
 HRT_TEST_CHANNEL=msedge npm run test:browser
 ```
 
-The adapter's `hello.caps.engine` reports the requested channel and the product and version of the engine that actually launched. The Node adapter suite is not part of `npm test`; run it directly when changing `browser/adapter.mjs`.
+The adapter's `hello.caps.engine` reports the requested channel and the product and version of the engine that actually launched. Run `node --test browser/adapter-scene.test.mjs browser/adapter-capture.test.mjs` for synthetic checks without starting a browser. Run the Node browser suites directly when changing `browser/adapter.mjs`. The default `npm test` runs the [synthetic desktop](../desktop/README.md) separately.
 
 Set `HRT_TEST_VIEWPORT=1024x768` and `HRT_TEST_DEVICE_SCALE_FACTOR=1.5` to request a fixed viewport and display scale. The defaults are 1280x720 and factor 1. The saved `config.json` records the requested values. In PowerShell, try `$env:HRT_TEST_DEVICE_SCALE_FACTOR='1.5'; npm run test:browser -- receipt_and_next_frame_agree`.
 
