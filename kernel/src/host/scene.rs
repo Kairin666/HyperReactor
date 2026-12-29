@@ -51,9 +51,24 @@ impl SceneState {
         Self::default()
     }
 
+    /// Events can overtake a full scene reply in the device's priority queue.
+    /// Even before the first complete observation they set a lower bound.
+    pub(super) fn stale_reply(&self, info: &adapter::SceneInfo) -> bool {
+        (info.epoch, info.revision) < (self.epoch, self.revision)
+    }
+
+    pub(super) fn stale_event(&self, event: &adapter::Event) -> bool {
+        let epoch = event.epoch.unwrap_or(self.epoch);
+        let revision = event.revision.unwrap_or(self.revision);
+        (epoch, revision) < (self.epoch, self.revision)
+    }
+
     /// Fold in a `scene` reply. Returns true when the identity (epoch) moved,
     /// which invalidates everything the host prepared against the old scene.
     pub fn observe(&mut self, info: &adapter::SceneInfo, now_us: u64) -> bool {
+        if self.stale_reply(info) {
+            return false;
+        }
         let identity = !self.observed
             || self.epoch != info.epoch
             || self.url.as_deref() != Some(info.url.as_str())
@@ -82,11 +97,17 @@ impl SceneState {
     /// The adapter reports the new epoch and revision with every event, so the
     /// host does not need a round trip to learn that the scene changed.
     pub fn observe_event(&mut self, event: &adapter::Event, now_us: u64) -> bool {
+        if self.stale_event(event) {
+            return false;
+        }
         let mut identity = false;
         if let Some(epoch) = event.epoch
             && epoch != self.epoch
         {
             self.epoch = epoch;
+            // A legacy event can omit its revision. The previous document's
+            // number does not constrain the next full observation.
+            self.revision = 0;
             identity = true;
         }
         if let Some(revision) = event.revision {
@@ -334,6 +355,56 @@ mod tests {
         assert_eq!(scene.viewport_roi(), Roi::new(0, 0, 1600, 1200));
         assert!(scene.observe(&info(2, 3), 30));
         assert_eq!(scene.generation, 2);
+    }
+
+    #[test]
+    fn stale_scene_replies_never_refresh_or_replace_newer_event_state() {
+        let mut scene = SceneState::new();
+        scene.observe(&info(4, 9), 10);
+        let lost = adapter::Event {
+            kind: adapter::EventKind::Scene,
+            epoch: Some(4),
+            revision: Some(10),
+            data: serde_json::json!({"foreground": false, "visible": false, "title": "hidden"}),
+        };
+        assert!(scene.observe_event(&lost, 11));
+        assert!(!scene.observe_event(&lost, 12));
+        let before = scene.clone();
+        assert!(!scene.observe(&info(4, 9), 50));
+        assert_eq!(scene, before);
+        assert!(scene.observe(&info(5, 1), 60));
+        let moved = scene.clone();
+        assert!(!scene.observe(&info(4, 99), 70));
+        assert_eq!(scene, moved);
+        assert!(!scene.observe(&info(5, 1), 80));
+        assert_eq!(scene.observed_us, 80);
+        assert_eq!(scene.generation, moved.generation);
+    }
+
+    #[test]
+    fn late_scene_events_do_not_relabel_old_input_as_fresh() {
+        let mut scene = SceneState::new();
+        scene.observe(&info(5, 7), 10);
+        let current = scene.clone();
+        for (epoch, revision) in [(4, 99), (5, 6)] {
+            let late = adapter::Event {
+                kind: adapter::EventKind::Scene,
+                epoch: Some(epoch),
+                revision: Some(revision),
+                data: serde_json::json!({"url": "https://example.com/old", "visible": false}),
+            };
+            assert!(!scene.observe_event(&late, 50));
+            assert_eq!(scene, current);
+        }
+        let navigation = adapter::Event {
+            kind: adapter::EventKind::Navigation,
+            epoch: Some(6),
+            revision: None,
+            data: serde_json::json!({"cause": "user"}),
+        };
+        assert!(scene.observe_event(&navigation, 60));
+        scene.observe(&info(6, 1), 70);
+        assert_eq!((scene.epoch, scene.revision, scene.observed_us), (6, 1, 70));
     }
 
     #[test]
