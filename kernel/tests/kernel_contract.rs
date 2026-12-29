@@ -534,6 +534,102 @@ fn exhausted_ends_the_instance_when_its_last_round_returns() {
 }
 
 #[test]
+fn pending_confirmation_never_outlives_a_spent_edit_while_older_turns_drain() {
+    for park in [false, true] {
+        let mut k = Kernel::new(1);
+        let mut c = periodic(0, 100);
+        c.context.follow = false;
+        let h = reg(&mut k, 0, c);
+        let old = k.trigger(h, Event::Timer, 0, model).unwrap();
+        let new = k.trigger(h, Event::Timer, 100 * MS, model).unwrap();
+        assert_eq!(k.finish(new, Decision::Silent), Outcome::ScheduleGrace);
+        let mut next = (*current(&k, h)).clone();
+        if park {
+            next.input.tools.core = !next.input.tools.core;
+            next.limits.max_fires = Some(2);
+        } else {
+            next.lifecycle.renew_mode = RenewMode::Once;
+        }
+        k.replace_config(h, Arc::new(next), version(2), 101 * MS)
+            .unwrap();
+        let state = k.state(h).unwrap();
+        assert_eq!(state.inflight(), 1);
+        if park {
+            assert_eq!(state.status(), Status::Draining);
+            assert_eq!(state.version(), version(1));
+        } else {
+            assert_eq!(state.version(), version(2));
+        }
+        assert!(
+            k.ready(102 * MS, |_| panic!("cannot admit another round"))
+                .is_empty()
+        );
+        assert!(k.trigger(h, Event::Grace, 103 * MS, model).is_none());
+        assert_eq!(k.finish(old, Decision::Renew), Outcome::Stale);
+        assert_eq!(k.live_instances(), 0);
+        let mut expected = vec![ConfigEventKind::Created, ConfigEventKind::Edited];
+        if park {
+            let state = k.state(h).unwrap();
+            assert_eq!(state.status(), Status::Exhausted);
+            assert_eq!(state.version(), version(2));
+            expected.push(ConfigEventKind::Exhausted);
+        } else {
+            assert!(k.state(h).is_none());
+        }
+        assert_eq!(kinds(&k.drain_events()), expected);
+        assert!(k.drain_events().is_empty());
+    }
+}
+
+#[test]
+fn a_spent_edit_releases_an_idle_slot_but_preserves_a_fire_only_stop() {
+    for stopped in [false, true] {
+        let mut k = Kernel::new(1);
+        let h = reg(&mut k, 0, periodic(0, 100));
+        let turn = k.trigger(h, Event::Timer, 0, model).unwrap();
+        assert_eq!(k.finish(turn, Decision::Renew), Outcome::Continued);
+        if stopped {
+            assert!(k.stop_firing(h));
+        }
+        let mut next = (*current(&k, h)).clone();
+        next.limits.max_fires = Some(1);
+        k.replace_config(h, Arc::new(next), version(2), MS).unwrap();
+        if stopped {
+            assert!(k.is_stopped(h));
+            assert_eq!(k.live_instances(), 1);
+            assert_eq!(
+                kinds(&k.drain_events()),
+                vec![ConfigEventKind::Created, ConfigEventKind::Edited]
+            );
+        } else {
+            assert_eq!(k.state(h).unwrap().status(), Status::Exhausted);
+            let replacement = k
+                .register_config(
+                    0,
+                    Ring::Reactor,
+                    Rights::ALL,
+                    Arc::new(external("next")),
+                    2 * MS,
+                )
+                .unwrap();
+            assert_ne!(replacement, h);
+            let events = k.drain_events();
+            assert_eq!(
+                kinds(&events),
+                vec![
+                    ConfigEventKind::Created,
+                    ConfigEventKind::Edited,
+                    ConfigEventKind::Exhausted,
+                    ConfigEventKind::Created
+                ]
+            );
+            assert_eq!(events[2].version, version(2));
+            assert_eq!(events[2].at_us, MS);
+        }
+    }
+}
+
+#[test]
 fn expiry_drains_inflight_rounds_then_reports_expired() {
     let mut k = Kernel::new(2);
     let mut c = external("bridge");

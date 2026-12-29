@@ -1686,6 +1686,109 @@ fn silent_explicit_round_cannot_schedule_grace_past_a_lowered_fire_limit() {
     assert_eq!(transport.streams(), 1);
 }
 
+fn pending_confirmation() -> (Host, Arc<ManualTransport>, Handle, Handle, String) {
+    use hyperreactor_kernel::{Decision, Outcome};
+
+    let transport = Arc::new(ManualTransport::default());
+    let mut worker = external_trigger("go", Value::Null);
+    worker["identity"] = json!({"scope": "shared"});
+    worker["lifecycle"]["renew_mode"] = json!("explicit");
+    let doc = json!({
+        "model": model_section(),
+        "triggers": [worker, system_manager(external_trigger("admin", Value::Null))]
+    });
+    let (mut host, handles) = boot(doc, transport.clone());
+    let (worker, manager) = (handles[0], handles[1]);
+    grant_all_management(&mut host, manager, worker);
+    let label = host.trigger_label(worker);
+    // Stop between settlement and the scheduler pass that would offer Grace.
+    let turn = host
+        .kernel_mut()
+        .trigger(worker, channel_event("go"), NOW, || true)
+        .unwrap();
+    assert_eq!(
+        host.kernel_mut().finish(turn, Decision::Silent),
+        Outcome::ScheduleGrace
+    );
+    assert_eq!(
+        host.kernel().state(worker).unwrap().status(),
+        Status::PendingGrace
+    );
+    (host, transport, worker, manager, label)
+}
+
+#[test]
+fn tg_pause_parks_a_pending_confirmation_until_resume() {
+    let (mut host, transport, worker, manager, label) = pending_confirmation();
+    run_tg_probe(&mut host, manager, "admin", &format!("pause {label}"), NOW).unwrap();
+    host.step(NOW);
+    let got = run_tg_probe(&mut host, manager, "admin", &format!("get {label}"), NOW).unwrap();
+    assert_eq!(got["state"]["status"], "paused");
+    assert_eq!(
+        host.kernel().state(worker).unwrap().status(),
+        Status::Paused
+    );
+    assert_eq!(host.harness().deadline(), Some(FAR));
+    assert!(host.rounds().is_empty());
+    assert_eq!(transport.streams(), 0);
+    run_tg_probe(&mut host, manager, "admin", &format!("resume {label}"), NOW).unwrap();
+    assert_eq!(host.harness().deadline(), Some(NOW));
+    let mut now = NOW;
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    assert_eq!(
+        host.kernel().state(worker).unwrap().status(),
+        Status::InGrace
+    );
+    assert_eq!(host.kernel().state(worker).unwrap().fires(), 1);
+    transport.complete(0);
+    pump(&mut host, &mut now, |host| host.rounds().is_empty());
+    assert_eq!(transport.streams(), 1);
+}
+
+#[test]
+fn tg_once_cannot_dispatch_a_pending_confirmation_after_the_first_fire() {
+    let (mut host, transport, worker, manager, label) = pending_confirmation();
+    let patch = json!({"v": 1, "lifecycle": {"renew_mode": "once"}});
+    run_tg_probe(
+        &mut host,
+        manager,
+        "admin",
+        &format!("set {label} {patch}"),
+        NOW,
+    )
+    .unwrap();
+    host.step(NOW);
+    assert!(
+        host.rounds().is_empty(),
+        "a spent once trigger started a model round"
+    );
+    assert_eq!(transport.streams(), 0);
+    assert!(host.kernel().state(worker).is_none());
+    assert_eq!(host.harness().deadline(), Some(FAR));
+}
+
+#[test]
+fn tg_fire_limit_retires_a_pending_confirmation_at_the_spent_budget() {
+    let (mut host, transport, worker, manager, label) = pending_confirmation();
+    let patch = json!({"v": 1, "limits": {"max_fires": 1}});
+    run_tg_probe(
+        &mut host,
+        manager,
+        "admin",
+        &format!("set {label} {patch}"),
+        NOW,
+    )
+    .unwrap();
+    host.step(NOW);
+    assert!(host.rounds().is_empty());
+    assert_eq!(transport.streams(), 0);
+    let state = host.kernel().state(worker).unwrap();
+    assert_eq!(state.status(), Status::Exhausted);
+    assert_eq!(state.version().get(), 2);
+    assert_eq!(state.fires(), 1);
+    assert_eq!(host.harness().deadline(), Some(FAR));
+}
+
 #[test]
 fn cancelling_a_parked_edit_keeps_tg_versions_monotonic_through_the_next_dispatch() {
     let transport = Arc::new(ManualTransport::default());

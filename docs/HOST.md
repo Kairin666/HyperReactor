@@ -90,7 +90,7 @@ pub fn estop(&mut self, reason: &str)       // 紧急停止
 
 **在途工作本身不产生期限。** 只有设备回执、程序消息、传输事件或面板请求才能推进的轮次没有期限：`next_wake_us` 返回 `None`，宿主睡到被唤醒。每个这样的生产者都必须唤醒：`DevicePump`、每个 `ProgramCtx`、T05 的传输转发与面板回调（`Host::wake()`）。`clock.idle_wake_us` 非零时按它兜底。
 
-`Harness::deadline` 不再被使用：它对每个 `PendingGrace` 实例都返回当前时钟，包括调度器会拒绝启动的那些，会把睡眠变成自旋。
+`Harness::deadline` 会跳过暂停、排空、次数用尽或达到并发上限的待确认轮。它仍可能为等待模型容量的确认轮返回当前时钟。宿主用 `step` 消费可启动的确认轮，只把未来的调度时刻作为睡眠期限，避免空转。
 
 ## 3. 轮次生命周期
 
