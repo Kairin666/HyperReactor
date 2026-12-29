@@ -3733,6 +3733,7 @@ fn managed_roi_case(mode: &'static str) {
     struct Driver {
         runner: Rc<RefCell<ManagedRunner>>,
         observed: Option<Arc<Mutex<Vec<ObservedRoundEvidence>>>>,
+        polls: Option<Arc<AtomicU64>>,
     }
     impl ProgramRunner for Driver {
         fn programs(&self) -> Vec<u64> {
@@ -3742,10 +3743,15 @@ fn managed_roi_case(mode: &'static str) {
             let mut runner = self.runner.borrow_mut();
             runner.poll(host, now);
             if let Some(observed) = &self.observed {
+                let poll = self.polls.as_ref().expect("poll count is installed with observation")
+                    .fetch_add(1, Ordering::SeqCst) + 1;
                 let mut seen = observed.lock().unwrap();
                 let before = seen.len();
                 for round in host.rounds().iter() {
-                    let hyperreactor_kernel::triggers::Target::Program(program) = round.target else {
+                    // A configured entry named `run` resolves to
+                    // `Target::Function { program, .. }`, not `Target::Program`.
+                    // The program id is the common identity for both forms.
+                    let Some(program) = round.target.program_id() else {
                         continue;
                     };
                     let snapshot = ObservedRoundEvidence {
@@ -3760,8 +3766,14 @@ fn managed_roi_case(mode: &'static str) {
                         seen.push(snapshot);
                     }
                 }
-                if seen.len() != before {
-                    eprintln!("W5-2 auto ROI actual round evidence between poll and pump: {:?}", &seen[before..]);
+                let changed = seen.len() != before;
+                if poll <= 8 || changed {
+                    let all: Vec<_> = host.rounds().iter().map(|round| (
+                        round.id.get(), format!("{:?}", round.target), round.evidence_us,
+                        round.evidence_deadline_us, round.action_deadline_us(),
+                    )).collect();
+                    let added: &[ObservedRoundEvidence] = if changed { &seen[before..] } else { &[] };
+                    eprintln!("W5-2 auto ROI Driver poll #{poll} now={now}: host_rounds={} snapshots={} added={added:?} all_rounds={all:?}", host.rounds().len(), seen.len());
                 }
             }
             runner.pump(host);
@@ -3875,10 +3887,12 @@ fn main() {
         1,
     )));
     let auto_round_evidence = Arc::new(Mutex::new(Vec::<ObservedRoundEvidence>::new()));
+    let auto_polls = Arc::new(AtomicU64::new(0));
     let mut deps = HostDeps::new(device.clone());
     deps.runners.push(Box::new(Driver {
         runner: runner.clone(),
         observed: auto_stale.then(|| auto_round_evidence.clone()),
+        polls: auto_stale.then(|| auto_polls.clone()),
     }));
     let mut sink_id = 19;
     // A fresh, exactly sized probe would be consumed if the downstream
@@ -3904,6 +3918,7 @@ fn main() {
         deps.runners.push(Box::new(Driver {
             runner: downstream.clone(),
             observed: None,
+            polls: None,
         }));
         sink_id = id.0;
         (id, downstream)
@@ -4155,7 +4170,7 @@ fn main() {
             seen.load(Ordering::SeqCst) == 1
         });
         let sink_round = host.rounds().iter().find(|round| {
-            matches!(round.target, hyperreactor_kernel::triggers::Target::Program(program) if program == sink_id)
+            round.target.program_id() == Some(sink_id)
         }).expect("relay child round is registered");
         assert_eq!(sink_round.action_deadline_us(), Some(deadline), "the delegated child keeps the same deadline");
         auto_sink_round = Some(sink_round.id.get());
