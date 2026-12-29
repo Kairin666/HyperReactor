@@ -12,7 +12,7 @@ use crate::{
     vision::{Detection, Icon},
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -164,7 +164,7 @@ pub(crate) struct VisionFeed {
     /// Recently abandoned capture tickets (bounded), so a late success or
     /// failure for one is observable as late_observation instead of leaking
     /// into the pre-roll capture path or disappearing silently.
-    forgotten_tickets: Vec<adapter::Ticket>,
+    forgotten_tickets: VecDeque<adapter::Ticket>,
     stats: VisionFeedStats,
 }
 
@@ -200,9 +200,9 @@ impl Host {
         self.bridge.forget_capture_request(pending.ticket);
         const RECENT_ABANDONED: usize = 64;
         if self.vision.forgotten_tickets.len() >= RECENT_ABANDONED {
-            self.vision.forgotten_tickets.remove(0);
+            self.vision.forgotten_tickets.pop_front();
         }
-        self.vision.forgotten_tickets.push(pending.ticket);
+        self.vision.forgotten_tickets.push_back(pending.ticket);
         self.vision.stats.abandoned += 1;
         Some(pending)
     }
@@ -293,12 +293,12 @@ impl Host {
     /// pass; it only issues non-blocking captures, decodes a completed reply
     /// into the view pool and feeds the trackers. Never waits for the device.
     pub(crate) fn pump_vision(&mut self, now: u64) {
-        let cfg = self.config.tools.vision.clone();
-        if !(cfg.enabled && self.config.tools.enabled) {
+        if !(self.config.tools.vision.enabled && self.config.tools.enabled) {
             return;
         }
-        let interval_us = cfg.refresh_ms.saturating_mul(1_000);
-        let timeout_us = cfg.timeout_ms.saturating_mul(1_000);
+        let interval_us = self.config.tools.vision.refresh_ms.saturating_mul(1_000);
+        let timeout_us = self.config.tools.vision.timeout_ms.saturating_mul(1_000);
+        let roi_cfg = self.config.tools.vision.roi;
         let connected = !self.is_estopped() && !self.bridge.is_closed();
         let Some(access) = self.tool_feed_access(tools::TRACK_SIGNAL, now).filter(|_| connected) else {
             if !self.vision.active.is_empty() || self.vision.pending.is_some() {
@@ -343,7 +343,7 @@ impl Host {
         if self.vision.pending.is_some() || now < self.vision.next_due_us {
             return;
         }
-        let view_roi = match cfg.roi {
+        let view_roi = match roi_cfg {
             None => Rect { x: 0, y: 0, width: viewport.w, height: viewport.h },
             Some(roi) => {
                 let rect = roi.to_adapter();
@@ -556,10 +556,17 @@ impl Host {
         // even if the previous algorithm has since been disabled.
         let cell = self.tools.candidate_cell();
         let candidate_age = self.candidate_max_age_us();
-        let snapshot = cell.try_lock().ok().and_then(|guard| guard.clone()).filter(|snapshot| {
-            snapshot.scene.epoch == self.scene.epoch && !snapshot.items.is_empty()
-                && listing_deadline(self.kernel(), snapshot, publish_now, candidate_age).is_some()
-        });
+        let snapshot = if cfg.tracks.is_empty() && self.vision.templates.is_empty() {
+            None
+        } else {
+            cell.try_lock().ok().and_then(|guard| {
+                let candidate = guard.as_ref()?;
+                (candidate.scene.epoch == self.scene.epoch
+                    && !candidate.items.is_empty()
+                    && listing_deadline(self.kernel(), candidate, publish_now, candidate_age).is_some())
+                .then(|| candidate.clone())
+            })
+        };
         for template in self.vision.templates.values_mut() {
             template.observe(&frame, snapshot.as_ref());
         }
@@ -781,26 +788,41 @@ impl Host {
 
 #[cfg(feature = "browser-host")]
 fn decode_view_bgra(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    use zune_jpeg::{JpegDecoder, zune_core::bytestream::ZCursor};
+    use zune_jpeg::{
+        JpegDecoder,
+        zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+    };
     if bytes.len() > 16_777_216 {
         return None;
     }
-    let mut decoder = JpegDecoder::new(ZCursor::new(bytes));
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    let expected = pixels.checked_mul(4)?;
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder.decode_headers().ok()?;
     let info = decoder.info()?;
     if (u32::from(info.width), u32::from(info.height)) != (width, height) {
         return None;
     }
-    let rgb = decoder.decode().ok()?;
-    let pixels = (width as usize).checked_mul(height as usize)?;
-    if rgb.len() != pixels.checked_mul(3)? {
-        return None;
+    let decoded = decoder.decode().ok()?;
+    match decoded.len() {
+        len if len == expected => Some(decoded),
+        len if len == pixels => {
+            let mut out = vec![0u8; expected];
+            for (dst, &gray) in out.as_chunks_mut::<4>().0.iter_mut().zip(&decoded) {
+                *dst = [gray, gray, gray, 255];
+            }
+            Some(out)
+        }
+        len if len == pixels.checked_mul(3)? => {
+            let mut out = vec![0u8; expected];
+            for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(decoded.as_chunks::<3>().0) {
+                *dst = [src[2], src[1], src[0], 255];
+            }
+            Some(out)
+        }
+        _ => None,
     }
-    let mut out = Vec::with_capacity(pixels.checked_mul(4)?);
-    for rgb in rgb.chunks_exact(3) {
-        out.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
-    }
-    Some(out)
 }
 
 #[cfg(not(feature = "browser-host"))]
@@ -809,9 +831,33 @@ fn decode_view_bgra(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     if bytes.len() != len {
         return None;
     }
-    let mut out = Vec::with_capacity(len);
-    for rgba in bytes.chunks_exact(4) {
-        out.extend_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+    let mut out = vec![0u8; len];
+    for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *dst = [src[2], src[1], src[0], src[3]];
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::decode_view_bgra;
+
+    #[cfg(feature = "browser-host")]
+    #[test]
+    fn decode_view_bgra_decodes_jpeg_directly_to_bgra_without_channel_swap() {
+        let width = 8u32;
+        let height = 8u32;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            // Distinct RGB channels so RGBA vs BGRA channel order is unmistakable.
+            rgba.extend_from_slice(&[240, 80, 16, 255]);
+        }
+        let jpeg = crate::media::codec::encode_jpeg(&rgba, width, height, 95).unwrap();
+        let bgra = decode_view_bgra(&jpeg, width, height).unwrap();
+        assert_eq!(bgra.len(), (width * height * 4) as usize);
+        let [b, g, r, a] = [bgra[0], bgra[1], bgra[2], bgra[3]];
+        assert_eq!(a, 255);
+        assert!(r > 200 && b < 40 && g > 50 && g < 110, "expected BGRA order, got [{b},{g},{r},{a}]");
+        assert!(decode_view_bgra(&jpeg, width + 1, height).is_none());
+    }
 }
