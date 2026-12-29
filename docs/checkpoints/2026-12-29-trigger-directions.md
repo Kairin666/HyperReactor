@@ -1,0 +1,68 @@
+# 2026-12-29 · 从浏览器实验走向可组合的 Trigger
+
+[English roadmap](../../ROADMAP.md) · [设计原则](../DESIGN-COMPASS.md) · [测试入口](../TESTING.md)
+
+**同一项任务可以换浏览器、换采样方法、换本地程序或云端模型。谁有权执行、何时必须停止、结果属于哪一轮，始终要说得清。**
+
+早期用浏览器，便于在隔离页面上并行试验。固定八图给了请求组装一个可以复测的负载。现在要让操作者选择设备，让 Trigger 按任务调整观察方法，把适合本地完成的判断交给程序或专用模型。八图继续用于回归。它不限定每轮输入数量，也不能代表动态画面、真实模型或设备生效时延。
+
+## 从同一个场景开始
+
+一条观察任务持续接收变化帧。它调用本地程序，把结果作为事件交给下游。另一条任务按顺序提交动作。运行中编辑观察任务，在排队期间撤销一项授权，再用高优先级操作打断它。
+
+协作者先复跑[并行任务用例](../../kernel/tests/change_watch.rs)，然后只替换自己负责的一段。交接时列出下一次真实请求、设备实际收到的动作、撤销和取消回执，以及另一条任务的进度。旧轮结果不能覆盖更新，重启不能重放结果不明的动作。用隔离页面或模拟设备复现，保留失败分支。缺少隔离条件时仍须拒绝不可信执行。
+
+## 先接通三类能力
+
+### 1. 浏览器和桌面键鼠
+
+[现有适配器](../../browser/adapter.mjs)通过 Playwright 启动 Chromium，默认通道为 Chrome。它使用 CDP。换一个通道不能证明跨引擎兼容。[设备协议](../ADAPTER-PROTOCOL.md)已有按键、指针、滚轮、拖动和释放操作，坐标以视口 CSS 像素表示。
+
+下一步让用户选择浏览器和配置，适配器声明支持的能力。先用同一个本地页面验证两个实现，记录导航后场景失效、元素命中和拒绝原因。桌面适配单独验证目标窗口、焦点、显示器缩放、键盘布局、组合键、按住和松开。拖动时切换窗口、撤权或急停后，检查谁仍持有按键和指针，不能把后续动作交给新窗口。
+
+### 2. 动态屏幕与视听输入
+
+[主动观察](../ACTIVE-VISION.md)已有验证下一请求的路径。[编码器](../../kernel/src/media/encode.rs)提供 `raw`、`flow`、`rgb`、`rank`、`slit`、`boxes`、`glyph`、`trail`、`grid`。各自的输入要求见[编码说明](../ENCODINGS.md)。逐项核对采样窗口、频率、区域、图像数、字节限额、帧龄和换档后的请求。编码单测只证明相应算法行为。
+
+[模型路由](../TRANSPORT.md)让宿主按能力选择输入。图像 API 的检查分三步。
+
+1. 查[配置解析](../../kernel/src/host/config.rs)与[请求预设](../../kernel/src/transport/request.rs)。`deepseek-official` 预设指向 Responses 端点。[官方图像说明](https://api-docs.deepseek.com/zh-cn/guides/vision/)列出 `deepseek-flash` 的 `input_image` 用法。
+2. 检查序列化后的模型名、消息角色、图片、标注和顺序。[现有 HTTP 用例](../../kernel/tests/http_image_delivery.rs)替换了端点和后端，可离线读取请求体。还要验证纯文本路由的拒绝或降级行为，以及编辑对下一请求的影响。
+3. 真实账号能否接受该请求、如何计费与复用缓存，需另有授权和限额才能实测。保留各供应商的能力差异，不把一个模型的结论推广到所有端点。
+
+音频已有[本地 WAV 到脚本模型请求](../AUDIO-FORMAL-REQUEST.md)的离线例子。先做流式 ASR 文本和视频转图，带上时间戳、来源和有效期，测试转写修订、打断、权限撤回与积压。单独核对采集、留存和外发权限。原生视听研究可比较约 1B 到 8B 的全双工决策模型，沿用同一输入和动作集，衡量误动作、打断延迟、任务成功率和资源开销。模型训练尚属研究计划。
+
+### 3. 本地程序和专用模型
+
+[程序执行入口](../../kernel/src/host/program.rs)和[模型传输入口](../../kernel/src/transport/mod.rs)都由 Trigger 使用。优先选一个真实下游，例如本地 OCR 识别变化区域，仅将获准的结构化结果交给判断任务。验证程序慢回、代次变化、撤权、取消和云端回退。比较耗时、成功率、CPU、内存和远端 token 用量。
+
+检测、跟踪、语音合成、外部记忆检索和围棋等专用引擎可沿用这条路径。简单程序应能直接完成操作。跨程序共享资源由内核裁决，程序内部同步由程序负责，桥接层按需接入。
+
+## 在共同底座上组合上层模块
+
+| 方向 | 可验收的下一步 |
+| --- | --- |
+| SuperAgent 与实时层 | 只装长任务 Harness 时，输出期间仍能接收和处理新输入。再加 SkyDive 式 Ring1/Ring2 实时层。装载时核对重复触发、订阅、资源、授权和优先级，卸载后验证在途工作、订阅和按键归属。 |
+| CachePoint 与 SICE | 用[已提交前缀](../../kernel/src/prompt.rs)试验流式增量上下文编辑。对照循环追加及压缩方案，分别查上轮历史、本轮选择后的下一请求和供应商缓存回执。固定起点、选择性替换、分支合成可按任务组合。 |
+| Harness 侧 RSI | 将 Trigger 编辑、程序版本和模型选择作为可回滚候选。固定预算并保留独立留出任务，多轮检验改进过程。一次成功或缓存命中不足以证明持续改进。 |
+| 具身接口 | 从模拟传感器和执行器开始。明确时间基准、坐标系、单位、观测时效、停止方式及回执含义。分开记录命令送达、设备确认和传感器观测到的结果。 |
+
+## 平台与性能
+
+Windows、Linux、x86、Arm 分开记录操作系统、目标架构、工具链和启用的特性。同一合成用例交叉复测，共享失败样本的最小描述。RISC-V 和更多系统按可用环境增加验证。先在用户态定位热点，再决定是否需要操作系统层支持，同时比较权限、故障隔离、恢复和维护成本。
+
+测量冷启动、动态画面、未命中、轻重混跑、慢采集和过载。分段记录触发、组装、首 token、首个可执行动作、派发、确认和整轮清理。看各类任务的完成量、最长等待、撤销、尾延迟、失败和归档成本。固定八图的受控 P99 低于 1 ms 仍是研究目标，计入序列化和完成成本。采样要求见[路线图](../../ROADMAP.md#portability-and-performance)。
+
+## 离线复核
+
+在仓库根目录运行，首次需备好 Rust 依赖。各组分别验证并行安全、上下文编辑、程序执行、图像和音频边界。使用本地合成输入，无需真实账号或桌面输入。
+
+```sh
+cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test change_watch priority_management_edits_and_interrupts_a_watcher_while_an_ordered_peer_commits
+cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test trigger_wiring context_edit_applies_to_the_next_request_and_leaves_the_committed_branch_unchanged
+cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test actions_extended --test ring_autonomy --test w7_program_frames
+cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test active_vision --test media_encode --test http_image_delivery --test docs_model_routes
+cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test audio_formal_request_cli
+```
+
+提交前核对当前主线、在途分支和 PR。写明受益者、已验证的调用路径、受影响的并行任务、反例和回退条件。只共享必要的合成复现材料。

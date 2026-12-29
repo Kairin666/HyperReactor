@@ -1,23 +1,38 @@
 # Roadmap
 
-This is an early alpha. The source, tests and [public baseline](docs/BASELINE.md) describe what can be exercised today. These priorities are open to revision based on reproducible results.
+[中文方向与验收](docs/checkpoints/2026-12-29-trigger-directions.md) · [Design principles](docs/PHILOSOPHY.md) · [Testing guide](docs/TESTING.md)
 
-## Now · Make the first run and the timing model reliable
+**Give each Trigger the same lifecycle across sensors, models and devices.** A user should be able to choose a browser, replace a remote vision call with a local detector or install a long-running agent without giving up cancellation, permissions or receipts. This is an early alpha. The [public baseline](docs/BASELINE.md) describes the initial release. The checks below distinguish existing paths from proposed work.
 
-- Keep the keyless Trigger example, offline model fixtures and real-browser checks reproducible on a clean checkout.
-- Exercise cold browser start, nonzero host clocks, slow captures and delayed navigation. Report frame age and rejection reasons. Preserve fail-closed behavior on stale observations.
-- Reduce large-image assembly cost. The research target for the eight-image case is P99 below 1 ms on a documented controlled machine. Repeated-load evidence is still missing. Include the cost of serialization and completion.
+## One scenario for contributors
 
-## Next · Keep independent work responsive
+Run a watcher on changing frames alongside an ordered task. Let the watcher use a local program and publish an event. Edit the watcher, revoke an output grant while work waits, then interrupt it at higher priority. Check what the next request actually contains, which effects reached the device and how cancellation settled. Old results must not overwrite the edit or replay an action. The ordered task must keep making progress.
 
-Compare light and heavy workloads with identical arrival traces. Report tail latency, completed work by class, longest wait, cancellation and cleanup. Include a case with sustained arrivals that could starve one class. Establish a repeatable benchmark with raw samples, 10,000 observations per configuration, five runs and a longer stability run before making performance claims.
+Start with the [watcher regression](kernel/tests/change_watch.rs). Reuse its expectations as devices and models change. First exercise new inputs and actions in isolated fixtures. Independent isolation checks are still required before running untrusted code.
 
-## Research · Longer tasks and better procedures
+## Build the interfaces first
 
-- **Context policy.** Compare fixed-prefix loops for Ring 2, selective prefix replacement for Ring 1, and branch synthesis for Ring 0. Check the actual next request and provider cache accounting independently.
-- **SIC and Super Agent coordination.** Explore the proposed SIC-SA integration using Trigger-based delegation, bounded concurrency and durable handoffs. No external implementation is bundled or required.
-- **Harness-level recursive self-improvement.** Version candidate procedures, test on held-out tasks and retain evidence of regressions. Evaluate improvements to the selection process over several iterations under fixed budgets.
+| Area | What can be exercised now | Next contribution and acceptance check |
+| --- | --- | --- |
+| Browser and desktop | The [browser adapter](browser/adapter.mjs) selects a Chromium channel, defaults to Chrome and uses CDP. The [device protocol](docs/ADAPTER-PROTOCOL.md) covers keyboard, pointer, drag and release operations. | Make browser choice explicit and report engine capabilities. Exercise two browser implementations on the same page. Add desktop keyboard and mouse support behind the device interface. Test focus changes, display scaling, interrupted drags, held keys and emergency release. Refuse unsupported operations before dispatch. |
+| Screen and image APIs | [Active vision](docs/ACTIVE-VISION.md) can change the next request. There are [nine image encodings](docs/ENCODINGS.md), a capture budget and [model routes](docs/TRANSPORT.md). | Vary the frame window, rate, region, encoding and image count at runtime. Check the actual payload and its cost after an edit, including the case where a route can only accept text. Keep provider-specific encoding behind the transport interface. |
+| Audio and video | A [local WAV exercise](docs/AUDIO-FORMAL-REQUEST.md) stages audio into a scripted request. Temporal images represent motion for image-capable models. | Deliver timestamped streaming speech recognition and adaptive image sequences first. Test interruption, partial transcripts, stale frames, consent and bounded queues. Track native audio and video support per endpoint. |
+| Local specialists | [Programs](kernel/src/host/program.rs) and [models](kernel/src/transport/mod.rs) are Trigger targets. A [program can read frames](kernel/tests/w7_program_frames.rs). | Connect a local OCR or object detector to a real downstream Trigger. Verify provenance, revocation, cancellation and late results. Compare task success, latency, CPU, memory and remote token use. Apply this pattern to speech, vision, external memory and specialist engines such as a Go player. |
 
-Real-provider evaluation requires separately authorized access and a spending limit. Independent clean-room evaluation, safety review of new deployment environments and long-run performance remain open. No paid API call is required for a contribution.
+**DeepSeek check.** The [official preset](kernel/src/transport/request.rs) selects the Responses endpoint. The [HTTP fixture](kernel/tests/http_image_delivery.rs) records serialized `input_image` parts offline with a substituted endpoint. The [provider's vision guide](https://api-docs.deepseek.com/guides/vision/) documents this format for `deepseek-flash`. Keep a separate result for a live model and account. Real-provider tests require explicit authorization and a spending limit. Contributions need no paid calls.
 
-[Starter tasks](CONTRIBUTING.md#starter-tasks) · [Design rationale](docs/PHILOSOPHY.md)
+## Compose agents on the same runtime
+
+- **Long tasks and real-time work.** Make a SuperAgent harness and a SkyDive-style real-time layer independently installable. The harness alone should support input arriving during output. Test both configurations, detect Trigger conflicts on installation and drain subscriptions, work and held resources on removal. Keep Ring 1 and Ring 2 responsive without waiting for a planner.
+- **Context and improvement.** Use [CachePoint](kernel/src/prompt.rs) and test streaming incremental context editing (SICE) against a conventional loop and compression policy. Inspect committed history, the next model request and reported provider reuse separately. Extend earlier SIC-SA coordination experiments with bounded delegation and durable handoffs. Evaluate recursive self-improvement (RSI) by versioning Trigger, program and model choices, testing on held-out tasks under fixed budgets and rolling back regressions.
+- **Research tracks.** Compare a small family of full-duplex audiovisual decision models, roughly 1B to 8B parameters, against the speech-to-text and image baseline. Measure interruption and wrong actions alongside latency. For embodied tasks, begin with simulated sensors and actuators, explicit units, deadlines, stop behavior and acknowledgements. Training and hardware deployment each require their own evaluation.
+
+## Portability and performance
+
+Share fixtures across Windows and Linux, x86 and Arm. Report the exact target, enabled features and observed failure. Add RISC-V and other systems as runners become available. Keep a portable user-space path. Consider moving work into the OS only after profiling a concrete bottleneck and comparing privilege, isolation, recovery and maintenance costs.
+
+Keep the keyless example, cold browser start, nonzero host clocks, slow capture and delayed navigation reproducible. Preserve stale-scene refusals. **Eight repeated images are a regression workload.** The controlled research target remains P99 below 1 ms including serialization and completion. Report dynamic input, cache misses, cleanup and archive costs separately.
+
+Compare light and heavy tasks on matched arrivals, including sustained load. Report completed and rejected work by class, longest wait, frame age, cancellation, CPU, memory, P50/P95/P99/P99.9, maxima and failures. Use 10,000 observations per configuration, five runs and a longer stability run before making a performance claim. Record the clock and the start and end events for each interval.
+
+[Starter tasks](CONTRIBUTING.md#starter-tasks) · [Small offline checks](docs/checkpoints/2026-12-29-trigger-directions.md#离线复核)

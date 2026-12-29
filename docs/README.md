@@ -2,6 +2,8 @@
 
 **[从一段视频到一个能改写自身工作方式的 Agent](DESIGN-COMPASS.md)** · **[What should an agent do while it waits for itself?](PHILOSOPHY.md)**
 
+[开发方向与离线验收](checkpoints/2026-12-29-trigger-directions.md) · [Roadmap and shared scenario](../ROADMAP.md)
+
 先看同一个方块的三种画面，再想想一个每秒观察十次、每次要等 300 毫秒才有答案的智能体应该怎么办。读完可以沿下面四个实验进入源码。它们分别验证设计中的一个条件，使用本地合成输入或脚本化模型。
 
 Start with the moving square. Then try the four experiments below from the repository root. They use synthetic inputs or a scripted model. No provider key is needed. Most module references are in Chinese.

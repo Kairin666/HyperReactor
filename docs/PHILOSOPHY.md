@@ -2,6 +2,8 @@
 
 [中文设计缘起与取舍](DESIGN-COMPASS.md) · [Run the examples](../README.md) · [Ring profiles](RINGS.md)
 
+The [roadmap](../ROADMAP.md) applies these principles to browser choice, desktop input, audiovisual streams and local specialists. When a sensor or executor changes, check the same Trigger for permissions, freshness, cancellation and receipts.
+
 HyperReactor started with a question about video. If a model accepts images, can we give it a sequence of stills and expect it to understand motion?
 
 Suppose it can. Ask it to catch a moving square. It can describe every frame perfectly and still miss. By the time it answers, the square has moved.

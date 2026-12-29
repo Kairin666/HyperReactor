@@ -2,6 +2,8 @@
 
 Read [the design principles](docs/PHILOSOPHY.md) or [中文设计原则](docs/DESIGN-COMPASS.md), then the module reference and relevant tests. The Rust host is the runtime entry point. A roadmap item is a hypothesis or intention until there is implementation evidence.
 
+For current priorities see the [roadmap](ROADMAP.md) and [中文方向与验收](docs/checkpoints/2026-12-29-trigger-directions.md). Check active branches and pull requests before taking on a shared interface. Identify a caller, a rejection case and an independent task that must keep running.
+
 ## Decide at the right scope
 
 - Proceed with local, reversible changes when the public contract is clear. Add a focused test and explain the tradeoff.
