@@ -206,22 +206,30 @@ is not retracted. Its model tool events are ignored and only text returns to the
 so later physical steps still face these gates. LLM assembly takes minima of its own
 images and any inherited bounds; after merging it refreshes the caller twin used by model
 intents. An expired model `macro`/`define`/`publish` intent is refused with
-`stale_frame_evidence` before invocation or publication. A plain physical raw model
-effect (Functions/Compact/Symbols) whose evidence generation has already moved is
-likewise refused with `stale_frame_evidence` in `effect_intent` before permission checks,
-dependency parking or kernel enqueue (and emits no `effect.queued`). By contrast, a
-plain raw effect that is only time-expired while its generation has not moved is not
-refused at intent time: it reaches the kernel/Tools queue, emits `effect.queued`, and is
-settled as `Stale` before dispatch/reserve, emitting `effect.rejected` with reason
-`stale before dispatch: the effect missed its freshness window` and preserving the
+`stale_frame_evidence` by `macro_host::handle_intent`'s own live-evidence gate before
+invocation or publication; these intents do not go through `start_call`. A plain
+physical raw model effect (Functions/Compact/Symbols) whose recorded or inherited
+evidence generation is `Some(g)` with `g != host.scene().generation` is likewise
+refused with `stale_frame_evidence` in `effect_intent` before permission checks,
+dependency parking or kernel enqueue (and emits no `effect.queued`). When that
+generation is `None` or equals the current `scene.generation`, a merely time-expired
+raw effect does not trigger this top-level refusal. One that passes the other ordinary
+checks (including allowed-action, action-budget, dependency, translation and codec
+checks) and is actually admitted at the kernel/Tools enqueue emits `effect.queued`;
+when kernel reserve/final dispatch validates it with `now >= deadline`, it settles as
+`Stale` and emits `effect.rejected` with reason
+`stale before dispatch: the effect missed its freshness window`, preserving the
 round's `stale_actions`, timeline and ledger accounting; it never dispatches or acts.
-Selector effects (`Any`/`Track`) still take the complete live-evidence gate through
+Other earlier refusals (such as a disallowed action or exhausted action budget),
+dependency parking, cancellation or existing settlement paths can still decide an
+effect first: not every time-expired raw effect is necessarily queued or settled as
+Stale. Selector effects (`Any`/`Track`) still take the complete live-evidence gate through
 `with_turn`, `tool_effect` and `start_call`, so an expired selector is refused before
 its call is created whether time or generation has expired. Output-only delivery and
 explicit KeyUp cleanup keep their existing checks rather than acquiring this new refusal.
 A grandchild inherits through its own call or signal, taking minima only:
-it can neither revive an older ancestor's provenance nor extend it with a later frame. These new gates only apply to turns that
-actually carry frame evidence; validity alone on an evidence-free LLM or Macro turn
+it can neither revive an older ancestor's provenance nor extend it with a later frame.
+These new gates only apply to turns that actually carry frame evidence; validity alone on an evidence-free LLM or Macro turn
 still follows its prior call/signal/effect path and is not labelled `stale_frame_evidence`.
 Evidence-free Programs and periodic RPC/model paths remain unchanged. A replacement of
 a change-frame sample within the same scene generation is not itself a generation move;

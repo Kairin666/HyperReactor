@@ -471,19 +471,26 @@ fn effect_intent(
 ) {
     // Plain raw device effects from model protocols (Functions tool chunks and
     // Compact/Symbol deltas) are outbound actions. The refreshed caller twin
-    // carries the model's own image evidence and any inherited minima/generation.
-    // If its scene generation has already moved, refuse before action
-    // allow-checks, dependency parking or kernel enqueue: the effect cannot
-    // enter a successor scene. A plainly time-expired raw effect that reaches
-    // the kernel enqueue path below stays on the normal kernel path, which
-    // queues it and settles it as Stale with the round's rejection event and
-    // stale-action accounting. Selector effects instead leave through with_turn,
-    // tool_effect and start_call, whose live-evidence gate still refuses them
-    // before a call is created when time or generation has expired; model
-    // macro/define/publish calls keep that start_call gate too. Output-only
-    // delivery and explicit KeyUp cleanup keep their own existing checks, as in
-    // the kernel expiry rule; validity alone on an evidence-free model round
-    // keeps its prior path.
+    // carries the model's own image evidence and any inherited minima.
+    // If it records an evidence generation Some(g) that differs from the
+    // current scene.generation, refuse before action allow-checks, dependency
+    // parking or kernel enqueue: the effect cannot enter a successor scene.
+    // Evidence whose evidence_generation() is None does not trigger this top
+    // gate, even after the scene moves; the ordinary checks below still apply.
+    // A plainly time-expired raw effect that passes the ordinary preceding
+    // checks and is admitted at the kernel enqueue path below stays on the
+    // normal kernel path: it is queued and, when reserve/final dispatch sees
+    // now >= its deadline, settles as Stale with the round's rejection event
+    // and stale-action accounting. Other earlier refusals, dependency parking,
+    // cancellation or existing settlement paths can still decide it first.
+    // Selector effects instead leave through with_turn, tool_effect and
+    // start_call, whose live-evidence gate still refuses them before a call is
+    // created when time or generation has expired. Model macro/define/publish
+    // intents do not use start_call: macro_host::handle_intent has its own
+    // live-evidence gate that refuses them before publication or invocation.
+    // Output-only delivery and explicit KeyUp cleanup keep their own existing
+    // checks, as in the kernel expiry rule; validity alone on an evidence-free
+    // model round keeps its prior path.
     let cleanup = matches!(effect.op, Op::Speak | Op::Display | Op::Announce | Op::Capture | Op::KeyUp);
     let generation_moved = round
         .caller_twin
