@@ -61,7 +61,11 @@ cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.
 
 两个候选与数据均预先固定。这个例子验证 Harness 的评估和撤回流程，持续改进仍需独立任务、候选生成与多轮复验。
 
-运行 `cargo test --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example evaluate_program_routes` 复验失败路径。候选在评分或确认时失败，评分器会在调用结算后按试用版本撤销候选，并另发一次调用核对原程序。失败的试用不出分。若原程序的确认也失败，示例报告恢复未确认。超时或程序线程尚未退出时，示例结束这次试用，不继续切换路由。
+运行 `cargo test --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example evaluate_program_routes` 复验失败路径。候选在评分或确认时失败，评分器会在调用结算后按试用版本撤销候选，并在额度允许时另发一次调用核对原程序。失败的试用不出分。若原程序的确认也失败，示例报告恢复未确认。超时或程序线程尚未退出时，示例结束这次试用，不继续切换路由。
+
+可在上面的 `cargo run` 命令末尾追加 `-- --max-calls 33`。两轮共享额度，Ring1 的一次测量请求获准后计一次，包含确认和下游失败。一次成功测量会启动 Ring1 和 Ring2 各一次。此额度只约束本例的测量次数，不估算模型费用、算力或执行时间。每轮至少需要 10 次余额才能开始，覆盖 8 次基线、至少 1 次候选和 1 次确认。评分开始前还会核对当前程序和配置版本，并为回滚预留版本号。
+
+额度为 33 时，第一轮用去 17 次，第二轮评分中断，最后一次测量确认已恢复原程序。预期只输出第一轮评分，标准错误显示 `measurements=33 limit=33` 和 `BudgetRestored { revision: 5 }`，进程以非零状态结束。改为 34 可完成两轮。若候选确认失败且用完最后一次额度，评分器恢复配置并报告 `RestoreUnconfirmed`，不会超额调用。
 
 ### 离线复验长任务与可选实时层
 
