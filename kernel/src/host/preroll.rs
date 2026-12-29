@@ -1074,8 +1074,8 @@ pub struct PreRoll {
     /// Last frame id issued before the current host scene generation.
     /// The device epoch may stay the same across a viewport change.
     invalidated_through: u64,
-    /// Every stored frame, shared. The timeline owns a copy; programs and
-    /// encoder jobs only clone the pointer.
+    /// Frames by id. Each entry shares its immutable allocation with the
+    /// timeline and any readers of that capture.
     shared: HashMap<u64, Arc<StoredFrame>>,
     /// Newest ordinary capture eligible for the program publisher. Watcher
     /// samples share the timeline but never enter this slot.
@@ -2585,8 +2585,8 @@ impl PreRoll {
             scene: scene.epoch,
             geometry: report.region,
         };
-        let shared = Arc::new(frame.clone());
-        match self.timeline.push(frame) {
+        let shared = Arc::new(frame);
+        match self.timeline.push_shared(Arc::clone(&shared)) {
             timeline::PushOutcome::Stored { evicted } => {
                 self.shared.insert(id, shared.clone());
                 self.reported.insert(id, report);
@@ -2701,10 +2701,8 @@ impl PreRoll {
             scene: scene.epoch,
             geometry: label,
         };
-        // One copy into the timeline (its API owns frames); everything else
-        // shares the pointer.
-        let shared = Arc::new(frame.clone());
-        match self.timeline.push(frame) {
+        let shared = Arc::new(frame);
+        match self.timeline.push_shared(Arc::clone(&shared)) {
             timeline::PushOutcome::Stored { evicted } => {
                 self.shared.insert(id, shared.clone());
                 // Replies can arrive out of order. Keep the same ordering as
@@ -3897,6 +3895,48 @@ fn physical(pixels: u32, dpr: f64) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_timeline_shares_one_private_frame_without_pinning_old_snapshots() {
+        let mut preroll = PreRoll::default();
+        preroll.timeline = Timeline::new(4, 10);
+        let scene = SceneState {
+            viewport: Some(crate::host::scene::Viewport { w: 1, h: 1, dpr: 1.0 }),
+            ..SceneState::default()
+        };
+        let roi = Roi::new(0, 0, 1, 1).unwrap();
+        let store = |preroll: &mut PreRoll, at, byte| {
+            let reply = CaptureReply {
+                frame: adapter::Frame { w: 1, h: 1, format: "raw".into(), bytes: vec![byte; 4] },
+                geometry: None,
+                started_us: at,
+                finished_us: at,
+            };
+            preroll.store_watcher_frame(&reply, roi, AdapterScale::Device, &scene, at)
+        };
+        let (first, _) = store(&mut preroll, 1, 7).unwrap();
+        let stored = preroll.timeline.get(first.id).unwrap();
+        assert!(std::ptr::eq(stored, first.as_ref()));
+        assert!(Arc::ptr_eq(&first, &preroll.shared[&first.id]));
+        assert!(preroll.timeline.pin(first.id));
+        assert!(preroll.timeline.expire(12).is_empty());
+        assert!(store(&mut preroll, 12, 8).is_err());
+        assert!(preroll.timeline.unpin(first.id));
+        let (next, _) = store(&mut preroll, 13, 9).unwrap();
+        assert_eq!(preroll.timeline.stats().bytes, 4);
+        assert_eq!(preroll.timeline.stats().evicted, 1);
+        assert_eq!(preroll.timeline.stats().dropped, 1);
+        assert!(preroll.timeline.get(first.id).is_none());
+        assert_eq!(first.pixels, [7; 4]);
+        let retired = Arc::downgrade(&first);
+        drop(first);
+        assert!(retired.upgrade().is_none());
+        assert_eq!(preroll.timeline.expire(24), [next.id]);
+        assert_eq!(preroll.timeline.stats().bytes, 0);
+        assert_eq!(next.pixels, [9; 4]);
+        preroll.publish_latest_in_scene(scene.generation);
+        assert!(preroll.frames.latest().is_none());
+    }
 
     fn feed(formats: &[&str]) -> ContractFeed {
         ContractFeed {
