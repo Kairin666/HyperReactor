@@ -2211,7 +2211,7 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let after = log.lock().unwrap().clone();
-    assert_eq!(after.iter().filter(|line| line == "wait:release:cancelled=false").count(), 2, "the pre-deadline first-step children really ran and returned: {after:?}");
+    assert_eq!(after.iter().filter(|line| line.as_str() == "wait:release:cancelled=false").count(), 2, "the pre-deadline first-step children really ran and returned: {after:?}");
     assert!(!after.iter().any(|line| line == "target:ran"), "neither Macro call nor Macro signal reached the fresh target after D: {after:?}");
     assert!(target_status.lock().unwrap().is_empty(), "the fresh target recorded no action status: {:?}", target_status.lock().unwrap());
     assert_eq!(rig.host.kernel().state(q_signal).map_or(0, |state| state.fires()), 0, "the named signal subscriber never ran");
