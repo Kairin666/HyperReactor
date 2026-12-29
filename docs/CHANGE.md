@@ -193,12 +193,18 @@ Before the deadline, every plain call and signal from an evidence-bearing turn c
 the same minima through every Target kind: Program, Function and Kernel builtin children
 receive the caller's earliest evidence anchor, absolute action deadline and issued
 generation before `dispatch_turn` starts, and Macro or LLM turns retain and relay those
-values instead of laundering or overwriting them. Macro's program and signal steps check
-the inherited deadline and current scene generation before kernel delivery or any effect.
-LLM assembly takes minima of its own images and any inherited bounds; after merging it
-refreshes the caller twin used by model intents. An expired model `macro`/`define`/
-`publish` intent is refused with `stale_frame_evidence` before invocation or publication,
-and Macro effect steps check the same evidence predicate. A grandchild inherits through
+values instead of laundering or overwriting them. Macro's program, signal, effect and
+model steps check the inherited deadline and current scene generation before kernel
+delivery, any device effect or starting external inference. A pending Macro model step
+is checked again before admission actually starts its transport; inference already sent
+is not retracted. Its model tool events are ignored and only text returns to the runner,
+so later physical steps still face these gates. LLM assembly takes minima of its own
+images and any inherited bounds; after merging it refreshes the caller twin used by model
+intents. An expired model `macro`/`define`/`publish` intent is refused with
+`stale_frame_evidence` before invocation or publication, and stale physical raw model
+effects (Functions/Compact/Symbols or selector) are refused before permission checks,
+dependency parking or kernel enqueue. Output-only delivery and explicit KeyUp cleanup
+keep their existing checks rather than acquiring this new refusal. A grandchild inherits through
 its own call or signal, taking minima only: it can neither revive an older ancestor's
 provenance nor extend it with a later frame. These new gates only apply to turns that
 actually carry frame evidence; validity alone on an evidence-free LLM or Macro turn
@@ -209,11 +215,19 @@ the absolute captured deadline still bounds all outbound egress.
 
 When the host detects a new scene generation, it expires program input and local
 Macro/LLM effect rounds carrying an inherited generation that are still waiting for
-dispatch; queued Macro effects expire even though their target is not a Program. A
-program that read the old change sample also gets `Stale` for new input based on that
-invocation, even if the page returns to its previous URL. A DOM revision alone does
-not change the generation. In-flight actions keep their actual receipts. Output and
-explicit key or button releases keep their existing checks.
+dispatch; queued Macro effects expire even though their target is not a Program. An
+ordinary LLM model stream is not a local effect round: if it carries inherited generation,
+each Waiting physical tool call in its open round expires individually (Output-only and
+explicit release calls stay exempt; calls enqueued later inherit the same rule). The
+stream's time deadline, open lifecycle and already Running/Success receipts are not
+rewritten by that per-call expiry, and the stale call settles as rejected rather than
+applied. Physical raw LLM effects emitted only after the move are refused by the host
+before enqueue; Output-only and explicit release calls remain subject to their existing
+checks instead. A program that read the old change sample also gets `Stale` for new input based
+on that invocation, even if the page returns to its previous URL. A DOM revision alone
+does not change the generation. In-flight physical actions keep their actual receipts;
+already-sent inference is not retracted. Output and explicit key or button releases keep
+their existing checks.
 
 Ordinary captures continue to supply `latest_frame()`. Watcher samples remain in the
 bounded media timeline and never replace the program publisher. A program that needs

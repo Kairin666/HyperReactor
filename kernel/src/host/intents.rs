@@ -469,6 +469,22 @@ fn effect_intent(
     effect: &Effect,
     now: u64,
 ) {
+    // Raw device effects from any model protocol (Functions tool chunks,
+    // Compact/Symbol deltas, including selectors) are outbound actions. The
+    // refreshed caller twin carries the model's own image evidence and any
+    // inherited minima/generation. Once that evidence is stale, refuse before
+    // action allow-checks, dependency parking or kernel enqueue. Output-only
+    // delivery and explicit KeyUp cleanup keep their own existing checks, as
+    // in the kernel expiry rule, and validity alone on a frame-evidence-free
+    // model round keeps its prior path.
+    let cleanup = matches!(effect.op, Op::Speak | Op::Display | Op::Announce | Op::Capture | Op::KeyUp);
+    if !cleanup
+        && round.caller_twin.has_frame_evidence()
+        && !host.turn_frame_evidence_live(&round.caller_twin, now)
+    {
+        round.refuse(queued, "stale_frame_evidence");
+        return;
+    }
     let config = round.config.clone();
     if let Some(config) = config.as_deref() {
         if !allowed_action(&config.output.actions, effect) {
