@@ -70,6 +70,16 @@ Windows、Linux、x86、Arm 分开记录操作系统、目标架构、工具链�
 
 测量冷启动、动态画面、未命中、轻重混跑、慢采集和过载。分段记录触发、组装、首 token、首个可执行动作、派发、确认和整轮清理。看各类任务的完成量、最长等待、撤销、尾延迟、失败和归档成本。固定八图的受控 P99 低于 1 ms 仍是研究目标，计入序列化和完成成本。采样要求见[路线图](../../ROADMAP.md#portability-and-performance)。
 
+### 离线测量程序动作和清理
+
+从仓库根目录运行[程序输入示例](../../kernel/examples/bench_program_input.rs)。末尾数字是每组的采样次数。三组分别模拟正常执行、设备拒绝和动作在途时撤销。每次采样使用新宿主、合成场景和记录设备。
+
+```sh
+cargo run --offline --locked --release --all-features --manifest-path kernel/Cargo.toml --example bench_program_input -- 20
+```
+
+输出为 JSONL。先检查每组 `summary.unmatched` 为零，再按 `arm` 分组查看样本。预期的拒绝和撤销也要核对终态。计时从投递前开始，单位为微秒。比较 `us.send`、`us.receipt` 和 `us.drained` 可以区分设备派发、动作结算和清理。若 `release_pending_at_idle` 为真，首次空闲时仍未收到释放回执。清理计时包含必要的释放确认，归档写入可能仍在进行。跨平台复测时保留首行的构建与轮询参数。
+
 ## 离线复核
 
 在仓库根目录运行，首次需备好 Rust 依赖。各组分别验证并行安全、上下文编辑、程序执行、图像和音频边界。使用本地合成输入，无需真实账号或桌面输入。
