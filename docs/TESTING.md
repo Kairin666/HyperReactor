@@ -9,11 +9,82 @@ Run these commands from the repository root. Use a recent Rust toolchain, a C/C+
 | `npm test` | Library, contract, model rounds, streaming, input, transport, concurrent archive selection and checkpoint recovery | Each active suite passes |
 | `npm run test:resident` | Release host processes with local model and device fixtures | 11 active cases. Browser cases are marked ignored |
 | `npm run test:ring2` | Local Chrome page and one streaming action | `panel_applied_before_completion=true` |
-| `npm run test:browser` | All ignored browser cases from both Chrome modules | 14 cases including pixel-only canvas changes and active vision |
+| `npm run test:browser` | All ignored browser cases from both Chrome modules | 15 cases including pixel-only canvas changes, physical edge mapping and active vision |
 
 The browser checks require Google Chrome. They use an isolated test page. Some cases send keyboard or pointer input to the browser fixture. Keep the default headless mode during other work. Do not pass private paths or real API keys.
 
+Set `HRT_TEST_CHANNEL=msedge` to run the same page and cases against the installed Microsoft Edge instead of the default Chrome channel (in PowerShell, set `$env:HRT_TEST_CHANNEL='msedge'` first):
+
+```sh
+HRT_TEST_CHANNEL=msedge node --test browser/adapter.test.mjs
+HRT_TEST_CHANNEL=msedge npm run test:browser
+```
+
+The adapter's `hello.caps.engine` reports the requested channel and the product and version of the engine that actually launched. The Node adapter suite is not part of `npm test`; run it directly when changing `browser/adapter.mjs`.
+
+Set `HRT_TEST_VIEWPORT=1024x768` and `HRT_TEST_DEVICE_SCALE_FACTOR=1.5` to request a fixed viewport and display scale. The defaults are 1280x720 and factor 1. The saved `config.json` records the requested values. In PowerShell, try `$env:HRT_TEST_DEVICE_SCALE_FACTOR='1.5'; npm run test:browser -- receipt_and_next_frame_agree`.
+
+For `HRT_TEST_VIEWPORT=native`, leave `HRT_TEST_DEVICE_SCALE_FACTOR` unset. The browser reports its own viewport and scale. Run `node --test browser/adapter-viewport.test.mjs` to exercise both profile modes on an isolated blank page and check that an explicit scale conflicts with native mode.
+
 Run `npm run test:browser -- wave2_active_vision` to check the 1,500 ms evidence window. A fresh, ephemeral ROI permits one click and the next view shows the new page. A committed image from the previous 2,500 ms tick or a click delayed by 2,700 ms produces one stale rejection and no adapter action. Set `HRT_TEST_SLOW_VISION_CLICK=1` to hold the successful click round open for 2,700 ms after navigation and verify that the next dependent round waits for completion.
+
+## Cold start matrix
+
+A cold browser or adapter start, a nonzero host clock, a slow capture and a
+short validity window can each move a request across a deadline. The synthetic
+host tests pin each boundary with an injected clock; the Chrome fixtures add
+the real startup offset. Clock offsets are microseconds. Neither group needs a
+provider key or private data.
+
+| Axis | What it fixes | Synthetic host check | Expected signal |
+| --- | --- | --- | --- |
+| Nonzero clock: overdue periodic model trigger | First step at 6 s while `first_ms=100` | `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test candidate_source overdue_periodic_model_trigger` | The overdue Trigger does not fire or start a round before the initial candidate snapshot; after the snapshot is released, `candidate.published` precedes `trigger.fired`, one click applies, and no refusal or abort is recorded |
+| Missed deadline: bounded cold-start grace | Same overdue Trigger with `tools.candidates.timeout_ms=200` and no snapshot | `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test candidate_source the_periodic_cold_start_hold_is_bounded` | The hold releases at or after 200 ms without a snapshot; nothing is published and the periodic Trigger starts at most one round |
+| Capture delay: capture starts after the deadline | Held reply reported started 5 ms past the due instant | `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test host_preroll a_capture_that_starts_after_the_deadline` | The due instant is reported `LateCapture` (not a silent gap), captured once more, and the late frames stay for the next round; no frame in the block is captured after the deadline |
+| Missed deadline: late instant cannot be retried | Trigger stops firing before the late reply arrives | `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test host_preroll a_late_instant_that_cannot_be_captured_again` | No remedial capture; `FrameMissing` records the reason and `kept for the next round` |
+| Missed deadline: same-tick pre-roll reply is too late | Pre-roll reply held past the deadline | `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test host_preroll a_same_tick_pre_roll_reply_captured_after_the_deadline` | `RoundAborted` with `NoObservation`, no `FrameSelected`, the late capture reported missing, and no prepared image |
+| Frame age: decode and publication boundary | View clock advances across decode | `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test candidate_source decode` | A view over `max_age_ms` at publication is rejected `frame_expired` without touching the pool; an exact-limit publication reports its age and publishes; missing or future start times stay conservative; stop and issuer loss take priority |
+| Frame age: queued view limit | Missing or future start time in a queued view | `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test candidate_source a_missing_or_future_start_time_does_not_make_a_queued_view_fresh` | Rejected `frame_expired`; no view is created |
+| Frame age: action evidence at final dispatch | 300, 400 and 500 ms block limits around a 400 ms old image | `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test host_llm ttfa_evidence_age_is_rechecked_at_final_dispatch` | Below the limit the action dispatches and applies; at or above it the action is rejected `stale before dispatch` and never reaches the device |
+| Frame age: late vision accounting | Held capture times out and its reply arrives later | `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test candidate_source late_vision_capture` | Late success and failure are recorded as late observations, not silently dropped |
+
+The real Chrome fixtures exercise the startup offset as a configured clock:
+
+- `HRT_TEST_CHROME_CLOCK_START_US` sets `clock.start_us` for the five
+  `chrome` module cases. Their periodic trigger is registered with one period
+  after Chrome is ready, so the offset exercises validation and scheduling
+  without depending on machine speed.
+- `HRT_WAVE2_CLOCK_START_US` sets `clock.start_us` for the wave2 expiry case,
+  where the first round installs a finite expiry relative to the observed host
+  clock.
+- `HRT_TEST_SLOW_VISION_CLICK=1` holds a successful click round open for
+  2,700 ms and checks that the next dependent round waits instead of reusing
+  stale evidence.
+
+For example, with both offsets at 10 s (PowerShell):
+
+```powershell
+$env:HRT_TEST_CHROME_CLOCK_START_US = '10000000'
+$env:HRT_WAVE2_CLOCK_START_US = '10000000'
+try {
+  npm run test:browser
+} finally {
+  Remove-Item Env:HRT_TEST_CHROME_CLOCK_START_US
+  Remove-Item Env:HRT_WAVE2_CLOCK_START_US
+}
+```
+
+To run single cases instead:
+
+```sh
+HRT_TEST_CHROME_CLOCK_START_US=10000000 npm run test:browser -- receipt_and_next_frame_agree
+HRT_WAVE2_CLOCK_START_US=10000000 npm run test:browser -- wave2_expired_trigger
+HRT_TEST_SLOW_VISION_CLICK=1 npm run test:browser -- wave2_active_vision
+```
+
+On 2026-12-30 the full browser suite passed 15 cases on this branch with both
+offsets at 10000000 on installed Chrome (184 s, 0 failed), and the synthetic
+commands above passed with their expected boundaries.
 
 ## Focus a change
 

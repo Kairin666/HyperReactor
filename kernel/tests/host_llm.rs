@@ -202,6 +202,16 @@ impl Fixture {
 
     fn with_config(
         scripts: Vec<Vec<Step>>,
+        config: HostConfig,
+        device: RecordingDevice,
+    ) -> Self {
+        let mut fixture = Self::before_scene(scripts, config, device);
+        fixture.observe();
+        fixture
+    }
+
+    fn before_scene(
+        scripts: Vec<Vec<Step>>,
         mut config: HostConfig,
         device: RecordingDevice,
     ) -> Self {
@@ -222,17 +232,14 @@ impl Fixture {
                 clock: Arc::new(ManualClock::new(NOW)),
             },
         );
-        let mut fixture = Self {
+        // The initial scene reply is queued but the host has not folded it yet.
+        Self {
             host,
             device,
             output,
             transport,
             now: NOW,
-        };
-        // The host asks the device for the scene once before it has any work;
-        // the pump answers on its own thread.
-        fixture.observe();
-        fixture
+        }
     }
 
     /// A fixture whose transport is `transport`, driven by the test.
@@ -438,6 +445,69 @@ fn text(delta: &str) -> Step {
 
 fn fire(host: &mut Host, now: u64) -> usize {
     host.deliver(Event::External, now)
+}
+
+#[test]
+fn a_priority_mutation_ahead_of_the_first_scene_reply_refreshes_the_action_revision() {
+    use hyperreactor_kernel::adapter;
+
+    let device = RecordingDevice::default();
+    // Events have priority over replies in Device::poll. The first scene
+    // reply carries revision 1, but the next request will see revision 2.
+    device.push(adapter::DeviceMessage::Event(adapter::Event {
+        kind: adapter::EventKind::Other("mutation".into()),
+        epoch: Some(1),
+        revision: Some(2),
+        data: json!({"kind": "mutation"}),
+    }));
+    let mut fixture = Fixture::before_scene(
+        vec![vec![call("go", "move", r#"{"x":20,"y":30}"#), completed()]],
+        HostConfig::default(),
+        device,
+    );
+    let mut latest = hyperreactor_kernel::host::testing::scene("https://example.com/app", 1, 2);
+    latest.title = "fresh".into();
+    fixture.device.set_scene(latest);
+    fixture.observe();
+    let mut config = model(Protocol::Functions);
+    single_round(&mut config);
+    fixture.now += 500_000;
+    fixture.register(0, Ring::Reactor, config);
+    assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+    fixture.settle();
+    let acts = fixture.device.acts();
+    assert_eq!(acts.len(), 1);
+    assert_eq!((acts[0].epoch, acts[0].revision), (1, Some(2)));
+    assert_eq!(fixture.host.scene().title.as_deref(), Some("fresh"));
+}
+
+#[test]
+fn a_priority_navigation_cannot_revive_an_older_scene_or_poll_forever() {
+    use hyperreactor_kernel::adapter;
+
+    let device = RecordingDevice::new(hyperreactor_kernel::host::testing::scene(
+        "https://example.com/old", 1, 99,
+    ));
+    device.push(adapter::DeviceMessage::Event(adapter::Event {
+        kind: adapter::EventKind::Navigation,
+        epoch: Some(2),
+        revision: Some(1),
+        data: json!({"kind": "navigation", "cause": "script"}),
+    }));
+    let mut fixture = Fixture::before_scene(vec![], HostConfig::default(), device);
+    assert!(fixture.until(|f| f.host.bridge().outstanding() == 0));
+    let current = fixture.host.scene();
+    assert!(!current.observed);
+    assert_eq!((current.epoch, current.revision), (2, 1));
+    assert!(current.url.is_none());
+    let requests = fixture.device.requests();
+    assert_eq!(requests.iter().filter(|(_, req, _)| matches!(req, DeviceRequest::Scene)).count(), 2);
+    fixture.device.set_scene(hyperreactor_kernel::host::testing::scene(
+        "https://example.com/new", 2, 1,
+    ));
+    fixture.host.bridge_mut().request_scene(fixture.now).unwrap();
+    fixture.observe();
+    assert_eq!(fixture.host.scene().url.as_deref(), Some("https://example.com/new"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2158,6 +2228,8 @@ fn a_vetoed_final_check_sends_nothing() {
     assert!(fixture.events(&EventKind::EffectDispatched).is_empty());
     // A vetoed final check settles in the kernel, not on the device.
     assert!(fixture.receipts(handle).is_empty());
+    let timeline = &fixture.events(&EventKind::Other("round.timeline".into()))[0].data;
+    assert_eq!(timeline.get("receipt_us"), Some(&json!(null)));
 }
 
 #[test]
@@ -5763,6 +5835,75 @@ fn a_round_emits_its_stages_and_enters_a_latency_bucket() {
         1,
         "the round is bucketed"
     );
+}
+
+#[test]
+fn model_device_timeline_keeps_a_local_action_out_of_device_times() {
+    let mut f = Fixture::new(vec![vec![call("a", "display", r#"{"text":"local"}"#), completed()]]);
+    let mut config = model(Protocol::Functions);
+    single_round(&mut config);
+    f.register(0, Ring::Reactor, config);
+    assert_eq!(fire(&mut f.host, f.now), 1);
+    f.settle();
+    let applied = f.events(&EventKind::EffectApplied);
+    assert_eq!(applied.len(), 1);
+    assert!(f.events(&EventKind::EffectDispatched).is_empty());
+    let timeline = &f.events(&EventKind::Other("round.timeline".into()))[0].data;
+    assert_eq!(timeline["first_action_us"], applied[0].at_us);
+    for field in ["commit_start_us", "commit_end_us", "receipt_us"] {
+        assert_eq!(timeline.get(field), Some(&json!(null)), "{field}");
+    }
+}
+
+#[test]
+fn model_device_timeline_pairs_the_first_dispatch_with_its_own_late_receipt() {
+    for (reply, terminal) in [
+        (ActScript::applied(), EventKind::EffectApplied),
+        (ActScript::rejected("refused"), EventKind::EffectRejected),
+        (ActScript::uncertain("unknown"), EventKind::EffectUncertain),
+    ] {
+        let (mut f, transport) = manual_fixture();
+        f.device.hold_acts(true);
+        let mut config = model(Protocol::Functions);
+        single_round(&mut config);
+        f.register(0, Ring::Reactor, config);
+        assert_eq!(fire(&mut f.host, f.now), 1);
+        let sink = transport.sink(0);
+        assert!(sink.send(TransportEvent::FunctionArgsDone {
+            call_id: "a".into(), name: "display".into(), arguments: r#"{"text":"local"}"#.into(),
+        }));
+        assert!(f.until(|f| !f.events(&EventKind::EffectApplied).is_empty()));
+        let local = f.events(&EventKind::EffectApplied)[0].at_us;
+        assert!(sink.send(sealed_click("b", 11)));
+        assert!(f.until(|f| !f.device.held_tickets().is_empty()));
+        let ticket = f.device.held_tickets()[0];
+        let sent = &f.events(&EventKind::EffectDispatched)[0];
+        assert_eq!(sent.data["ticket"], ticket.get());
+        assert!(local < sent.at_us);
+        // A concurrent capture on another resource completes before the click.
+        assert!(sink.send(TransportEvent::FunctionArgsDone {
+            call_id: "c".into(), name: "capture".into(), arguments: "{}".into(),
+        }));
+        assert!(sink.send(TransportEvent::Completed { usage: None }));
+        assert!(f.until(|f| f.events(&EventKind::EffectApplied).len() == 2));
+        let other = &f.events(&EventKind::EffectApplied)[1];
+        assert!(other.data["ticket"].is_u64());
+        assert_ne!(other.data["ticket"], ticket.get());
+        let pending = &f.host.llm_rounds()[0].timeline;
+        assert_eq!(pending.commit_start_us, Some(sent.at_us));
+        assert_eq!(pending.receipt_us, None);
+        assert_eq!(pending.commit_end_us, None);
+        assert!(f.device.answer_held(ticket, reply));
+        f.settle();
+        let end = f.events(&terminal).into_iter().find(|e| e.data["ticket"] == ticket.get()).unwrap();
+        assert!(other.at_us < end.at_us);
+        let timeline = &f.events(&EventKind::Other("round.timeline".into()))[0].data;
+        assert_eq!(timeline["first_action_us"], local);
+        assert_eq!(timeline["commit_start_us"], sent.at_us);
+        assert_eq!(timeline["receipt_us"], end.at_us);
+        let committed = (terminal != EventKind::EffectRejected).then_some(end.at_us);
+        assert_eq!(timeline["commit_end_us"], json!(committed));
+    }
 }
 
 #[test]

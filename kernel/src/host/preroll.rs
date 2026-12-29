@@ -65,6 +65,7 @@ const UNKNOWN_GEOMETRY: &str = "GeometryUnknown";
 const CAPTURE_FAILED: &str = "CaptureFailed";
 /// Reason of an instant whose capture reply never arrived.
 const CAPTURE_TIMEOUT: &str = "CaptureTimeout";
+const UNREPRESENTABLE_ROI: &str = "capture ROI cannot be represented in CSS pixels";
 /// How long after its deadline a missing capture reply is still awaited. A
 /// reply that has not arrived by then settles the instant as missing, so one
 /// lost reply cannot starve the whole window.
@@ -1070,8 +1071,11 @@ pub struct PreRoll {
     /// with the host, never by a step, an emergency stop or a scene change.
     pool_joined: Arc<AtomicUsize>,
     next_frame: u64,
-    /// Every stored frame, shared. The timeline owns a copy; programs and
-    /// encoder jobs only clone the pointer.
+    /// Last frame id issued before the current host scene generation.
+    /// The device epoch may stay the same across a viewport change.
+    invalidated_through: u64,
+    /// Frames by id. Each entry shares its immutable allocation with the
+    /// timeline and any readers of that capture.
     shared: HashMap<u64, Arc<StoredFrame>>,
     /// Newest ordinary capture eligible for the program publisher. Watcher
     /// samples share the timeline but never enter this slot.
@@ -1106,6 +1110,13 @@ pub struct PreRoll {
     ready_readers: HashSet<Handle>,
     /// The next sampling instant of every continuous feed stream.
     live_due: HashMap<LiveKey, u64>,
+    /// The physical region the device reported for the newest accepted frame
+    /// of each continuous feed stream. An adapter snaps a capture request to
+    /// the device pixel grid, so this region can sit up to one device pixel
+    /// away from the requested ROI; live sampling matches the frames the
+    /// stream actually produced, just as prepared blocks sample the region
+    /// their own frames report.
+    live_region: HashMap<LiveKey, Roi>,
     /// The view reservation token whose plans are currently held, per Trigger.
     /// A token change drops every slot, snapshot, prepared block and ready block
     /// of the reserved `VIEW_FEED_ID` for that Trigger before re-planning.
@@ -1156,6 +1167,7 @@ impl PreRoll {
             prewarmed_unused: false,
             pool_joined: Arc::new(AtomicUsize::new(0)),
             next_frame: 0,
+            invalidated_through: 0,
             shared: HashMap::new(),
             latest: None,
             published: None,
@@ -1171,6 +1183,7 @@ impl PreRoll {
             ready: ReadyStore::new(ready_capacity),
             ready_readers: HashSet::new(),
             live_due: HashMap::new(),
+            live_region: HashMap::new(),
             view_seen: HashMap::new(),
             interactions: VecDeque::new(),
             last_pointer: None,
@@ -1208,6 +1221,7 @@ impl PreRoll {
         self.ready.invalidate(Invalidation::All);
         self.ready_readers.clear();
         self.live_due.clear();
+        self.live_region.clear();
         self.view_seen.clear();
         self.interactions.clear();
         self.last_pointer = None;
@@ -1263,6 +1277,18 @@ impl PreRoll {
                 keep
             })
             .collect();
+        self.live_region.retain(|key, _| {
+            let version_matches = host
+                .kernel()
+                .state(key.trigger)
+                .is_some_and(|state| state.version().get() == key.version);
+            let feed_known = key.feed == crate::prompt::VIEW_FEED_ID
+                || host
+                    .kernel()
+                    .config(key.trigger)
+                    .is_some_and(|config| config.capture.feeds.iter().any(|feed| feed.id == key.feed));
+            version_matches && feed_known
+        });
         let submitted = std::mem::take(&mut self.submitted);
         self.submitted = submitted
             .into_iter()
@@ -1466,6 +1492,8 @@ impl PreRoll {
         self.specs
             .retain(|key, _| !(key.trigger == trigger && key.feed == feed));
         self.live_due
+            .retain(|key, _| !(key.trigger == trigger && key.feed == feed));
+        self.live_region
             .retain(|key, _| !(key.trigger == trigger && key.feed == feed));
         let id: Arc<str> = Arc::from(feed_id.as_str());
         self.ready.invalidate(Invalidation::Feed { trigger, feed_id: id });
@@ -1876,11 +1904,28 @@ impl PreRoll {
         }
         for index in due {
             let slot = self.slots[index];
-            let expected = expected_region(slot.geometry, slot.scale, host.scene());
+            let Some((roi, expected)) = capture_region(slot.geometry, slot.scale, host.scene()) else {
+                // A null wire ROI means the entire viewport. A failed conversion
+                // must settle this instant without sending that broader request.
+                let current = &mut self.slots[index];
+                current.settled = true;
+                current.rearm = false;
+                current.failure = Some(UNREPRESENTABLE_ROI);
+                host.bus().emit(
+                    now,
+                    EventKind::FrameMissing,
+                    Some(slot.trigger),
+                    None,
+                    json!({
+                        "feed": slot.feed, "instant_us": slot.instant_us,
+                        "deadline_us": slot.deadline_us, "live": slot.live,
+                        "reason": UNREPRESENTABLE_ROI,
+                    }),
+                );
+                continue;
+            };
             let request = CaptureRequest {
-                roi: slot
-                    .geometry
-                    .and_then(|roi| host.scene().css_rect(roi)),
+                roi,
                 scale: slot.scale,
                 format: host.config().device.capture_format.clone(),
                 quality: host.config().device.capture_quality,
@@ -1888,7 +1933,7 @@ impl PreRoll {
             };
             let ticket = host.bridge_mut().request_capture(request, now);
             self.slots[index].ticket = Some(ticket);
-            self.slots[index].expected = expected;
+            self.slots[index].expected = Some(expected);
             self.slots[index].generation = host.scene().generation;
         }
         // Once every instant of an unsubmitted block has a capture ticket
@@ -1996,6 +2041,41 @@ impl PreRoll {
         if wanted { self.ensure_pool(); self.prewarmed_unused = true; }
     }
 
+    /// Retained history can contain frames from before a viewport change
+    /// even at the same device epoch. Keep fresh positions in a mixed window
+    /// and report every rejected position without publishing its timestamp.
+    fn current_frames(
+        &self,
+        selection: &timeline::Selection<'_>,
+        deadline: Option<u64>,
+        missing: &mut Vec<(String, String)>,
+    ) -> (Vec<Arc<StoredFrame>>, usize) {
+        let rejection = |frame: &StoredFrame| {
+            if frame.id <= self.invalidated_through {
+                Some("SceneChanged")
+            } else if deadline.is_some_and(|due| frame.captured_us > due) {
+                Some(LATE_CAPTURE)
+            } else {
+                None
+            }
+        };
+        let mut filled = 0;
+        for sample in &selection.samples {
+            if let Some(frame) = sample.frame {
+                if let Some(reason) = rejection(frame) {
+                    missing.push((format!("{:?}", sample.position), reason.to_owned()));
+                } else {
+                    filled += 1;
+                }
+            }
+        }
+        let frames = selection.frames.iter()
+            .filter(|frame| rejection(frame).is_none())
+            .filter_map(|frame| self.shared.get(&frame.id).cloned())
+            .collect();
+        (frames, filled)
+    }
+
     fn submit(&mut self, host: &Host, key: BlockKey, now: u64) {
         let feed_id = key.feed.to_string();
         if !host.kernel().permits(key.trigger, Rights::VIEW) {
@@ -2027,6 +2107,13 @@ impl PreRoll {
             .filter(|slot| block_of(slot) == key)
             .copied()
             .collect();
+        let scene = host.scene();
+        if slots.iter().all(|slot| {
+            slot.generation != scene.generation || slot.failure == Some(UNREPRESENTABLE_ROI)
+        }) {
+            self.skipped.insert(key);
+            return;
+        }
         // The kernel matches a frame to a feed by the region the frame carries,
         // so the block is sampled for the region its own frames carry: the one
         // the device reported, or the bucket of the frames it reported nothing
@@ -2034,10 +2121,14 @@ impl PreRoll {
         // candidate in the first place.
         let known = slots
             .iter()
+            .filter(|slot| slot.generation == scene.generation)
             .filter_map(|slot| slot.report)
             .map(|report| report.region)
             .next_back();
-        let unknown = slots.iter().filter_map(|slot| slot.unknown).next_back();
+        let unknown = slots.iter()
+            .filter(|slot| slot.generation == scene.generation)
+            .filter_map(|slot| slot.unknown)
+            .next_back();
         let (query, bucket) = match (known, unknown) {
             (Some(region), _) => (Some(region), false),
             (None, Some(label)) => (Some(label), true),
@@ -2062,14 +2153,6 @@ impl PreRoll {
         let selection = self
             .timeline
             .select_prepared(&spec, key.deadline_us, now);
-        // A frame captured after the deadline never serves an instant of this
-        // block, whatever the sampling says.
-        let late: HashSet<u64> = selection
-            .frames
-            .iter()
-            .filter(|frame| frame.captured_us > key.deadline_us)
-            .map(|frame| frame.id)
-            .collect();
         let mut missing: Vec<(String, String)> = selection
             .missing
             .iter()
@@ -2079,19 +2162,7 @@ impl PreRoll {
                 (format!("{:?}", entry.position), reason)
             })
             .collect();
-        for sample in &selection.samples {
-            if let Some(frame) = sample.frame
-                && late.contains(&frame.id)
-            {
-                missing.push((format!("{:?}", sample.position), LATE_CAPTURE.to_owned()));
-            }
-        }
-        let frames: Vec<Arc<StoredFrame>> = selection
-            .frames
-            .iter()
-            .filter(|frame| !late.contains(&frame.id))
-            .filter_map(|frame| self.shared.get(&frame.id).cloned())
-            .collect();
+        let (frames, filled) = self.current_frames(&selection, Some(key.deadline_us), &mut missing);
         // The block's geometry is the geometry its frames carry. One frame
         // without a device report makes the whole block unknown.
         let unknown_any = frames.iter().any(|frame| self.unknown.contains(&frame.id));
@@ -2129,11 +2200,6 @@ impl PreRoll {
         // positions: a selection only lists a Sample for a position that got
         // a frame, and reports every other position in `missing`.
         let planned = selection.samples.len() + selection.missing.len();
-        let filled = selection
-            .samples
-            .iter()
-            .filter(|sample| sample.frame.is_some())
-            .count();
         // A duplicate is a selected frame whose capture instant repeats an
         // earlier selected frame: a distinct id that is a duplicate sample of
         // the same moment. (The timeline never serves one id to two positions,
@@ -2148,13 +2214,7 @@ impl PreRoll {
             })
             .count();
         let complete = missing.is_empty() && !selection.truncated && filled == planned;
-        let frame_times_us: Vec<u64> = selection
-            .frames
-            .iter()
-            .zip(selection.actual_times.iter())
-            .filter(|(frame, _)| !late.contains(&frame.id))
-            .map(|(_, at)| *at)
-            .collect();
+        let frame_times_us = frames.iter().map(|frame| frame.captured_us).collect();
         let skipped_formats = Vec::new();
         let image_formats = Vec::new();
         host.bus().emit(
@@ -2329,13 +2389,8 @@ impl PreRoll {
             None => true,
         });
         let inside = match geometry {
-            Some(region) => snapped(
-                expected_of(
-                    snapshot.requested,
-                    dpr.unwrap_or(1.0),
-                    scale.unwrap_or(AdapterScale::Device),
-                ),
-                region,
+            Some(region) => matches_requested(
+                snapshot.requested, dpr.unwrap_or(1.0), scale.unwrap_or(AdapterScale::Device), region,
             ),
             None => true,
         };
@@ -2418,6 +2473,12 @@ impl PreRoll {
             interaction,
             quality: snapshot.spec.quality,
         });
+    }
+
+    /// Record the physical region the device reported for a frame accepted
+    /// for a live feed whose frames are stored outside the capture slots.
+    pub(crate) fn note_live_region(&mut self, trigger: Handle, version: u64, feed: u32, region: Roi) {
+        self.live_region.insert(LiveKey { trigger, version, feed }, region);
     }
 
     /// Store the frame of a capture reply. The frame's timestamp is the real
@@ -2524,8 +2585,8 @@ impl PreRoll {
             scene: scene.epoch,
             geometry: report.region,
         };
-        let shared = Arc::new(frame.clone());
-        match self.timeline.push(frame) {
+        let shared = Arc::new(frame);
+        match self.timeline.push_shared(Arc::clone(&shared)) {
             timeline::PushOutcome::Stored { evicted } => {
                 self.shared.insert(id, shared.clone());
                 self.reported.insert(id, report);
@@ -2570,6 +2631,24 @@ impl PreRoll {
                 None,
                 json!({"feed": slot.feed.to_string(), "reason": "scene changed"}),
             );
+            return;
+        }
+        // In-process devices can bypass the wire parser. Compare image
+        // dimensions here, before any CSS-to-device scaling or publication.
+        if reply.geometry.as_ref().is_some_and(|g| {
+            (g.width(), g.height()) != (reply.frame.w, reply.frame.h)
+        }) {
+            self.capture_failed(ticket, "capture image size disagrees with geometry", now, bus);
+            return;
+        }
+        // StoredFrame keeps the bytes and an encoded bit. Check the PNG
+        // label before that distinction is lost. Raw pixels can start with
+        // arbitrary bytes and never participate in format detection.
+        let format = reply.frame.format.as_str();
+        if format != "raw"
+            && (format == "png") != media::codec::has_png_signature(&reply.frame.bytes)
+        {
+            self.capture_failed(ticket, "capture format disagrees with PNG signature", now, bus);
             return;
         }
         self.last_ingest_us = Some(now);
@@ -2622,10 +2701,8 @@ impl PreRoll {
             scene: scene.epoch,
             geometry: label,
         };
-        // One copy into the timeline (its API owns frames); everything else
-        // shares the pointer.
-        let shared = Arc::new(frame.clone());
-        match self.timeline.push(frame) {
+        let shared = Arc::new(frame);
+        match self.timeline.push_shared(Arc::clone(&shared)) {
             timeline::PushOutcome::Stored { evicted } => {
                 self.shared.insert(id, shared.clone());
                 // Replies can arrive out of order. Keep the same ordering as
@@ -2686,6 +2763,15 @@ impl PreRoll {
         // give or take the snapping the adapter contract allows, never serves
         // the feed that asked for it.
         let inside = report.is_none_or(|report| snapped(slot.expected, report.region));
+        if slot.live
+            && inside
+            && let Some(report) = report
+        {
+            self.live_region.insert(
+                LiveKey { trigger: slot.trigger, version: slot.version, feed: slot.feed },
+                report.region,
+            );
+        }
         if let Some(report) = report
             && !inside
         {
@@ -2881,13 +2967,9 @@ impl PreRoll {
             match block.geometry {
                 Some(region)
                     if *expected == region
-                        || snapped(
-                            expected_of(
-                                Some(*expected),
-                                block.dpr.unwrap_or(1.0),
-                                block.scale.unwrap_or(AdapterScale::Device),
-                            ),
-                            region,
+                        || matches_requested(
+                            Some(*expected), block.dpr.unwrap_or(1.0),
+                            block.scale.unwrap_or(AdapterScale::Device), region,
                         ) => {}
                 Some(_) => {
                     self.prepared.remove(index);
@@ -2978,31 +3060,31 @@ impl PreRoll {
                 return None;
             }
         };
-        spec.roi = feed_geometry(feed).or(Some(viewport));
+        let live_key = LiveKey { trigger, version, feed: feed.id };
+        // The timeline may already hold pixels at the requested physical
+        // coordinates even though this scene cannot capture the region.
+        let requested = feed_geometry(feed).unwrap_or(viewport);
+        capture_region(Some(requested), adapter_scale(feed), scene)?;
+        spec.roi = self
+            .live_region
+            .get(&live_key)
+            .copied()
+            .or(Some(requested));
         let selection = self.timeline.select_at(&spec, anchor_us, now);
         let planned = selection.samples.len() + selection.missing.len();
-        let filled = selection
-            .samples
-            .iter()
-            .filter(|sample| sample.frame.is_some())
-            .count();
-        let missing: Vec<(String, String)> = selection
+        let mut missing: Vec<(String, String)> = selection
             .missing
             .iter()
             .map(|entry| (format!("{:?}", entry.position), format!("{:?}", entry.reason)))
             .collect();
-        let frame_times_us = selection.actual_times.clone();
-        let frames: Vec<Arc<StoredFrame>> = selection
-            .frames
-            .iter()
-            .filter_map(|frame| self.shared.get(&frame.id).cloned())
-            .collect();
+        let (frames, filled) = self.current_frames(&selection, None, &mut missing);
         if frames.is_empty() {
             // The round's assembly reports the missing feed once (frame.missing
             // from the model start); do not emit a second event for the same
             // feed here.
             return None;
         }
+        let frame_times_us = frames.iter().map(|frame| frame.captured_us).collect();
         let duplicates = frames
             .iter()
             .enumerate()
@@ -3180,6 +3262,12 @@ impl PreRoll {
 
     /// Drop everything prepared against an older scene generation.
     pub fn invalidate(&mut self, generation: u64, now: u64, bus: &EventBus) {
+        if generation != self.generation {
+            // Do not erase retained history or disturb frames already held by
+            // readers. Only subsequent selections need this new lower bound.
+            self.invalidated_through = self.next_frame;
+            self.live_region.clear();
+        }
         self.generation = generation;
         // The newest ordinary capture belonged to the previous scene. A new
         // capture under this generation is needed before it can be published
@@ -3685,13 +3773,17 @@ fn snapshot_of(
     })
 }
 
-/// The physical-pixel region a capture is expected to cover: the CSS rectangle
-/// the host sends, snapped to the device pixel grid the way
+/// Pair the outgoing CSS rectangle with the physical region expected after
+/// the device snaps it to the pixel grid the way
 /// `docs/COORDINATES.md` section 2 describes (`origin_dev = round(x·k)`, the
 /// frame as wide as the rectangle covers), with `k = dpr` at device scale and
 /// `k = 1` at CSS scale. `requested` is the physical-pixel region of the feed,
 /// or the viewport when the feed has none.
-fn expected_region(requested: Option<Roi>, scale: AdapterScale, scene: &SceneState) -> Option<Roi> {
+fn capture_region(
+    requested: Option<Roi>,
+    scale: AdapterScale,
+    scene: &SceneState,
+) -> Option<(Option<adapter::Rect>, Roi)> {
     let dpr = scene.dpr();
     let rect = match requested {
         Some(roi) => scene.css_rect(roi)?,
@@ -3705,7 +3797,14 @@ fn expected_region(requested: Option<Roi>, scale: AdapterScale, scene: &SceneSta
             }
         }
     };
-    expected_of_rect(rect, scale, dpr)
+    Some((requested.map(|_| rect), expected_of_rect(rect, scale, dpr)?))
+}
+
+// Only an omitted request is unconstrained. A named region that does not
+// convert to CSS must not turn into the wildcard accepted by snapped(None).
+fn matches_requested(requested: Option<Roi>, dpr: f64, scale: AdapterScale, reported: Roi) -> bool {
+    requested.is_none()
+        || expected_of(requested, dpr, scale).is_some_and(|region| snapped(Some(region), reported))
 }
 
 /// The same, for a region a reader names after the fact: it is turned into the
@@ -3796,6 +3895,48 @@ fn physical(pixels: u32, dpr: f64) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_timeline_shares_one_private_frame_without_pinning_old_snapshots() {
+        let mut preroll = PreRoll::default();
+        preroll.timeline = Timeline::new(4, 10);
+        let scene = SceneState {
+            viewport: Some(crate::host::scene::Viewport { w: 1, h: 1, dpr: 1.0 }),
+            ..SceneState::default()
+        };
+        let roi = Roi::new(0, 0, 1, 1).unwrap();
+        let store = |preroll: &mut PreRoll, at, byte| {
+            let reply = CaptureReply {
+                frame: adapter::Frame { w: 1, h: 1, format: "raw".into(), bytes: vec![byte; 4] },
+                geometry: None,
+                started_us: at,
+                finished_us: at,
+            };
+            preroll.store_watcher_frame(&reply, roi, AdapterScale::Device, &scene, at)
+        };
+        let (first, _) = store(&mut preroll, 1, 7).unwrap();
+        let stored = preroll.timeline.get(first.id).unwrap();
+        assert!(std::ptr::eq(stored, first.as_ref()));
+        assert!(Arc::ptr_eq(&first, &preroll.shared[&first.id]));
+        assert!(preroll.timeline.pin(first.id));
+        assert!(preroll.timeline.expire(12).is_empty());
+        assert!(store(&mut preroll, 12, 8).is_err());
+        assert!(preroll.timeline.unpin(first.id));
+        let (next, _) = store(&mut preroll, 13, 9).unwrap();
+        assert_eq!(preroll.timeline.stats().bytes, 4);
+        assert_eq!(preroll.timeline.stats().evicted, 1);
+        assert_eq!(preroll.timeline.stats().dropped, 1);
+        assert!(preroll.timeline.get(first.id).is_none());
+        assert_eq!(first.pixels, [7; 4]);
+        let retired = Arc::downgrade(&first);
+        drop(first);
+        assert!(retired.upgrade().is_none());
+        assert_eq!(preroll.timeline.expire(24), [next.id]);
+        assert_eq!(preroll.timeline.stats().bytes, 0);
+        assert_eq!(next.pixels, [9; 4]);
+        preroll.publish_latest_in_scene(scene.generation);
+        assert!(preroll.frames.latest().is_none());
+    }
 
     fn feed(formats: &[&str]) -> ContractFeed {
         ContractFeed {

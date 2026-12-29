@@ -137,8 +137,7 @@ pub struct BridgeStats {
     pub refused: u64,
     /// Receipts that could not settle their ticket.
     pub unsettled: u64,
-    /// Host-issued releases the device did not confirm (an error or a closed
-    /// stream before the reply arrived).
+    /// Host-issued releases rejected or still unconfirmed on device or host close.
     pub release_failed: u64,
 }
 
@@ -191,7 +190,9 @@ struct Pending {
     /// Set once this act has been named in a `cancel` request so two cleanup
     /// paths (stream cancel and round release) never withdraw it twice.
     cancelled: bool,
-
+    /// The model's commit interval follows one ticket even if a later
+    /// request settles first or the event log rolls over.
+    first_model_dispatch: bool,
 }
 
 /// Attribution of one effect a macro step submitted on its own kernel stream.
@@ -272,6 +273,8 @@ struct Refusal {
 struct LocalEffect {
     stream: Stream,
     input_owner: Option<RoundId>,
+    /// Only a dispatched adapter request can supply this disposition.
+    device: Option<DeviceOutcome>,
 }
 
 /// Direct callers use the bridge as the consumer. Producer requests must
@@ -299,7 +302,7 @@ pub struct DeviceBridge {
     /// Streams of local program effects the bridge collects once they settle.
     local: Vec<LocalEffect>,
     /// Settled local effects a caller has not taken yet.
-    settled: Vec<(Stream, Status)>,
+    settled: Vec<(Stream, Status, Option<DeviceOutcome>)>,
     /// Effect streams whose terminal receipt was an uncertain device outcome.
     /// A macro invocation consumes only its own stream's marker to set the
     /// per-invocation `uncertain` flag on the result it reports.
@@ -520,10 +523,17 @@ impl DeviceBridge {
         }
     }
 
-    /// Requests the bridge is waiting for.
+    /// In-flight effects. Cleanup receipts are tracked independently.
     pub fn pending(&self) -> usize {
         self.pending.len()
     }
+
+    /// Cleanup requests awaiting a receipt, including full releases at stop.
+    /// These do not keep a round or an effect ledger open.
+    pub fn pending_releases(&self) -> usize {
+        self.releases.len()
+    }
+
     /// Macro streams do not own the caller's kernel stream. Resolve the
     /// caller for checkpoint attribution only, never for device policy.
     pub(super) fn macro_effect_parent(&self, stream: Stream) -> Option<u64> {
@@ -543,9 +553,8 @@ impl DeviceBridge {
         ))
     }
 
-    /// Everything the bridge is waiting for, including the scene request and
-    /// the host's own captures. The device pump polls only while this is
-    /// greater than zero.
+    /// Work requiring active device polling, including the scene request and
+    /// host captures. Cleanup alone does not keep the fast pump running.
     pub fn outstanding(&self) -> usize {
         self.pending.len()
             + usize::from(self.scene_request.is_some())
@@ -640,7 +649,7 @@ impl DeviceBridge {
 
     fn track_effect(&mut self, stream: Stream, input_owner: Option<RoundId>) {
         if !self.local.iter().any(|entry| entry.stream == stream) {
-            self.local.push(LocalEffect { stream, input_owner });
+            self.local.push(LocalEffect { stream, input_owner, device: None });
         }
     }
 
@@ -837,9 +846,9 @@ impl DeviceBridge {
     ) -> Option<adapter::Ticket> {
         // None releases every held input of that kind. Preserve explicit
         // empty lists so a keys-only release never touches another round's
-        // buttons (and vice versa). Only estop requests both wildcards.
+        // buttons (and vice versa). Only whole-host stops use both wildcards.
         let all = keys.is_none() && buttons.is_none();
-        if all && purpose != "estop" {
+        if all && (round.is_some() || !matches!(purpose, "estop" | "shutdown")) {
             return None;
         }
         let ticket = self.device.send(
@@ -993,23 +1002,7 @@ impl DeviceBridge {
                     self.settle_leftovers(kernel, now, ctx);
                     // A release that was still outstanding can no longer be
                     // confirmed; record it as failed instead of assuming it.
-                    for release in std::mem::take(&mut self.releases) {
-                        self.stats.release_failed += 1;
-                        ctx.bus.emit(
-                            now,
-                            EventKind::Other("input.release_failed".to_owned()),
-                            None,
-                            release.round.map(RoundId::get),
-                            json!({
-                                "ticket": release.device.get(),
-                                "purpose": release.purpose,
-                                "reason": reason,
-                                "keys": release.keys,
-                                "buttons": release.buttons.iter().map(|b| mouse_button_name(*b)).collect::<Vec<_>>(),
-                                "all": release.all,
-                            }),
-                        );
-                    }
+                    self.abandon_releases(now, ctx.bus, &reason);
                     out.push(BridgeEvent::Closed { reason });
                 }
             }
@@ -1087,6 +1080,38 @@ impl DeviceBridge {
         if let Some(id) = round {
             self.cancel_pending_round(id);
         }
+        self.release_owned_inputs(round, now)
+    }
+
+    /// Retire physical holds when their target goes away, even if the
+    /// originating program, model or macro is still running. Only withdraw
+    /// unstarted holds. Other work and explicit lifts retain their receipts.
+    pub(super) fn release_scene_holds(&mut self, now: u64) {
+        let mut owners = std::collections::BTreeSet::new();
+        let mut tickets = Vec::new();
+        for pending in &mut self.pending {
+            if let Some(change) = &pending.input
+                && change.action == InputAction::Hold
+            {
+                owners.insert(change.owner);
+                if !pending.cancelled {
+                    pending.cancelled = true;
+                    tickets.push(pending.device);
+                }
+            }
+        }
+        if !tickets.is_empty() {
+            self.device.cancel(&tickets);
+        }
+        owners.extend(self.held.iter().chain(&self.deferred_releases).map(|(owner, _)| *owner));
+        for owner in owners {
+            // Keep each round's release receipt. None is the owner of
+            // unscoped inputs, never a wildcard for a device-wide release.
+            self.release_owned_inputs(owner, now);
+        }
+    }
+
+    fn release_owned_inputs(&mut self, round: Option<RoundId>, now: u64) -> usize {
         let mut inputs = Vec::new();
         for pending in &mut self.pending {
             if let Some(change) = &mut pending.input
@@ -1166,6 +1191,34 @@ impl DeviceBridge {
             )
             .is_some();
         usize::from(sent)
+    }
+
+    /// Final full release after the process has stopped accepting work.
+    /// Like an estop release, this must settle through a real device receipt.
+    pub fn release_all_for_shutdown(&mut self, now: u64) {
+        self.send_tracked_release(None, None, None, "shutdown", now);
+    }
+
+    /// The host or device closed without confirming these releases. A late
+    /// response cannot report success for an already terminal ticket.
+    pub(super) fn abandon_releases(&mut self, now: u64, bus: &EventBus, reason: &str) {
+        for release in std::mem::take(&mut self.releases) {
+            self.stats.release_failed += 1;
+            bus.emit(
+                now,
+                EventKind::Other("input.release_failed".to_owned()),
+                None,
+                release.round.map(RoundId::get),
+                json!({
+                    "ticket": release.device.get(),
+                    "purpose": release.purpose,
+                    "reason": reason,
+                    "keys": release.keys,
+                    "buttons": release.buttons.iter().map(|b| mouse_button_name(*b)).collect::<Vec<_>>(),
+                    "all": release.all,
+                }),
+            );
+        }
     }
 
     /// Emergency stop: the device stops starting actions and releases every
@@ -1300,19 +1353,22 @@ impl DeviceBridge {
                 };
                 (reply.status == ActStatus::Applied, event, Some(reply.detail.clone()))
             }
-            (_, ResponseBody::Capture(_)) => (true, EventKind::EffectApplied, None),
-            (_, ResponseBody::Release(_)) => (true, EventKind::EffectApplied, None),
+            // A matching ticket without an act receipt proves neither
+            // application nor rejection, even for a generic error envelope.
+            (PendingKind::Act, _) => (
+                false,
+                EventKind::EffectUncertain,
+                Some(match &response.body {
+                    ResponseBody::Failed(failure) => failure.message.clone(),
+                    _ => "no readable receipt".to_owned(),
+                }),
+            ),
+            (PendingKind::Capture, ResponseBody::Capture(_))
+            | (PendingKind::Release, ResponseBody::Release(_)) => (true, EventKind::EffectApplied, None),
             (_, ResponseBody::Failed(failure)) => (
                 false,
                 EventKind::EffectRejected,
                 Some(failure.message.clone()),
-            ),
-            // An act always answers with a receipt; anything else in its place
-            // leaves the effect unknown and is never replayed.
-            (PendingKind::Act, _) => (
-                false,
-                EventKind::EffectUncertain,
-                Some("no readable receipt".to_owned()),
             ),
             (_, _) => (
                 false,
@@ -1423,10 +1479,15 @@ impl DeviceBridge {
             self.settle_input(change, &event, now);
         }
         let local_stream = pending.kernel.stream();
-        let is_local = self.local.iter().any(|entry| entry.stream == local_stream);
-        if is_local
-            && matches!(event, EventKind::EffectApplied | EventKind::EffectRejected | EventKind::EffectUncertain)
-        {
+        let outcome = match event {
+            EventKind::EffectApplied => DeviceOutcome::Applied,
+            EventKind::EffectRejected => DeviceOutcome::Rejected,
+            _ => DeviceOutcome::Uncertain,
+        };
+        let local = self.local.iter_mut().find(|entry| entry.stream == local_stream);
+        let is_local = local.is_some();
+        if let Some(entry) = local {
+            entry.device = Some(outcome);
             self.local_events.push((local_stream, event.clone()));
         }
         if kernel.job_done(pending.kernel, success, now).is_err() {
@@ -1443,12 +1504,14 @@ impl DeviceBridge {
         {
             self.unknown_local.push(local_stream);
         }
-        let outcome = match event {
-            EventKind::EffectApplied => DeviceOutcome::Applied,
-            EventKind::EffectRejected => DeviceOutcome::Rejected,
-            _ => DeviceOutcome::Uncertain,
-        };
         if let Some(state) = pending.round.and_then(|id| ctx.rounds.get_mut(id)) {
+            if pending.first_model_dispatch {
+                state.timeline.receipt_us = Some(now);
+                // A rejection is a receipt but not a commit latency sample.
+                if event != EventKind::EffectRejected {
+                    state.timeline.commit_end_us = Some(now);
+                }
+            }
             if let Some(call) = state.function_effects.get_mut(&pending.effect_id) {
                 call.device = Some(outcome);
             }
@@ -1512,9 +1575,10 @@ impl DeviceBridge {
         now: u64,
     ) -> Vec<(Stream, Status)> {
         let mut settled = Vec::new();
-        self.local.retain(|LocalEffect { stream, .. }| match kernel.collect_local(*stream) {
+        self.local.retain(|LocalEffect { stream, device, .. }| match kernel.collect_local(*stream) {
             Ok(status) => {
                 settled.push((*stream, status));
+                self.settled.push((*stream, status, *device));
                 false
             }
             Err(tools::Error::Busy) => true,
@@ -1565,13 +1629,16 @@ impl DeviceBridge {
                 }
             }
         }
-        self.settled.extend(settled.iter().copied());
         settled
     }
 
     /// Take the settled local effects. A program runner uses this to tell a
     /// program that its effect reached a terminal state.
     pub fn take_settled(&mut self) -> Vec<(Stream, Status)> {
+        self.take_program_receipts().into_iter().map(|(stream, status, _)| (stream, status)).collect()
+    }
+
+    pub(super) fn take_program_receipts(&mut self) -> Vec<(Stream, Status, Option<DeviceOutcome>)> {
         std::mem::take(&mut self.settled)
     }
 }
@@ -1936,16 +2003,22 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
             };
             let input = match &job.action {
                 Action::HoldKey { code } => Some(track(Held::Key(key_name(*code)), InputAction::Hold)),
-                Action::HoldButton { button } => {
-                    Some(track(Held::Button(mouse_button(*button)), InputAction::Hold))
-                }
+                Action::HoldButton { button } => mouse_button(*button)
+                    .map(|b| track(Held::Button(b), InputAction::Hold)),
                 Action::KeyUp { code } => Some(track(Held::Key(key_name(*code)), InputAction::Release)),
-                Action::ButtonUp { button } => {
-                    Some(track(Held::Button(mouse_button(*button)), InputAction::Release))
-                }
+                Action::ButtonUp { button } => mouse_button(*button)
+                    .map(|b| track(Held::Button(b), InputAction::Release)),
                 _ => None,
             };
             let ticket = state.device.send(request, at);
+            let mut first_model_dispatch = false;
+            if model_round
+                && let Some(r) = round.and_then(|id| state.rounds.get_mut(id))
+                && r.timeline.commit_start_us.is_none()
+            {
+                r.timeline.commit_start_us = Some(at);
+                first_model_dispatch = true;
+            }
             state.pending.push(Pending {
                 device: ticket,
                 kernel: job.ticket,
@@ -1959,6 +2032,7 @@ fn submit(k: &Kernel, job: &Job, at: u64, mut state: SubmitState<'_>) -> Submiss
                 macro_origin: macro_origin.clone(),
                 input,
                 cancelled: false,
+                first_model_dispatch,
             });
             state.stats.dispatched += 1;
             *state.sent += 1;
@@ -2094,19 +2168,23 @@ fn translate(
 ) -> Translated {
     let dpr = scene.dpr();
     let epoch = scene.epoch;
-    let point = |x: i32, y: i32| Point {
-        x: f64::from(x) / dpr,
-        y: f64::from(y) / dpr,
+    let mut outside_viewport = false;
+    let mut point = |x: i32, y: i32| {
+        // Check the integer raster before conversion. When a dimension
+        // rounds down, even the first outside pixel can project inside CSS.
+        if scene.viewport.is_some() {
+            outside_viewport |= !scene.viewport_roi().is_some_and(|roi| {
+                let (w, h) = roi.dimensions();
+                x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h
+            });
+        }
+        Point { x: f64::from(x) / dpr, y: f64::from(y) / dpr }
     };
+    // Integer geometry describes the CSS cell containing the wire point.
+    // Nearest-integer rounding moves the last half pixel past the edge.
     let security_point = |x: i32, y: i32| security::Point {
-        x: (f64::from(x) / dpr).round() as i32,
-        y: (f64::from(y) / dpr).round() as i32,
-    };
-    let security_pair = |x: i32, y: i32, dpr: f64| {
-        (
-            (f64::from(x) / dpr).round() as i32,
-            (f64::from(y) / dpr).round() as i32,
-        )
+        x: (f64::from(x) / dpr).floor() as i32,
+        y: (f64::from(y) / dpr).floor() as i32,
     };
     let mut effect = EffectRequest::new(EffectOp::Click, scene.epoch, scene.revision);
     effect.scene_url = scene.url.clone();
@@ -2194,27 +2272,34 @@ fn translate(
                 ActOp::HoldKey.as_str(),
             )
         }
-        Action::HoldButton { button } => {
+        Action::HoldButton { button } | Action::ButtonUp { button } => {
+            let lift = matches!(action, Action::ButtonUp { .. });
+            // Only hold buttons that a scoped protocol release can name.
+            let Some(button) = mouse_button(*button) else {
+                return Translated {
+                    request: None,
+                    effect,
+                    op: if lift { "release" } else { ActOp::HoldButton.as_str() },
+                    refused: Some(format!("unsupported device button `{button:?}`")),
+                };
+            };
+            effect.button = Some(security_button(button));
+            if lift {
+                effect.op = EffectOp::Move;
+                return Translated {
+                    request: Some(DeviceRequest::Release(ReleaseRequest::buttons(&[button]))),
+                    effect,
+                    op: "release",
+                    refused: None,
+                };
+            }
             // A held button is a press at the current pointer position, so
             // the engine's element rules apply to it as they do to a click.
             effect.op = EffectOp::Click;
-            effect.button = Some(security_button(*button));
             (
-                ActRequest::new(ActOp::HoldButton, epoch).with_text(button_name(*button)),
+                ActRequest::new(ActOp::HoldButton, epoch).with_text(mouse_button_name(button)),
                 ActOp::HoldButton.as_str(),
             )
-        }
-        Action::ButtonUp { button } => {
-            effect.op = EffectOp::Move;
-            effect.button = Some(security_button(*button));
-            return Translated {
-                request: Some(DeviceRequest::Release(ReleaseRequest::buttons(&[
-                    mouse_button(*button),
-                ]))),
-                effect,
-                op: "release",
-                refused: None,
-            };
         }
         Action::FillAt { x, y, text } => {
             effect.op = EffectOp::Fill;
@@ -2262,7 +2347,8 @@ fn translate(
             // request carries both, so an approval binds to the whole action.
             effect.op = EffectOp::Drag;
             effect.at = Some(security_point(*to_x, *to_y));
-            effect.from = Some(security_pair(*from_x, *from_y, dpr));
+            let start = security_point(*from_x, *from_y);
+            effect.from = Some((start.x, start.y));
             (
                 ActRequest::new(ActOp::Drag, epoch)
                     .with_from(point(*from_x, *from_y))
@@ -2393,6 +2479,9 @@ fn translate(
             };
         }
     };
+    if outside_viewport && refused.is_none() {
+        refused = Some("point outside the physical viewport".to_owned());
+    }
     let mut act = act;
     act.ttl_ms = ttl_ms;
     Translated {
@@ -2464,16 +2553,6 @@ pub fn key_name(code: u8) -> String {
     named.to_owned()
 }
 
-fn button_name(button: Button) -> &'static str {
-    match button {
-        Button::Left => "left",
-        Button::Right => "right",
-        Button::Middle => "middle",
-        Button::X1 => "x1",
-        Button::X2 => "x2",
-    }
-}
-
 fn mouse_button_name(button: MouseButton) -> &'static str {
     match button {
         MouseButton::Left => "left",
@@ -2482,18 +2561,19 @@ fn mouse_button_name(button: MouseButton) -> &'static str {
     }
 }
 
-fn mouse_button(button: Button) -> MouseButton {
+fn mouse_button(button: Button) -> Option<MouseButton> {
     match button {
-        Button::Left => MouseButton::Left,
-        Button::Right => MouseButton::Right,
-        Button::Middle | Button::X1 | Button::X2 => MouseButton::Middle,
+        Button::Left => Some(MouseButton::Left),
+        Button::Right => Some(MouseButton::Right),
+        Button::Middle => Some(MouseButton::Middle),
+        Button::X1 | Button::X2 => None,
     }
 }
 
-fn security_button(button: Button) -> security::Button {
+fn security_button(button: MouseButton) -> security::Button {
     match button {
-        Button::Left => security::Button::Left,
-        Button::Right => security::Button::Right,
-        Button::Middle | Button::X1 | Button::X2 => security::Button::Middle,
+        MouseButton::Left => security::Button::Left,
+        MouseButton::Right => security::Button::Right,
+        MouseButton::Middle => security::Button::Middle,
     }
 }

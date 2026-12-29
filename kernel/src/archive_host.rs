@@ -1290,8 +1290,7 @@ impl ArchiveHost {
     /// its node. Use this for an initial prefix or a host-created root; round
     /// commits go through [`ArchiveHost::commit`] instead.
     pub fn save(&mut self, trigger: Option<Handle>, point: &Arc<CachePoint>) -> Result<i64, Error> {
-        let archive = self.archive.as_mut().ok_or(Error::NoArchive)?;
-        let id = archive.save(point).map_err(history_error)?;
+        let id = self.save_prefix(point)?;
         self.heads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1301,11 +1300,24 @@ impl ArchiveHost {
         Ok(id)
     }
 
+    /// Persist a recipe prefix without moving a Trigger's head or edit epoch.
+    pub(crate) fn save_prefix(&mut self, point: &Arc<CachePoint>) -> Result<i64, Error> {
+        self.archive.as_mut().ok_or(Error::NoArchive)?.save(point).map_err(history_error)
+    }
+
     /// Hand one committed round point to the asynchronous writer and map its
     /// Trigger to it. The call returns once the point is queued; its node
     /// becomes visible after [`ArchiveHost::await_writes`]. The queue is
     /// bounded by [`WRITE_QUEUE`]; a full queue refuses the point.
     pub fn commit(&self, trigger: Option<Handle>, point: Arc<CachePoint>) -> Result<(), Error> {
+        self.enqueue_commit(&point)?;
+        self.publish_commit(trigger, point);
+        Ok(())
+    }
+
+    /// A durable Host keeps the previous head until the point can also be
+    /// named by the Trigger recipes in the same checkpoint.
+    pub(crate) fn enqueue_commit(&self, point: &Arc<CachePoint>) -> Result<(), Error> {
         #[cfg(test)]
         if take_archive_handoff_failure() {
             return Err(Error::Rejected("injected archive handoff failure".into()));
@@ -1328,12 +1340,15 @@ impl ArchiveHost {
                 "at most the bounded channel plus one writer batch can stay unstamped"
             );
         }
+        Ok(())
+    }
+
+    pub(crate) fn publish_commit(&self, trigger: Option<Handle>, point: Arc<CachePoint>) {
         self.heads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(trigger, Head::Pending(point));
         self.bump_head_version(trigger);
-        Ok(())
     }
 
     fn bump_head_version(&self, trigger: Option<Handle>) {
@@ -1789,9 +1804,7 @@ impl ArchiveHost {
     /// visibility counter, which starts at zero on a reopened Host).
     pub fn durable_node_max(&self) -> Result<i64, Error> {
         let Some(archive) = self.archive.as_ref() else { return Ok(0); };
-        let rows = archive.select(&[], "SELECT COALESCE(MAX(id),0) AS v FROM checkpoints", &[])
-            .map_err(|e| Error::Rejected(format!("archive evidence query failed: {e:?}")))?;
-        Ok(rows.first().and_then(|row| row.first()).and_then(serde_json::Value::as_i64).unwrap_or(0))
+        archive.durable_node_max().map_err(history_error)
     }
 
     /// Whether the Trigger principal derived from `handle` and `ring` still

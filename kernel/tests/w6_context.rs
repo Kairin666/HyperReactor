@@ -7240,15 +7240,21 @@ fn public_archivehost_revoke_helpers_use_durable_intent() {
 #[test]
 fn model_round_bus_cursor_starts_at_round_begin_not_before_retained_history() {
     // Delayed response lets the test inspect the fresh model round before its stream event arrives.
-    let transport = DelayedTransport::new(vec![(150, vec![TransportEvent::TextDelta("fresh-after-history".to_owned()), completed()])]);
+    let transport = DelayedTransport::new(vec![(150, vec![
+        TransportEvent::TextDelta("fresh-after-history".to_owned()),
+        call("real", "click", r#"{"x":12,"y":8}"#),
+        completed(),
+    ])]);
     let mut config = HostConfig::default();
     config.security.policy = open_policy();
-    let trigger = text_trigger("history");
+    let mut trigger = text_trigger("history");
+    trigger.input.tools.tail = vec!["click".into()];
+    let device = Arc::new(RecordingDevice::default());
     let model_transport: Arc<dyn ModelTransport + Send + Sync> = Arc::new(transport.clone());
     let mut host = Host::new(
         config,
         HostDeps {
-            device: Arc::new(RecordingDevice::default()),
+            device: device.clone(),
             output: Arc::new(hyperreactor_kernel::host::testing::RecordingOutput::new()),
             model: Some(model_transport),
             bus: Default::default(),
@@ -7257,6 +7263,12 @@ fn model_round_bus_cursor_starts_at_round_begin_not_before_retained_history() {
             clock: Arc::new(ManualClock::new(NOW)),
         },
     );
+    for _ in 0..2_000 {
+        host.step(NOW);
+        if host.scene().observed { break; }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    assert!(host.scene().observed);
     let handle = host.register(0, Ring::Reactor, Rights::ALL, Arc::new(trigger), NOW).unwrap();
     // Old retained history from another round, including effect events that must not leak.
     const OLD_ROUND: u64 = 9_000_001;
@@ -7301,7 +7313,10 @@ fn model_round_bus_cursor_starts_at_round_begin_not_before_retained_history() {
     assert!(after_late.dispatched_effects.contains(&9101), "late post-creation dispatch enters the model round tracker");
     assert!(after_late.settled_effects.contains(&9101), "late post-creation receipt enters the model round tracker");
     assert_eq!(after_late.timeline.first_action_us, Some(now - 1_000), "post-creation dispatch reaches the model timeline");
-    assert_eq!(after_late.timeline.receipt_us, Some(now - 999), "post-creation receipt reaches the model timeline");
+    // The bus tracks these events, but no device ticket was sent or settled.
+    assert_eq!(after_late.timeline.commit_start_us, None);
+    assert_eq!(after_late.timeline.commit_end_us, None);
+    assert_eq!(after_late.timeline.receipt_us, None);
     assert!(dispatched_seq > start_seq && applied_seq > dispatched_seq);
     for _ in 0..20_000 {
         now += 1_000;
@@ -7316,5 +7331,14 @@ fn model_round_bus_cursor_starts_at_round_begin_not_before_retained_history() {
     assert!(own.iter().any(|event| event.kind == EventKind::EffectDispatched), "post-creation dispatch is observed");
     assert!(own.iter().any(|event| event.kind == EventKind::EffectApplied), "post-creation receipt is observed");
     assert!(own.iter().any(|event| event.kind == EventKind::RoundCommitted), "the round commits normally");
+    let sent = own.iter().find(|e| e.kind == EventKind::EffectDispatched && e.data["ticket"].is_u64()).unwrap();
+    let ticket = sent.data["ticket"].as_u64().unwrap();
+    assert!(device.requests().iter().any(|(id, _, at)| id.get() == ticket && *at == sent.at_us));
+    let applied = own.iter().find(|e| e.kind == EventKind::EffectApplied && e.data["ticket"] == ticket).unwrap();
+    let timeline = &own.iter().find(|e| e.kind.as_str() == "round.timeline").unwrap().data;
+    assert_eq!(timeline["first_action_us"], own.iter().find(|e| e.seq == dispatched_seq).unwrap().at_us);
+    assert_eq!(timeline["commit_start_us"], sent.at_us);
+    assert_eq!(timeline["commit_end_us"], applied.at_us);
+    assert_eq!(timeline["receipt_us"], applied.at_us);
     assert!(!host.bus().snapshot(history_seq).iter().any(|event| event.round == Some(round_id.get()) && event.kind == EventKind::Other("old.history".to_owned())), "old history never enters the round's events");
 }

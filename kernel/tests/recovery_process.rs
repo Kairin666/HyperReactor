@@ -346,3 +346,13 @@ fn real_child_mid_step_model_dispatch_crash_is_detected_from_write_ahead_and_not
 mod device_dispatch;
 #[path = "recovery_process/combined_winner_late.rs"]
 mod combined_winner_late;
+#[path = "recovery_process/combined_late_applied.rs"]
+mod combined_late_applied;
+#[path = "recovery_process/combined_conflict_commit.rs"]
+mod combined_conflict_commit;
+#[path = "recovery_process/combined_recovery_edges.rs"]
+mod combined_recovery_edges;
+#[path = "recovery_process/combined_program_pending.rs"]
+mod combined_program_pending;
+#[path = "recovery_process/combined_program_applied.rs"]
+mod combined_program_applied;

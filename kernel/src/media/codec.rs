@@ -1,7 +1,7 @@
 //! Optional frame codecs (feature gated). Owned by task T-V2.
 //!
 //! `StoredFrame.pixels` are tightly packed RGBA8 when `encoded` is false and
-//! encoded bytes (JPEG) when it is true. [`rgba8`] hides that difference: it
+//! encoded bytes (JPEG or PNG) when it is true. [`rgba8`] hides that difference: it
 //! borrows raw pixels and decodes encoded ones. Decoding and encoding need the
 //! `browser-host` feature; without it encoded frames report [`CodecError::Unsupported`].
 use std::borrow::Cow;
@@ -40,7 +40,61 @@ pub fn rgba8(frame: &StoredFrame) -> Result<Cow<'_, [u8]>, CodecError> {
             .then_some(Cow::Borrowed(frame.pixels.as_slice()))
             .ok_or(CodecError::InvalidPixels);
     }
+    #[cfg(feature = "browser-host")]
+    if has_png_signature(&frame.pixels) {
+        return decode_png(frame, expected).map(Cow::Owned);
+    }
     decode_jpeg(&frame.pixels, frame.width, frame.height).map(Cow::Owned)
+}
+
+pub(crate) fn has_png_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+/// Decode a single screenshot only when a consumer needs pixels. Bound both
+/// the decoder's scratch space and our output before allocating any rows.
+#[cfg(feature = "browser-host")]
+fn decode_png(frame: &StoredFrame, expected: usize) -> Result<Vec<u8>, CodecError> {
+    use png::{BitDepth, ColorType, Decoder, Limits, Transformations};
+
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    if expected > MAX_BYTES || frame.width.max(frame.height) > super::encode::MAX_DIMENSION {
+        return Err(CodecError::InvalidPixels);
+    }
+    let error = |e: png::DecodingError| CodecError::Decode(e.to_string());
+    let input = std::io::Cursor::new(&frame.pixels);
+    let mut decoder = Decoder::new_with_limits(input, Limits { bytes: MAX_BYTES });
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_transformations(Transformations::normalize_to_color8() | Transformations::ALPHA);
+    let header = decoder.read_header_info().map_err(error)?;
+    let declared = (frame.width, frame.height);
+    let decoded = (header.width, header.height);
+    if decoded != declared {
+        return Err(CodecError::Dimensions { declared, decoded });
+    }
+    let mut reader = decoder.read_info().map_err(error)?;
+    if reader.info().animation_control.is_some() || reader.info().frame_control.is_some() {
+        return Err(CodecError::Decode("animated PNG is not a capture".into()));
+    }
+    let mut pixels = vec![0; expected];
+    let info = reader.next_frame(&mut pixels).map_err(error)?;
+    reader.finish().map_err(error)?;
+    if (info.width, info.height) != declared || info.bit_depth != BitDepth::Eight {
+        return Err(CodecError::InvalidPixels);
+    }
+    match info.color_type {
+        ColorType::Rgba if info.buffer_size() == expected => {}
+        ColorType::GrayscaleAlpha if info.buffer_size() == expected / 2 => {
+            // Expand backwards in the same allocation, preserving transparency.
+            for i in (0..expected / 4).rev() {
+                let (gray, alpha) = (pixels[2 * i], pixels[2 * i + 1]);
+                pixels[4 * i..4 * i + 4].copy_from_slice(&[gray, gray, gray, alpha]);
+            }
+        }
+        _ => return Err(CodecError::InvalidPixels),
+    }
+    Ok(pixels)
 }
 
 /// View of a frame over pixels obtained from [`rgba8`].

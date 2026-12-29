@@ -26,9 +26,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// `CREATE_NO_WINDOW`: a device must not open a console window of its own.
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+mod windows;
 
 /// stderr lines kept for a failed start.
 const STDERR_TAIL: usize = 5;
@@ -177,6 +176,8 @@ struct Shared {
     changed: Condvar,
     clock: OnceLock<ClockSync>,
     options: StdioOptions,
+    #[cfg(windows)]
+    tree: windows::DeviceTree,
 }
 
 impl Shared {
@@ -223,6 +224,8 @@ impl Shared {
             reason: reason.to_owned(),
         });
         drop(state);
+        #[cfg(windows)]
+        self.tree.notify_close();
         self.changed.notify_all();
     }
 }
@@ -593,6 +596,13 @@ fn stderr_loop(shared: &Shared, stderr: std::process::ChildStderr) {
 /// Waits for the session to close, then lets the device exit on its own and
 /// kills it if it overstays `shutdown_timeout`.
 fn reaper_loop(shared: &Shared, child: &Mutex<Child>) {
+    // A helper may keep stdout open after the device exits. Observe the
+    // process separately and let the reader drain any final replies to EOF.
+    #[cfg(windows)]
+    if shared.tree.wait_for_exit_or_close().is_err() {
+        shared.close("waiting for the device to exit failed", false);
+    }
+    #[cfg(not(windows))]
     {
         let mut state = shared.lock();
         while state.closed.is_none() {
@@ -619,6 +629,8 @@ fn reaper_loop(shared: &Shared, child: &Mutex<Child>) {
         }
         thread::sleep(Duration::from_millis(5));
     }
+    #[cfg(windows)]
+    shared.tree.finish_helpers();
     shared.lock().reaped = true;
     shared.changed.notify_all();
 }
@@ -658,23 +670,30 @@ impl StdioAdapter {
         options: StdioOptions,
         now_us: u64,
     ) -> Result<Self, SpawnError> {
+        Self::spawn_command(Command::new(program).args(args), options, now_us)
+    }
+
+    /// Start a trusted adapter with the caller's working directory and
+    /// environment. The transport owns its pipes, startup and shutdown.
+    pub fn spawn_command(
+        command: &mut Command,
+        options: StdioOptions,
+        now_us: u64,
+    ) -> Result<Self, SpawnError> {
         let epoch = Instant::now();
-        let mut command = Command::new(program);
         command
-            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
+        let (mut child, tree) = windows::DeviceTree::spawn(command).map_err(SpawnError::Io)?;
+        #[cfg(not(windows))]
         let mut child = command.spawn().map_err(SpawnError::Io)?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(SpawnError::Protocol(
                 "the child process has no standard pipes".to_owned(),
             ));
@@ -685,6 +704,8 @@ impl StdioAdapter {
             changed: Condvar::new(),
             clock: OnceLock::new(),
             options,
+            #[cfg(windows)]
+            tree,
         });
         let mut threads: Vec<thread::JoinHandle<()>> = Vec::new();
         let started = (|| {
@@ -777,6 +798,9 @@ fn teardown(shared: &Shared, child: &Mutex<Child>, threads: Vec<thread::JoinHand
         let _ = child.kill();
         let _ = child.wait();
     }
+    // A helper can hold a pipe open even after the device itself exited.
+    #[cfg(windows)]
+    shared.tree.finish_helpers();
     for thread in threads {
         let _ = thread.join();
     }
@@ -1021,7 +1045,8 @@ mod tests {
             Instant::now().elapsed().as_nanos()
         ));
         let _ = std::fs::remove_file(&heartbeat);
-        let mut child = Command::new(node())
+        let mut command = Command::new(node());
+        command
             .arg(format!(
                 "{}/tests/fixtures/adapter-echo.mjs",
                 env!("CARGO_MANIFEST_DIR")
@@ -1031,9 +1056,11 @@ mod tests {
             .arg(&heartbeat)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the fake adapter starts");
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        let (mut child, tree) = windows::DeviceTree::spawn(&mut command).expect("the fake adapter starts");
+        #[cfg(not(windows))]
+        let mut child = command.spawn().expect("the fake adapter starts");
         let _stdin = child.stdin.take();
         let _stdout = child.stdout.take();
         let _stderr = child.stderr.take();
@@ -1043,6 +1070,8 @@ mod tests {
             changed: Condvar::new(),
             clock: OnceLock::new(),
             options: StdioOptions::default(),
+            #[cfg(windows)]
+            tree,
         });
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker = {

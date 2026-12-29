@@ -9,9 +9,11 @@
 | | 契约实例 | 旧实例 |
 |---|---|---|
 | 配置 | `Arc<TriggerConfig>`（`Kernel::config`） | `ScheduleState` + `Trigger` |
-| 注册 | `register_config` / `adopt_instance` | `register_trigger` / `register_in_ring` / `register_executor` |
+| 注册 | `Host::register` / `Kernel::register_config` | `register_trigger` / `register_in_ring` / `register_executor` |
 | 发射 | `Kernel::ready` + `trigger` | `Harness::ready` 的旧循环 |
 | 状态 | `Kernel::state`（`TriggerState`） | 由 `ScheduleState` 推导 |
+
+运行中通过 `Host::register` 加载模型 Trigger 时，内核先检查槽位、权限和准入条件。若已接入归档，宿主在发布实例前保存初始前缀。保存失败返回 `RegisterError::Archive`，不占用槽位、订阅或保留通道，也不发出创建事件。修复归档后可在同一槽位重试。用 `cargo test --offline --locked --manifest-path kernel/Cargo.toml --features sqlite --test trigger_wiring -- a_failed_live_mount_` 验证长任务仍在输出时的加载失败、重试及两轮完成顺序。
 
 `Harness::ready` 先跑旧槽位，再跑 `Kernel::ready`，所以旧测试里 `pop()` 的顺序不变。`Harness::deadline` 两类槽位都算；契约槽位在 `awaiting`（暂存）时只报到期时间，不报下一时隙；被 `stop fire` 停掉发射的实例只报到期时间。
 
@@ -80,6 +82,8 @@
 
 宿主混用 `tg set` 和 `Kernel::replace_config` 时，取消停放的配置、切换到其他锚点或改为非模型目标，会同时丢弃待生效的节点前缀。以后直接写回相同的锚点名称不会恢复这段前缀。保留同一前缀的优先级等热编辑仍等旧轮结束。若还要修改这段前缀的 `context.rewind_gate`，请通过 `Harness` 的 `tg set` 重新检查归档权限并按新预算裁剪。直接替换配置无法重算前缀，此时返回 `ReplaceError::Budget`，原有停放版本和前缀保持不变。
 
+当 `context.rewind_after` 将下一轮的前缀回退到本周期的归档锚点时，宿主保留该前缀的来源，发送请求前重新检查读取权限。若随后应用的 `context.edit` 成功，新节点成为来源。若编辑被拒绝，回退后的前缀和来源保持不变。回退不会改写已提交的历史。
+
 **诊断事件**（`Harness::drain_anchor_events`，不在契约事件队列里）：`Bound { trigger, anchor, node, prefix, trimmed }` 与 `Refused { trigger, anchor, reason }`。`new` / `copy` / `reincarnate` 的回执形状不变（仍是 id 字符串），裁剪了多少、哪一段、为什么在 `Bound` 事件的 `trimmed` 里。继承来的节点派生前缀不重绑，不发 `Bound`；授权失败发 `Refused { reason: Denied }`。
 
 ### 2.2 Ring 暴露
@@ -114,6 +118,7 @@
 ### 2.4 锚点与生命周期
 
 - `new base`：用**本轮发射时**的前缀快照。`new self`：预留并暂存（`awaiting`），本轮 `commit_branch` 之后才激活；断流或未提交（`fail`）则清理，权限与配置一并删除。`new Tn`：用 Tn 当前的前缀。
+- `new self` 和 `sleep` 的子实例等待父轮提交时，已获授权的 `reincarnate` 返回 `Capacity`，原实例继续等待。父轮提交并激活子实例后可重试。父轮失败时预留照常回收。
 - `new C<id>` / `new node:<id>`：用该节点之前的上下文；`copy` / `reincarnate` 的配置写着节点锚点时同样如此。解析、授权与预算见 §2.1.1。
 - `copy`：复制配置，不复制授权、在途状态、已消耗次数；创建者只得到它在源上持有的 `use` 权的镜像。
 - `new` 可以指定程序目标；旧锚点的子实例固定为周期模型实例。
@@ -122,6 +127,8 @@
 - `delete Tn`：同 `all`，并从权限存储与执行者的路由里移除。
 - `reincarnate Tn {json}`：同槽位产生下一代 `T<n>.<g+1>`，不得把 Ring 升到调用者之上，需要 `reincarnate` 权。旧代的轮次可以在途（发出命令的那一轮），返回时按 stale 结束；别的在途轮次会拒绝。什么都不继承，宿主需要重新给新代授权。
 - 续订需要内核 RENEW 位与 `renew` 授权两者。
+
+对宿主已接管的模型流，`stop Tn all` 和 `delete Tn` 会让 `Host::next_wake_us` 安排下一步。宿主请求取消该代的模型流、撤回未开始的设备动作，并按轮次释放持有的输入，无须等待模型结束。已开始的设备动作仍按真实回执结算，随后该轮报告 `round.aborted`。其他代和其他任务不受影响。单独撤销模型的 RUN 权限或执行 `stop Tn fire` 都不触发这条取消路径。在 `kernel` 目录运行 `cargo test --offline --locked --test trigger_wiring -- unloading_a_` 可复验确认轮、独立流和迟到回执。
 
 ### 2.5 回执形状
 
@@ -205,6 +212,10 @@
 `Turn::caller() -> Option<Handle>`：由 `call` 或 `signal` 唤醒的轮次读到的调用者，是内核在投递时记下的发送者；定时、条件、外部来源启动的轮次为 `None`。身份不从负载里取，负载里叫什么都不影响它；调用者不因这次调用得到目标上的任何权限，被调用者产生的效果按它自己的权限下发。`call` 的轮次另有 `sender()`（回复通道的收件人）与 `arguments()`；`signal` 的轮次没有负载。
 
 ## 5. 配方绑定
+
+`Host` 中以程序为目标注册的 Trigger，可以通过已授权的 `tg set` 或宿主的 `replace_config` 切换到模型。首次切换生效后，若尚无配方且 `context.anchor` 为 `base`，宿主在下一次调度前按当前配置和权限绑定空前缀。停放的修改需等旧轮结束。切换不会授予归档编辑权。已有配方的 Trigger 经过程序轮再切回模型时保留原历史。
+
+未解析的锚点不会退回空前缀。若首次绑定失败，同一代 Trigger 在后续编辑生效时可以重试，例如将锚点明确改回 `base`。重试资格仅在当前宿主内存中保留，不写入检查点。重启后需核对恢复的配方，单独使用 `Kernel` 的应用仍需自行提供前缀。可运行 `cargo test --offline --locked --manifest-path kernel/Cargo.toml --test trigger_wiring first_model_after_program` 复验。
 
 `Kernel::bind_config_prompt(h, prefix)` 只接收宿主给的不可变前缀，后缀全部来自配置；注册与每次配置替换（hot 立即、drain 排空后）都会 `rebind`。`Kernel::check_config_binding(config, prefix)` 回答“能不能绑、为什么”，创建实例之前先问它：
 
