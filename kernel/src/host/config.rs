@@ -262,20 +262,24 @@ impl From<AdmissionConfig> for AdmissionLimits {
     }
 }
 
-/// The device kinds a host process knows. Only the browser adapter exists.
+/// How the host starts its trusted device process.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
     #[default]
     Browser,
+    Stdio,
 }
 
 /// How the host starts the device adapter and how it drives it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceConfig {
-    /// Adapter family. Only `browser` exists.
+    /// Browser launcher or an explicit adapter speaking the same protocol.
     pub kind: DeviceKind,
+    /// Trusted executable path followed by individual arguments. No shell.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
     /// Node.js executable that runs the adapter script.
     pub node: String,
     /// Adapter script. A relative path resolves against the config file.
@@ -322,6 +326,7 @@ impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
             kind: DeviceKind::Browser,
+            command: Vec::new(),
             node: "node".to_owned(),
             adapter: "browser/adapter.mjs".to_owned(),
             url: String::new(),
@@ -1422,7 +1427,8 @@ pub static FIELDS: &[FieldDoc] = &[
     field("kernel.admission.voice_rpm", Kind::Uint, "0", "语音预留 RPM"),
     field("kernel.admission.concurrency", Kind::Uint, "4", "同时在途的模型轮次上限"),
     field("kernel.admission.voice_slots", Kind::Uint, "0", "语音预留并发槽"),
-    field("device.kind", Kind::String, "\"browser\"", "设备适配器类型，目前只有 `browser`"),
+    field("device.kind", Kind::String, "\"browser\"", "设备启动方式，`browser` 或 `stdio`"),
+    field("device.command", Kind::StringArray, "[]", "`stdio` 必填，首项为受信设备可执行文件路径，其余各项为独立参数"),
     field("device.node", Kind::String, "\"node\"", "运行适配器脚本的 Node.js 可执行文件"),
     field("device.adapter", Kind::String, "\"browser/adapter.mjs\"", "适配器脚本路径；相对路径以配置文件所在目录为基准"),
     field("device.url", Kind::String, "\"\"", "适配器打开的页面；不带协议时视为本地文件（以配置文件所在目录为基准）"),
@@ -2269,6 +2275,34 @@ impl HostConfig {
     }
 
     fn check_device(&self, errors: &mut Vec<ConfigError>) {
+        if self.device.kind == DeviceKind::Stdio {
+            let device = &self.device;
+            if device.command.first().is_none_or(|path| path.trim().is_empty()) {
+                errors.push(ConfigError::new("device.command", "stdio needs an executable file path"));
+            }
+            if device.command.iter().any(|arg| arg.contains('\0')) {
+                errors.push(ConfigError::new("device.command", "a device argument contains a null character"));
+            }
+            let defaults = DeviceConfig::default();
+            for (field, changed) in [
+                ("device.node", device.node != defaults.node),
+                ("device.adapter", device.adapter != defaults.adapter),
+                ("device.url", !device.url.is_empty()),
+                ("device.headless", !device.headless),
+                ("device.user_data_dir", device.user_data_dir.is_some()),
+                ("device.channel", device.channel.is_some()),
+                ("device.viewport", device.viewport.is_some()),
+                ("device.device_scale_factor", device.device_scale_factor.is_some()),
+            ] {
+                if changed {
+                    errors.push(ConfigError::new(field, "this option requires device.kind browser"));
+                }
+            }
+            return;
+        }
+        if !self.device.command.is_empty() {
+            errors.push(ConfigError::new("device.command", "this option requires device.kind stdio"));
+        }
         if self.device.node.trim().is_empty() {
             errors.push(ConfigError::new("device.node", "the Node.js executable must be named"));
         }
@@ -3549,6 +3583,47 @@ mod tests {
         let errors = HostConfig::from_json_str(r#"{"kernel":{"slots":"many"},"panel":{"port":-1},"tools":{"enabled":1}}"#).unwrap_err();
         let paths: Vec<&str> = errors.iter().map(|error| error.path.as_str()).collect();
         assert_eq!(paths, ["kernel.slots", "panel.port", "tools.enabled"]);
+    }
+
+    #[test]
+    fn stdio_device_uses_an_argument_list_and_preserves_browser_defaults() {
+        let config = HostConfig::from_value(serde_json::json!({"device":{
+            "kind":"stdio", "command":["device", "", "one argument", "--flag"]
+        }})).unwrap();
+        assert_eq!(config.device.kind, DeviceKind::Stdio);
+        assert_eq!(config.device.command, ["device", "", "one argument", "--flag"]);
+        let mut errors = Vec::new();
+        config.check_device(&mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(HostConfig::from_value(value).unwrap(), config);
+        let old = serde_json::to_value(DeviceConfig::default()).unwrap();
+        assert_eq!(old["kind"], "browser");
+        assert!(old.get("command").is_none());
+    }
+
+    #[test]
+    fn stdio_device_rejects_mixed_launchers_and_malformed_arguments() {
+        use serde_json::json;
+        for (device, field) in [
+            (json!({"kind":"stdio"}), "device.command"),
+            (json!({"kind":"stdio","command":"device --flag"}), "device.command"),
+            (json!({"kind":"stdio","command":[7]}), "device.command"),
+            (json!({"kind":"stdio","command":[" "]}), "device.command"),
+            (json!({"kind":"stdio","command":["device","a\0b"]}), "device.command"),
+            (json!({"kind":"stdio","command":["device"],"url":"page"}), "device.url"),
+            (json!({"kind":"stdio","command":["device"],"channel":"chrome"}), "device.channel"),
+            (json!({"kind":"stdio","command":["device"],"viewport":"1024x768"}), "device.viewport"),
+            (json!({"kind":"stdio","command":["device"],"device_scale_factor":1.5}), "device.device_scale_factor"),
+            (json!({"kind":"stdio","command":["device"],"headless":false}), "device.headless"),
+            (json!({"kind":"stdio","command":["device"],"node":"other"}), "device.node"),
+            (json!({"kind":"stdio","command":["device"],"adapter":"other"}), "device.adapter"),
+            (json!({"kind":"stdio","command":["device"],"user_data_dir":"dir"}), "device.user_data_dir"),
+            (json!({"url":"page","command":["device"]}), "device.command"),
+        ] {
+            let errors = HostConfig::check(&json!({"device":device}).to_string(), 0).unwrap_err();
+            assert!(errors.iter().any(|error| error.path == field), "{field}: {errors:?}");
+        }
     }
 
     #[test]

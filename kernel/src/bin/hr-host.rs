@@ -42,7 +42,7 @@ use hyperreactor_kernel::{
     adapter::{StdioAdapter, StdioOptions},
     host::{
         Clock, Host, HostDeps, StopHandle,
-        config::{ConfigError, HostConfig, KeySource, PlannedTrigger, Resolved, ResolvedModel},
+        config::{ConfigError, DeviceKind, HostConfig, KeySource, PlannedTrigger, Resolved, ResolvedModel},
         device_bridge::NullOutput,
         program::{ProgramRegistry, ProgramRunner},
     },
@@ -65,7 +65,7 @@ use std::fmt;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, atomic::Ordering};
 use std::time::{Duration, Instant};
 
@@ -594,8 +594,7 @@ impl ScriptFile {
 
 /// Everything the process must read or resolve before it starts anything.
 struct Prepared {
-    node: String,
-    adapter_args: Vec<String>,
+    device: Command,
     model: Option<Arc<dyn ModelTransport + Send + Sync>>,
     jsonl: Option<PathBuf>,
     managed: Vec<(String, String)>,
@@ -782,9 +781,7 @@ fn prepare_models(resolved: &Resolved, base: &Path) -> Result<Option<SharedModel
     Ok(Some(Arc::new(ModelRouter::new(routes))))
 }
 
-fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prepared, Vec<ConfigError>> {
-    let mut errors = Vec::new();
-
+fn browser_command(config: &HostConfig, base: &Path, errors: &mut Vec<ConfigError>) -> Command {
     let adapter = resolve(base, &config.device.adapter);
     if !adapter.is_file() {
         errors.push(ConfigError::new(
@@ -824,12 +821,78 @@ fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prep
         adapter_args.push(scale.to_string());
     }
 
+    let mut command = Command::new(&config.device.node);
+    command.args(adapter_args);
+    command
+}
+
+/// A local operator selects a trusted device at startup. Model and Trigger
+/// inputs never participate in command construction.
+fn stdio_command(argv: &[String], base: &Path) -> Result<Command, ConfigError> {
+    let invalid = || ConfigError::new("device.command", "expected an executable file relative to the config or an absolute file path");
+    let (program, args) = argv.split_first().ok_or_else(invalid)?;
+    let path = resolve(base, program);
+    #[cfg(windows)]
+    if !local_device_path(&path) { return Err(invalid()); }
+    let program = path.canonicalize().map_err(|_| invalid())?;
+    if !program.is_file() { return Err(invalid()); }
+    #[cfg(windows)]
+    if !local_device_path(&program) || !program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+        return Err(ConfigError::new("device.command", "a Windows device must be an executable (.exe) file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if program.metadata().map_err(|_| invalid())?.permissions().mode() & 0o111 == 0 {
+            return Err(invalid());
+        }
+    }
+    let mut command = Command::new(program);
+    command.args(args).current_dir(base).env_clear();
+    // Pass runtime directories, locale and display selection only. Read
+    // these after prepare_models has removed configured provider keys.
+    for name in [
+        "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+        "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+        #[cfg(windows)] "SystemRoot",
+        #[cfg(windows)] "WINDIR",
+        // Browser adapters use these directories to locate installed channels.
+        #[cfg(windows)] "ProgramFiles",
+        #[cfg(windows)] "ProgramFiles(x86)",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    Ok(command)
+}
+
+#[cfg(windows)]
+fn local_device_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute() && matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prepared, Vec<ConfigError>> {
+    let mut errors = Vec::new();
     let model = match prepare_models(resolved, base) {
         Ok(model) => model,
         Err(error) => {
             errors.push(error);
             None
         }
+    };
+
+    let device = match config.device.kind {
+        DeviceKind::Browser => Some(browser_command(config, base, &mut errors)),
+        DeviceKind::Stdio => match stdio_command(&config.device.command, base) {
+            Ok(command) => Some(command),
+            Err(error) => {
+                errors.push(error);
+                None
+            }
+        },
     };
 
     let jsonl = match (&config.observability.jsonl, &config.observability.dir) {
@@ -852,10 +915,9 @@ fn prepare(config: &HostConfig, resolved: &Resolved, base: &Path) -> Result<Prep
         }
     }
 
-    if errors.is_empty() {
+    if let Some(device) = device && errors.is_empty() {
         Ok(Prepared {
-            node: config.device.node.clone(),
-            adapter_args,
+            device,
             model,
             jsonl,
             managed,
@@ -1790,7 +1852,12 @@ mod managed_host {
                 }
                 let config = HostConfig::from_json_str(&json!({"device": device}).to_string()).unwrap();
                 let resolved = config.resolve(0).unwrap();
-                prepare(&config, &resolved, std::path::Path::new(".")).unwrap().adapter_args
+                prepare(&config, &resolved, std::path::Path::new("."))
+                    .unwrap()
+                    .device
+                    .get_args()
+                    .map(|arg| arg.to_owned())
+                    .collect::<Vec<_>>()
             };
             let args = prepared(json!({}));
             assert!(!args.iter().any(|arg| arg == "--viewport" || arg == "--device-scale-factor"), "{args:?}");
@@ -2701,6 +2768,11 @@ fn run(args: Args) -> i32 {
         Err(errors) => return config_failure(&errors),
     };
     if let Some(headless) = args.headless {
+        if config.device.kind != DeviceKind::Browser {
+            return config_failure(&[ConfigError::new(
+                "device.headless", "--headless and --headed require device.kind browser",
+            )]);
+        }
         config.device.headless = headless;
     }
     if let Some(port) = args.panel_port {
@@ -2747,7 +2819,7 @@ fn run(args: Args) -> i32 {
     };
     let base = config_path.parent().map(Path::to_path_buf).unwrap_or_default();
     // Still single-threaded: this is where a key leaves the environment.
-    let prepared = match prepare(&config, &resolved, &base) {
+    let mut prepared = match prepare(&config, &resolved, &base) {
         Ok(prepared) => prepared,
         Err(errors) => return config_failure(&errors),
     };
@@ -2841,9 +2913,8 @@ fn run(args: Args) -> i32 {
             "https://example.com/recovery-check"
         };
         Arc::new(hyperreactor_kernel::host::testing::RecordingDevice::new(hyperreactor_kernel::host::testing::scene(url, 1, 1)))
-    } else { match StdioAdapter::spawn_with(
-        &prepared.node,
-        &prepared.adapter_args,
+    } else { match StdioAdapter::spawn_command(
+        &mut prepared.device,
         StdioOptions {
             max_pending: config.device.max_pending.max(1),
             // A browser needs a few seconds to start; a loaded machine needs
@@ -2858,6 +2929,16 @@ fn run(args: Args) -> i32 {
             let device = Arc::new(device);
             started.device = Some(device.clone());
             device
+        }
+        Err(error) if config.device.kind == DeviceKind::Stdio => {
+            use hyperreactor_kernel::adapter::SpawnError;
+            // An arbitrary adapter may echo its arguments in a diagnostic.
+            return runtime_failure(match error {
+                SpawnError::Io(_) => "cannot start the configured stdio device",
+                SpawnError::Closed(_) => "the stdio device closed during hello",
+                SpawnError::HelloTimeout(_) => "the stdio device did not answer hello in time",
+                SpawnError::Protocol(_) => "the stdio device returned an invalid handshake",
+            });
         }
         Err(error) => {
             // A device that was killed from outside exits without writing

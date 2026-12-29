@@ -31,7 +31,7 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 | 参数 | 作用 |
 |---|---|
 | `--config <path>` | 配置文件，必填 |
-| `--headless` / `--headed` | 覆盖 `device.headless` |
+| `--headless` / `--headed` | 覆盖 `device.headless`，仅适用于 `browser` |
 | `--panel-port N` | 覆盖 `panel.port`；`0` 表示由系统分配空闲端口（配置文件里的 `0` 表示禁用面板） |
 | `--self-test` | 所有配置的 Trigger 登记完成后运行固定 8 秒，然后按优雅停止路径退出并打印摘要；托管程序 120 秒内没有就绪按运行期失败退出。环境变量 `HRT_SELF_TEST_SECONDS` 只供测试调整这段时间。自测是诊断运行，**不产生可恢复 paused 快照**：durable 配置会在 checkpoint 旁写绑定字节/版本的 `.self-test.json` 非可续标记，摘要 `self_test` 的 `resumable:false` 和 guidance 引导用嵌入 `Host::checkpoint_now()`（见 RECOVERY.md §2.1）；`--recovery-check` 对标记拒绝，不把它当恢复点 |
 
@@ -48,6 +48,16 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 宿主退出前在标准输出的最后一行打印一个 JSON 摘要：`outcome`、`exit_code`、`drained`（优雅停止时在途轮次是否全部结束）、`triggers`、`rounds`、`rounds_committed`、`rounds_aborted`、`effects`、`events`，以及 `model`。`rounds`、`rounds_committed`、`rounds_aborted` 是**同一份 retained 总线快照**的观测：分别计数仍被有界环形缓冲保留的 `round.started`、`round.committed`、`round.aborted` 事件数（`0` 是合法观测；新增两个字段是 additive，不改变既有键、日志、阈值或退出码）。它们**不是 durable 总数或面板投影计数**：`events.dropped` 统计因环满被淘汰的旧事件；若 `events.dropped > 0`，这些保留计数可能低估实际轮次（尤其是早期已终结的轮），应结合按 `host.started.run_id` 分组的 JSONL 或保留能力核对；只有未被淘汰的事件才被计数。`model.admission_charges` 与 `model.admission_inflight` 是内核准入自己的计数：没有模型轮次时两者都是 0，这是不发起模型请求的证据；`model.rounds` 与 `model.requests` 是宿主自己的计数。
 
 装配失败不留残留：配置校验、设备启动、托管部署或 Trigger 登记任一步失败，宿主按创建的逆序关掉设备适配器、面板与事件落盘后退出。设备进程树（适配器及其浏览器）放在一个随宿主关闭而终止的作业对象里：适配器来不及关掉的进程，在宿主退出或被杀时一并结束。
+
+### 选择设备启动方式
+
+省略 `device.kind` 时沿用 `browser`。例如，将 `device.channel` 设为 `msedge` 可让随附的浏览器适配器请求该通道。适配器使用 Chromium 的 CDP，其他浏览器引擎需要相应的适配器。
+
+要运行其他受信设备，把现有配置中的 `device` 对象替换为类似 `{"kind":"stdio","command":["./runtime/node","./devices/local.mjs","--label","window one"]}` 的对象。Windows 使用可执行文件路径，例如 `./runtime/node.exe`。也可以直接指定编译好的设备程序。宿主只在启动时从本地配置读取该命令。可执行文件首项支持绝对路径，或按配置目录解析的文件路径。宿主不搜索 PATH，参数逐项传入，设备工作目录为配置文件所在目录。参数可以包含空格，命令中不要放凭据。
+
+- 设备需要实现[适配器协议](ADAPTER-PROTOCOL.md)的 `hello`、场景与回执，并声明实际支持的操作。两种启动方式共用 Trigger、能力检查、释放及急停路径。进程生命周期管理只适用于受信设备。
+- `stdio` 不追加浏览器参数。`node`、`adapter`、`url`、`headless`、`user_data_dir`、`channel`、`viewport` 和 `device_scale_factor` 需保持缺省值。启动环境仅保留临时目录、语言、时区与显示会话相关变量，Windows 还保留 `SystemRoot`、`WINDIR`、`ProgramFiles` 和 `ProgramFiles(x86)` 供适配器查找已安装的浏览器。专用运行时路径通过参数显式给出。设备自身的诊断信息应避免包含敏感值。
+- 切回浏览器时删除 `command`，恢复原 `device` 配置即可。旧版宿主需要先切回浏览器配置。直接构造 Rust `DeviceConfig` 时可使用 `..Default::default()`，穷尽匹配 `DeviceKind` 时需处理新增的 `Stdio`。
 
 ## 2. 字段表
 
@@ -66,7 +76,8 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 | `kernel.admission.voice_rpm` | uint | `0` | 语音预留 RPM |
 | `kernel.admission.concurrency` | uint | `4` | 同时在途的模型轮次上限 |
 | `kernel.admission.voice_slots` | uint | `0` | 语音预留并发槽 |
-| `device.kind` | string | `"browser"` | 设备适配器类型，目前只有 `browser` |
+| `device.kind` | string | `"browser"` | 设备启动方式，`browser` 或 `stdio` |
+| `device.command` | string[] | `[]` | `stdio` 必填，首项为受信设备可执行文件路径，其余各项为独立参数 |
 | `device.node` | string | `"node"` | 运行适配器脚本的 Node.js 可执行文件 |
 | `device.adapter` | string | `"browser/adapter.mjs"` | 适配器脚本路径；相对路径以配置文件所在目录为基准 |
 | `device.url` | string | `""` | 适配器打开的页面；不带协议时视为本地文件（以配置文件所在目录为基准） |

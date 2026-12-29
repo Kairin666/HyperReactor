@@ -670,15 +670,23 @@ impl StdioAdapter {
         options: StdioOptions,
         now_us: u64,
     ) -> Result<Self, SpawnError> {
+        Self::spawn_command(Command::new(program).args(args), options, now_us)
+    }
+
+    /// Start a trusted adapter with the caller's working directory and
+    /// environment. The transport owns its pipes, startup and shutdown.
+    pub fn spawn_command(
+        command: &mut Command,
+        options: StdioOptions,
+        now_us: u64,
+    ) -> Result<Self, SpawnError> {
         let epoch = Instant::now();
-        let mut command = Command::new(program);
         command
-            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]
-        let (mut child, tree) = windows::DeviceTree::spawn(&mut command).map_err(SpawnError::Io)?;
+        let (mut child, tree) = windows::DeviceTree::spawn(command).map_err(SpawnError::Io)?;
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(SpawnError::Io)?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
