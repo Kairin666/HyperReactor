@@ -115,10 +115,17 @@ pub fn schema() -> Value {
 }
 
 pub(crate) fn id(h: Handle) -> String {
+    let mut out = String::new();
+    write_id(&mut out, h);
+    out
+}
+
+fn write_id(out: &mut String, h: Handle) {
+    use std::fmt::Write;
     if h.generation == 1 {
-        format!("T{}", h.slot + 1)
+        let _ = write!(out, "T{}", h.slot + 1);
     } else {
-        format!("T{}.{}", h.slot + 1, h.generation)
+        let _ = write!(out, "T{}.{}", h.slot + 1, h.generation);
     }
 }
 fn valid(op: &str) -> bool {
@@ -708,22 +715,9 @@ impl History {
         }
         points.reverse();
         let own = points.len() == 1;
-        let owned_delta = |point: &CachePoint| -> Vec<Value> {
-            point.delta.iter().map(|value| value.as_ref().clone()).collect()
-        };
-        let segments: Vec<(i64, Vec<Value>)> = if own {
-            vec![(node, owned_delta(points[0]))]
-        } else {
-            if points.len() != prefix.len() + 1 {
-                return Err(AnchorRefusal::Unavailable);
-            }
-            prefix
-                .iter()
-                .copied()
-                .zip(&points)
-                .map(|(id, point)| (id, owned_delta(point)))
-                .collect()
-        };
+        if !own && points.len() != prefix.len() + 1 {
+            return Err(AnchorRefusal::Unavailable);
+        }
         // The uncut prefix: the archive's own chain.
         let uncut = || {
             let point = if own {
@@ -734,18 +728,35 @@ impl History {
             Ok(NodeBinding {
                 anchor: anchor.to_string(),
                 node,
-                prefix: segments.iter().map(|(id, _)| *id).collect(),
+                prefix: if own { vec![node] } else { prefix.clone() },
                 trimmed: None,
                 point,
             })
         };
-        // No gate: the prefix is bound as the archive records it.
+        // No gate: the prefix is bound as the archive records it without cloning deltas.
         let gate = &config.context.rewind_gate;
         let (kind, budget) = match (gate.tokens, gate.bytes, gate.turns) {
             (Some(budget), _, _) => ("tokens", budget),
             (_, Some(budget), _) => ("bytes", budget),
             (_, _, Some(budget)) => ("turns", budget),
             _ => return uncut(),
+        };
+        let segment_count = if own { 1 } else { prefix.len() };
+        if kind == "turns" && (segment_count as u64) <= budget {
+            return uncut();
+        }
+        let owned_delta = |point: &CachePoint| -> Vec<Value> {
+            point.delta.iter().map(|value| value.as_ref().clone()).collect()
+        };
+        let segments: Vec<(i64, Vec<Value>)> = if own {
+            vec![(node, owned_delta(points[0]))]
+        } else {
+            prefix
+                .iter()
+                .copied()
+                .zip(&points)
+                .map(|(id, point)| (id, owned_delta(point)))
+                .collect()
         };
         let amounts: Vec<u64> = match kind {
             "turns" => vec![1; segments.len()],
@@ -1497,40 +1508,48 @@ impl Harness {
     /// instance has on itself.
     fn adopt_all(&mut self) {
         // A staged child that never started leaves nothing behind.
-        let staged: Vec<String> = self.staged.iter().cloned().collect();
-        for text in staged {
-            let Some(h) = handle_of(&text, self.kernel.id) else {
-                self.staged.remove(&text);
-                continue;
-            };
-            let s = &self.kernel.slots[h.slot];
-            if s.generation != h.generation || s.state == State::Vacant || s.terminal.is_some() {
-                self.staged.remove(&text);
-                self.configs.remove(&text);
-                self.perms.revoke_all_for(&text);
-            } else if s.awaiting.is_none() {
-                self.staged.remove(&text);
+        if !self.staged.is_empty() {
+            let staged: Vec<String> = self.staged.iter().cloned().collect();
+            for text in staged {
+                let Some(h) = handle_of(&text, self.kernel.id) else {
+                    self.staged.remove(&text);
+                    continue;
+                };
+                let s = &self.kernel.slots[h.slot];
+                if s.generation != h.generation || s.state == State::Vacant || s.terminal.is_some() {
+                    self.staged.remove(&text);
+                    self.configs.remove(&text);
+                    self.perms.revoke_all_for(&text);
+                } else if s.awaiting.is_none() {
+                    self.staged.remove(&text);
+                }
             }
         }
+        let mut key_buf = String::with_capacity(16);
         for index in 0..self.kernel.slots.len() {
             let s = &self.kernel.slots[index];
             if s.state == State::Vacant || s.terminal.is_some() {
                 continue;
             }
-            let text = id(Handle {
-                kernel: self.kernel.id,
-                slot: index,
-                generation: s.generation,
-            });
+            key_buf.clear();
+            write_id(
+                &mut key_buf,
+                Handle {
+                    kernel: self.kernel.id,
+                    slot: index,
+                    generation: s.generation,
+                },
+            );
             // Reads and partial edits use the definition named by latest_version,
             // even when the host parked it outside the Harness. Running turns
             // and state.version keep the effective revision until drain.
             let latest = s.latest_config();
-            if let Some(store) = self.configs.get(&text)
+            if let Some(store) = self.configs.get(&key_buf)
                 && latest.is_none_or(|config| store.config() == config)
             {
                 continue;
             }
+            let text = key_buf.clone();
             let config = match (latest, &s.schedule) {
                 (Some(c), _) => Some((**c).clone()),
                 (None, Some(plan)) => {
