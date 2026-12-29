@@ -1,16 +1,40 @@
 // End-to-end tests of browser/adapter.mjs against a local fixture page in
-// headless Chrome. Nothing here touches the network, and every adapter
+// headless Chrome. Pages are local files or loopback fixtures. Every adapter
 // process this file starts is stopped again.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { createInterface } from "node:readline";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const ADAPTER = fileURLToPath(new URL("./adapter.mjs", import.meta.url));
-const FIXTURE = pathToFileURL(fileURLToPath(new URL("./adapter-fixture.html", import.meta.url))).href;
-const RELOAD_FIXTURE = pathToFileURL(fileURLToPath(new URL("./safety-reload.html", import.meta.url))).href;
-const MUTATOR_FIXTURE = pathToFileURL(fileURLToPath(new URL("./safety-mutator.html", import.meta.url))).href;
+// Some Linux installations restrict file: navigation. Serve just the three
+// fixed test documents on an ephemeral loopback port in this test mode.
+async function serveFixtures() {
+  const pages = new Map();
+  for (const name of ["adapter-fixture.html", "safety-reload.html", "safety-mutator.html"]) {
+    pages.set(`/${name}`, readFileSync(new URL(name, import.meta.url)));
+  }
+  const server = createServer((req, res) => {
+    const page = pages.get(req.url);
+    if (req.method !== "GET" || !page) return res.writeHead(404).end();
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(page);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server;
+}
+
+const server = process.env.HRT_TEST_SYSTEM_CHROMIUM === "1" ? await serveFixtures() : null;
+const base = server ? `http://127.0.0.1:${server.address().port}/` : import.meta.url;
+const channel = server ? ["--channel", "system-chromium"] : [];
+const FIXTURE = new URL("./adapter-fixture.html", base).href;
+const RELOAD_FIXTURE = new URL("./safety-reload.html", base).href;
+const MUTATOR_FIXTURE = new URL("./safety-mutator.html", base).href;
 const PROTOCOL = "hyperreactor-adapter/1";
 const PATIENCE_MS = 30_000;
 const OPS = [
@@ -95,7 +119,7 @@ const applied = (reply) => {
 
 class Adapter {
   static async start(extra = [], url = FIXTURE) {
-    const child = spawn(process.execPath, [ADAPTER, "--url", url, "--headless", ...extra], {
+    const child = spawn(process.execPath, [ADAPTER, "--url", url, "--headless", ...channel, ...extra], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     const adapter = new Adapter(child);
@@ -277,7 +301,11 @@ before(async () => {
 });
 
 after(async (t) => {
-  await adapter?.stop();
+  try {
+    await adapter?.stop();
+  } finally {
+    server?.close();
+  }
   const started = Date.now();
   await waitForChromeToLeave();
   t.diagnostic(
@@ -607,6 +635,23 @@ test("act move positions the pointer and restore puts it back", async () => {
     Math.abs(pointer.x - target.x) <= 1 && Math.abs(pointer.y - target.y) <= 1,
     `pointer at ${pointer.x},${pointer.y}`,
   );
+});
+
+test("key history stays readable without pushing drag targets out of view", async (t) => {
+  const device = await Adapter.start();
+  t.after(() => device.stop());
+  const viewport = (await device.scene()).viewport;
+  const before = await device.evalValue("#drag-source, #drop-target", ["rect"]);
+  for (let i = 0; i < 10; i++) {
+    applied(await device.actAt({ op: "press", text: "a" }));
+  }
+  const keys = await device.json("#keys-out");
+  assert.equal(keys.length, 20);
+  assert.deepEqual(keys.at(-1).slice(0, 2), ["keyup", "a"]);
+  const after = await device.evalValue("#drag-source, #drop-target", ["rect"]);
+  assert.equal(after.length, 2);
+  assert.deepEqual(after, before);
+  for (const { rect } of after) assert.ok(rect.y >= 0 && rect.y + rect.h <= viewport.h);
 });
 
 test("act drag carries the pointer from the object to the destination", async () => {
@@ -1257,9 +1302,12 @@ test("estop rejects queued acts, interrupts the running one and releases held in
 });
 
 test("a failed start reports an estop with the reason", async () => {
+  // A 404 is still a successful navigation. Use a non-listening port to
+  // reproduce a navigation failure in loopback mode.
+  const missing = server ? "http://127.0.0.1:0/" : new URL("./no-such-page.html", import.meta.url).href;
   const child = spawn(
     process.execPath,
-    [ADAPTER, "--url", new URL("./no-such-page.html", import.meta.url).href, "--headless"],
+    [ADAPTER, "--url", missing, "--headless", ...channel],
     { stdio: ["pipe", "pipe", "pipe"] },
   );
   const messages = [];
