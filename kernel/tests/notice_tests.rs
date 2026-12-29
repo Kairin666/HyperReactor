@@ -252,19 +252,22 @@ fn clock_updates_between_rounds_and_never_enters_committed_history() {
     assert_eq!(second_history.matches("[HR_CLOCK]").count(), 1, "one clock line for this request only");
     assert!(second_history.contains("[HR_CLOCK] now_ms=2999"));
     assert!(!second_history.contains("now_ms=1234"), "the previous request's volatile clock was never committed");
-    // Raw output was committed as received; check the archive node payload.
     let host = &mut rig.host;
-    for _ in 0..200 {
-        host.step(now2);
-        if host.archive().head(Some(handle)).is_some() { break; }
-        thread::sleep(Duration::from_millis(5));
+    #[cfg(feature = "sqlite")]
+    {
+        // Check the stored second commit in addition to the live request.
+        for _ in 0..200 {
+            host.step(now2);
+            if host.archive().head(Some(handle)).is_some() { break; }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let head = host.archive().head(Some(handle)).expect("second commit archived");
+        let point = host.archive().prefix(head).expect("prefix exists");
+        let items: Vec<Value> = point.items().cloned().collect();
+        let bytes = serde_json::to_string(&items).expect("history serializes");
+        assert!(bytes.contains("SECOND_OUTPUT"), "the second commit must be visible");
+        assert!(!bytes.contains("[HR_CLOCK]"), "CachePoint delta has no clock: {bytes}");
     }
-    let head = host.archive().head(Some(handle)).expect("second commit archived");
-    let point = host.archive().prefix(head).expect("prefix exists");
-    let items: Vec<Value> = point.items().cloned().collect();
-    let bytes = serde_json::to_string(&items).expect("history serializes");
-    assert!(!items.is_empty());
-    assert!(!bytes.contains("[HR_CLOCK]"), "CachePoint delta has no clock: {bytes}");
     assert_eq!(host.kernel().state(handle).unwrap().status(), Status::Exhausted);
 }
 
@@ -276,6 +279,7 @@ fn settle_host(host: &mut Host, now: u64) {
     }
     panic!("host did not become idle at {now}");
 }
+#[cfg(feature = "sqlite")]
 fn wait_head(host: &mut Host, handle: Handle, now: u64) -> i64 {
     for _ in 0..400 {
         host.step(now);
@@ -283,6 +287,19 @@ fn wait_head(host: &mut Host, handle: Handle, now: u64) -> i64 {
         thread::sleep(Duration::from_millis(5));
     }
     panic!("no archived head for handle");
+}
+
+fn assert_sleep_receipt(items: &[Value]) {
+    let output = items
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "c1")
+        .and_then(|item| item["output"].as_str())
+        .expect("the tg receipt is the paired function output");
+    let receipt: Value = serde_json::from_str(output).expect("the tg receipt is JSON text");
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt["id"], "T2");
+    assert_eq!(receipt["deferred"], true);
+    assert_eq!(receipt["at_ms"], 1800);
 }
 
 #[test]
@@ -312,20 +329,12 @@ fn tg_sleep_from_ring1_management_creates_a_deferred_one_shot_and_stops_the_sour
     assert_eq!(cfg.source.at_ms, Some(1800), "now_ms=1000 plus 800ms");
     assert_eq!(cfg.limits.max_fires, Some(1));
     assert_eq!(cfg.context.anchor, "self");
-    // The tg receipt in the committed branch carries the pending child id, the
-    // deferred flag and the scheduled absolute at_ms.
-    let head = wait_head(&mut host, parent, NOW);
-    let items: Vec<Value> = host.archive().prefix(head).unwrap().items().cloned().collect();
-    let output = items
-        .iter()
-        .find(|item| item["type"] == "function_call_output")
-        .and_then(|item| item["output"].as_str())
-        .expect("the tg receipt is the paired function output");
-    let receipt: Value = serde_json::from_str(output).expect("the tg receipt is JSON text");
-    assert_eq!(receipt["ok"], true);
-    assert_eq!(receipt["id"], "T2");
-    assert_eq!(receipt["deferred"], true);
-    assert_eq!(receipt["at_ms"], 1800);
+    #[cfg(feature = "sqlite")]
+    {
+        let head = wait_head(&mut host, parent, NOW);
+        let items: Vec<Value> = host.archive().prefix(head).unwrap().items().cloned().collect();
+        assert_sleep_receipt(&items);
+    }
     // Before the deadline there is no child request.
     let almost = NOW + 799_000;
     host.step(almost);
@@ -338,6 +347,7 @@ fn tg_sleep_from_ring1_management_creates_a_deferred_one_shot_and_stops_the_sour
     settle_host(&mut host, due);
     let requests = transport.requests();
     assert_eq!(requests.len(), 2, "exactly one wake-up round");
+    assert_sleep_receipt(&requests[1].input);
     let child_text = request_text(&requests[1]);
     assert!(child_text.contains("PARENT_OUTPUT"), "child reads its committed self prefix: {child_text}");
     assert_eq!(child_text.matches("[HR_CLOCK]").count(), 1);
@@ -429,6 +439,53 @@ fn tg_sleep_stream_failure_retires_the_pending_child_and_leaves_no_ghost_round()
 }
 
 #[test]
+fn reincarnation_cannot_detach_a_sleep_child_from_the_parent_commit() {
+    for commit in [false, true] {
+        let end = if commit {
+            completed()
+        } else {
+            Step::Event(TransportEvent::Failed { error: "parent stream failed".into() })
+        };
+        let mut rig = Rig::new(vec![
+            vec![
+                tg_sleep("c1", 500),
+                tg_line("c2", r#"reincarnate T2 {"input":{"blocks":[{"text":"replacement"}]}}"#),
+                text("PARENT_OUTPUT"),
+                end,
+            ],
+            vec![text("CHILD_OUTPUT"), completed()],
+        ], NOW);
+        let parent = rig.register(0, Ring::System, model(Protocol::Functions));
+        for right in ["reincarnate", "write"] {
+            rig.host.allow_root(parent, parent, right).unwrap();
+        }
+        assert_eq!(rig.host.deliver(Event::ExternalChannel { channel: "*".into() }, NOW), 1);
+        rig.settle_at(NOW);
+        assert_eq!(rig.events(&EventKind::RoundCommitted).len(), usize::from(commit));
+        assert_eq!(rig.events(&EventKind::RoundAborted).len(), usize::from(!commit));
+        // A one-shot is no longer addressable after it exhausts its fire.
+        let child = rig.host.harness().resolve("T2");
+        assert_eq!(child.is_ok(), commit);
+        assert!(rig.host.harness().resolve("T2.2").is_err());
+        let due = NOW + 500_000;
+        rig.host.step(due);
+        rig.settle_at(due);
+        let requests = rig.transport.requests();
+        assert_eq!(requests.len(), if commit { 2 } else { 1 });
+        if commit {
+            let state = rig.host.kernel().state(child.unwrap()).unwrap();
+            assert_eq!(state.fires(), 1);
+            assert_eq!(state.status(), Status::Exhausted);
+            assert!(request_text(&requests[1]).contains("PARENT_OUTPUT"));
+            assert!(requests[1].input.iter().any(|item| {
+                item["type"] == "function_call_output" && item["call_id"] == "c2"
+                    && item["output"].as_str().is_some_and(|s| s.contains("Capacity"))
+            }));
+        }
+    }
+}
+
+#[test]
 fn tg_sleep_commit_fault_is_refused_before_any_effect() {
     let mut rig = Rig::new(vec![vec![tg_sleep("c1", 250), tg_line("renew2", "+"), text("NOT_COMMITTED"), completed()]], NOW);
     let mut config = model(Protocol::Functions);
@@ -502,13 +559,18 @@ fn grace_reminder_is_only_in_actual_grace_rounds_for_all_three_protocols() {
         // A second silence after Grace ends the instance: no third request.
         rig.settle_at(NOW);
         assert_eq!(rig.transport.requests().len(), 2, "{name}: no second Grace");
-        assert_eq!(rig.events(&EventKind::RoundFinished).len(), 2, "{name}: two finished rounds");
-        // The committed node never saved the volatile reminder or clock.
-        let head = wait_head(&mut rig.host, handle, NOW);
-        let items: Vec<Value> = rig.host.archive().prefix(head).unwrap().items().cloned().collect();
-        let history = serde_json::to_string(&items).unwrap();
-        assert!(!history.contains("[SYS_GRACE]"), "{name}: Grace reminder leaked into history");
-        assert!(!history.contains("[HR_CLOCK]"), "{name}: clock leaked into history");
+        let finished = rig.events(&EventKind::RoundFinished);
+        assert_eq!(finished.len(), 2, "{name}: two finished rounds");
+        assert!(finished.iter().all(|event| event.trigger == Some(handle)));
+        #[cfg(feature = "sqlite")]
+        {
+            // The committed node never saved the volatile reminder or clock.
+            let head = wait_head(&mut rig.host, handle, NOW);
+            let items: Vec<Value> = rig.host.archive().prefix(head).unwrap().items().cloned().collect();
+            let history = serde_json::to_string(&items).unwrap();
+            assert!(!history.contains("[SYS_GRACE]"), "{name}: Grace reminder leaked into history");
+            assert!(!history.contains("[HR_CLOCK]"), "{name}: clock leaked into history");
+        }
     }
 }
 

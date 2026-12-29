@@ -14,11 +14,36 @@ fn mode() -> String {
     })
 }
 
+/// Device pixel ratio requested by the test environment, or 1.0.
+fn test_scale_factor() -> f64 {
+    std::env::var("HRT_TEST_DEVICE_SCALE_FACTOR")
+        .ok()
+        .and_then(|raw| raw.parse::<f64>().ok())
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(1.0)
+}
+
 fn chrome_device(config: &mut Value, page: &str) {
     let assets = assets();
     config["device"]["adapter"] = json!(text(&assets.join("tee-adapter.mjs")));
     config["device"]["url"] = json!(text(&assets.join(page)));
     config["device"]["headless"] = json!(std::env::var_os("HRT_TEST_HEADED").is_none());
+    if let Ok(channel) = std::env::var("HRT_TEST_CHANNEL") {
+        if !channel.is_empty() {
+            config["device"]["channel"] = json!(channel);
+        }
+    }
+    if let Ok(viewport) = std::env::var("HRT_TEST_VIEWPORT") {
+        if !viewport.is_empty() {
+            config["device"]["viewport"] = json!(viewport);
+        }
+    }
+    if let Ok(raw) = std::env::var("HRT_TEST_DEVICE_SCALE_FACTOR") {
+        if !raw.is_empty() {
+            let scale: f64 = raw.parse().expect("positive device scale factor");
+            config["device"]["device_scale_factor"] = json!(scale);
+        }
+    }
     config["device"]["wake_poll_us"] = json!(500);
     config["device"]["idle_poll_us"] = json!(250);
     // Existing real-Chrome tests use this exact minimal file: test-only exception:
@@ -124,6 +149,103 @@ fn event_counts(events: &[Value]) -> Value {
         }
     }
     Value::Object(m)
+}
+
+#[test]
+#[ignore = "requires the selected Chromium channel and locked npm dependencies"]
+fn wave2_physical_edges_reach_only_the_intended_page_pixels() {
+    let channel = std::env::var("HRT_TEST_CHANNEL")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "chrome".to_owned());
+    let mut passed = true;
+    for (case, viewport, dpr, x, y) in [
+        // 643 * .75 = 482.25: physical x=482 projects inside CSS but outside the raster.
+        ("wave2_edges_subunit", "643x403", 0.75, 481, 301),
+        ("wave2_edges_double", "640x400", 2.0, 1279, 799),
+    ] {
+        passed &= run_case(case, |evidence| {
+            let page = evidence.write("edge.html", r#"<!doctype html><meta charset="utf-8"><title>Physical edges</title>
+                <script>
+                for (const kind of ["pointerdown", "pointerup"]) addEventListener(kind, e => {
+                  if (e.isTrusted) console.log("edge:" + JSON.stringify([kind, e.clientX, e.clientY, devicePixelRatio]));
+                });
+                </script>"#);
+            let mut script = tool_call(0, "drag", &json!({"from_x":x+1,"from_y":0,"to_x":0,"to_y":0}));
+            script.extend(tool_call(1, "drag", &json!({"from_x":0,"from_y":0,"to_x":0,"to_y":y+1})));
+            script.extend(tool_call(2, "drag", &json!({"from_x":x-24,"from_y":y-12,"to_x":x,"to_y":y})));
+            script.extend(tool_call(3, "move", &json!({"x":24,"y":48})));
+            script.push(completed_event());
+            let mock = MockModel::start(evidence, vec![script]);
+            // Start one period after registration so the page's initial DOM
+            // mutation is observed before this round takes its scene snapshot.
+            let trigger = llm_trigger(
+                json!({"kind":"periodic","period_ms":500}), 1, "once",
+                &["fire", "renew", "commit", "inference", "hid", "view"], basic_grants(),
+                json!([{"kind":"text","text":"Drag on the local test surface."}]),
+                &["drag", "move"], &["drag", "move"], json!({}),
+            );
+            let mut config = base_config(evidence, &mock, &evidence.path("unused.json"), vec![trigger], &["kernel"]);
+            chrome_device(&mut config, &text(&std::path::absolute(page).unwrap()));
+            config["device"]["headless"] = json!(true);
+            config["device"]["viewport"] = json!(viewport);
+            config["device"]["device_scale_factor"] = json!(dpr);
+            let finished = start_wave2(evidence, &config, "2").wait(PATIENCE);
+            assert_eq!(finished.code, 0, "{}", finished.stderr);
+            let events = read_jsonl(&evidence.path("obs/events.jsonl"));
+            assert_reconciled(evidence, &events);
+            let rejected = events_of(&events, "effect.rejected");
+            assert_eq!(rejected.len(), 2);
+            assert!(rejected.iter().all(|e| {
+                e["data"]["op"] == "drag" && e["data"]["ticket"].is_null()
+                    && e["data"]["reason"] == "point outside the physical viewport"
+            }), "unexpected refusal: {rejected:?}");
+            assert_eq!(count_kind(&events, "effect.applied"), 2);
+            let log = wire(evidence);
+            let hello = wire_from_adapter(&log).into_iter().find(|m| m["type"] == "hello")
+                .expect("browser adapter handshake");
+            let engine = &hello["caps"]["engine"];
+            assert_eq!(engine["channel"], channel);
+            let product = engine["product"].as_str().unwrap_or_default();
+            match channel.as_str() {
+                "msedge" => assert!(product.starts_with("Edg/"), "{engine}"),
+                "chrome" => assert!(product.starts_with("Chrome/"), "{engine}"),
+                _ => {}
+            }
+            let acts = wire_acts_sent(&log);
+            assert_eq!(acts.len(), 2, "only the valid drag and following move should reach the browser");
+            assert_eq!(acts[0]["op"], "drag");
+            assert_eq!(acts[1]["op"], "move");
+            let css = |px| f64::from(px) / dpr;
+            let check_point = |point: &Value, px, py| {
+                assert!((point["x"].as_f64().unwrap() - css(px)).abs() < 1e-9);
+                assert!((point["y"].as_f64().unwrap() - css(py)).abs() < 1e-9);
+            };
+            check_point(&acts[1]["at"], 24, 48);
+
+            // Console events can follow the act receipt. Compare page order after shutdown.
+            let points: Vec<Value> = wire_console(&log).iter()
+                .filter_map(|s| s.strip_prefix("edge:").map(|p| serde_json::from_str(p).unwrap()))
+                .collect();
+            assert_eq!(points.len(), 2);
+            for (i, kind, field, px, py) in [
+                (0, "pointerdown", "from", x - 24, y - 12),
+                (1, "pointerup", "at", x, y),
+            ] {
+                check_point(&acts[0][field], px, py);
+                assert_eq!(points[i][0], kind);
+                assert_eq!(points[i][3].as_f64(), Some(dpr));
+                assert!((points[i][1].as_f64().unwrap() - css(px)).abs() < 0.001);
+                assert!((points[i][2].as_f64().unwrap() - css(py)).abs() < 0.001);
+            }
+            let released = events_of(&events, "input.released");
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0]["data"]["purpose"], "shutdown");
+            assert_eq!(released[0]["data"]["requested"]["all"], true);
+            assert_eq!(events.last().unwrap()["kind"], "host.stopped");
+        });
+    }
+    assert!(passed);
 }
 
 #[test]
@@ -420,7 +542,11 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
         let mut s1 = tool_call(0, "view", &view_args); s1.push(completed_event());
         // Dispatch the real click while streaming. Do not end this dependent
         // turn on the click acknowledgement alone: navigation is asynchronous.
-        let mut s2 = tool_call(1, "click", &json!({"x": 170, "y": 148}));
+        // Kernel action coordinates are physical viewport pixels; the Next
+        // button centre is at CSS (170, 148).
+        let dpr = test_scale_factor();
+        let next = json!({"x": (170.0 * dpr).round() as i64, "y": (148.0 * dpr).round() as i64});
+        let mut s2 = tool_call(1, "click", &next);
         s2[0] = s2[0].clone().before(&evidence.path("red-view.gate"));
         s2.push(completed_event().before(&navigated));
         let mut s3 = tool_call(2, "view", &view_args); s3.push(completed_event());

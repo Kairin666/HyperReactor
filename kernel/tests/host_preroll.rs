@@ -1549,6 +1549,282 @@ fn an_unknown_encoding_name_is_an_error_not_a_dropped_format() {
 }
 
 #[test]
+fn unrepresentable_roi_never_requests_or_delivers_the_full_viewport() {
+    let mut world = World::scripted_at(CapturePlan::faithful(), scene_at(3.0));
+    let mut config = model_trigger(11_000, 1_000, 200, 10.0);
+    config.capture.feeds[0].roi = Some(ConfigRoi { x: 12, y: 9, w: 1, h: 1 });
+    let handle = world.host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), NOW).unwrap();
+    let due = world.host.kernel().next_due_us(handle).unwrap();
+    while world.clock.now() < due {
+        world.step();
+    }
+    world.steps(4);
+    let region = Roi::new(12, 9, 1, 1).unwrap();
+    let delivered = world.take(&request(handle, due, Some(region), false));
+    assert!(world.capture_requests().is_empty(), "wire: {:?}, delivered: {:?}",
+        world.capture_requests(), delivered.as_ref().map(|block| block.geometry));
+    assert!(delivered.is_none());
+    assert!(world.host.preroll().timeline().is_empty());
+    assert_eq!(world.host.preroll().inflight(), 0);
+    assert!(world.host.preroll().next_wake_us(&world.host).is_none_or(|t| t > world.clock.now()));
+    assert!(world.events(EventKind::FrameMissing).iter().any(|event| {
+        event.trigger == Some(handle) && event.data["reason"] == "capture ROI cannot be represented in CSS pixels"
+    }));
+}
+
+#[test]
+fn one_css_pixel_still_captures_the_named_region_at_triple_dpr() {
+    let mut world = World::scripted_at(CapturePlan::faithful(), scene_at(3.0));
+    let mut config = model_trigger(11_000, 1_000, 200, 10.0);
+    config.capture.feeds[0].roi = Some(ConfigRoi { x: 12, y: 9, w: 3, h: 3 });
+    let handle = world.host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), NOW).unwrap();
+    let due = world.host.kernel().next_due_us(handle).unwrap();
+    let block = world.wait_for(|block| block.deadline_us == due).expect("one CSS pixel");
+    assert_eq!(block.geometry, Roi::new(12, 9, 3, 3));
+    assert!(!block.frames.is_empty());
+    let requests = world.capture_requests();
+    assert!(!requests.is_empty());
+    for request in requests {
+        assert_eq!(request.roi, Some(Rect { x: 4, y: 3, width: 1, height: 1 }));
+    }
+}
+
+#[test]
+fn unrepresentable_roi_is_not_a_wildcard_when_taking_a_valid_full_frame() {
+    let mut world = World::scripted_at(CapturePlan::faithful(), scene_at(3.0));
+    let config = model_trigger(11_000, 1_000, 200, 10.0);
+    let handle = world.host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), NOW).unwrap();
+    let due = world.host.kernel().next_due_us(handle).unwrap();
+    let block = world.wait_for(|block| block.deadline_us == due).expect("full viewport");
+    assert_eq!(block.geometry, Roi::new(0, 0, 192, 144));
+    let tiny = Roi::new(12, 9, 1, 1).unwrap();
+    assert!(world.take(&request(handle, due, Some(tiny), false)).is_none());
+}
+
+#[test]
+fn unrepresentable_roi_settles_live_samples_without_busy_retry() {
+    let mut world = World::build(None, scene_at(3.0));
+    let mut config = model_trigger(11_000, 1_000, 200, 10.0);
+    let feed = &mut config.capture.feeds[0];
+    feed.window = FeedWindow { latest: Some(Default::default()), ..Default::default() };
+    feed.roi = Some(ConfigRoi { x: 12, y: 9, w: 12, h: 1 });
+    world.host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), NOW).unwrap();
+    for _ in 0..3 {
+        world.host.step(NOW);
+    }
+    let next = world.host.preroll().next_wake_us(&world.host).unwrap();
+    assert!(next > NOW);
+    world.clock.advance(next - NOW);
+    world.host.step(next);
+    assert_eq!(world.captures(), 0);
+    assert!(world.host.preroll().timeline().is_empty());
+    assert_eq!(world.events(EventKind::FrameMissing).len(), 2);
+    assert!(world.host.preroll().next_wake_us(&world.host).is_some_and(|wake| wake > next));
+}
+
+#[test]
+fn unrepresentable_roi_cannot_claim_another_live_feeds_snapped_frame() {
+    use hyperreactor_kernel::contract::config::{BlockKind, BlockSpec};
+    // The accepted 3x3 request snaps inward by one pixel on each edge.
+    // The resulting 1x1 frame exists in this very generation, but a second
+    // feed naming that exact 1x1 cannot ask the device for it at DPR 3.
+    let plan = CapturePlan::fixed(Reported {
+        origin_dev: (13, 10),
+        scale: Scale::Device,
+        dpr: 3.0,
+        viewport: (64, 48),
+        size: (1, 1),
+    });
+    let mut world = World::model_sized(plan, scene_at(3.0));
+    let mut config = model_trigger(10_200, 1_000, 200, 10.0);
+    // Keep the round observable when the build cannot encode JPEGs.
+    config.input.blocks.push(BlockSpec {
+        kind: BlockKind::Text,
+        text: "Describe the selected area".to_owned(),
+        ..Default::default()
+    });
+    let feed = &mut config.capture.feeds[0];
+    feed.window = FeedWindow { latest: Some(Default::default()), ..Default::default() };
+    feed.roi = Some(ConfigRoi { x: 12, y: 9, w: 3, h: 3 });
+    let mut tiny = feed.clone();
+    tiny.id = 2;
+    tiny.roi = Some(ConfigRoi { x: 13, y: 10, w: 1, h: 1 });
+    config.capture.feeds.push(tiny);
+    let feeds = config.capture.feeds.clone();
+    let handle = world.host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), NOW).unwrap();
+    // Check selection before the scheduled model round finishes the Trigger.
+    // Drain each capture while the manual clock is stationary.
+    for count in 1..=2 {
+        world.step();
+        poll_until(&mut world, |w| w.host.preroll().timeline().len() >= count);
+    }
+    let now = world.clock.now();
+    let version = world.host.kernel().state(handle).unwrap().version().get();
+    let mut preroll = std::mem::take(world.host.preroll_mut());
+    let valid = preroll.deliver_live(&world.host, handle, version, &feeds[0], now, now).unwrap();
+    assert_eq!(valid.filled, 2);
+    assert!(preroll.deliver_live(&world.host, handle, version, &feeds[1], now, now).is_none());
+    *world.host.preroll_mut() = preroll;
+    world.steps(28);
+    let assembled = world.events(EventKind::RoundAssembled);
+    let media = &assembled.first().expect("the scheduled round assembled").data["media"];
+    assert_eq!(media[0]["filled"], 2, "{media}");
+    assert_eq!(media[1]["filled"], 0, "{media}");
+    assert_eq!(media[1]["frame_ids"], serde_json::json!([]));
+}
+
+#[test]
+fn live_roi_after_rescale_never_serves_an_unrepresentable_region() {
+    check_roi_after_rescale(1, 1, true);
+}
+
+#[test]
+fn live_roi_after_rescale_cannot_use_frames_from_a_previous_epoch() {
+    check_roi_after_rescale(2, 1, true);
+}
+
+#[test]
+fn live_roi_after_rescale_cannot_use_old_frames_of_the_same_physical_size() {
+    check_roi_after_rescale(1, 3, true);
+}
+
+#[test]
+fn preroll_roi_after_rescale_never_relabels_old_samples_in_a_partial_window() {
+    check_roi_after_rescale(1, 1, false);
+    check_roi_after_rescale(1, 3, false);
+}
+
+fn check_roi_after_rescale(epoch: u64, side: u32, live: bool) {
+    use hyperreactor_kernel::contract::config::{BlockKind, BlockSpec};
+    // The scripted device stays at DPR 1. Once the host observes DPR 3,
+    // even a representable region receives no matching new frames.
+    let mut world = World::model_sized(CapturePlan::faithful(), scene_at(1.0));
+    let mut config = model_trigger(10_200, 1_000, 200, 10.0);
+    // Keep a valid observation so the assembled request records the miss.
+    config.input.blocks.push(BlockSpec {
+        kind: BlockKind::Text,
+        text: "Describe the selected area".to_owned(),
+        ..Default::default()
+    });
+    let feed = &mut config.capture.feeds[0];
+    if live {
+        feed.window = FeedWindow { latest: Some(Default::default()), ..Default::default() };
+    }
+    feed.roi = Some(ConfigRoi { x: 12, y: 9, w: side, h: side });
+    let handle = world.host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), NOW).unwrap();
+    let due = world.host.kernel().next_due_us(handle).unwrap();
+    let initial = if live { 2 } else { 1 };
+    while world.host.preroll().timeline().len() < initial && world.clock.now() < NOW + 100 * MS {
+        world.step();
+    }
+    assert!(world.host.preroll().timeline().len() >= initial);
+    world.device.push(DeviceMessage::Event(adapter::Event {
+        kind: adapter::EventKind::Scene,
+        epoch: Some(epoch),
+        revision: Some(2),
+        data: serde_json::json!({"viewport": {"w": 64, "h": 48, "dpr": 3.0}}),
+    }));
+    world.steps(30);
+    assert_eq!(world.host.scene().epoch, epoch);
+    assert_eq!(world.host.scene().dpr(), 3.0);
+    let assembled = world.events(EventKind::RoundAssembled);
+    let round = assembled.iter().find(|event| event.at_us == due && event.trigger == Some(handle))
+        .expect("the scheduled round assembled");
+    let media = &round.data["media"][0];
+    assert_eq!(media["filled"], 0, "epoch={epoch} side={side}: {media}");
+    assert_eq!(media["frame_ids"], serde_json::json!([]));
+    assert_eq!(media["missing"], media["planned"]);
+}
+
+// Drain the device without advancing simulated time or issuing a new capture.
+fn poll_until(world: &mut World, ready: impl Fn(&World) -> bool) {
+    for _ in 0..400 {
+        world.host.poll_device(world.clock.now());
+        if ready(world) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("device did not reply");
+}
+
+#[test]
+fn live_roi_after_rescale_discards_a_reply_held_until_the_original_grid_returns() {
+    let mut world = World::model(CapturePlan::faithful().late(NOW, 0).holding());
+    let mut config = model_trigger(11_000, 1_000, 200, 10.0);
+    let feed = &mut config.capture.feeds[0];
+    feed.window = FeedWindow { latest: Some(Default::default()), ..Default::default() };
+    feed.roi = Some(ConfigRoi { x: 12, y: 9, w: 1, h: 3 });
+    world.host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), NOW).unwrap();
+    world.step();
+    poll_until(&mut world, |w| !w.scripted.as_ref().unwrap().held.lock().unwrap().is_empty());
+    // Same epoch, same final geometry, and the zero device clock would stamp
+    // the held reply as fresh on arrival. Only its issuing generation differs.
+    for (revision, dpr) in [(2, 3.0), (3, 1.0)] {
+        world.device.push(DeviceMessage::Event(adapter::Event {
+            kind: adapter::EventKind::Scene,
+            epoch: Some(1),
+            revision: Some(revision),
+            data: serde_json::json!({"viewport": {"w": 64, "h": 48, "dpr": dpr}}),
+        }));
+        poll_until(&mut world, |w| w.host.scene().revision == revision);
+    }
+    world.release();
+    poll_until(&mut world, |w| w.events(EventKind::FrameDropped).iter()
+        .any(|e| e.data["reason"] == "scene changed"));
+    assert!(world.host.preroll().timeline().is_empty());
+    world.step();
+    poll_until(&mut world, |w| w.host.preroll().timeline().len() == 1);
+    let requests = world.capture_requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(request.roi, Some(Rect { x: 12, y: 9, width: 1, height: 3 }));
+    }
+}
+
+#[test]
+fn live_roi_after_rescale_keeps_new_samples_and_preserves_retained_history() {
+    let mut world = World::model_sized(CapturePlan::faithful(), scene_at(1.0));
+    let mut config = model_trigger(11_000, 1_000, 200, 10.0);
+    let feed = &mut config.capture.feeds[0];
+    feed.window = FeedWindow { latest: Some(Default::default()), ..Default::default() };
+    feed.roi = Some(ConfigRoi { x: 12, y: 9, w: 3, h: 3 });
+    let feed = feed.clone();
+    let handle = world.host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), NOW).unwrap();
+    world.step();
+    poll_until(&mut world, |w| !w.host.preroll().timeline().is_empty());
+    let old = world.host.preroll().timeline().frames().next().unwrap().id;
+    for (revision, dpr) in [(2, 3.0), (3, 1.0), (4, 1.0)] {
+        // Move away and back before another capture; the old frame matches
+        // both the device epoch and the new pixel grid. Revision 4 alone
+        // must not invalidate the first new sample.
+        world.device.push(DeviceMessage::Event(adapter::Event {
+            kind: adapter::EventKind::Scene,
+            epoch: Some(1),
+            revision: Some(revision),
+            data: serde_json::json!({"viewport": {"w": 64, "h": 48, "dpr": dpr}}),
+        }));
+        poll_until(&mut world, |w| w.host.scene().revision == revision);
+        if revision == 2 {
+            continue;
+        }
+        world.step();
+        let fresh = (revision - 2) as usize;
+        poll_until(&mut world, |w| w.host.preroll().timeline().len() == fresh + 1);
+        let now = world.clock.now();
+        let mut preroll = std::mem::take(world.host.preroll_mut());
+        assert!(preroll.timeline().get(old).is_some());
+        let block = preroll.deliver_live(&world.host, handle, 1, &feed, now, now).unwrap();
+        *world.host.preroll_mut() = preroll;
+        assert_eq!((block.planned, block.filled, block.missing.len()), (2, fresh, 2 - fresh));
+        assert_eq!(block.frames.len(), fresh);
+        assert_eq!(block.frame_times_us.len(), fresh);
+        assert!(!block.frames.contains(&old));
+        assert_eq!(block.complete, fresh == 2);
+    }
+}
+
+#[test]
 fn the_request_rectangle_is_the_css_rectangle_at_every_ratio() {
     for (dpr, viewport) in [
         (1.0, Roi::new(0, 0, 64, 48).unwrap()),

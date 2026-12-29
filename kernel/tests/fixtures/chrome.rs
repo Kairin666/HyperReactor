@@ -3,6 +3,28 @@
 // Chrome delivered exactly one trusted click to the intended element.
 use super::*;
 
+// HRT_TEST_CHANNEL=msedge, HRT_TEST_VIEWPORT=WxH|native and
+// HRT_TEST_DEVICE_SCALE_FACTOR=<n> run the same cases with another installed
+// channel, viewport or display scaling instead of the defaults.
+fn test_channel(config: &mut Value) {
+    if let Ok(channel) = std::env::var("HRT_TEST_CHANNEL") {
+        if !channel.is_empty() {
+            config["device"]["channel"] = json!(channel);
+        }
+    }
+    if let Ok(viewport) = std::env::var("HRT_TEST_VIEWPORT") {
+        if !viewport.is_empty() {
+            config["device"]["viewport"] = json!(viewport);
+        }
+    }
+    if let Ok(raw) = std::env::var("HRT_TEST_DEVICE_SCALE_FACTOR") {
+        if !raw.is_empty() {
+            let scale: f64 = raw.parse().expect("positive device scale factor");
+            config["device"]["device_scale_factor"] = json!(scale);
+        }
+    }
+}
+
 // Chrome startup precedes registration and can consume the entire pre-roll
 // of an absolute first_ms. All five cases use one period from registration.
 // A large test clock offset exercises this boundary without a slow machine.
@@ -11,6 +33,7 @@ fn write_chrome_config(evidence: &Evidence, config: &mut Value) -> PathBuf {
         let start_us: u64 = raw.parse().expect("unsigned Chrome test clock offset");
         config["clock"] = json!({"start_us": start_us});
     }
+    test_channel(config);
     write_config(evidence, config)
 }
 
