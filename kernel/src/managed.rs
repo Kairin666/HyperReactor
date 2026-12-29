@@ -2283,6 +2283,11 @@ impl Deployer {
         encode: impl Fn(&Turn, u64) -> Vec<u8>,
         input: Option<(&crate::host::program::FrameStore, u64, u64)>,
     ) -> Option<CallId> {
+        // Numeric program IDs are scoped to a kernel. A foreign queue must
+        // not be inspected, consumed or attributed to this worker.
+        if !self.accepts_kernel(k) {
+            return None;
+        }
         self.last_event = None;
         self.last_evidence = None;
         let mut order: Vec<SubmissionId> = self.active.into_iter().collect();
@@ -2473,6 +2478,9 @@ impl Deployer {
     /// call is affected. The worker's reply for this call is discarded when it
     /// arrives, so the protocol stays in step.
     pub fn cancel(&mut self, k: &mut Kernel, call: CallId) -> bool {
+        if !self.accepts_kernel(k) {
+            return false;
+        }
         for id in self.versions.keys().copied().collect::<Vec<_>>() {
             let Some(v) = self.versions.get_mut(&id) else {
                 continue;
@@ -2502,6 +2510,9 @@ impl Deployer {
     /// its trigger terminates the process. The version is never relaunched
     /// automatically afterwards.
     pub fn bind_exclusive(&mut self, k: &mut Kernel, call: CallId) -> io::Result<()> {
+        if !self.accepts_kernel(k) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         for v in self.versions.values_mut() {
             let Some(c) = v.calls.iter().find(|c| c.id == call) else {
                 continue;
@@ -2519,6 +2530,9 @@ impl Deployer {
     /// Request termination of a version's worker and fail its in-flight calls.
     /// Exit is confirmed by a later `pump`.
     pub fn hard_stop(&mut self, k: &mut Kernel, id: SubmissionId) -> bool {
+        if !self.accepts_kernel(k) {
+            return false;
+        }
         if self
             .versions
             .get(&id)
@@ -2577,6 +2591,11 @@ impl Deployer {
     /// violations, and apply the crash policy. Returns the reports since the
     /// previous call.
     pub fn pump(&mut self, k: &mut Kernel) -> Vec<Report> {
+        // Leave both buffered worker replies and the report stream intact
+        // for the kernel which owns the calls.
+        if !self.accepts_kernel(k) {
+            return Vec::new();
+        }
         self.drain_events();
         for id in self.versions.keys().copied().collect::<Vec<_>>() {
             // A version that no longer dispatches never keeps queued calls
@@ -2957,6 +2976,9 @@ impl Deployer {
     /// version, versions with in-flight calls, versions still building and
     /// versions that hold no artifact are never reclaimed.
     pub fn gc(&mut self, k: &mut Kernel) -> Vec<SubmissionId> {
+        if !self.accepts_kernel(k) {
+            return Vec::new();
+        }
         let mut idle: Vec<SubmissionId> = self
             .versions
             .iter()
@@ -2980,7 +3002,7 @@ impl Deployer {
 
     /// Reclaim one idle version now, regardless of retention and pinning.
     pub fn retire(&mut self, k: &mut Kernel, id: SubmissionId) -> bool {
-        self.reclaim(k, id)
+        self.accepts_kernel(k) && self.reclaim(k, id)
     }
 
     fn reclaim(&mut self, k: &mut Kernel, id: SubmissionId) -> bool {
@@ -3018,6 +3040,9 @@ impl Deployer {
     /// on the kernel thread before dropping the deployer; `Drop` only releases
     /// processes and threads.
     pub fn shutdown(&mut self, k: &mut Kernel) {
+        if !self.accepts_kernel(k) {
+            return;
+        }
         for id in self.versions.keys().copied().collect::<Vec<_>>() {
             let Some(v) = self.versions.get_mut(&id) else {
                 continue;
