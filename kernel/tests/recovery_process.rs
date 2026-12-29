@@ -358,3 +358,5 @@ mod combined_program_pending;
 mod combined_program_applied;
 #[path = "recovery_process/combined_macro_pending.rs"]
 mod combined_macro_pending;
+#[path = "recovery_process/combined_macro_applied.rs"]
+mod combined_macro_applied;
