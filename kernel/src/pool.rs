@@ -542,7 +542,7 @@ struct Ledger {
     /// of these before looking for the next job, so a burst of submits cannot
     /// all hand work to the same parked worker. Always claimed <= idle.
     short_claimed: usize,
-    long_claimed: usize;
+    long_claimed: usize,
     /// Long threads that exist. Never decreases, except when a thread could
     /// not be created after all.
     long_threads: usize,
