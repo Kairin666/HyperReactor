@@ -776,8 +776,12 @@ fn gray_plane_with(frame: &FrameView<'_>, weights: [u16; 3]) -> Vec<u8> {
     let [wr, wg, wb] = weights.map(u32::from);
     let pixels = frame.pixels.as_chunks::<4>().0;
     let mut gray = vec![0u8; pixels.len()];
-    for (output, &[r, g, b, _]) in gray.iter_mut().zip(pixels) {
-        *output = ((wr * r as u32 + wg * g as u32 + wb * b as u32) >> 8) as u8;
+    // A direct walk avoids per-pixel iterator calls in unoptimized pre-roll.
+    let mut i = 0;
+    while i < pixels.len() {
+        let [r, g, b, _] = pixels[i];
+        gray[i] = ((wr * r as u32 + wg * g as u32 + wb * b as u32) >> 8) as u8;
+        i += 1;
     }
     gray
 }
@@ -797,10 +801,15 @@ fn dirty_tiles(a: &[u8], b: &[u8], width: usize, height: usize, tile: usize, thr
         let mut changed = 0usize;
         'rows: for y in y0..y1 {
             let row = y * width;
-            for (left, right) in a[row + x0..row + x1].iter().zip(&b[row + x0..row + x1]) {
-                if left.abs_diff(*right) > threshold {
+            // Slice both rows to the same width, including a partial edge tile.
+            let left = &a[row + x0..row + x1];
+            let right = &b[row + x0..row + x1];
+            let mut i = 0;
+            while i < left.len() {
+                if left[i].abs_diff(right[i]) > threshold {
                     changed += 1;
                 }
+                i += 1;
             }
             // 5% of a 32x32 tile is 51.2 pixels: once 52 changed pixels are
             // seen the verdict is already dirty, so skip the remaining rows.
@@ -811,6 +820,32 @@ fn dirty_tiles(a: &[u8], b: &[u8], width: usize, height: usize, tile: usize, thr
         *cell = changed * 20 > area;
     }
     mask
+}
+
+#[test]
+fn gray_planes_keep_channel_weights_and_ignore_alpha() {
+    let rgba = [
+        255, 0, 0, 0, 0, 255, 0, 51, 0, 0, 255, 127, 9, 17, 23, 255,
+    ];
+    let frame = FrameView::new(2, 2, &rgba, 0, 1).unwrap();
+    assert_eq!(gray_plane(&frame), [76, 149, 28, 15]);
+    assert_eq!(gray_plane_with(&frame, [0, 256, 0]), [0, 255, 0, 17]);
+}
+
+#[test]
+fn dirty_tiles_use_strict_thresholds_on_partial_rows_and_columns() {
+    // A 9x6 image split into 5x5, 4x5, 5x1 and 4x1 tiles.
+    let before = [0; 9 * 6];
+    let mut after = before;
+    after[0] = 19;
+    after[5] = 19; // Exactly 5% of the top right tile is still clean.
+    after[8] = 18; // Exactly the pixel threshold is unchanged.
+    after[5 * 9 + 4] = 19;
+    assert_eq!(dirty_tiles(&before, &after, 9, 6, 5, 18), [false, false, true, false]);
+    after[1] = 19;
+    after[8] = 19;
+    after[5 * 9 + 8] = 19;
+    assert_eq!(dirty_tiles(&before, &after, 9, 6, 5, 18), [true; 4]);
 }
 
 /// Bounding tiles of the 8-connected dirty components, in row-major order of
