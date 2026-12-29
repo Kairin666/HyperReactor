@@ -883,7 +883,7 @@ fn start_at(host: &mut Host, id: RoundId, now: u64, compaction_depth: u8) {
         profile.1,
         image_load,
     );
-    let capture = capture_window(host, id);
+    let capture = capture_window(host, id, recipe.as_deref());
     if let Some(state) = host.round_mut(id) {
         state.stream = Some(stream);
         state.phase = Phase::Executing;
@@ -2073,7 +2073,6 @@ fn finish_commit(
         state.turn = Some(turn);
         state.renew = decision == Decision::Renew;
         state.timeline = round.timeline;
-        state.timeline.commit_end_us = state.timeline.commit_end_us.or(Some(now));
     }
     let _ = recorded;
     round.state = ModelState::Done;
@@ -2447,8 +2446,22 @@ fn release_barriers(host: &mut Host, round: &mut ModelRound, now: u64) {
 
 /// Record the stages this executor observes from the bridge and the ledger.
 fn sync_timeline(host: &Host, round: &mut ModelRound, _now: u64) {
+    let events = host.bus().snapshot(round.bus_cursor);
+    if events.is_empty() {
+        return;
+    }
+    // Only the device bridge can pair the first dispatch with its receipt.
+    // A host output can still count as the first action below.
+    if round.next_effect_id != 0
+        && round.timeline.receipt_us.is_none()
+        && let Some(state) = host.round(round.id)
+    {
+        round.timeline.commit_start_us = state.timeline.commit_start_us;
+        round.timeline.commit_end_us = state.timeline.commit_end_us;
+        round.timeline.receipt_us = state.timeline.receipt_us;
+    }
     let id = round.id.get();
-    for event in host.bus().snapshot(round.bus_cursor) {
+    for event in events {
         round.bus_cursor = round.bus_cursor.max(event.seq);
         if event.round != Some(id) {
             continue;
@@ -2467,47 +2480,20 @@ fn sync_timeline(host: &Host, round: &mut ModelRound, _now: u64) {
                 _ => {}
             }
         }
-        // The stage is stamped with the instant its own event carries.
-        let at = event.at_us;
-        match event.kind {
-            // The action passed validation and holds its resources.
-            EventKind::EffectDispatched => {
-                if round.timeline.first_action_us.is_none() {
-                    round.timeline.first_action_us = Some(at);
-                    host.bus.emit(
-                        at,
-                        EventKind::RoundFirstAction,
-                        Some(round.source),
-                        Some(round.id.get()),
-                        json!({}),
-                    );
-                }
-                if round.timeline.commit_start_us.is_none() {
-                    round.timeline.commit_start_us = Some(at);
-                }
-            }
-            EventKind::EffectApplied | EventKind::EffectUncertain => {
-                if round.timeline.first_action_us.is_none() {
-                    round.timeline.first_action_us = Some(at);
-                    host.bus.emit(
-                        at,
-                        EventKind::RoundFirstAction,
-                        Some(round.source),
-                        Some(round.id.get()),
-                        json!({}),
-                    );
-                }
-                if round.timeline.receipt_us.is_none() {
-                    round.timeline.receipt_us = Some(at);
-                }
-                if round.timeline.commit_end_us.is_none() {
-                    round.timeline.commit_end_us = Some(at);
-                }
-            }
-            EventKind::EffectRejected if round.timeline.receipt_us.is_none() => {
-                round.timeline.receipt_us = Some(at);
-            }
-            _ => {}
+        if round.timeline.first_action_us.is_none()
+            && matches!(
+                event.kind,
+                EventKind::EffectDispatched | EventKind::EffectApplied | EventKind::EffectUncertain
+            )
+        {
+            round.timeline.first_action_us = Some(event.at_us);
+            host.bus.emit(
+                event.at_us,
+                EventKind::RoundFirstAction,
+                Some(round.source),
+                Some(round.id.get()),
+                json!({}),
+            );
         }
     }
 }
@@ -2530,43 +2516,23 @@ fn profile_of(host: &Host, id: RoundId) -> (crate::inference::Effort, Protocol) 
 }
 
 /// The window in which the capture blocks of this round became ready.
-fn capture_window(host: &Host, id: RoundId) -> (Option<u64>, Option<u64>) {
-    let Some(state) = host.round(id) else {
+fn capture_window(host: &Host, id: RoundId, recipe: Option<&Recipe>) -> (Option<u64>, Option<u64>) {
+    let (Some(state), Some(recipe)) = (host.round(id), recipe) else {
         return (None, None);
     };
-    let Some(config) = state.config.as_ref() else {
-        return (None, None);
-    };
-    // The recipe numbers a capture feed with the capture offset and a block
-    // feed with the position of its block; the prepared blocks carry the same
-    // keys.
+    // Use the same feed keys as assembly. An active view replaces the
+    // configured capture feeds for this turn only, even if they remain staged.
     let staged = host.staged_for_round(state.source, state.version.get());
     let prepared = assembly::RoundInputs::new(&state.prepared, staged, host.scene().generation);
-    let mut feeds: Vec<u32> = config
-        .capture
-        .feeds
-        .iter()
-        .map(|feed| assembly::capture_feed_key(feed.id))
-        .collect();
-    feeds.extend(
-        config
-            .input
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, block)| block.needs_source())
-            .map(|(position, block)| assembly::block_feed_key(position, block)),
-    );
-    let mut times: Vec<u64> = feeds
-        .iter()
-        .filter_map(|feed| prepared.get(*feed))
-        .map(|block| block.prepared_us)
-        .collect();
-    times.sort_unstable();
-    match (times.first(), times.last()) {
-        (Some(first), Some(last)) => (Some(*first), Some(*last)),
-        _ => (None, None),
-    }
+    let mut times = recipe.blocks.iter().filter_map(|block| match block {
+        Block::Feed(feed) => prepared.get(feed.id).map(|block| block.prepared_us),
+        _ => None,
+    });
+    let Some(first) = times.next() else {
+        return (None, None);
+    };
+    let (start, end) = times.fold((first, first), |(start, end), at| (start.min(at), end.max(at)));
+    (Some(start), Some(end))
 }
 
 fn protocol_name(protocol: Protocol) -> &'static str {
