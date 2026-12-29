@@ -34,16 +34,32 @@ cargo run --locked --manifest-path kernel/Cargo.toml --example tg_demo
 
 试着把子任务的 `"ms":100` 改成 `"ms":500`。时间戳的间距会变化，提交的分支数仍为五个。
 
-## 观察模型流结束前的真实点击
+## 试试并行插话和程序回滚
 
-安装 Node.js 24、npm 和 Google Chrome，然后运行以下命令。
+两个示例都在真实 Rust 宿主上使用合成数据。锁定的依赖已缓存后，在仓库根目录离线运行。
 
 ```sh
-npm ci
-npm run test:ring2
+cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness
+cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example evaluate_program_routes
 ```
 
-测试用无头 Chrome 打开本地按钮页。本机模拟模型发出 `X` 后暂不结束响应。宿主解析已绑定的动作，测试核对模型请求中的蓝色像素，并确认点击已生效，才允许模型结束这一轮。这个实验验证先后顺序，不承诺特定延迟。
+- [并行插话](kernel/examples/composable_harness.rs)让脚本模型保持草稿输出流打开，由独立的 Trigger 回复两条消息。两次运行都以 `draft=committed` 结束。加装可选实时层后，`deliveries=[1, 0]` 表示卸载监听器后，第二次通知没有再启动监听轮。
+- [程序选择](kernel/examples/evaluate_program_routes.rs)每次试用计分 16 次，另调用一次确认路由。第一个候选增加了误报，恢复原程序时 Trigger 配置版本前进到 3。第二个候选通过，配置版本前进到 4。可核对两行 JSON 中的 `keep` 和 `active.config`。
+
+## 观察模型流结束前的真实点击
+
+安装 Node.js 24、npm 和本机浏览器 Google Chrome（默认）或 Microsoft Edge。运行 `npm ci` 后，任选一条命令。
+
+```sh
+npm run test:ring2                            # Chrome
+HRT_TEST_CHANNEL=msedge npm run test:ring2    # Edge
+```
+
+在 PowerShell 中使用 Edge 时，先设置 `$env:HRT_TEST_CHANNEL='msedge'`，再运行 `npm run test:ring2`。用 `$env:HRT_TEST_CHANNEL=$null` 恢复默认值。正常启动宿主时，在配置文件中设置 [`device.channel`](docs/CONFIG.md)。这两个浏览器都基于 Chromium。
+
+查看输出中的 `BROWSER` 行。宿主摘要中的 `device.engine.channel` 记录请求的通道，`product` 和 `version` 由适配器从实际启动的浏览器读取。两种通道都沿用原有的 `CHROME` 计时标签。
+
+测试以无头模式在所选浏览器中打开本地按钮页。本机模拟模型发出 `X` 后暂不结束响应。宿主解析已绑定的动作，测试核对模型请求中的蓝色像素，并确认点击已生效，才允许模型结束这一轮。这个实验验证先后顺序，不承诺特定延迟。
 
 测试会替换[示例配置](browser/check-reaction.json)中的供应商地址。直接启动该配置会选择外部服务。针对本地页面和固定坐标的例外仅供此测试使用。接入真实环境前请阅读[安全说明](SECURITY.md)。
 
@@ -64,6 +80,17 @@ node -e "const fs=require('fs');const es=fs.readFileSync('obs/events.jsonl','utf
 
 **退出码 0 只表示正常停止，不代表每次发射都已提交**：请同时看 `round.aborted` 与 `round.committed`，不要只读 `applied`。字段说明见 [OBSERVABILITY.md](docs/OBSERVABILITY.md)，durable 检查点和可运行的嵌入恢复示例见 [RECOVERY.md](docs/RECOVERY.md)。
 
+## 各部分如何配合
+
+| 需要 | 机制 | 从这里读 |
+| --- | --- | --- |
+| 对定时器或变化的画面作出反应 | 事件路由、观察窗口、预编码帧 | [Trigger 契约](docs/CONTRACT.md) · [画面变化](docs/CHANGE.md) |
+| 决定谁可以行动 | 授权、预算、撤销与版本化宏 | [三层分工](docs/RINGS.md) · [宏](docs/MACROS.md) |
+| 让长任务可控 | 已提交历史、可编辑分支、上下文选择 | [归档](docs/ARCHIVE-HOST.md) · [访问控制](docs/CONTEXT-ACL.md) |
+| 理解失败 | 宿主事件、本地面板与可复现测试 | [可观测性](docs/OBSERVABILITY.md) · [测试](docs/TESTING.md) |
+
+英文与中文简介都覆盖了设计思路与第一次运行；更深入的工程参考大多为中文。[浏览文档](docs/README.md)。
+
 ## 继续了解
 
 - [设计原则](docs/DESIGN-COMPASS.md)解释为什么要完整定义任务，同时按需分配能力。
@@ -71,4 +98,8 @@ node -e "const fs=require('fs');const es=fs.readFileSync('obs/events.jsonl','utf
 - [文档索引](docs/README.md)从机制定位到源码、契约和测试。
 - [参与开发](CONTRIBUTING.md)列出可以独立完成的任务、复现方法和评审标准。
 
-欢迎提供失败样本，特别是某个长任务拖慢短任务、历史越长响应越慢、采集晚于截止时间的情况。请用本地合成数据复现，避免上传原始页面、请求或密钥。
+## 帮助塑造下一个版本
+
+特别有用的贡献，是能稳定复现“某个长任务拖慢短任务、历史越长响应越慢、采集晚于截止时间”的案例；[起步任务](CONTRIBUTING.md#starter-tasks)列出了调度、缓存行为、浏览器时序和文档方面的方向。请用本地合成数据复现，避免上传原始页面、请求或密钥，并同时提交失败样本与改进方案。
+
+[Apache License 2.0](LICENSE) · [依赖声明](THIRD_PARTY.md)

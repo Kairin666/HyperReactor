@@ -261,6 +261,140 @@ fn budget_fields_without_the_admission_they_need_are_refused_by_the_config() {
 }
 
 #[test]
+fn ordered_program_receipts_progress_while_a_supervisor_holds_the_only_model_slot() {
+    use hyperreactor_kernel::{
+        contract::config::Policy,
+        host::{
+            program::{Body, EntrySpec, ProgramCtx, ProgramSpec},
+            testing::ActScript,
+        },
+        tools::{Action, Status as ActionStatus},
+    };
+
+    let participant = |channel, ring: &str| {
+        let mut trigger = external_trigger(channel, Value::Null);
+        trigger["ring"] = json!(ring);
+        trigger["rights"] = json!(["fire", "inference", "commit", "renew"]);
+        trigger
+    };
+    let config = parse_doc(json!({
+        "model": model_section(),
+        "kernel": {"admission": {"concurrency": 1}},
+        "triggers": [participant("slow", "supervisor"), participant("waiting", "reactor")]
+    }));
+    let planned = config.resolve(NOW).unwrap().triggers;
+    assert_eq!(planned[0].ring, Ring::Supervisor);
+    assert_eq!(planned[1].ring, Ring::Reactor);
+    let transport = Arc::new(ManualTransport::default());
+    let device = Arc::new(RecordingDevice::default());
+    device.hold_acts(true);
+    let mut deps = HostDeps::new(device.clone());
+    deps.clock = Arc::new(ManualClock::new(NOW));
+    deps.model = Some(transport.clone());
+    let rights = Rights::FIRE | Rights::RUN | Rights::HID;
+    assert!(
+        deps.programs
+            .install(ProgramSpec::new(17, program_limits()).entry(EntrySpec {
+                name: "point".into(),
+                access: Access::Exclusive,
+                default: ProgramPolicy::Ordered,
+                rights,
+                body: Body::Thread(Arc::new(|ctx: &mut ProgramCtx| {
+                    match ctx.act(Action::Move {
+                        x: 12,
+                        y: 7,
+                        restore: false,
+                    }) {
+                        Ok(ActionStatus::Success) => Ok(()),
+                        other => Err(format!("unexpected receipt: {other:?}")),
+                    }
+                })),
+            }))
+    );
+    let mut host = Host::new(config, deps);
+    let slow = host.register_planned(&planned[0], NOW).unwrap();
+    let waiting = host.register_planned(&planned[1], NOW).unwrap();
+    let mut local = program_config(17, None, "point", "local");
+    local.target.policy = Policy::Ordered;
+    local.schedule.max_inflight = Some(2);
+    let worker = host
+        .register(2, Ring::Reactor, rights, Arc::new(local), NOW)
+        .unwrap();
+    let mut now = NOW;
+    pump(&mut host, &mut now, |h| h.scene().observed);
+    assert_eq!(host.deliver(channel_event("slow"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    assert!(transport.sinks.lock().unwrap()[0].send(TransportEvent::TextDelta("draft".into())));
+    pump(&mut host, &mut now, |h| {
+        h.bus()
+            .snapshot(0)
+            .iter()
+            .any(|e| e.trigger == Some(slow) && e.kind == EventKind::RoundFirstToken)
+    });
+    assert_eq!(host.deliver(channel_event("waiting"), now), 0);
+    assert_eq!(host.kernel().event_ledger(waiting).unwrap().pending, 1);
+    for _ in 0..2 {
+        assert_eq!(host.deliver(channel_event("local"), now), 1);
+    }
+
+    // Hold each device reply separately. Neither the waiting model nor
+    // the next ordered invocation may borrow its predecessor's receipt.
+    let mut tickets = Vec::new();
+    for _ in 0..2 {
+        pump(&mut host, &mut now, |_| device.held() == 1);
+        let ticket = device.held_tickets()[0];
+        assert!(device.answer_held(ticket, ActScript::applied()));
+        tickets.push(ticket.get());
+    }
+    pump(&mut host, &mut now, |h| !h.programs_busy());
+    let events = host.bus().snapshot(0);
+    let local_events = |kind| {
+        events
+            .iter()
+            .filter(|e| e.trigger == Some(worker) && e.kind == kind)
+            .collect::<Vec<_>>()
+    };
+    let started = local_events(EventKind::ProgramStarted);
+    let applied = local_events(EventKind::EffectApplied);
+    let finished = local_events(EventKind::ProgramFinished);
+    assert_eq!((started.len(), applied.len(), finished.len()), (2, 2, 2));
+    assert_ne!(started[0].round, started[1].round);
+    assert!(finished[0].seq < started[1].seq);
+    for i in 0..2 {
+        assert_eq!(applied[i].data["ticket"], tickets[i]);
+        assert_eq!(applied[i].round, started[i].round);
+        assert_eq!(finished[i].round, started[i].round);
+        assert!(applied[i].seq < finished[i].seq);
+        assert_eq!(finished[i].data["status"], "finished");
+    }
+    assert_eq!(device.acts().len(), 2);
+    assert_eq!(transport.streams(), 1);
+    assert_eq!(host.kernel().admission_charges(), (1, 1));
+    assert_eq!(host.kernel().event_ledger(waiting).unwrap().pending, 1);
+    assert_eq!(host.llm_rounds().len(), 1);
+    assert_eq!(host.llm_rounds()[0].source, slow);
+
+    transport.complete(0);
+    pump(&mut host, &mut now, |_| transport.streams() == 2);
+    assert_eq!(host.llm_rounds()[0].source, waiting);
+    transport.complete(1);
+    pump(&mut host, &mut now, |h| {
+        h.rounds().is_empty() && h.llm_rounds().is_empty()
+    });
+    let committed: Vec<_> = host
+        .bus()
+        .snapshot(0)
+        .into_iter()
+        .filter(|e| e.kind == EventKind::RoundCommitted)
+        .map(|e| e.trigger)
+        .collect();
+    assert_eq!(committed, [Some(slow), Some(waiting)]);
+    assert_eq!(host.kernel().admission_charges(), (2, 1));
+    assert_eq!(host.kernel().event_ledger(waiting).unwrap().pending, 0);
+    host.shutdown();
+}
+
+#[test]
 fn a_voice_trigger_from_config_uses_the_reserved_lane_when_normal_concurrency_is_full() {
     let transport = Arc::new(ManualTransport::default());
     let doc = json!({
@@ -782,6 +916,128 @@ fn rewind_after_returns_the_following_branch_to_its_anchor_after_n_commits() {
     control.shutdown();
 }
 
+#[cfg(feature = "sqlite")]
+fn rewind_root(host: &mut Host, text: &str) -> i64 {
+    let point = CachePoint::committed(
+        vec![json!({"role": "user", "content": text})],
+        vec![hyperreactor_kernel::harness::schema()],
+        hyperreactor_kernel::inference::Protocol::Functions,
+    )
+    .unwrap();
+    host.archive_mut().save(None, &point).unwrap()
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn rewind_after_a_live_anchor_edit_rechecks_only_the_selected_prefix() {
+    for (supersede, invalid_edit) in [(true, false), (false, false), (false, true)] {
+        let transport = Arc::new(ManualTransport::default());
+        let mut task = external_trigger("go", Value::Null);
+        task["identity"] = json!({"scope": "shared"});
+        let doc = json!({
+            "model": model_section(),
+            "triggers": [task, system_manager(external_trigger("admin", Value::Null))]
+        });
+        let (mut host, handles) = boot(doc, transport.clone());
+        let (worker, manager) = (handles[0], handles[1]);
+        grant_all_management(&mut host, manager, worker);
+        let a = rewind_root(&mut host, "first selection");
+        let b = rewind_root(&mut host, "second selection");
+        for node in [a, b] {
+            host.archive_mut().grant_read_branch_for(manager, node).unwrap();
+        }
+        let grant = host.archive_mut().grant_read_branch_for(worker, a).unwrap();
+        host.archive_mut().grant_read_branch_for(worker, b).unwrap();
+        let mut now = NOW;
+        assert_eq!(host.deliver(channel_event("go"), now), 1);
+        pump(&mut host, &mut now, |_| transport.streams() == 1);
+        let before = transport.requests()[0].input.clone();
+        let label = host.trigger_label(worker);
+        let edit = if invalid_edit { json!([{"Delete": 999}]) } else { json!([]) };
+        for node in [Some(a), supersede.then_some(b)].into_iter().flatten() {
+            let patch = json!({"context": {
+                "anchor": format!("node:{node}"), "rewind_after": 2, "edit": edit
+            }});
+            run_tg_probe(&mut host, manager, "admin", &format!("set {label} {patch}"), now).unwrap();
+            assert_eq!(host.kernel().state(worker).unwrap().status(), Status::Draining);
+        }
+        let selected = if supersede { "second selection" } else { "first selection" };
+        transport.complete(0);
+        pump(&mut host, &mut now, |h| h.rounds().is_empty());
+        assert!(host.archive().await_writes(Duration::from_secs(2)));
+        let old = host.archive().head(Some(worker)).unwrap();
+        for i in 1..=2 {
+            assert_eq!(host.deliver(channel_event("go"), now), 1);
+            pump(&mut host, &mut now, |_| transport.streams() == i + 1);
+            assert_eq!(transport.requests()[i].input[0]["content"], selected);
+            transport.complete(i);
+            pump(&mut host, &mut now, |h| h.rounds().is_empty());
+            assert!(host.archive().await_writes(Duration::from_secs(2)));
+        }
+        let requests = transport.requests();
+        assert_eq!(requests[0].input, before);
+        // The original commit excludes the volatile clock notice on the wire.
+        let prior = host.archive().prefix(old).unwrap();
+        assert_eq!(
+            prior.items().cloned().collect::<Vec<_>>(),
+            [json!({"role":"user","content":[{"type":"input_text","text":"look at the screen go"}]})]
+        );
+        assert_eq!(requests[2].input.len(), requests[1].input.len() + 1);
+        assert_eq!(
+            host.bus().snapshot(0).iter().any(|e| e.kind.as_str() == "context.edit.refused"),
+            invalid_edit
+        );
+        assert!(host.archive_mut().revoke_grant_id(grant).unwrap());
+        let who = host.archive().principal_for(worker, Ring::Reactor).unwrap();
+        assert!(host.archive().prefix_for(&who, a).is_err());
+        assert!(host.archive().prefix_for(&who, b).is_ok());
+        assert_eq!(host.deliver(channel_event("go"), now), 1);
+        if !supersede {
+            assert_eq!(transport.streams(), 3, "the rewound prefix must still require Read");
+            assert!(host.bus().snapshot(0).iter().any(|event| {
+                event.kind == EventKind::RoundAborted && event.trigger == Some(worker)
+                    && event.data["reason"].as_str().is_some_and(|s| s.contains("history prefix"))
+            }));
+            host.archive_mut().grant_read_branch_for(worker, a).unwrap();
+            assert_eq!(host.deliver(channel_event("go"), now), 1);
+        }
+        pump(&mut host, &mut now, |_| transport.streams() == 4);
+        assert_eq!(transport.requests()[3].input[0]["content"], selected);
+        assert_eq!(transport.requests()[3].input.len(), requests[1].input.len());
+        transport.complete(3);
+        pump(&mut host, &mut now, |h| h.rounds().is_empty());
+        host.shutdown();
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn rewind_after_a_successful_context_edit_records_the_new_origin() {
+    let transport = scripted();
+    let mut task = external_trigger("go", Value::Null);
+    task["context"] = json!({
+        "follow": true, "rewind_after": 1, "edit": [{"Edit": [1, "replacement"]}]
+    });
+    let doc = json!({"model": model_section(), "triggers": [task]});
+    let (mut host, handles) = boot(doc, Arc::new(transport.clone()));
+    let worker = handles[0];
+    let node = rewind_root(&mut host, "original");
+    let root = host.archive().prefix(node).unwrap();
+    host.archive_mut().grant_read_branch_for(worker, node).unwrap();
+    assert!(host.kernel_mut().retarget_prompt_from(worker, root, Some(node)));
+    let mut now = NOW;
+    run_round(&mut host, "go", &mut now);
+    let edited = host.archive().head(Some(worker)).unwrap();
+    assert_ne!(edited, node);
+    let checkpoint = hyperreactor_kernel::checkpoint::export_kernel(host.kernel()).unwrap();
+    let slot = checkpoint.slots.iter().find(|s| s.slot == worker.slot()).unwrap();
+    assert_eq!(slot.recipe.as_ref().unwrap().anchor_node, Some(edited));
+    run_round(&mut host, "go", &mut now);
+    assert_eq!(transport.requests()[0].input[0]["content"], "original");
+    assert_eq!(transport.requests()[1].input[0]["content"], "replacement");
+    host.shutdown();
+}
+
 // ---------------------------------------------------------------------------
 // 3. context.edit
 // ---------------------------------------------------------------------------
@@ -851,6 +1107,195 @@ fn context_edit_applies_to_the_next_request_and_leaves_the_committed_branch_unch
     }
     host.shutdown();
     control.shutdown();
+}
+
+#[test]
+fn edit_and_append_context_policies_diverge_on_the_next_request_while_the_earlier_branch_stays_readable() {
+    let done = Step::Event(TransportEvent::Completed { usage: None });
+    let three_rounds = || {
+        ScriptedTransport::new(vec![
+            vec![
+                Step::Event(TransportEvent::TextDelta("first-output".to_owned())),
+                done.clone(),
+            ],
+            vec![
+                Step::Event(TransportEvent::TextDelta("second-output".to_owned())),
+                done.clone(),
+            ],
+            vec![
+                Step::Event(TransportEvent::TextDelta("third-output".to_owned())),
+                done.clone(),
+            ],
+        ])
+    };
+    let edit_transport = three_rounds();
+    let mut edit_trigger = external_trigger("go", json!({"rpm_class": "shared"}));
+    edit_trigger["context"] = json!({
+        "follow": true,
+        "edit": [{"Edit": [1, "summary of earlier context"]}]
+    });
+    let (mut edit_host, edit_handles) = boot(
+        json!({"model": model_section(), "triggers": [edit_trigger]}),
+        Arc::new(edit_transport.clone()),
+    );
+    let append_transport = three_rounds();
+    let mut append_trigger = external_trigger("go", json!({"rpm_class": "shared"}));
+    append_trigger["context"] = json!({"follow": true});
+    let (mut append_host, _append_handles) = boot(
+        json!({"model": model_section(), "triggers": [append_trigger]}),
+        Arc::new(append_transport.clone()),
+    );
+
+    let mut edit_now = NOW;
+    let mut append_now = NOW;
+    run_round(&mut edit_host, "go", &mut edit_now);
+    edit_now += 10_000;
+    #[cfg(feature = "sqlite")]
+    let archived_first = {
+        assert!(
+            edit_host.archive().await_writes(Duration::from_millis(1_000)),
+            "the first commit is visible before the edit derives from it"
+        );
+        let edited_head = edit_host
+            .archive()
+            .head(Some(edit_handles[0]))
+            .expect("the first commit and its derived edit node");
+        let archive = edit_host.harness_mut().archive_mut().expect("the harness reads the same archive");
+        let first_node = archive
+            .node(edited_head)
+            .unwrap()
+            .expect("edit node record")
+            .edited_from
+            .expect("the context edit derives from the round-1 commit node");
+        let items: Vec<String> = archive
+            .load(first_node)
+            .unwrap()
+            .items()
+            .map(|item| item.to_string())
+            .collect();
+        assert!(
+            items.iter().any(|item| item.contains("look at the screen go")),
+            "the first committed node holds the original prompt: {items:?}"
+        );
+        assert!(
+            items.iter().any(|item| item.contains("first-output")),
+            "the first committed node holds the round-1 output: {items:?}"
+        );
+        assert!(
+            !items.iter().any(|item| item.contains("summary of earlier context")),
+            "the original node was not edited in place: {items:?}"
+        );
+        let parent = archive.node(first_node).unwrap().expect("node record").parent;
+        (first_node, items, parent)
+    };
+    run_round(&mut append_host, "go", &mut append_now);
+    append_now += 10_000;
+    for _ in 0..2 {
+        run_round(&mut edit_host, "go", &mut edit_now);
+        edit_now += 10_000;
+        run_round(&mut append_host, "go", &mut append_now);
+        append_now += 10_000;
+    }
+
+    let edit_requests = edit_transport.requests();
+    let append_requests = append_transport.requests();
+    assert_eq!(
+        (edit_requests.len(), append_requests.len()),
+        (3, 3),
+        "three scripted rounds per policy"
+    );
+    assert_eq!(
+        edit_requests[0].input, append_requests[0].input,
+        "both policies start from the same prefix"
+    );
+    let summary = json!({"role": "user", "content": "summary of earlier context"});
+    // The outbound timing suffix is recomputed each round, so compare the
+    // committed history item from round 2 onward rather than round 1's suffix.
+    let append_first = append_requests[1].input[0].clone();
+    assert_ne!(append_first, summary);
+    assert!(
+        append_first.to_string().contains("look at the screen go"),
+        "the append policy keeps the original prompt: {append_first}"
+    );
+    for round in 0..3 {
+        assert_eq!(
+            edit_requests[round].input.len(),
+            append_requests[round].input.len(),
+            "the edit replaces one item with one message, round {round}"
+        );
+    }
+    for round in 1..3 {
+        assert_eq!(
+            edit_requests[round].input[0], summary,
+            "the edit policy starts round {round} from the summary"
+        );
+        assert_eq!(
+            append_requests[round].input[0], append_first,
+            "the append policy keeps the original first item in round {round}"
+        );
+        let edit_text = serde_json::to_string(&edit_requests[round].input).unwrap();
+        let append_text = serde_json::to_string(&append_requests[round].input).unwrap();
+        let previous = if round == 1 { "first-output" } else { "second-output" };
+        assert!(
+            edit_text.contains(previous),
+            "the edit policy keeps the previous commit's output in round {round}: {edit_text}"
+        );
+        assert!(
+            append_text.contains(previous),
+            "the append policy keeps the previous commit's output in round {round}: {append_text}"
+        );
+        assert!(
+            !append_text.contains("summary of earlier context"),
+            "the append policy never introduces the edit summary"
+        );
+    }
+    assert!(
+        edit_host
+            .bus()
+            .snapshot(0)
+            .iter()
+            .all(|event| event.kind != EventKind::Other("context.edit.refused".to_owned())),
+        "the edit was accepted in each round"
+    );
+
+    #[cfg(feature = "sqlite")]
+    {
+        let (first_node, first_items, first_parent) = archived_first;
+        assert!(
+            edit_host.archive().await_writes(Duration::from_millis(1_000)),
+            "the later commits and edits are visible"
+        );
+        let latest = edit_host
+            .archive()
+            .head(Some(edit_handles[0]))
+            .expect("the latest node");
+        assert_ne!(latest, first_node, "the edit policy descended into later nodes");
+        let latest_branch = edit_host.archive().branch_root(latest).unwrap();
+        let first_branch = edit_host.archive().branch_root(first_node).unwrap();
+        let archive = edit_host.harness_mut().archive_mut().expect("the harness reads the same archive");
+        let after: Vec<String> = archive
+            .load(first_node)
+            .unwrap()
+            .items()
+            .map(|item| item.to_string())
+            .collect();
+        assert_eq!(after, first_items, "the earlier committed node is unchanged after the edits");
+        assert_eq!(
+            archive.node(first_node).unwrap().expect("node record").parent,
+            first_parent,
+            "the earlier node's parent is unchanged"
+        );
+        assert!(
+            !archive.chain(latest).unwrap().contains(&first_node),
+            "the edited branch does not descend from or rewrite the earlier archive branch"
+        );
+        assert_ne!(
+            latest_branch, first_branch,
+            "the edit policy and the earlier committed node live on different branches"
+        );
+    }
+    edit_host.shutdown();
+    append_host.shutdown();
 }
 
 #[test]
@@ -1310,6 +1755,76 @@ fn search_step(id: &str, query: &str) -> Step {
 }
 
 #[test]
+fn context_edit_preserves_tool_pairs_or_keeps_the_unedited_prefix() {
+    let next_input = |follow: bool, edit: Value, refused: bool| {
+        let mut trigger = external_trigger("go", json!(null));
+        trigger["inference"]["tool_search"] = json!("on");
+        trigger["input"]["tools"]["tail"] = json!(["speak"]);
+        trigger["rights"] = json!(["fire", "renew", "commit", "run", "tts", "inference"]);
+        trigger["context"] = json!({"follow": follow, "edit": edit});
+        let done = Step::Event(TransportEvent::Completed { usage: None });
+        let transport = ScriptedTransport::new(vec![
+            vec![
+                search_step("lookup", "speak"),
+                Step::Event(TransportEvent::TextDelta("work log".to_owned())),
+                done.clone(),
+            ],
+            vec![done],
+        ]);
+        let doc = json!({"model": model_section(), "triggers": [trigger]});
+        let (mut host, handles) = boot(doc, Arc::new(transport.clone()));
+        let mut now = NOW;
+        run_round(&mut host, "go", &mut now);
+        let events = host.bus().snapshot(0);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| {
+                    e.kind.as_str() == "context.edit.refused" && e.trigger == Some(handles[0])
+                })
+                .count(),
+            usize::from(refused),
+            "follow={follow}, edit={edit}"
+        );
+        let commit = events
+            .iter()
+            .find(|e| e.kind == EventKind::RoundCommitted)
+            .unwrap();
+        assert_eq!(commit.data["cache_receipt"], false);
+        assert!(commit.data["cache_hit_tokens"].is_null());
+        // Pin the suffix clock across policies regardless of worker timing.
+        now = NOW + 5_000_000;
+        run_round(&mut host, "go", &mut now);
+        host.shutdown();
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].input.len(), 1);
+        requests[1].input.clone()
+    };
+
+    let append = next_input(true, json!([]), false);
+    assert_eq!(append.len(), 5);
+    assert_eq!(append[1]["type"], "tool_search_call");
+    assert_eq!(append[2]["type"], "tool_search_output");
+    assert_eq!(append[1]["call_id"], "lookup");
+    assert_eq!(append[2]["call_id"], "lookup");
+    assert_eq!(append[3]["role"], "assistant");
+    let local = next_input(true, json!([{"Keep":3},{"Edit":[1,"brief"]}]), false);
+    assert_eq!(local[..3], append[..3]);
+    assert_eq!(local[3], json!({"role":"user","content":"brief"}));
+    assert_eq!(local[4..], append[4..]);
+    let folded = next_input(true, json!([{"Keep":1},{"Edit":[2,"searched"]}]), false);
+    assert_eq!(folded[0], append[0]);
+    assert_eq!(folded[1], json!({"role":"user","content":"searched"}));
+    assert_eq!(folded[2..], append[3..]);
+    for keep in [1, 2] {
+        let split = json!([{"Keep":keep},{"Delete":1}]);
+        assert_eq!(next_input(true, split.clone(), true), append);
+        assert_eq!(next_input(false, split, false), append[4..]);
+    }
+}
+
+#[test]
 fn tool_search_pairs_a_client_call_with_only_the_live_tail_and_replays_on_next_fire() {
     let mut on = external_trigger("go", json!(null));
     on["inference"]["tool_search"] = json!("on");
@@ -1642,6 +2157,227 @@ fn system_manager(mut admin: Value) -> Value {
     admin["ring"] = json!("system");
     admin["identity"] = json!({"scope": "shared"});
     admin
+}
+
+#[test]
+fn first_model_after_program_uses_the_effective_target_and_keeps_later_history() {
+    use hyperreactor_kernel::host::program::{Body, EntrySpec, ProgramCtx, ProgramSpec};
+
+    for parked in [false, true] {
+        let mut worker = external_trigger("go", Value::Null);
+        worker["identity"] = json!({"scope": "shared"});
+        worker["rights"] = json!(["fire", "renew", "commit", "run", "inference", "view"]);
+        let doc = parse_doc(json!({
+            "model": model_section(),
+            "triggers": [worker, system_manager(external_trigger("admin", Value::Null))]
+        }));
+        let mut planned = doc.resolve(NOW).unwrap().triggers;
+        // This in-process entry is supplied by the embedding app via HostDeps.
+        Arc::make_mut(&mut planned[0].config).target = program_config(17, None, "go", "go").target;
+        let transport = ScriptedTransport::repeating(vec![
+            Step::Event(TransportEvent::TextDelta("previous answer".into())),
+            Step::Event(TransportEvent::Completed { usage: None }),
+        ]);
+        let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+        deps.clock = Arc::new(ManualClock::new(NOW));
+        deps.model = Some(Arc::new(transport.clone()));
+        let (finish, gate) = std::sync::mpsc::channel();
+        let gate = Mutex::new(gate);
+        assert!(
+            deps.programs
+                .install(ProgramSpec::new(17, program_limits()).entry(EntrySpec {
+                    name: "go".into(),
+                    access: Access::Exclusive,
+                    default: ProgramPolicy::Ordered,
+                    rights: Rights::ALL,
+                    body: Body::Thread(Arc::new(move |_: &mut ProgramCtx| {
+                        gate.lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                        Ok(())
+                    })),
+                }))
+        );
+        let mut host = Host::new(doc, deps);
+        let worker = host.register_planned(&planned[0], NOW).unwrap();
+        let manager = host.register_planned(&planned[1], NOW).unwrap();
+        let label = host.trigger_label(worker);
+        let model = format!(r#"set {label} {{"target":{{"kind":"llm","program":null}}}}"#);
+        let mut now = NOW;
+        host.step(now);
+        host.allow_root(manager, worker, "read").unwrap();
+        assert!(run_tg_probe(&mut host, manager, "admin", &model, now).is_err());
+        assert_eq!(host.kernel().config_version(worker), Some(1));
+        host.allow_root(manager, worker, "write").unwrap();
+        assert!(
+            host.kernel_mut()
+                .revoke(None, worker, Rights::VIEW, |_, _, _| true)
+        );
+        if !parked {
+            finish.send(()).unwrap();
+            run_round(&mut host, "go", &mut now);
+        } else {
+            assert_eq!(host.deliver(channel_event("go"), now), 1);
+            pump(&mut host, &mut now, |host| {
+                host.bus()
+                    .snapshot(0)
+                    .iter()
+                    .any(|e| e.kind == EventKind::ProgramStarted)
+            });
+        }
+        assert!(transport.requests().is_empty());
+        #[cfg(feature = "sqlite")]
+        assert_eq!(host.archive().head(Some(worker)), None);
+        run_tg_probe(&mut host, manager, "admin", &model, now).unwrap();
+        if parked {
+            assert_eq!(host.kernel().config_version(worker), Some(1));
+            assert_eq!(host.deliver(channel_event("go"), now), 0);
+            finish.send(()).unwrap();
+            pump(&mut host, &mut now, |host| {
+                host.kernel().config_version(worker) == Some(2)
+            });
+        }
+        // An immediate edit must affect deliver even without an intervening step.
+        run_round(&mut host, "go", &mut now);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1, "first model request, parked={parked}");
+        assert!(
+            requests[0].input[0]
+                .to_string()
+                .contains("look at the screen go")
+        );
+        assert!(!host.kernel().permits(worker, Rights::VIEW));
+        assert!(!host.kernel().permits(worker, Rights::RUN));
+        #[cfg(feature = "sqlite")]
+        {
+            use hyperreactor_kernel::history::Verb;
+            assert!(host.archive().await_writes(Duration::from_secs(1)));
+            host.step(now);
+            let archive = host.archive();
+            let node = archive.head(Some(worker)).unwrap();
+            let who = archive.principal_for(worker, planned[0].ring).unwrap();
+            assert!(
+                !archive
+                    .authorized(&who, Verb::Edit)
+                    .unwrap()
+                    .contains(&node)
+            );
+        }
+
+        let program = format!(
+            "set {label} {}",
+            json!({"target": planned[0].config.target})
+        );
+        run_tg_probe(&mut host, manager, "admin", &program, now).unwrap();
+        finish.send(()).unwrap();
+        run_round(&mut host, "go", &mut now);
+        assert_eq!(transport.requests().len(), 1);
+        run_tg_probe(&mut host, manager, "admin", &model, now).unwrap();
+        run_round(&mut host, "go", &mut now);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .input
+                .iter()
+                .any(|item| item.to_string().contains("previous answer"))
+        );
+        assert_eq!(host.kernel().config_version(worker), Some(4));
+        assert_eq!(
+            host.bus()
+                .snapshot(0)
+                .iter()
+                .filter(|event| {
+                    event.trigger == Some(worker)
+                        && event.kind == EventKind::ProgramFinished
+                        && event.data["status"] == "finished"
+                })
+                .count(),
+            2
+        );
+        host.shutdown();
+    }
+}
+
+#[test]
+fn first_model_after_program_never_substitutes_a_base_for_an_unresolved_anchor() {
+    for anchor in ["base", "node:42", "self"] {
+        let transport = scripted();
+        let doc = json!({"model": model_section(), "triggers": []});
+        let (mut host, _) = boot(doc, Arc::new(transport.clone()));
+        assert!(host.kernel_mut().install_program(17, program_limits()));
+        host.kernel_mut().export(17, "go", entry(17, "go")).unwrap();
+        let program = program_config(17, None, "go", "go");
+        let worker = host
+            .register(0, Ring::Reactor, Rights::ALL, Arc::new(program), NOW)
+            .unwrap();
+        let mut config = (**host.kernel().config(worker).unwrap()).clone();
+        config.target = Default::default();
+        config.target.kind = TargetKind::Llm;
+        config.input.blocks = vec![BlockSpec {
+            kind: BlockKind::Text,
+            text: "first model input".into(),
+            ..BlockSpec::default()
+        }];
+        // Both edits are queued before the Host sees the first one.
+        for version in [2, 3] {
+            if version == 3 {
+                config.limits.max_fires = Some(900);
+                config.context.anchor = anchor.into();
+            }
+            host.kernel_mut()
+                .replace_config(
+                    worker,
+                    Arc::new(config.clone()),
+                    ConfigVersion::new(version).unwrap(),
+                    NOW,
+                )
+                .unwrap();
+        }
+        let mut now = NOW;
+        run_round(&mut host, "go", &mut now);
+        let events = host.bus().snapshot(0);
+        let aborted = events
+            .iter()
+            .find(|event| event.trigger == Some(worker) && event.kind == EventKind::RoundAborted);
+        assert_eq!(
+            transport.requests().len(),
+            usize::from(anchor == "base"),
+            "{aborted:?}"
+        );
+        assert_eq!(
+            aborted.map(|event| &event.data["reason"]),
+            (anchor != "base").then_some(&json!("input assembly failed: NoRecipe"))
+        );
+        if anchor != "base" {
+            // Repair the same generation, or reuse the slot for a deliberately
+            // unbound model owned by the embedding application.
+            let (target, version) = if anchor == "self" {
+                let kernel = host.kernel_mut();
+                assert!(kernel.revoke(None, worker, Rights::ALL, |_, _, _| true));
+                let fresh = kernel
+                    .register_config(0, Ring::Reactor, Rights::ALL, Arc::new(config.clone()), now)
+                    .unwrap();
+                assert_ne!(fresh, worker);
+                (fresh, 2)
+            } else {
+                (worker, 4)
+            };
+            config.context.anchor = "base".into();
+            host.kernel_mut()
+                .replace_config(
+                    target,
+                    Arc::new(config),
+                    ConfigVersion::new(version).unwrap(),
+                    now,
+                )
+                .unwrap();
+            run_round(&mut host, "go", &mut now);
+            assert_eq!(transport.requests().len(), usize::from(target == worker));
+        }
+        host.shutdown();
+    }
 }
 
 #[test]
@@ -2278,6 +3014,126 @@ fn cancelling_a_parked_edit_keeps_tg_versions_monotonic_through_the_next_dispatc
     transport.complete(1);
     pump(&mut host, &mut now, |host| host.rounds().is_empty());
     host.shutdown();
+}
+
+#[cfg(feature = "sqlite")]
+fn durable_edit_doc(name: &str) -> (Value, std::path::PathBuf) {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("hr-edit-{name}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut worker = external_trigger("go", Value::Null);
+    worker["identity"] = json!({"scope": "shared"});
+    let doc = json!({
+        "model": model_section(), "tools": {"enabled": false},
+        "archive": {"path": dir.join("history.sqlite"), "mode": "durable"},
+        "checkpoint": {"path": dir.join("state.json"), "mode": "durable"},
+        "triggers": [worker, system_manager(external_trigger("admin", Value::Null))]
+    });
+    (doc, dir)
+}
+
+#[cfg(feature = "sqlite")]
+#[path = "trigger_wiring/rewind.rs"]
+mod rewind;
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn recovering_a_parked_edit_cannot_reuse_its_version_for_another_candidate() {
+    let (doc, dir) = durable_edit_doc("restart");
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot(doc.clone(), transport.clone());
+    let (worker, manager) = (handles[0], handles[1]);
+    grant_all_management(&mut host, manager, worker);
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    let label = host.trigger_label(worker);
+    let edit = |host: &mut Host, version: u64, channel: &str, core: bool| {
+        let patch = json!({"v": version, "input": {"tools": {"core": core}},
+            "source": {"external": {"channel": channel}}});
+        run_tg_probe(host, manager, "admin", &format!("set {label} {patch}"), now)
+    };
+    let read = |host: &mut Host| {
+        run_tg_probe(host, manager, "admin", &format!("get {label}"), now).unwrap()
+    };
+    edit(&mut host, 1, "first", false).unwrap();
+    edit(&mut host, 2, "second", false).unwrap();
+    let revision = host.checkpoint_now().unwrap();
+    // Export does not drain the live task or cancel its pending replacement.
+    let active = host.kernel().state(worker).unwrap();
+    assert_eq!(active.status(), Status::Draining);
+    assert_eq!(active.version().get(), 1);
+    let latest = read(&mut host);
+    assert_eq!(latest["version"], 3);
+    assert_eq!(latest["config"]["source"]["external"]["channel"], "second");
+    drop(host);
+
+    let reopen = || {
+        let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+        deps.model = Some(transport.clone());
+        deps.clock = Arc::new(ManualClock::new(now));
+        deps.output = Arc::new(RecordingOutput::new());
+        Host::try_new(parse_doc(doc.clone()), deps).unwrap()
+    };
+    let mut host = reopen();
+    assert_eq!(host.recovery_report().unwrap().revision, revision);
+    assert_eq!(host.kernel().state(worker).unwrap().version().get(), 4);
+    host.checkpoint_now().unwrap();
+    drop(host);
+    let mut host = reopen();
+    host.resume_all_recovered();
+    let restored = read(&mut host);
+    assert_eq!(restored["version"], 4);
+    assert_eq!(restored["config"]["source"]["external"]["channel"], "go");
+    assert!(edit(&mut host, 1, "other", true).is_err());
+    edit(&mut host, 4, "other", true).unwrap();
+    for stale in [2, 3] {
+        assert!(edit(&mut host, stale, "go", true).is_err());
+    }
+    assert_eq!(host.deliver(channel_event("go"), now), 0);
+    assert_eq!(host.deliver(channel_event("other"), now), 1);
+    assert_eq!(host.rounds().iter().next().unwrap().version.get(), 5);
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn recovering_a_parked_edit_checks_the_last_accepted_version_for_overflow() {
+    use hyperreactor_kernel::{checkpoint::export_kernel, triggers::ReplaceError};
+
+    let (doc, dir) = durable_edit_doc("limit");
+    let transport = Arc::new(ManualTransport::default());
+    let (mut host, handles) = boot(doc, transport.clone());
+    let worker = handles[0];
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+    let mut next = (**host.kernel().config(worker).unwrap()).clone();
+    next.input.tools.core = false;
+    let park = |host: &mut Host, config, version| {
+        host.kernel_mut().replace_config(worker, Arc::new(config), ConfigVersion::new(version).unwrap(), now)
+    };
+    park(&mut host, next.clone(), u64::MAX - 1).unwrap();
+    let saved = export_kernel(host.kernel()).unwrap();
+    assert_eq!(saved.slots.iter().find(|s| s.slot == worker.slot()).unwrap().version, u64::MAX);
+    host.checkpoint_now().unwrap();
+    let path = dir.join("state.json");
+    let good = std::fs::read(&path).unwrap();
+    next.source.external = Some(ExternalSpec { channel: "last".into() });
+    park(&mut host, next.clone(), u64::MAX).unwrap();
+    assert!(export_kernel(host.kernel()).is_err());
+    assert_eq!(host.kernel().state(worker).unwrap().version().get(), 1);
+    assert!(matches!(park(&mut host, next, 2), Err(ReplaceError::Version { current, .. })
+        if current.get() == u64::MAX));
+    assert!(host.checkpoint_now().is_err());
+    assert!(host.checkpoint_failed());
+    assert_eq!(std::fs::read(path).unwrap(), good);
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn voice_owner_trigger(expires_at_us: u64) -> Value {

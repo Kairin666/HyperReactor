@@ -51,9 +51,24 @@ impl SceneState {
         Self::default()
     }
 
+    /// Events can overtake a full scene reply in the device's priority queue.
+    /// Even before the first complete observation they set a lower bound.
+    pub(super) fn stale_reply(&self, info: &adapter::SceneInfo) -> bool {
+        (info.epoch, info.revision) < (self.epoch, self.revision)
+    }
+
+    pub(super) fn stale_event(&self, event: &adapter::Event) -> bool {
+        let epoch = event.epoch.unwrap_or(self.epoch);
+        let revision = event.revision.unwrap_or(self.revision);
+        (epoch, revision) < (self.epoch, self.revision)
+    }
+
     /// Fold in a `scene` reply. Returns true when the identity (epoch) moved,
     /// which invalidates everything the host prepared against the old scene.
     pub fn observe(&mut self, info: &adapter::SceneInfo, now_us: u64) -> bool {
+        if self.stale_reply(info) {
+            return false;
+        }
         let identity = !self.observed
             || self.epoch != info.epoch
             || self.url.as_deref() != Some(info.url.as_str())
@@ -82,11 +97,17 @@ impl SceneState {
     /// The adapter reports the new epoch and revision with every event, so the
     /// host does not need a round trip to learn that the scene changed.
     pub fn observe_event(&mut self, event: &adapter::Event, now_us: u64) -> bool {
+        if self.stale_event(event) {
+            return false;
+        }
         let mut identity = false;
         if let Some(epoch) = event.epoch
             && epoch != self.epoch
         {
             self.epoch = epoch;
+            // A legacy event can omit its revision. The previous document's
+            // number does not constrain the next full observation.
+            self.revision = 0;
             identity = true;
         }
         if let Some(revision) = event.revision {
@@ -174,7 +195,7 @@ impl SceneState {
     pub fn dpr(&self) -> f64 {
         self.viewport
             .map(|v| v.dpr)
-            .filter(|dpr| dpr.is_finite() && *dpr >= 1.0)
+            .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
             .unwrap_or(1.0)
     }
 
@@ -189,7 +210,29 @@ impl SceneState {
 
     /// A physical-pixel rectangle as the adapter's CSS-pixel `Rect`.
     pub fn css_rect(&self, roi: Roi) -> Option<adapter::Rect> {
-        css_rect_of(roi, self.dpr())
+        let dpr = self.dpr();
+        if dpr < 1.0
+            && let Some(viewport) = self.viewport
+            && let Some(bounds) = self.viewport_roi()
+            && bounds.contains(roi)
+        {
+            // Several CSS edges may name one device edge. Use the reported
+            // far edge at the viewport boundary. In the interior invert both
+            // edges: rounding a length independently can add a device pixel.
+            let span = |start: i32, len: u32, physical: u32, css: u32| {
+                let end = u32::try_from(start).ok()?.checked_add(len)?;
+                let near = u32::try_from(unscale_i32(start, dpr)?).ok()?;
+                let far = if end == physical { css } else { unscale(end, dpr)? };
+                Some((i32::try_from(near).ok()?, far.checked_sub(near)?))
+            };
+            let (x, y) = roi.desktop(0, 0)?;
+            let (w, h) = roi.dimensions();
+            let (pw, ph) = bounds.dimensions();
+            let (x, width) = span(x, w, pw, viewport.w)?;
+            let (y, height) = span(y, h, ph, viewport.h)?;
+            return Some(adapter::Rect { x, y, width, height });
+        }
+        css_rect_of(roi, dpr)
     }
 
     /// Whether an observation is recent enough to plan an effect against.
@@ -315,6 +358,56 @@ mod tests {
     }
 
     #[test]
+    fn stale_scene_replies_never_refresh_or_replace_newer_event_state() {
+        let mut scene = SceneState::new();
+        scene.observe(&info(4, 9), 10);
+        let lost = adapter::Event {
+            kind: adapter::EventKind::Scene,
+            epoch: Some(4),
+            revision: Some(10),
+            data: serde_json::json!({"foreground": false, "visible": false, "title": "hidden"}),
+        };
+        assert!(scene.observe_event(&lost, 11));
+        assert!(!scene.observe_event(&lost, 12));
+        let before = scene.clone();
+        assert!(!scene.observe(&info(4, 9), 50));
+        assert_eq!(scene, before);
+        assert!(scene.observe(&info(5, 1), 60));
+        let moved = scene.clone();
+        assert!(!scene.observe(&info(4, 99), 70));
+        assert_eq!(scene, moved);
+        assert!(!scene.observe(&info(5, 1), 80));
+        assert_eq!(scene.observed_us, 80);
+        assert_eq!(scene.generation, moved.generation);
+    }
+
+    #[test]
+    fn late_scene_events_do_not_relabel_old_input_as_fresh() {
+        let mut scene = SceneState::new();
+        scene.observe(&info(5, 7), 10);
+        let current = scene.clone();
+        for (epoch, revision) in [(4, 99), (5, 6)] {
+            let late = adapter::Event {
+                kind: adapter::EventKind::Scene,
+                epoch: Some(epoch),
+                revision: Some(revision),
+                data: serde_json::json!({"url": "https://example.com/old", "visible": false}),
+            };
+            assert!(!scene.observe_event(&late, 50));
+            assert_eq!(scene, current);
+        }
+        let navigation = adapter::Event {
+            kind: adapter::EventKind::Navigation,
+            epoch: Some(6),
+            revision: None,
+            data: serde_json::json!({"cause": "user"}),
+        };
+        assert!(scene.observe_event(&navigation, 60));
+        scene.observe(&info(6, 1), 70);
+        assert_eq!((scene.epoch, scene.revision, scene.observed_us), (6, 1, 70));
+    }
+
+    #[test]
     fn events_move_the_epoch_without_a_round_trip() {
         let mut scene = SceneState::new();
         scene.observe(&info(4, 9), 10);
@@ -350,6 +443,12 @@ mod tests {
         // rectangle is the viewport itself and a region inside it.
         for (dpr, viewport, region, expected) in [
             (
+                0.75,
+                Roi::new(0, 0, 600, 450).expect("a viewport"),
+                Roi::new(75, 36, 150, 75).expect("a region"),
+                adapter::Rect { x: 100, y: 48, width: 200, height: 100 },
+            ),
+            (
                 1.0,
                 Roi::new(0, 0, 800, 600).expect("a viewport"),
                 Roi::new(100, 50, 200, 100).expect("a region"),
@@ -375,6 +474,32 @@ mod tests {
             assert_eq!(scene.viewport_roi(), Some(viewport), "dpr {dpr}");
             assert_eq!(scene.css_rect(viewport), Some(adapter::Rect { x: 0, y: 0, width: 800, height: 600 }), "dpr {dpr}");
             assert_eq!(scene.css_rect(region), Some(expected), "dpr {dpr}");
+        }
+    }
+
+    #[test]
+    fn subunit_viewport_preserves_reported_edges_and_physical_spans() {
+        let mut info = info(1, 1);
+        for (w, h, dpr) in [(642, 402, 0.75), (641, 401, 0.75), (15, 11, 0.5), (30, 18, 0.25)] {
+            info.viewport = adapter::Viewport { w, h, dpr };
+            let mut scene = SceneState::new();
+            scene.observe(&info, 10);
+            let full = scene.viewport_roi().unwrap();
+            assert_eq!(
+                scene.css_rect(full),
+                Some(adapter::Rect { x: 0, y: 0, width: w, height: h })
+            );
+            let (pw, ph) = full.dimensions();
+            for (rw, rh) in [(pw - 2, ph - 2), (2, 2)] {
+                let rect = scene.css_rect(Roi::new(2, 2, rw, rh).unwrap()).unwrap();
+                let right = rect.x as u32 + rect.width;
+                let bottom = rect.y as u32 + rect.height;
+                assert!(right <= w && bottom <= h);
+                assert_eq!(scale(rect.x as u32, dpr), Some(2));
+                assert_eq!(scale(rect.y as u32, dpr), Some(2));
+                assert_eq!(scale(right, dpr), Some(2 + rw));
+                assert_eq!(scale(bottom, dpr), Some(2 + rh));
+            }
         }
     }
 

@@ -14,7 +14,7 @@
 //!   historical windows (`at_ms`, `range_ms`, `preroll_ms`) are bounded by the
 //!   anchor the caller passes: a frame captured after the anchor never enters
 //!   that selection, however late the selection is made.
-use std::{borrow::Cow, collections::VecDeque, str::FromStr};
+use std::{borrow::Cow, collections::VecDeque, str::FromStr, sync::Arc};
 
 use serde::{Deserialize, Serialize, de};
 
@@ -389,9 +389,28 @@ struct Viewport {
     dpr: f64,
 }
 
+/// Standalone timelines own frames inline. The host can instead retain the
+/// same immutable frame as its readers without copying the pixel buffer.
+#[derive(Debug)]
+enum SlotFrame {
+    Owned(StoredFrame),
+    Shared(Arc<StoredFrame>),
+}
+
+impl std::ops::Deref for SlotFrame {
+    type Target = StoredFrame;
+
+    fn deref(&self) -> &StoredFrame {
+        match self {
+            Self::Owned(frame) => frame,
+            Self::Shared(frame) => frame,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Slot {
-    frame: StoredFrame,
+    frame: SlotFrame,
     pins: u32,
 }
 
@@ -431,7 +450,7 @@ impl Timeline {
     /// Declares the current viewport in physical pixels and its device pixel
     /// ratio. Feeds with `roi: null` match frames of this geometry; feeds with
     /// `scale: css` are resolved against the ratio. A ratio that is not finite
-    /// or is below 1 counts as unknown.
+    /// or is not positive counts as unknown.
     pub fn set_viewport(&mut self, geometry: Roi, dpr: f64) {
         self.viewport = Some(Viewport { geometry, dpr });
     }
@@ -479,11 +498,11 @@ impl Timeline {
 
     /// Stored frames in chronological order.
     pub fn frames(&self) -> impl Iterator<Item = &StoredFrame> {
-        self.slots.iter().map(|slot| &slot.frame)
+        self.slots.iter().map(|slot| &*slot.frame)
     }
 
     pub fn get(&self, id: u64) -> Option<&StoredFrame> {
-        self.slots.iter().find(|slot| slot.frame.id == id).map(|slot| &slot.frame)
+        self.slots.iter().find(|slot| slot.frame.id == id).map(|slot| &*slot.frame)
     }
 
     /// RGBA8 pixels of a stored frame; decodes it when `encoded`.
@@ -495,6 +514,15 @@ impl Timeline {
     /// fit. Pinned frames are never evicted; if only pinned frames remain the
     /// new frame is dropped.
     pub fn push(&mut self, frame: StoredFrame) -> PushOutcome {
+        self.insert(SlotFrame::Owned(frame))
+    }
+
+    /// An outside reference keeps the allocation alive, never a timeline pin.
+    pub(crate) fn push_shared(&mut self, frame: Arc<StoredFrame>) -> PushOutcome {
+        self.insert(SlotFrame::Shared(frame))
+    }
+
+    fn insert(&mut self, frame: SlotFrame) -> PushOutcome {
         let size = frame.pixels.len();
         let valid = frame.width > 0
             && frame.height > 0
@@ -1164,17 +1192,25 @@ fn clamp_i64(value: i128) -> i64 {
 }
 
 fn usable_ratio(dpr: &f64) -> bool {
-    dpr.is_finite() && *dpr >= 1.0
+    dpr.is_finite() && *dpr > 0.0
 }
 
-/// Device-scale frames have one pixel per physical pixel. CSS-scale frames have
-/// `physical / dpr` pixels, give or take one CSS pixel of rounding.
+/// Device-scale frames have one pixel per physical pixel. Below unity, match
+/// the host's rounded physical extent: a half physical pixel can span multiple
+/// CSS pixels. Otherwise keep the existing one-CSS-pixel rounding allowance.
 fn scale_fits(scale: Scale, frame: &StoredFrame, ratio: Option<f64>) -> bool {
     let (width, height) = frame.geometry.dimensions();
     match (scale, ratio) {
         (Scale::Device, _) => frame.width == width && frame.height == height,
         (Scale::Css, Some(dpr)) => {
-            let fits = |pixels: u32, physical: u32| (f64::from(pixels) * dpr - f64::from(physical)).abs() <= dpr + 1e-6;
+            let fits = |pixels: u32, physical: u32| {
+                let scaled = f64::from(pixels) * dpr;
+                if dpr < 1.0 {
+                    scaled.round() == f64::from(physical)
+                } else {
+                    (scaled - f64::from(physical)).abs() <= dpr + 1e-6
+                }
+            };
             fits(frame.width, width) && fits(frame.height, height)
         }
         (Scale::Css, None) => false,

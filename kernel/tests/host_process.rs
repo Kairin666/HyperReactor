@@ -730,6 +730,34 @@ fn assert_managed_receipts(events: &[Value], kind: &str, expected: usize) {
 }
 
 #[test]
+fn utf8_config_preamble_is_optional_only_at_the_start_of_the_document() {
+    let dir = TempDir::new("config-utf8");
+    let name = "临时 目录/配置.json";
+    let document = "{\r\n  \"device\": {\"url\": \"示例\u{feff}页面.html\"}\r\n}";
+    let check = |path: &Path| Running::start(path, &["--recovery-check"], &[]).wait();
+    for prefix in ["", "\u{feff}"] {
+        let path = dir.write(name, &format!("{prefix}{document}"));
+        let result = check(&path);
+        assert_eq!(result.code, EXIT_OK, "{}", result.stderr);
+        assert!(result.stdout.contains(r#""read_only":true"#));
+        let loaded = HostConfig::load(&path).unwrap();
+        assert_eq!(loaded.device.url, "示例\u{feff}页面.html");
+        assert_eq!(HostConfig::check_file(&path, 0).unwrap().0, loaded);
+    }
+
+    for invalid in [
+        format!("\u{feff}\u{feff}{document}"),
+        format!(" \u{feff}{document}"),
+        format!("\u{feff}{}", r#"{"device":{"url":"a","u\u0072l":"b"}}"#),
+    ] {
+        let path = dir.write(name, &invalid);
+        assert!(HostConfig::load(&path).is_err());
+        assert!(HostConfig::check_file(&path, 0).is_err());
+        assert_eq!(check(&path).code, EXIT_CONFIG);
+    }
+}
+
+#[test]
 fn registered_model_routes_dispatch_to_independent_scripts_and_reject_unknown_pairs() {
     let dir = TempDir::new("model-routes");
     let mut config = viewport_config(&dir);

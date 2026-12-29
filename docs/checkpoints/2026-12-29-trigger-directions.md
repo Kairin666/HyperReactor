@@ -47,11 +47,87 @@
 | Harness 侧 RSI | 将 Trigger 编辑、程序版本和模型选择作为可回滚候选。固定预算并保留独立留出任务，多轮检验改进过程。一次成功或缓存命中不足以证明持续改进。 |
 | 具身接口 | 从模拟传感器和执行器开始。明确时间基准、坐标系、单位、观测时效、停止方式及回执含义。分开记录命令送达、设备确认和传感器观测到的结果。 |
 
+### 对比持续追加、整段摘要和局部编辑
+
+在仓库根目录运行[离线对照](../../kernel/examples/compare_context_policies.rs)。它使用同一组脚本、宿主时钟和临时 SQLite 归档。每种策略独立运行四轮，不需要模型账号或浏览器。
+
+```sh
+cargo run --offline --locked --manifest-path kernel/Cargo.toml --no-default-features --features sqlite --example compare_context_policies
+cargo test --offline --locked --manifest-path kernel/Cargo.toml --no-default-features --features sqlite --example compare_context_policies
+```
+
+前两轮记录订单的长期搬运要求和临时提货计划。第三轮流式输出更正，三组在更正前收到相同的输入。第一组只追加。第二组通过 `edit` 将四条历史换成一条手写摘要。第三组保留前两条，只替换临时计划。宿主提交后，示例重读第二轮原节点，核对第四轮实际请求和工具回执。
+
+| 输出 | 读法 |
+| --- | --- |
+| `notes` | 临时计划额外包含的扫描记录数，分别取 0 和 32 |
+| `input_json_bytes` | 第四次请求的 `ModelRequest.input` 序列化字节数，包含实际传入的编辑调用和回执，未计入工具定义、外层请求或网络开销 |
+| `unchanged_history_items` | 从头逐项比较，第三轮原有四条历史中连续相同的条数 |
+| `detail`、`obsolete` | 用户或助手正文是否还带有搬运要求和已过期的计划。三组正文都必须带有订单号和新计划，工具参数或回执中出现相同文字不计入 |
+| `cached_tokens` | 脚本没有供应商用量回执，显示 `unknown`。单凭前缀相同无法确定缓存命中量 |
+
+短历史下，调用和回执会使局部编辑比追加多用字节。加长过期段后，局部编辑保留原搬运要求，输入不再随这段内容增长。本例的整段摘要刻意省去搬运细节，换摘要就应重新核对信息保留情况。这些结果只适用于该样本和序列化口径。
+
+### 试用一个程序候选，核对采纳与回滚
+
+从仓库根目录运行[程序选择示例](../../kernel/examples/evaluate_program_routes.rs)。
+
+```sh
+cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example evaluate_program_routes
+```
+
+示例在临时 Host 内让 Ring1 程序逐条调用同一个 Ring2 Trigger。候选程序只收到合成的前景变化量与背景噪声，评分器保留标签。每次试用有 4 条校准样本和 4 条留出样本。每条样本分别调用当前程序和候选程序各一次，共计分 16 次。两次试用复用校准集，留出集互不重叠。示例按轮检查两端实际启动和完成的程序，未比较耗时或算力成本。
+
+输出两行 JSON。只有校准正确数提高、留出正确数不降且留出误报不增加，才保留候选。第一行的灵敏阈值把校准正确数从 3 提到 4，却在留出集多报两次。评分器恢复原程序及其版本，Trigger 的配置版本前进到 3。第二行的去噪规则通过比较，配置版本前进到 4。两次决定后均另发一次不计分的调用确认当前路由。测试还覆盖错误程序版本和过期回滚请求。
+
+两个候选与数据均预先固定。这个例子验证 Harness 的评估和撤回流程，持续改进仍需独立任务、候选生成与多轮复验。
+
+运行 `cargo test --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example evaluate_program_routes` 复验失败路径。候选在评分或确认时失败，评分器会在调用结算后按试用版本撤销候选，并在额度允许时另发一次调用核对原程序。失败的试用不出分。若原程序的确认也失败，示例报告恢复未确认。超时或程序线程尚未退出时，示例结束这次试用，不继续切换路由。
+
+可在上面的 `cargo run` 命令末尾追加 `-- --max-calls 33`。两轮共享额度，Ring1 的一次测量请求获准后计一次，包含确认和下游失败。一次成功测量会启动 Ring1 和 Ring2 各一次。此额度只约束本例的测量次数，不估算模型费用、算力或执行时间。每轮至少需要 10 次余额才能开始，覆盖 8 次基线、至少 1 次候选和 1 次确认。评分开始前还会核对当前程序和配置版本，并为回滚预留版本号。
+
+额度为 33 时，第一轮用去 17 次，第二轮评分中断，最后一次测量确认已恢复原程序。预期只输出第一轮评分，标准错误显示 `measurements=33 limit=33` 和 `BudgetRestored { revision: 5 }`，进程以非零状态结束。改为 34 可完成两轮。若候选确认失败且用完最后一次额度，评分器恢复配置并报告 `RestoreUnconfirmed`，不会超额调用。
+
+### 离线复验长任务与可选实时层
+
+在仓库根目录运行 `cargo run --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness`。[示例](../../kernel/examples/composable_harness.rs)让 Ring0 的脚本模型保持输出流打开。独立的低权限入口通过 `VoiceGate` 接收两条合成文本，核对重复输入、回复提交和第二轮读到的第一轮回复。基础和叠加模式的并发上限分别是 2 和 3，都为语音保留 1 个名额。
+
+```text
+layered=false replies=2 deliveries=[] draft=committed
+layered=true replies=2 deliveries=[1, 0] draft=committed
+```
+
+`Host::register` 每次注册一个 Trigger。叠加模式先让独立任务占用槽位 3。应用装好 Ring1 转发器后，Ring2 监听器注册返回 `Occupied`，应用只撤回本次取得的转发器句柄。此时发送 `reply-ready` 应启动 0 轮，原占槽任务仍能提交。释放槽位后重试成功。示例还核对越级授权和重复装载均被拒绝。
+
+每次回复提交后，应用发送无载荷的 `reply-ready`，Ring1 程序据此发出 `highlight`。第一次信号启动 Ring2 监听器按住模拟 Shift。定向卸载监听器后，示例按原轮次核对 `input.released` 回执。第二次转发仍完成，启动的监听轮数为 0。这里验证同一宿主内的独立任务，未向已打开的模型请求追加用户消息，也未接入麦克风或实际键鼠。
+
+运行 `cargo test --offline --locked --all-features --manifest-path kernel/Cargo.toml --example composable_harness edit_inbox_history_while_drafting`，核对长流期间第二次插话的请求保留可复用的固定输入首项、将首轮答复替换为摘要并附上本轮问题，原归档仍保留首轮答复（仅对照本地前缀，未测云端缓存命中率）。
+
+默认演示只撤销监听器。运行整层卸载测试，在转发器仍运行时撤销 Ring2 监听器和 Ring1 转发器。
+
+```sh
+cargo test --offline --locked --no-default-features --manifest-path kernel/Cargo.toml --example composable_harness unload_both_reactions_while_drafting
+```
+
+整层卸载后，第二次插话仍能提交，通知不再启动转发轮。程序本体保留。示例在原槽位重装两个 Trigger，旧流的迟到完成事件被拒绝，停用期间的通知也不会补发。第三次插话提交后，新转发器和监听器各启动一次。测试分别核对两代运行中的重复装载被拒、转发器取消确认、迟到信号被拒和模拟 Shift 的按轮释放回执，最后确认草稿提交。加上 `-- --nocapture` 可看到 `replies=3 deliveries=[1, 1] draft=committed`。
+
+示例的 `mount_unique` 在装载前检查当时的有效订阅，包括暂停的订阅。后续编辑或新装载仍可改变订阅关系。需要多播的应用可直接调用 `mount_reaction`。
+
 ## 平台与性能
 
 Windows、Linux、x86、Arm 分开记录操作系统、目标架构、工具链和启用的特性。同一合成用例交叉复测，共享失败样本的最小描述。RISC-V 和更多系统按可用环境增加验证。先在用户态定位热点，再决定是否需要操作系统层支持，同时比较权限、故障隔离、恢复和维护成本。
 
 测量冷启动、动态画面、未命中、轻重混跑、慢采集和过载。分段记录触发、组装、首 token、首个可执行动作、派发、确认和整轮清理。看各类任务的完成量、最长等待、撤销、尾延迟、失败和归档成本。固定八图的受控 P99 低于 1 ms 仍是研究目标，计入序列化和完成成本。采样要求见[路线图](../../ROADMAP.md#portability-and-performance)。
+
+### 离线测量程序动作和清理
+
+从仓库根目录运行[程序输入示例](../../kernel/examples/bench_program_input.rs)。末尾数字是每组的采样次数。三组分别模拟正常执行、设备拒绝和动作在途时撤销。每次采样使用新宿主、合成场景和记录设备。
+
+```sh
+cargo run --offline --locked --release --all-features --manifest-path kernel/Cargo.toml --example bench_program_input -- 20
+```
+
+输出为 JSONL。先检查每组 `summary.unmatched` 为零，再按 `arm` 分组查看样本。预期的拒绝和撤销也要核对终态。计时从投递前开始，单位为微秒。比较 `us.send`、`us.receipt` 和 `us.drained` 可以区分设备派发、动作结算和清理。若 `release_pending_at_idle` 为真，首次空闲时仍未收到释放回执。清理计时包含必要的释放确认，归档写入可能仍在进行。跨平台复测时保留首行的构建与轮询参数。
 
 ## 离线复核
 

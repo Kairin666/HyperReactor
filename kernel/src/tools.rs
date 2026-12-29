@@ -352,6 +352,9 @@ struct Call {
     extra_resources: Vec<Resource>,
     action: Option<Action>,
     state: Status,
+    /// A worker settled this job. Failed jobs can share a status with
+    /// calls denied or cancelled before the adapter was ever invoked.
+    job_reported: bool,
     /// Ready conflicting grants of strictly higher priority that passed this
     /// waiting call. Only then does it move towards a fair turn.
     bypassed: u16,
@@ -1442,6 +1445,7 @@ impl Kernel {
             extra_resources,
             action: Some(cmd.action),
             state: Status::Waiting,
+            job_reported: false,
             bypassed: 0,
             promoted_at: None,
         });
@@ -1783,6 +1787,7 @@ impl Kernel {
             lease.finish(success);
         }
         let c = &mut r.calls[i];
+        c.job_reported = true;
         if success {
             // The device applied the effect. Revocation, expiry, exhaustion or
             // an abort may have landed after dispatch; that fences new work but
@@ -1837,6 +1842,18 @@ impl Kernel {
     }
 
     pub fn status(&self, s: Stream, id: u32) -> Option<Status> {
+        self.find_call(s, id).map(|c| c.state)
+    }
+
+    /// Consult the call itself: a job's receipt and terminal event can
+    /// both be evicted before the host checks for pre-dispatch failures.
+    pub(crate) fn unreported_status(&self, s: Stream, id: u32) -> Option<Status> {
+        self.find_call(s, id)
+            .filter(|c| !c.job_reported)
+            .map(|c| c.state)
+    }
+
+    fn find_call(&self, s: Stream, id: u32) -> Option<&Call> {
         self.tools
             .rounds
             .iter()
@@ -1844,7 +1861,6 @@ impl Kernel {
             .calls
             .iter()
             .find(|c| c.id == id)
-            .map(|c| c.state)
     }
 
     pub fn close_stream(&mut self, s: Stream, now: u64) -> Result<(), Error> {

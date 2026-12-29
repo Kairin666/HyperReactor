@@ -877,6 +877,74 @@ fn out_of_order_events_give_the_same_report() {
 }
 
 #[test]
+fn device_ack_excludes_host_output_and_pairs_the_first_success_with_its_own_dispatch() {
+    let (t, _) = handles();
+    let mut s = Script::default();
+    // Program output can be applied locally, with no adapter request.
+    s.round(1, 0, t, "program")
+        .effect(1, 1, 1, EventKind::EffectQueued, t, "program")
+        .effect(1, 1, 2, EventKind::EffectApplied, t, "display")
+        .finish(1, 3, t)
+        .round(2, 10, t, "program")
+        .effect(2, 1, 11, EventKind::EffectQueued, t, "program")
+        .effect(2, 1, 12, EventKind::EffectApplied, t, "display")
+        .effect(2, 2, 15, EventKind::EffectQueued, t, "program")
+        .effect(2, 2, 20, EventKind::EffectDispatched, t, "move")
+        .effect(2, 2, 25, EventKind::EffectRejected, t, "move")
+        .effect(2, 3, 30, EventKind::EffectQueued, t, "program")
+        .effect(2, 3, 38, EventKind::EffectDispatched, t, "move")
+        .effect(2, 3, 40, EventKind::EffectApplied, t, "move")
+        .finish(2, 50, t);
+
+    let report = s.report();
+    let local = report.round(1).unwrap();
+    assert_eq!(local.effects[0].status, Some(EffectStatus::Applied));
+    assert_eq!(local.stages.device_ack_us, None);
+    let mixed = report.round(2).unwrap();
+    assert_eq!(mixed.stages.effect_queued_us, Some(11));
+    assert_eq!(mixed.stages.effect_dispatched_us, Some(20));
+    assert_eq!(mixed.stages.device_ack_us, Some(40));
+    assert_eq!(mixed.durations.to_device_ack_us, Some(30));
+    assert_eq!(mixed.durations.first_effect_queue_us, Some(5));
+    assert_eq!(mixed.durations.first_device_commit_us, Some(2));
+    assert_eq!(mixed.contradictions, 0);
+    assert_eq!(report.overall.to_device_ack.count, 1);
+    assert_eq!(report.overall.first_device_commit.p50, Some(2));
+    assert_eq!(report.overall.device_commit.count, 1);
+}
+
+#[test]
+fn device_ack_keeps_interleaved_effects_in_bus_order_and_does_not_fill_snapshot_gaps() {
+    let (t, _) = handles();
+    let mut s = Script::default();
+    s.round(1, 0, t, "llm")
+        .effect(1, 1, 1, EventKind::EffectQueued, t, "move")
+        .effect(1, 2, 3, EventKind::EffectQueued, t, "click")
+        .effect(1, 2, 5, EventKind::EffectDispatched, t, "click")
+        .effect(1, 1, 8, EventKind::EffectDispatched, t, "move")
+        .effect(1, 2, 9, EventKind::EffectApplied, t, "click")
+        .effect(1, 1, 9, EventKind::EffectApplied, t, "move")
+        .finish(1, 10, t)
+        .round(2, 11, t, "llm")
+        .effect(2, 1, 12, EventKind::EffectDispatched, t, "click")
+        .push(14, EventKind::EffectApplied, Some(t), Some(2), json!({"effect_id":2,"ticket":91}))
+        .effect(2, 1, 15, EventKind::EffectApplied, t, "click")
+        .finish(2, 16, t);
+    s.events.reverse();
+    let report = s.report();
+    let paired = report.round(1).unwrap();
+    assert_eq!(paired.durations.first_effect_queue_us, Some(2));
+    assert_eq!(paired.durations.first_device_commit_us, Some(4));
+    let clipped = report.round(2).unwrap();
+    assert_eq!(clipped.stages.device_ack_us, Some(14));
+    assert_eq!(clipped.durations.first_device_commit_us, None);
+    assert_eq!(clipped.durations.first_effect_queue_us, None);
+    assert_eq!(clipped.contradictions, 0);
+    assert_eq!(report.overall.device_commit.count, 3);
+    assert_eq!(report.overall.first_device_commit.count, 1);
+}
+
+#[test]
 fn several_effects_in_one_round_keep_their_own_timings() {
     let (t, _) = handles();
     let mut s = Script::default();

@@ -1132,6 +1132,13 @@ pub mod perf {
         pub ticket: u64,
     }
 
+    #[derive(Default)]
+    struct ActPolls {
+        entries: Vec<(u64, u64)>, // (adapter ticket, poll time)
+        // Only callers of the original live timestamp API need this mirror.
+        times: Option<Arc<Mutex<Vec<u64>>>>,
+    }
+
     /// Wraps any device and stamps what the host submits and what it gets back.
     pub struct TimedDevice {
         probe: Arc<Probe>,
@@ -1139,7 +1146,7 @@ pub mod perf {
         frames: Option<FrameSource>,
         geometry: Option<ImageGeometry>,
         sends: Arc<Mutex<Vec<SendLog>>>,
-        acks: Arc<Mutex<Vec<u64>>>,
+        polls: Mutex<ActPolls>,
         inbox: Mutex<VecDeque<DeviceMessage>>,
         next_ticket: AtomicU64,
     }
@@ -1160,7 +1167,7 @@ pub mod perf {
                 frames: None,
                 geometry: None,
                 sends: Arc::new(Mutex::new(Vec::new())),
-                acks: Arc::new(Mutex::new(Vec::new())),
+                polls: Mutex::default(),
                 inbox: Mutex::new(VecDeque::new()),
                 // Capture tickets of the wrapper live above every ticket the
                 // wrapped device hands out.
@@ -1188,7 +1195,11 @@ pub mod perf {
         }
 
         pub fn acks(&self) -> Arc<Mutex<Vec<u64>>> {
-            self.acks.clone()
+            let mut polls = self.polls.lock().unwrap_or_else(PoisonError::into_inner);
+            let ActPolls { entries, times } = &mut *polls;
+            times
+                .get_or_insert_with(|| Arc::new(Mutex::new(entries.iter().map(|&(_, at)| at).collect())))
+                .clone()
         }
 
         pub fn act_sends(&self) -> Vec<SendLog> {
@@ -1202,7 +1213,21 @@ pub mod perf {
         }
 
         pub fn act_acks(&self) -> Vec<u64> {
-            self.acks.lock().unwrap_or_else(PoisonError::into_inner).clone()
+            let polls = self.polls.lock().unwrap_or_else(PoisonError::into_inner);
+            polls.entries.iter().map(|&(_, at)| at).collect()
+        }
+
+        /// Match polls to sends by ticket even if the bus snapshot ends
+        /// before settlement, or the device answered out of order.
+        pub fn analyze(
+            &self,
+            events: &[ObsEvent],
+            requests: &[RequestLog],
+            stream_events: &[EventLog],
+        ) -> Analysis {
+            let sends = self.act_sends();
+            let polls = self.polls.lock().unwrap_or_else(PoisonError::into_inner).entries.clone();
+            analyze_tickets(events, requests, stream_events, &sends, &polls)
         }
     }
 
@@ -1267,16 +1292,19 @@ pub mod perf {
             let mut messages = self.inner.poll();
             let at = self.probe.stamp();
             if let Some(at) = at {
-                let acts = messages
-                    .iter()
-                    .filter(|m| {
-                        matches!(m, DeviceMessage::Response(r) if matches!(r.body, ResponseBody::Act(_)))
-                    })
-                    .count();
-                if acts > 0 {
-                    let mut acks = self.acks.lock().unwrap_or_else(PoisonError::into_inner);
-                    for _ in 0..acts {
-                        acks.push(at);
+                let mut tickets = messages.iter().filter_map(|m| match m {
+                    DeviceMessage::Response(r) if matches!(r.body, ResponseBody::Act(_)) => Some(r.ticket.get()),
+                    _ => None,
+                }).peekable();
+                if tickets.peek().is_some() {
+                    let mut polls = self.polls.lock().unwrap_or_else(PoisonError::into_inner);
+                    let before = polls.entries.len();
+                    polls.entries.extend(tickets.map(|ticket| (ticket, at)));
+                    if let Some(times) = polls.times.clone() {
+                        let count = polls.entries.len() - before;
+                        drop(polls); // Never take the public watcher's lock under our own.
+                        times.lock().unwrap_or_else(PoisonError::into_inner)
+                            .extend(std::iter::repeat_n(at, count));
                     }
                 }
             }
@@ -2078,12 +2106,12 @@ pub mod perf {
         pub dispatched_us: Option<u64>,
         /// The bridge emitted `round.first_action`: resources held.
         pub first_action_us: Option<u64>,
-        /// `Device::send` was called.
+        /// `Device::send` for the first dispatch, when it was a recorded act.
         pub send_us: Option<u64>,
         pub ticket: Option<u64>,
-        /// The device pump polled the receipt.
+        /// The device pump polled this ticket, including rejection or uncertainty.
         pub ack_poll_us: Option<u64>,
-        /// `effect.applied`.
+        /// `effect.applied` for the selected ticket when one was recorded.
         pub applied_us: Option<u64>,
         pub finished_us: Option<u64>,
         pub aborted: Option<String>,
@@ -2190,10 +2218,9 @@ pub mod perf {
         }
     }
 
-    /// Join the bus, the transport log and the device log into per-round
-    /// traces. The streams are matched by order: the k-th `round.assembled`
-    /// belongs to the k-th request, the k-th `effect.dispatched` to the k-th
-    /// act submission, the k-th `effect.applied` to the k-th polled receipt.
+    /// Compatibility path for timestamp-only logs. Requires complete terminal
+    /// events in poll order, including rejections. Prefer [`TimedDevice::analyze`]
+    /// for partial snapshots and replies with no corresponding terminal.
     pub fn analyze(
         events: &[ObsEvent],
         requests: &[RequestLog],
@@ -2201,10 +2228,36 @@ pub mod perf {
         act_sends: &[SendLog],
         act_acks: &[u64],
     ) -> Analysis {
+        let tickets: std::collections::HashSet<_> = act_sends.iter().map(|s| s.ticket).collect();
+        let terminals = events.iter()
+            .filter(|e| matches!(e.kind,
+                EventKind::EffectApplied | EventKind::EffectRejected | EventKind::EffectUncertain))
+            .filter_map(|e| e.data["ticket"].as_u64())
+            .filter(|ticket| tickets.contains(ticket));
+        let polls = if terminals.clone().count() == act_acks.len() {
+            terminals.zip(act_acks.iter().copied()).collect()
+        } else {
+            Vec::new()
+        };
+        analyze_tickets(events, requests, stream_events, act_sends, &polls)
+    }
+
+    fn analyze_tickets(
+        events: &[ObsEvent],
+        requests: &[RequestLog],
+        stream_events: &[EventLog],
+        act_sends: &[SendLog],
+        polls: &[(u64, u64)],
+    ) -> Analysis {
+        let sends: HashMap<_, _> = act_sends.iter().map(|s| (s.ticket, s)).collect();
+        let mut polled = HashMap::new();
+        for &(ticket, at) in polls {
+            polled.entry(ticket).or_insert(at);
+        }
         let mut rounds: BTreeMap<u64, RoundTrace> = BTreeMap::new();
         let mut assembled: Vec<u64> = Vec::new();
-        let mut dispatched: Vec<u64> = Vec::new();
-        let mut applied: Vec<u64> = Vec::new();
+        let mut dispatched = 0;
+        let mut applied = 0;
         let mut started = 0usize;
         let mut finished = 0usize;
         let mut aborted = 0usize;
@@ -2234,15 +2287,27 @@ pub mod perf {
                     trace.queued_us.get_or_insert(event.at_us);
                 }
                 EventKind::EffectDispatched => {
-                    dispatched.push(round);
-                    trace.dispatched_us.get_or_insert(event.at_us);
+                    dispatched += 1;
+                    if trace.dispatched_us.is_none() {
+                        trace.dispatched_us = Some(event.at_us);
+                        if let Some(ticket) = event.data["ticket"].as_u64() {
+                            // A clipped bus can begin with the terminal of an
+                            // earlier dispatch in this very same round.
+                            trace.applied_us = None;
+                            trace.ticket = Some(ticket);
+                            trace.send_us = sends.get(&ticket).map(|s| s.at_us);
+                            trace.ack_poll_us = polled.get(&ticket).copied();
+                        }
+                    }
                 }
                 EventKind::RoundFirstAction => {
                     trace.first_action_us.get_or_insert(event.at_us);
                 }
                 EventKind::EffectApplied => {
-                    applied.push(round);
-                    trace.applied_us.get_or_insert(event.at_us);
+                    applied += 1;
+                    if trace.ticket.is_none() || trace.ticket == event.data["ticket"].as_u64() {
+                        trace.applied_us.get_or_insert(event.at_us);
+                    }
                 }
                 EventKind::EffectRejected | EventKind::EffectUncertain => {
                     trace.rejected = event.data["reason"].as_str().map(str::to_owned);
@@ -2291,17 +2356,6 @@ pub mod perf {
                 trace.seal_call = event.call.clone();
             }
         }
-        for (index, round) in dispatched.iter().enumerate() {
-            if let (Some(trace), Some(send)) = (rounds.get_mut(round), act_sends.get(index)) {
-                trace.send_us = Some(send.at_us);
-                trace.ticket = Some(send.ticket);
-            }
-        }
-        for (index, round) in applied.iter().enumerate() {
-            if let (Some(trace), Some(ack)) = (rounds.get_mut(round), act_acks.get(index)) {
-                trace.ack_poll_us = Some(*ack);
-            }
-        }
         let rounds: Vec<RoundTrace> = rounds.into_values().collect();
         let in_flight_at_stop = rounds
             .iter()
@@ -2316,8 +2370,8 @@ pub mod perf {
                 // the same way as one with it on.
                 requests: assembled.len(),
                 sealed,
-                dispatched: dispatched.len(),
-                applied: applied.len(),
+                dispatched,
+                applied,
                 finished,
                 aborted,
                 in_flight_at_stop,
@@ -2458,7 +2512,7 @@ pub mod perf {
                 }
                 latency.push(at.saturating_sub(due));
             }
-            let analysis = analyze(&events, &[], &[], &device.act_sends(), &device.act_acks());
+            let analysis = device.analyze(&events, &[], &[]);
             section
                 .completions
                 .push(completion_of(&analysis, "M1 run loop", started_at.len() + skipped, skipped));
@@ -2544,7 +2598,7 @@ pub mod perf {
                 }
                 due += period_ms * 1_000;
             }
-            let analysis = analyze(&bus.snapshot(0), &[], &[], &device.act_sends(), &device.act_acks());
+            let analysis = device.analyze(&bus.snapshot(0), &[], &[]);
             section.completions.push(completion_of(
                 &analysis,
                 "M1 no-wait arm",
@@ -2633,7 +2687,7 @@ pub mod perf {
                 call_cost.push(t1 - t0);
                 drop(guard);
             }
-            let analysis = analyze(&bus.snapshot(0), &[], &[], &device.act_sends(), &device.act_acks());
+            let analysis = device.analyze(&bus.snapshot(0), &[], &[]);
             section
                 .completions
                 .push(completion_of(&analysis, "M2 thread program", samples, 0));
@@ -2709,7 +2763,7 @@ pub mod perf {
                 latency.push(guard[before].at_us.saturating_sub(t0));
                 drop(guard);
             }
-            let analysis = analyze(&bus.snapshot(0), &[], &[], &device.act_sends(), &device.act_acks());
+            let analysis = device.analyze(&bus.snapshot(0), &[], &[]);
             section
                 .completions
                 .push(completion_of(&analysis, "M2 Kernel Program", samples, 0));
@@ -2857,13 +2911,7 @@ pub mod perf {
                     "every M3 staged request keeps its {images} images"
                 );
             }
-            let analysis = analyze(
-                &bus.snapshot(0),
-                &requests,
-                &transport.event_logs(),
-                &device.act_sends(),
-                &device.act_acks(),
-            );
+            let analysis = device.analyze(&bus.snapshot(0), &requests, &transport.event_logs());
             let images_seen = requests.last().map_or(0, |r| r.images);
             let tools = requests.last().map_or(0, |r| r.tools);
             section
@@ -2993,13 +3041,7 @@ pub mod perf {
         host.run();
         let _ = watchdog.join();
         let events = bus.snapshot(0);
-        let analysis = analyze(
-            &events,
-            &transport.request_logs(),
-            &transport.event_logs(),
-            &device.act_sends(),
-            &device.act_acks(),
-        );
+        let analysis = device.analyze(&events, &transport.request_logs(), &transport.event_logs());
         let (_due, skipped) = due_chain(&events, handle, first_ms * 1_000, period_ms * 1_000);
         let planned = analysis.completion.started + skipped;
         host.shutdown();
@@ -3389,13 +3431,7 @@ pub mod perf {
         host.run();
         let _ = watchdog.join();
         let events = bus.snapshot(0);
-        let analysis = analyze(
-            &events,
-            &transport.request_logs(),
-            &transport.event_logs(),
-            &device.act_sends(),
-            &device.act_acks(),
-        );
+        let analysis = device.analyze(&events, &transport.request_logs(), &transport.event_logs());
         if heavy > 0 {
             let request_logs = transport.request_logs();
             let heavy_requests: Vec<_> = request_logs
@@ -3769,7 +3805,7 @@ pub mod perf {
         let light_target = opts.heavy_samples * 4;
         let require_m6_samples = opts.require_light_samples;
         let watch_acts = acts.clone();
-        let watch_acks = device.acks();
+        let watch_device = device.clone();
         let watch_bus = bus.clone();
         let watch_transport = transport.clone();
         let watchdog = thread::spawn(move || {
@@ -3797,18 +3833,7 @@ pub mod perf {
                     let events = watch_bus.snapshot(0);
                     let requests = watch_transport.request_logs();
                     let stream_events = watch_transport.event_logs();
-                    let sends: Vec<SendLog> = watch_acts
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .iter()
-                        .filter(|s| s.kind == "act")
-                        .cloned()
-                        .collect();
-                    let acks = watch_acks
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .clone();
-                    let analysis = analyze(&events, &requests, &stream_events, &sends, &acks);
+                    let analysis = watch_device.analyze(&events, &requests, &stream_events);
                     let (inside, _, outside_seals) =
                         m6_light_categories(&analysis, heavy, light);
                     // A seal seen during a still-open heavy round could become
@@ -3844,13 +3869,7 @@ pub mod perf {
         host.run();
         let _ = watchdog.join();
         let events = bus.snapshot(0);
-        let analysis = analyze(
-            &events,
-            &transport.request_logs(),
-            &transport.event_logs(),
-            &device.act_sends(),
-            &device.act_acks(),
-        );
+        let analysis = device.analyze(&events, &transport.request_logs(), &transport.event_logs());
         let tokens: Vec<u64> = analysis
             .rounds
             .iter()
@@ -4125,13 +4144,7 @@ pub mod perf {
         host.run();
         let _ = watchdog.join();
         let events = bus.snapshot(0);
-        let analysis = analyze(
-            &events,
-            &transport.request_logs(),
-            &transport.event_logs(),
-            &device.act_sends(),
-            &device.act_acks(),
-        );
+        let analysis = device.analyze(&events, &transport.request_logs(), &transport.event_logs());
         let model_rounds: Vec<&RoundTrace> = analysis
             .rounds
             .iter()
@@ -4393,13 +4406,7 @@ pub mod perf {
         host.run();
         let _ = watchdog.join();
         let events = bus.snapshot(0);
-        let analysis = analyze(
-            &events,
-            &transport.request_logs(),
-            &transport.event_logs(),
-            &device.act_sends(),
-            &device.act_acks(),
-        );
+        let analysis = device.analyze(&events, &transport.request_logs(), &transport.event_logs());
         let (due, skipped) = due_chain(&events, handle, first_ms * 1_000, period_ms * 1_000);
         let started_at: Vec<u64> = events
             .iter()
@@ -5216,13 +5223,7 @@ pub mod perf {
         host.run();
         let _ = watchdog.join();
         let events = bus.snapshot(0);
-        let analysis = analyze(
-            &events,
-            &transport.request_logs(),
-            &transport.event_logs(),
-            &device.act_sends(),
-            &device.act_acks(),
-        );
+        let analysis = device.analyze(&events, &transport.request_logs(), &transport.event_logs());
         section
             .completions
             .push(completion_of(&analysis, "cross-process", analysis.completion.started, 0));

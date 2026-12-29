@@ -19,6 +19,7 @@
 //! by the operating system and the exit is confirmed by a later `pump`.
 use crate::{
     Decision, Handle, Rights, Turn,
+    checkpoint::DeviceOutcome,
     entries::{Access, Entry},
     host::{
         Host,
@@ -153,13 +154,51 @@ pub enum ProgramError {
     Closed,
 }
 
-/// Handle of one outstanding request inside a program.
+/// The kernel status and, for a dispatched action, its adapter disposition.
+/// An uncertain disposition must not be treated as a rejection or replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ticket(u64);
+pub struct EffectReceipt {
+    pub status: Status,
+    /// None for an unsent action or host-only output. A dispatched action
+    /// reports Applied, Rejected or Uncertain, never Pending or Possible.
+    pub device: Option<DeviceOutcome>,
+}
+
+// Keep the public ProgramResponse shape intact. The optional disposition
+// travels with its own terminal response, including while parked out of order.
+type WorkerResponse = (ProgramResponse, Option<DeviceOutcome>);
+struct ResponseSender(Sender<WorkerResponse>);
+
+impl ResponseSender {
+    fn send(&self, response: ProgramResponse) -> Result<(), std::sync::mpsc::SendError<WorkerResponse>> {
+        self.0.send((response, None))
+    }
+
+    fn settle_effect(&self, call: u64, status: Status, device: Option<DeviceOutcome>) {
+        let _ = self.0.send((ProgramResponse::EffectSettled { call, status }, device));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketKind {
+    Effect,
+    Call,
+}
+
+/// Handle of one outstanding request inside a program. Call numbers are
+/// local to an invocation, so neither the number nor the round alone is
+/// sufficient when another host runs the same program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticket {
+    call: u64,
+    round: RoundId,
+    pool: u64,
+    kind: TicketKind,
+}
 
 impl Ticket {
     pub fn id(self) -> u64 {
-        self.0
+        self.call
     }
 }
 
@@ -310,8 +349,9 @@ impl FrameStore {
 /// What a program can do from its own thread.
 pub struct ProgramCtx {
     round: RoundId,
+    pool: u64,
     tx: Sender<WorkerRequest>,
-    rx: Receiver<ProgramResponse>,
+    rx: Receiver<WorkerResponse>,
     /// Wakes a sleeping host after every request. A program message is an
     /// outside event, so the host must not have to poll for it.
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -328,7 +368,7 @@ pub struct ProgramCtx {
     renew: bool,
     reply: Option<Value>,
     /// Responses that belong to another outstanding request.
-    parked: Vec<ProgramResponse>,
+    parked: Vec<WorkerResponse>,
     timeout: Duration,
     frame_waiter: Arc<Mutex<Option<u64>>>,
 }
@@ -460,7 +500,7 @@ impl ProgramCtx {
                     (self.wake)();
                 } else if error == ProgramError::Timeout {
                     while let Ok(response) = self.rx.try_recv() {
-                        if let Some(result) = take(response.clone()) { return result; }
+                        if let Some(result) = take(response.0.clone()) { return result; }
                         self.parked.push(response);
                     }
                 }
@@ -528,17 +568,33 @@ impl ProgramCtx {
             ProgramResponse::Effect { call: id, result } if id == call => Some(result),
             _ => None,
         })? {
-            Ok(_) => Ok(Ticket(call)),
+            Ok(_) => Ok(self.ticket(call, TicketKind::Effect)),
             Err(reason) => Err(ProgramError::Refused(reason)),
         }
     }
 
-    /// Wait until an effect reaches a terminal state.
+    /// Consume the effect's terminal receipt once, returning its status only.
     pub fn wait_effect(&mut self, ticket: Ticket) -> Result<Status, ProgramError> {
-        self.wait_for(ticket.0, |response| match response {
-            ProgramResponse::EffectSettled { call, status } if call == ticket.0 => Some(status),
+        self.wait_effect_receipt(ticket).map(|receipt| receipt.status)
+    }
+
+    /// Consume this invocation's effect receipt, preserving the distinction
+    /// between device rejection and an unconfirmed dispatch. Choose this or
+    /// `wait_effect` once per ticket. A copy does not retain a second receipt.
+    pub fn wait_effect_receipt(&mut self, ticket: Ticket) -> Result<EffectReceipt, ProgramError> {
+        self.check_ticket(ticket, TicketKind::Effect)?;
+        self.wait_for_response(ticket.call, |(response, device)| match response {
+            ProgramResponse::EffectSettled { call, status } if call == ticket.call => {
+                Some(EffectReceipt { status, device })
+            }
             _ => None,
         })
+    }
+
+    /// Submit one effect and wait for its kernel status and device disposition.
+    pub fn act_receipt(&mut self, action: Action) -> Result<EffectReceipt, ProgramError> {
+        let ticket = self.submit(action)?;
+        self.wait_effect_receipt(ticket)
     }
 
     /// Submit one effect and wait for its receipt.
@@ -575,16 +631,17 @@ impl ProgramCtx {
             ProgramResponse::CallFailed { call: id, reason } if id == call => Some(Err(reason)),
             _ => None,
         })? {
-            Ok(()) => Ok(Ticket(call)),
+            Ok(()) => Ok(self.ticket(call, TicketKind::Call)),
             Err(reason) => Err(ProgramError::Refused(reason)),
         }
     }
 
     /// Wait for the reply of a call.
     pub fn wait_call(&mut self, ticket: Ticket) -> Result<Value, ProgramError> {
-        self.wait_for(ticket.0, |response| match response {
-            ProgramResponse::CallReturned { call, value } if call == ticket.0 => Some(Ok(value)),
-            ProgramResponse::CallFailed { call, reason } if call == ticket.0 => {
+        self.check_ticket(ticket, TicketKind::Call)?;
+        self.wait_for(ticket.call, |response| match response {
+            ProgramResponse::CallReturned { call, value } if call == ticket.call => Some(Ok(value)),
+            ProgramResponse::CallFailed { call, reason } if call == ticket.call => {
                 Some(Err(ProgramError::Refused(reason)))
             }
             _ => None,
@@ -600,6 +657,17 @@ impl ProgramCtx {
     fn next_ticket(&mut self) -> u64 {
         self.next_call += 1;
         self.next_call
+    }
+
+    fn ticket(&self, call: u64, kind: TicketKind) -> Ticket {
+        Ticket { call, round: self.round, pool: self.pool, kind }
+    }
+
+    fn check_ticket(&self, ticket: Ticket, kind: TicketKind) -> Result<(), ProgramError> {
+        if ticket != self.ticket(ticket.call, kind) {
+            return Err(ProgramError::Refused("wrong invocation or ticket kind".into()));
+        }
+        Ok(())
     }
 
     fn send(&mut self, request: ProgramRequest) -> Result<(), ProgramError> {
@@ -623,6 +691,14 @@ impl ProgramCtx {
         call: u64,
         mut take: impl FnMut(ProgramResponse) -> Option<T>,
     ) -> Result<T, ProgramError> {
+        self.wait_for_response(call, |(response, _)| take(response))
+    }
+
+    fn wait_for_response<T>(
+        &mut self,
+        call: u64,
+        mut take: impl FnMut(WorkerResponse) -> Option<T>,
+    ) -> Result<T, ProgramError> {
         let deadline = Instant::now() + self.timeout;
         loop {
             if self.cancel.cancelled() {
@@ -631,7 +707,7 @@ impl ProgramCtx {
             if let Some(index) = self
                 .parked
                 .iter()
-                .position(|response| response_matches(response, call))
+                .position(|(response, _)| response_matches(response, call))
             {
                 let response = self.parked.remove(index);
                 if let Some(value) = take(response) {
@@ -644,14 +720,13 @@ impl ProgramCtx {
                 return Err(ProgramError::Timeout);
             }
             match self.rx.recv_timeout(deadline - now) {
-                Ok(ProgramResponse::Cancelled) => return Err(ProgramError::Cancelled),
-                Ok(response) => {
-                    if let Some(value) = take(response.clone()) {
+                Ok((ProgramResponse::Cancelled, _)) => return Err(ProgramError::Cancelled),
+                Ok(response) if response_matches(&response.0, call) => {
+                    if let Some(value) = take(response) {
                         return Ok(value);
                     }
-                    // Not ours: keep it for the request it belongs to.
-                    self.parked.push(response);
                 }
+                Ok(response) => self.parked.push(response),
                 Err(RecvTimeoutError::Timeout) => return Err(ProgramError::Timeout),
                 Err(RecvTimeoutError::Disconnected) => return Err(ProgramError::Closed),
             }
@@ -1189,7 +1264,7 @@ struct Running {
     function: String,
     event: u64,
     turn: Option<Turn>,
-    tx: Sender<ProgramResponse>,
+    tx: ResponseSender,
     rx: Receiver<WorkerRequest>,
     // One blocking read at a time. Never wait on the program from the host.
     frame_waiter: Arc<Mutex<Option<u64>>>,
@@ -1694,6 +1769,7 @@ impl InProcRunner {
         };
         let (request_tx, request_rx) = channel();
         let (response_tx, response_rx) = channel();
+        let pool = self.pool.as_ref().map(Pool::id).unwrap_or_default();
         let frame_waiter = Arc::new(Mutex::new(None));
         let context_waiter = frame_waiter.clone();
         let cancel = host
@@ -1730,6 +1806,7 @@ impl InProcRunner {
         let task = move |_token: PoolToken| {
             let mut ctx = ProgramCtx {
                 round,
+                pool,
                 tx: request_tx,
                 rx: response_rx,
                 wake: context_wake,
@@ -1793,7 +1870,7 @@ impl InProcRunner {
             function,
             event: invocation.event,
             turn: Some(invocation.turn),
-            tx: response_tx,
+            tx: ResponseSender(response_tx),
             rx: request_rx,
             frame_waiter,
             ticket,
@@ -2450,13 +2527,11 @@ impl ProgramRunner for InProcRunner {
         }
         self.settle_host(host, now);
         // Effects the device bridge collected.
-        for (stream, status) in host.bridge_mut().take_settled() {
+        for (stream, status, device) in host.bridge_mut().take_program_receipts() {
             for running in &mut self.running {
                 if let Some(at) = running.effects.iter().position(|(_, s)| *s == stream) {
                     let (call, _) = running.effects.remove(at);
-                    let _ = running
-                        .tx
-                        .send(ProgramResponse::EffectSettled { call, status });
+                    running.tx.settle_effect(call, status, device);
                     break;
                 }
             }

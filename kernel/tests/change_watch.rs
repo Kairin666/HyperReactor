@@ -131,7 +131,10 @@ impl World {
         world
     }
     fn before_scene(replies: Vec<CaptureReply>, transport: Option<ScriptedTransport>, programs: Option<ProgramRegistry>, cfg: HostConfig) -> Self {
-        let device = Arc::new(RecordingDevice::new(small_scene()));
+        Self::with_scene(small_scene(), replies, transport, programs, cfg)
+    }
+    fn with_scene(info: adapter::SceneInfo, replies: Vec<CaptureReply>, transport: Option<ScriptedTransport>, programs: Option<ProgramRegistry>, cfg: HostConfig) -> Self {
+        let device = Arc::new(RecordingDevice::new(info));
         for reply in replies { device.script_capture(reply); }
         let clock = Arc::new(ManualClock::new(NOW));
         let transport = transport.unwrap_or_else(|| ScriptedTransport::repeating(vec![
@@ -256,6 +259,26 @@ fn checked_capture_config_disables_sampling_even_for_explicit_anchors() {
     assert_eq!(world.host.change_watch_stats().watchers_created, 0);
     assert!(world.changes().is_empty());
     assert!(world.transport.requests().is_empty());
+}
+
+#[test]
+fn subunit_viewport_watcher_requests_the_reported_css_rectangle() {
+    let mut cfg = HostConfig::default();
+    cfg.tools.enabled = false;
+    let mut info = small_scene();
+    info.viewport = adapter::Viewport { w: 642, h: 402, dpr: 0.75 };
+    let mut world = World::with_scene(info, Vec::new(), None, None, cfg);
+    world.wait_at_now(|w| w.host.scene().observed);
+    assert_eq!(world.host.scene().dpr(), 0.75);
+    world.register(config(1, 150, 600, 100, NoiseFilter::Standard));
+    world.clock.advance(100 * MS);
+    world.wait_at_now(|w| w.captures() > 0);
+    let requests = world.device.requests();
+    let capture = requests.iter().find_map(|(_, request, _)| match request {
+        adapter::DeviceRequest::Capture(request) => Some(request),
+        _ => None,
+    }).unwrap();
+    assert_eq!(capture.roi, Some(adapter::Rect { x: 0, y: 0, width: 642, height: 402 }));
 }
 
 #[test]

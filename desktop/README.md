@@ -48,3 +48,43 @@ DOM elements. Keep normal policy for other targets.
   for `cancel` to withdraw from. `release` reports only inputs actually lifted.
   `estop` clears held state and blocks further actions until process exit.
   Repeating `hello` cannot unlock the device.
+
+## Read-only Win32 check
+
+This optional check is separate from `npm run test:desktop`. On Windows
+with per-monitor DPI awareness v2, run in PowerShell.
+
+```powershell
+$node = (Get-Command node.exe).Source
+cargo run --offline --locked --all-features --manifest-path kernel/Cargo.toml --example desktop_window -- $node
+```
+
+The [fixture](../kernel/examples/desktop_window.rs) starts a stdio device
+using the same executable with `--device` and the absolute path to a trusted
+`node.exe`. The device creates one hidden, non-activating Win32 window. Each
+request samples the creating process and thread, foreground equality,
+visibility, client dimensions, screen origin and window DPI. The adapter
+checks its last-pixel conversion against Win32's `ClientToScreen` result.
+The fixture verifies the inverse with `ScreenToClient`. No window handle or
+process ID goes on the wire. The observer rounds CSS dimensions up to
+cover the client, then checks positions against the measured physical size.
+A one-pixel resize can invalidate the scene even when its CSS size is unchanged.
+
+The observer advertises only `scene` in `caps.ops` because an empty list means
+legacy compatibility in Host. Every action is refused, including direct
+requests. The fixture never shows a window or requests focus. Its private
+observation pipe is separate from Host requests.
+
+The self-check also creates a separate hidden window at (−1024, 80),
+resizes it from 961 × 601 to 733 × 411 physical pixels without activating
+it, and destroys it. The next observation of the new size advances the
+epoch before an old move is rejected. Losing the owner invalidates the
+scene even when it was already hidden. The device emits an emergency stop,
+answers the pending scene request with `target_detached` and closes.
+Sampling occurs on requests. The idle device does no background polling.
+Only the local self-check drives the resize and destruction sequence.
+
+The native check measures one DPI.
+The Node tests inject multiple DPI values and focus changes, verify that
+stale requests fail, and check that held synthetic inputs are released.
+They provide no evidence about visible-window focus or native input delivery.

@@ -706,6 +706,16 @@ fn matches_unnamed(subscribed: &str) -> bool {
     subscribed.is_empty() || subscribed == "*"
 }
 
+fn subscription_name(config: &TriggerConfig) -> Option<&str> {
+    let source = &config.source;
+    match source.kind {
+        SourceKind::Condition => Some(&source.condition.as_ref()?.r#ref),
+        SourceKind::Signal => Some(&source.signal.as_ref()?.name),
+        SourceKind::External => Some(&source.external.as_ref()?.channel),
+        _ => None,
+    }
+}
+
 impl Slot {
     /// A model changing to a program or macro gains RUN at installation,
     /// unless it has already been revoked for this generation. No other
@@ -1420,7 +1430,10 @@ impl Kernel {
         now: u64,
     ) -> Result<(), RegisterError> {
         let s = self.lookup(old).ok_or(RegisterError::NoSuchSlot)?;
-        if s.config.is_none() || s.terminal.is_some() || s.state == State::Draining {
+        // A pending child belongs to the creating turn. Retiring it now
+        // would lose that dependency, and transferring it could give a
+        // different owner the parent's future commit.
+        if s.config.is_none() || s.terminal.is_some() || s.state == State::Draining || s.awaiting.is_some() {
             return Err(RegisterError::Occupied);
         }
         self.can_adopt(old.slot, rights, config, now, Some(old.slot))?;
@@ -1460,6 +1473,20 @@ impl Kernel {
     /// The effective configuration of a contract-configured instance.
     pub fn config(&self, h: Handle) -> Option<&Arc<TriggerConfig>> {
         self.lookup(h)?.config.as_ref()
+    }
+
+    /// Check both effective and parked subscriptions to a named external
+    /// channel, signal or condition. Includes paused instances and excludes
+    /// call-only signals. This neither admits work nor reserves the name.
+    pub fn has_named_subscription(&self, h: Handle, kind: SourceKind, name: &str) -> bool {
+        let Some(slot) = self.lookup(h) else { return false };
+        let matches = |config: &TriggerConfig| {
+            config.source.kind == kind
+                && !config.source.is_call_only()
+                && subscription_name(config).is_some_and(|sub| matches_name(sub, name))
+        };
+        slot.config.as_deref().is_some_and(matches)
+            || slot.pending.as_ref().is_some_and(|(next, _)| matches(next))
     }
 
     /// The observable state of an instance. A legacy slot is derived from its
@@ -2928,13 +2955,7 @@ impl Kernel {
                 if s.state == State::Vacant || c.source.kind != kind {
                     return None;
                 }
-                let name = match kind {
-                    SourceKind::Condition => c.source.condition.as_ref()?.r#ref.as_str(),
-                    SourceKind::Signal => c.source.signal.as_ref()?.name.as_str(),
-                    SourceKind::External => c.source.external.as_ref()?.channel.as_str(),
-                    SourceKind::FrameChange => return None,
-                    _ => return None,
-                };
+                let name = subscription_name(c)?;
                 subscribed(name).then(|| (c.schedule.priority, slot, s.generation))
             })
             .collect();

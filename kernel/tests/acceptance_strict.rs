@@ -234,6 +234,8 @@ fn strict_tool_allowed(body: &Value, name: &str) -> bool {
     }
 }
 
+type MockScripts = Vec<Vec<MockEvent>>;
+
 struct MockModel {
     addr: String,
     requests: Arc<Mutex<Vec<Value>>>,
@@ -242,7 +244,14 @@ struct MockModel {
 }
 
 impl MockModel {
-    fn start(evidence: &Evidence, scripts: Vec<Vec<MockEvent>>) -> Self {
+    fn start(evidence: &Evidence, scripts: MockScripts) -> Self {
+        Self::start_lazy(evidence, move || scripts)
+    }
+
+    // Some scripts depend on the device scene, which first exists after the
+    // host has been launched with this model's address. Build those scripts
+    // once at the first request, before the usual tool and gate checks.
+    fn start_lazy(evidence: &Evidence, scripts: impl FnOnce() -> MockScripts + Send + 'static) -> Self {
         let record_path = evidence.path("mock-requests.jsonl");
         let record = Arc::new(Mutex::new(
             OpenOptions::new().create(true).write(true).truncate(true).open(&record_path).expect("create request record"),
@@ -257,7 +266,7 @@ impl MockModel {
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let next = Arc::new(AtomicUsize::new(0));
-        let scripts = Arc::new(scripts);
+        let scripts = Arc::new(std::sync::LazyLock::new(scripts));
         let accept = {
             let requests = requests.clone();
             let stop = stop.clone();
@@ -272,7 +281,7 @@ impl MockModel {
                             let scripts = scripts.clone();
                             let next = next.clone();
                             thread::spawn(move || {
-                                handle_http(stream, requests, record, gate_record, scripts, next, stop);
+                                handle_http(stream, requests, record, gate_record, &scripts, next, stop);
                             });
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -309,7 +318,7 @@ fn handle_http(
     requests: Arc<Mutex<Vec<Value>>>,
     record: Arc<Mutex<fs::File>>,
     gate_record: Arc<Mutex<fs::File>>,
-    scripts: Arc<Vec<Vec<MockEvent>>>,
+    scripts: &std::sync::LazyLock<MockScripts, impl FnOnce() -> MockScripts>,
     next: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 ) {

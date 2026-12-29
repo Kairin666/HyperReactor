@@ -122,11 +122,18 @@ fn view_images(req: &Value) -> Vec<(String, String)> {
     out
 }
 
-fn image_rgb(url: &str, width: u32, height: u32, x: u32, y: u32) -> [u8; 3] {
+fn image_jpeg(url: &str) -> Vec<u8> {
     use base64::Engine as _;
     let raw = url.split_once(',').map(|p| p.1).expect("data URL comma");
-    let jpeg = base64::engine::general_purpose::STANDARD.decode(raw).expect("base64 image");
-    let rgba = hyperreactor_kernel::media::codec::decode_jpeg(&jpeg, width, height).expect("JPEG decodes at advertised size");
+    base64::engine::general_purpose::STANDARD.decode(raw).expect("base64 image")
+}
+
+fn image_rgb(url: &str, width: u32, height: u32, x: u32, y: u32) -> [u8; 3] {
+    let rgba = hyperreactor_kernel::media::codec::decode_jpeg(&image_jpeg(url), width, height).expect("JPEG decodes at advertised size");
+    pixel_rgb(&rgba, width, x, y)
+}
+
+fn pixel_rgb(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
     let i = 4 * (y as usize * width as usize + x as usize);
     [rgba[i], rgba[i + 1], rgba[i + 2]]
 }
@@ -140,6 +147,103 @@ fn event_counts(events: &[Value]) -> Value {
         }
     }
     Value::Object(m)
+}
+
+#[test]
+#[ignore = "requires the selected Chromium channel and locked npm dependencies"]
+fn wave2_physical_edges_reach_only_the_intended_page_pixels() {
+    let channel = std::env::var("HRT_TEST_CHANNEL")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "chrome".to_owned());
+    let mut passed = true;
+    for (case, viewport, dpr, x, y) in [
+        // 643 * .75 = 482.25: physical x=482 projects inside CSS but outside the raster.
+        ("wave2_edges_subunit", "643x403", 0.75, 481, 301),
+        ("wave2_edges_double", "640x400", 2.0, 1279, 799),
+    ] {
+        passed &= run_case(case, |evidence| {
+            let page = evidence.write("edge.html", r#"<!doctype html><meta charset="utf-8"><title>Physical edges</title>
+                <script>
+                for (const kind of ["pointerdown", "pointerup"]) addEventListener(kind, e => {
+                  if (e.isTrusted) console.log("edge:" + JSON.stringify([kind, e.clientX, e.clientY, devicePixelRatio]));
+                });
+                </script>"#);
+            let mut script = tool_call(0, "drag", &json!({"from_x":x+1,"from_y":0,"to_x":0,"to_y":0}));
+            script.extend(tool_call(1, "drag", &json!({"from_x":0,"from_y":0,"to_x":0,"to_y":y+1})));
+            script.extend(tool_call(2, "drag", &json!({"from_x":x-24,"from_y":y-12,"to_x":x,"to_y":y})));
+            script.extend(tool_call(3, "move", &json!({"x":24,"y":48})));
+            script.push(completed_event());
+            let mock = MockModel::start(evidence, vec![script]);
+            // Start one period after registration so the page's initial DOM
+            // mutation is observed before this round takes its scene snapshot.
+            let trigger = llm_trigger(
+                json!({"kind":"periodic","period_ms":500}), 1, "once",
+                &["fire", "renew", "commit", "inference", "hid", "view"], basic_grants(),
+                json!([{"kind":"text","text":"Drag on the local test surface."}]),
+                &["drag", "move"], &["drag", "move"], json!({}),
+            );
+            let mut config = base_config(evidence, &mock, &evidence.path("unused.json"), vec![trigger], &["kernel"]);
+            chrome_device(&mut config, &text(&std::path::absolute(page).unwrap()));
+            config["device"]["headless"] = json!(true);
+            config["device"]["viewport"] = json!(viewport);
+            config["device"]["device_scale_factor"] = json!(dpr);
+            let finished = start_wave2(evidence, &config, "2").wait(PATIENCE);
+            assert_eq!(finished.code, 0, "{}", finished.stderr);
+            let events = read_jsonl(&evidence.path("obs/events.jsonl"));
+            assert_reconciled(evidence, &events);
+            let rejected = events_of(&events, "effect.rejected");
+            assert_eq!(rejected.len(), 2);
+            assert!(rejected.iter().all(|e| {
+                e["data"]["op"] == "drag" && e["data"]["ticket"].is_null()
+                    && e["data"]["reason"] == "point outside the physical viewport"
+            }), "unexpected refusal: {rejected:?}");
+            assert_eq!(count_kind(&events, "effect.applied"), 2);
+            let log = wire(evidence);
+            let hello = wire_from_adapter(&log).into_iter().find(|m| m["type"] == "hello")
+                .expect("browser adapter handshake");
+            let engine = &hello["caps"]["engine"];
+            assert_eq!(engine["channel"], channel);
+            let product = engine["product"].as_str().unwrap_or_default();
+            match channel.as_str() {
+                "msedge" => assert!(product.starts_with("Edg/"), "{engine}"),
+                "chrome" => assert!(product.starts_with("Chrome/"), "{engine}"),
+                _ => {}
+            }
+            let acts = wire_acts_sent(&log);
+            assert_eq!(acts.len(), 2, "only the valid drag and following move should reach the browser");
+            assert_eq!(acts[0]["op"], "drag");
+            assert_eq!(acts[1]["op"], "move");
+            let css = |px| f64::from(px) / dpr;
+            let check_point = |point: &Value, px, py| {
+                assert!((point["x"].as_f64().unwrap() - css(px)).abs() < 1e-9);
+                assert!((point["y"].as_f64().unwrap() - css(py)).abs() < 1e-9);
+            };
+            check_point(&acts[1]["at"], 24, 48);
+
+            // Console events can follow the act receipt. Compare page order after shutdown.
+            let points: Vec<Value> = wire_console(&log).iter()
+                .filter_map(|s| s.strip_prefix("edge:").map(|p| serde_json::from_str(p).unwrap()))
+                .collect();
+            assert_eq!(points.len(), 2);
+            for (i, kind, field, px, py) in [
+                (0, "pointerdown", "from", x - 24, y - 12),
+                (1, "pointerup", "at", x, y),
+            ] {
+                check_point(&acts[0][field], px, py);
+                assert_eq!(points[i][0], kind);
+                assert_eq!(points[i][3].as_f64(), Some(dpr));
+                assert!((points[i][1].as_f64().unwrap() - css(px)).abs() < 0.001);
+                assert!((points[i][2].as_f64().unwrap() - css(py)).abs() < 0.001);
+            }
+            let released = events_of(&events, "input.released");
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0]["data"]["purpose"], "shutdown");
+            assert_eq!(released[0]["data"]["requested"]["all"], true);
+            assert_eq!(events.last().unwrap()["kind"], "host.stopped");
+        });
+    }
+    assert!(passed);
 }
 
 #[test]
@@ -396,8 +500,111 @@ fn wave2_p07_real_chrome_pixel_only_canvas_settles_without_title_or_dom_signal_a
     assert!(ok, "wave2 P07 pure-pixel no-DOM real Chrome change-watch case failed");
 }
 
-fn roi_request() -> Value {
-    json!({"mode": "roi", "roi": {"x": 40, "y": 30, "w": 80, "h": 48}, "window": {"kind": "latest", "count": 1, "max_age_ms": 1500}})
+// Page A and B place the same rectangle in CSS pixels. Both the view
+// request and click use physical pixels, including in a native viewport.
+#[derive(Clone, Copy, Debug)]
+struct VisionGrid(f64);
+
+impl VisionGrid {
+    fn page_a(log: &Path) -> Self {
+        // A concurrent append can leave the last record incomplete. The
+        // final wire() pass still checks every record strictly.
+        let raw = fs::read(log).expect("scene log before first vision request");
+        Self::from_wire(&raw).expect("page A reported a device scale")
+    }
+
+    fn from_wire(raw: &[u8]) -> Option<Self> {
+        raw.rsplit(|b| *b == b'\n').filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+            .find(|e| e["dir"] == "from_adapter" && e["msg"]["kind"] == "scene"
+                && e["msg"]["title"] == "wave2-vision-A")
+            .and_then(|e| e["msg"]["viewport"]["dpr"].as_f64())
+            .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
+            .map(Self)
+    }
+
+    fn px(self, css: u32) -> u32 {
+        (f64::from(css) * self.0).round() as u32
+    }
+
+    fn view(self) -> Value {
+        json!({"mode": "roi", "roi": {"x": self.px(40), "y": self.px(30), "w": self.px(80), "h": self.px(48)},
+            "window": {"kind": "latest", "count": 1, "max_age_ms": 1500}})
+    }
+
+    fn next(self) -> Value {
+        json!({"x": self.px(170), "y": self.px(148)})
+    }
+
+    // A fractional clip can gain a column or row to cover its far edge.
+    // Compare the two snapped edges, keeping aligned clips exact.
+    fn covers(self, origin: u32, span: u32, pixels: u32) -> bool {
+        let near = self.px(origin);
+        let far = self.px(origin + span);
+        let aligned = [origin, origin + span].into_iter().all(|css| {
+            (f64::from(css) * self.0 - f64::from(self.px(css))).abs() < 1e-6
+        });
+        pixels.abs_diff(far - near) <= u32::from(!aligned)
+    }
+
+    fn center(self, url: &str) -> [u8; 3] {
+        use hyperreactor_kernel::media::codec::{CodecError, decode_jpeg};
+        let jpeg = image_jpeg(url);
+        let (w, h) = (self.px(80), self.px(48));
+        let (rgba, w, h) = match decode_jpeg(&jpeg, w, h) {
+            Ok(rgba) => (rgba, w, h),
+            Err(CodecError::Dimensions { decoded: (w, h), .. })
+                if self.covers(40, 80, w) && self.covers(30, 48, h) =>
+                (decode_jpeg(&jpeg, w, h).expect("JPEG decodes at snapped size"), w, h),
+            Err(error) => panic!("invalid vision ROI at {self:?}: {error:?}"),
+        };
+        pixel_rgb(&rgba, w, w / 2, h / 2)
+    }
+}
+
+#[test]
+fn vision_grid_uses_the_scene_and_bounds_fractional_clip_rounding() {
+    let log = br#"{"dir":"from_adapter","msg":{"kind":"scene","title":"wave2-vision-A","viewport":{"dpr":1.08}}}
+{"dir":"from_adapter","msg":{"kind":"scene","title":"wave2-vision-B","viewport":{"dpr":2}}}
+{"dir":"from_"#;
+    let page = VisionGrid::from_wire(log).unwrap();
+    assert_eq!(page.view()["roi"], json!({"x":43, "y":32, "w":86, "h":52}));
+    assert_eq!(page.next(), json!({"x":184, "y":160}));
+    assert!(page.covers(40, 80, 87));
+    assert!(VisionGrid(1.33).covers(40, 80, 108));
+    assert!(!page.covers(40, 80, 89));
+    assert!(!VisionGrid(1.0).covers(40, 80, 81));
+    assert!(VisionGrid::from_wire(b"").is_none());
+    let invalid = br#"{"dir":"from_adapter","msg":{"kind":"scene","title":"wave2-vision-A","viewport":{"dpr":0}}}"#;
+    assert!(VisionGrid::from_wire(invalid).is_none());
+}
+
+fn vision_model(evidence: &Evidence, gate: &Path, navigated: Option<&Path>) -> (MockModel, Arc<std::sync::OnceLock<VisionGrid>>) {
+    let grid = Arc::new(std::sync::OnceLock::new());
+    let observed = grid.clone();
+    let log = evidence.path("adapter/wire.jsonl");
+    let gate = gate.to_path_buf();
+    let navigated = navigated.map(Path::to_path_buf);
+    let mock = MockModel::start_lazy(evidence, move || {
+        let page = VisionGrid::page_a(&log);
+        observed.set(page).unwrap();
+        let view = |index| {
+            let mut events = tool_call(index, "view", &page.view());
+            events.push(completed_event());
+            events
+        };
+        let mut click = tool_call(1, "click", &page.next());
+        click[0] = click[0].clone().before(&gate);
+        if let Some(navigated) = navigated {
+            // The click streams immediately after the red view. Do not end
+            // that turn on acknowledgement alone: navigation is asynchronous.
+            click.push(completed_event().before(&navigated));
+            vec![view(0), click, view(2), vec![text_event("second page observed"), completed_event()]]
+        } else {
+            click.push(completed_event());
+            vec![view(0), click]
+        }
+    });
+    (mock, grid)
 }
 
 fn active_vision_trigger(rounds: u32, commit_base_image: bool) -> Value {
@@ -432,16 +639,7 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
     let ok = run_case("wave2_active_vision_real_chrome_epoch", |evidence| {
         let navigated = evidence.path("page-b.gate");
         let slow_click = std::env::var_os("HRT_TEST_SLOW_VISION_CLICK").is_some();
-        let view_args = roi_request();
-        let mut s1 = tool_call(0, "view", &view_args); s1.push(completed_event());
-        // Dispatch the real click while streaming. Do not end this dependent
-        // turn on the click acknowledgement alone: navigation is asynchronous.
-        let mut s2 = tool_call(1, "click", &json!({"x": 170, "y": 148}));
-        s2[0] = s2[0].clone().before(&evidence.path("red-view.gate"));
-        s2.push(completed_event().before(&navigated));
-        let mut s3 = tool_call(2, "view", &view_args); s3.push(completed_event());
-        let s4 = vec![text_event("second page observed"), completed_event()];
-        let mock = MockModel::start(evidence, vec![s1, s2, s3, s4]);
+        let (mock, grid) = vision_model(evidence, &evidence.path("red-view.gate"), Some(&navigated));
         let trigger = active_vision_trigger(4, false);
         let mut config = base_config(evidence, &mock, &evidence.path("unused-control.json"), vec![trigger], &["kernel"]);
         chrome_device(&mut config, "wave2-vision-a.html");
@@ -451,7 +649,8 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
         assert_eq!(first.len(), 2, "expected the click round: {}", host.stderr());
         let views = view_images(&first[1]);
         assert!(!views.is_empty(), "cannot issue Next without the page A view");
-        let red = image_rgb(&views[0].0, 80, 48, 40, 24);
+        let page = *grid.get().expect("the first request observed page A");
+        let red = page.center(&views[0].0);
         assert!(red[0] > 150 && red[1] < 110 && red[2] < 110, "expected red before Next: {red:?}");
         evidence.write("red-view.gate", "observed");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -486,7 +685,7 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
             let views = view_images(req);
             let mut decoded = Vec::new();
             for (url, note) in &views {
-                decoded.push(json!({"rgb_center": image_rgb(url, 80, 48, 40, 24), "note": note, "url_prefix": url.chars().take(64).collect::<String>()}));
+                decoded.push(json!({"rgb_center": page.center(url), "note": note, "url_prefix": url.chars().take(64).collect::<String>()}));
             }
             request_summaries.push(json!({"index": i, "has_view_tool": req["body"]["tools"].as_array().is_some_and(|t| t.iter().any(|tool| tool["name"] == "view")), "view_images": decoded, "content_text": serde_json::to_string(&user_content(req)).unwrap_or_default().chars().take(800).collect::<String>()}));
         }
@@ -515,12 +714,12 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
         let v2 = view_images(&requests[1]);
         assert!(!v2.is_empty(), "round 2 receives the armed ROI view observation; tools/results: {}", request_summaries[1]["content_text"]);
         assert!(v2[0].1.contains("ephemeral=true") && v2[0].1.contains("kind=view") && v2[0].1.contains("mode=roi"), "round 2 view note: {}", v2[0].1);
-        let rgb_a = image_rgb(&v2[0].0, 80, 48, 40, 24);
+        let rgb_a = page.center(&v2[0].0);
         assert!(rgb_a[0] > 150 && rgb_a[1] < 110 && rgb_a[2] < 110, "the active view of page A shows its red ROI pixels: {rgb_a:?}");
         let v4 = view_images(&requests[3]);
         assert!(!v4.is_empty(), "round 4 receives a view observation after real navigation: {}", request_summaries[3]["content_text"]);
         assert!(v4[0].1.contains("ephemeral=true") && v4[0].1.contains("kind=view") && v4[0].1.contains("mode=roi"), "round 4 view note: {}", v4[0].1);
-        let rgb_b = image_rgb(&v4[0].0, 80, 48, 40, 24);
+        let rgb_b = page.center(&v4[0].0);
         assert!(rgb_b[1] > 140 && rgb_b[0] < 100 && rgb_b[2] < 130, "the active view after navigation shows page B green ROI pixels: {rgb_b:?}");
         assert_ne!(v2[0].0, v4[0].0, "the post-navigation view is a new image, not the old red view");
         let scene_a = scenes.iter().find(|s| s["title"].as_str().is_some_and(|t| t.contains("wave2-vision-A"))).cloned().expect("adapter scene event for page A");
@@ -528,6 +727,10 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
         assert!(scene_b["epoch"].as_u64().unwrap_or(0) > scene_a["epoch"].as_u64().unwrap_or(0), "real navigation advances the adapter epoch: A={scene_a} B={scene_b}");
         assert!(console.iter().any(|s| s.contains("wave2-vision-a next-clicked")) && console.iter().any(|s| s.contains("wave2-vision-b loaded green")), "real Chrome navigated to page B: {console:?}");
         assert_eq!(acts.len(), 1, "one real click act was sent to the adapter: {acts:?}");
+        for (axis, css) in [("x", 170.0), ("y", 148.0)] {
+            let sent = acts[0]["at"][axis].as_f64().expect("CSS click coordinate");
+            assert!(((sent - css) * page.0).abs() <= 0.5 + 1e-6, "Next {axis}: {sent}");
+        }
         assert_eq!(count_kind(&events, "effect.applied"), 1, "click effect applied: {}", event_counts(&events));
         let timelines = events_of(&events, "round.timeline");
         let dispatched = events_of(&events, "effect.dispatched");
@@ -549,12 +752,7 @@ fn wave2_active_vision_observes_real_page_and_a_new_epoch_after_real_navigation(
 fn stale_vision_case(name: &str, history: bool) {
     let ok = run_case(name, |evidence| {
         let release = evidence.path("release-click.gate");
-        let mut view = tool_call(0, "view", &roi_request());
-        view.push(completed_event());
-        let mut click = tool_call(1, "click", &json!({"x": 170, "y": 148}));
-        click[0] = click[0].clone().before(&release);
-        click.push(completed_event());
-        let mock = MockModel::start(evidence, vec![view, click]);
+        let (mock, grid) = vision_model(evidence, &release, None);
         let trigger = active_vision_trigger(2, history);
         let mut config = base_config(evidence, &mock, &evidence.path("unused-control.json"), vec![trigger], &["kernel"]);
         chrome_device(&mut config, "wave2-vision-a.html");
@@ -563,7 +761,7 @@ fn stale_vision_case(name: &str, history: bool) {
         assert_eq!(requests.len(), 2);
         let views = view_images(&requests[1]);
         assert_eq!(views.len(), 1, "the request includes a real view");
-        let red = image_rgb(&views[0].0, 80, 48, 40, 24);
+        let red = grid.get().expect("the first request observed page A").center(&views[0].0);
         assert!(red[0] > 150 && red[1] < 110 && red[2] < 110, "page A ROI: {red:?}");
         if history {
             assert_eq!(request_image_count(&requests[0]), 1);

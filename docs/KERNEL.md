@@ -82,6 +82,12 @@
 
 宿主混用 `tg set` 和 `Kernel::replace_config` 时，取消停放的配置、切换到其他锚点或改为非模型目标，会同时丢弃待生效的节点前缀。以后直接写回相同的锚点名称不会恢复这段前缀。保留同一前缀的优先级等热编辑仍等旧轮结束。若还要修改这段前缀的 `context.rewind_gate`，请通过 `Harness` 的 `tg set` 重新检查归档权限并按新预算裁剪。直接替换配置无法重算前缀，此时返回 `ReplaceError::Budget`，原有停放版本和前缀保持不变。
 
+当 `context.rewind_after` 将下一轮的前缀回退到本周期的归档锚点时，宿主保留该前缀的来源，发送请求前重新检查读取权限。若随后应用的 `context.edit` 成功，新节点成为来源。若编辑被拒绝，回退后的前缀和来源保持不变。回退不会改写已提交的历史。
+
+持久检查点用可选的 `recipe.rewind_depth` 记录当前回绕周期已经完成的提交次数。恢复时，宿主沿已保存前缀的父链找回周期起点，不沿编辑审计链接返回旧分支。深度只允许 1 到 99，并且不能超过实际父链长度。周期结束或编辑换掉当前前缀后，检查点省略该字段。旧快照缺少该字段时，从已保存的前缀开始新周期。旧读取器会拒绝包含该字段的文件，回退时需使用升级前配套保存的检查点和归档。
+
+运行 `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test trigger_wiring -- rewind_after_restart_` 可复验连续重启、模型编辑、配置编辑及旧快照。
+
 **诊断事件**（`Harness::drain_anchor_events`，不在契约事件队列里）：`Bound { trigger, anchor, node, prefix, trimmed }` 与 `Refused { trigger, anchor, reason }`。`new` / `copy` / `reincarnate` 的回执形状不变（仍是 id 字符串），裁剪了多少、哪一段、为什么在 `Bound` 事件的 `trimmed` 里。继承来的节点派生前缀不重绑，不发 `Bound`；授权失败发 `Refused { reason: Denied }`。
 
 ### 2.2 Ring 暴露
@@ -116,6 +122,7 @@
 ### 2.4 锚点与生命周期
 
 - `new base`：用**本轮发射时**的前缀快照。`new self`：预留并暂存（`awaiting`），本轮 `commit_branch` 之后才激活；断流或未提交（`fail`）则清理，权限与配置一并删除。`new Tn`：用 Tn 当前的前缀。
+- `new self` 和 `sleep` 的子实例等待父轮提交时，已获授权的 `reincarnate` 返回 `Capacity`，原实例继续等待。父轮提交并激活子实例后可重试。父轮失败时预留照常回收。
 - `new C<id>` / `new node:<id>`：用该节点之前的上下文；`copy` / `reincarnate` 的配置写着节点锚点时同样如此。解析、授权与预算见 §2.1.1。
 - `copy`：复制配置，不复制授权、在途状态、已消耗次数；创建者只得到它在源上持有的 `use` 权的镜像。
 - `new` 可以指定程序目标；旧锚点的子实例固定为周期模型实例。
@@ -209,6 +216,10 @@
 `Turn::caller() -> Option<Handle>`：由 `call` 或 `signal` 唤醒的轮次读到的调用者，是内核在投递时记下的发送者；定时、条件、外部来源启动的轮次为 `None`。身份不从负载里取，负载里叫什么都不影响它；调用者不因这次调用得到目标上的任何权限，被调用者产生的效果按它自己的权限下发。`call` 的轮次另有 `sender()`（回复通道的收件人）与 `arguments()`；`signal` 的轮次没有负载。
 
 ## 5. 配方绑定
+
+`Host` 中以程序为目标注册的 Trigger，可以通过已授权的 `tg set` 或宿主的 `replace_config` 切换到模型。首次切换生效后，若尚无配方且 `context.anchor` 为 `base`，宿主在下一次调度前按当前配置和权限绑定空前缀。停放的修改需等旧轮结束。切换不会授予归档编辑权。已有配方的 Trigger 经过程序轮再切回模型时保留原历史。
+
+未解析的锚点不会退回空前缀。若首次绑定失败，同一代 Trigger 在后续编辑生效时可以重试，例如将锚点明确改回 `base`。重试资格仅在当前宿主内存中保留，不写入检查点。重启后需核对恢复的配方，单独使用 `Kernel` 的应用仍需自行提供前缀。可运行 `cargo test --offline --locked --manifest-path kernel/Cargo.toml --test trigger_wiring first_model_after_program` 复验。
 
 `Kernel::bind_config_prompt(h, prefix)` 只接收宿主给的不可变前缀，后缀全部来自配置；注册与每次配置替换（hot 立即、drain 排空后）都会 `rebind`。`Kernel::check_config_binding(config, prefix)` 回答“能不能绑、为什么”，创建实例之前先问它：
 

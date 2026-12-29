@@ -945,6 +945,16 @@ impl Registrar {
         }))
     }
 
+    /// Only managed registrations wait across Host steps. Recovered static
+    /// instances already have their exact handles and need no reservation.
+    fn reserve_pending(&self, host: &mut Host, errors: &mut Vec<ConfigError>) {
+        for trigger in self.plan.iter().filter(|trigger| trigger.managed) {
+            if !host.harness_mut().set_registration_pending(trigger.slot, true) {
+                errors.push(ConfigError::new(format!("triggers[{}].slot", trigger.index), "pending Trigger slot is not vacant"));
+            }
+        }
+    }
+
     /// Register one Trigger. Its grants wait until every Trigger they name
     /// exists.
     fn register(&mut self, host: &mut Host, trigger: &PlannedTrigger, now: u64, errors: &mut Vec<ConfigError>) {
@@ -1012,6 +1022,142 @@ impl Registrar {
                 }
             }
         }
+    }
+}
+
+/// Consume this deployment's pending work once. Activation keeps exclusive
+/// access to the Host through registration. Cancellation only frees vacancies.
+#[cfg(any(windows, test))]
+fn take_pending(
+    host: &mut Host, pending: &mut BTreeMap<u64, Vec<PlannedTrigger>>, program: u64,
+) -> Vec<PlannedTrigger> {
+    let triggers = pending.remove(&program).unwrap_or_default();
+    for trigger in &triggers {
+        host.harness_mut().set_registration_pending(trigger.slot, false);
+    }
+    triggers
+}
+
+#[cfg(test)]
+mod pending_registration {
+    use super::*;
+    use hyperreactor_kernel::{
+        entries::{Access, Entry},
+        harness::Error,
+        host::testing::RecordingDevice,
+        programs::{Limits, Policy},
+        triggers::Event,
+    };
+    use std::num::NonZeroUsize;
+
+    const NOW: u64 = 1_000_000;
+
+    fn start(slots: usize) -> (Host, SharedRegistrar) {
+        let doc = json!({
+            "kernel": {"slots": slots}, "tools": {"enabled": false},
+            "device": {"url": "page.html"},
+            "model": {"provider": "scripted", "model": "scripted", "kind":"script", "path": "unused.json"},
+            "programs": {"managed": {"id_base": 100, "submissions": [
+                {"source":"unused.rs","language":"rust","trust":"trusted"}
+            ]}},
+            "triggers": [
+                {"ring":"system","identity":{"scope":"shared"},
+                 "source":{"kind":"external","external":{"channel":"admin"}},
+                 "target":{"kind":"llm"},"inference":{"protocol":"functions","effort":"none"},
+                 "input":{"blocks":[{"kind":"text","text":"manage"}],"tools":{"core":true,"tail":[]}},
+                 "limits":{"max_fires":10,"expires_at_us":900000000},
+                 "root_grants":[{"holder":"self","target":"self","right":"new"},
+                                {"holder":"self","target":"self","right":"copy"},
+                                {"holder":"self","target":"self","right":"read"},
+                                {"holder":"self","target":"self","right":"commit"},
+                                {"holder":"self","target":"self","right":"stop"}]},
+                {"source":{"kind":"once","at_ms":0},"limits":{"max_fires":1},
+                 "target":{"kind":"program","program":{"id":100,"function":"run"}},
+                 "rights":["fire","renew","commit","run"]}
+            ]
+        });
+        let config = HostConfig::from_json_str(&doc.to_string()).unwrap();
+        let plan = config.resolve(NOW).unwrap().triggers;
+        assert!(plan[1].managed);
+        let shared = Registrar::new(plan, vec![]);
+        let mut host = Host::new(config, HostDeps::new(Arc::new(RecordingDevice::default())));
+        let mut errors = vec![];
+        let mut plan = registrar(&shared);
+        plan.reserve_pending(&mut host, &mut errors);
+        let admin = plan.plan[0].clone();
+        plan.register(&mut host, &admin, NOW, &mut errors);
+        plan.grants(&mut host, NOW, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        drop(plan);
+        (host, shared)
+    }
+
+    #[test]
+    fn dynamic_children_leave_room_for_the_pending_program() {
+        let child = json!({
+            "source":{"kind":"external","external":{"channel":"child"}},
+            "input":{"blocks":[{"kind":"text","text":"child"}],"tools":{"core":true,"tail":[]}}
+        });
+        let new = format!("new base {child}");
+        for cmd in [new.as_str(), "copy T1", "sleep 50"] {
+            for slots in [3, 2] {
+                let (mut host, shared) = start(slots);
+                let manager = registrar(&shared).handles["T1"];
+                let event = Event::ExternalChannel { channel: "admin".into() };
+                let mut turn = host.kernel_mut().trigger(manager, event, NOW, || true).unwrap();
+                let out = host.harness_mut().tg(&mut turn, cmd, NOW);
+                if slots == 3 {
+                    let value = out.unwrap();
+                    assert_eq!(value.as_str().or(value["id"].as_str()), Some("T3"), "{cmd}");
+                } else {
+                    assert_eq!(out, Err(Error::Capacity), "{cmd}");
+                    assert!(!host.kernel().is_stopped(manager));
+                }
+                assert!(host.harness().resolve("T2").is_err());
+                let one = NonZeroUsize::new(1).unwrap();
+                let limits = Limits { concurrency: one, pending_per_trigger: one, default: Policy::Ordered, rights: Rights::ALL };
+                assert!(host.kernel_mut().install_program_versioned(100, 1, limits));
+                let entry = Entry { access: Access::Concurrent(one), default: Policy::Ordered, rights: Rights::ALL };
+                assert!(host.kernel_mut().export(100, "run", entry).is_some());
+                let mut plan = registrar(&shared);
+                let mut waiting = BTreeMap::from([(100, vec![plan.plan[1].clone()])]);
+                let mut errors = vec![];
+                for trigger in take_pending(&mut host, &mut waiting, 100) {
+                    plan.register(&mut host, &trigger, NOW + 1, &mut errors);
+                }
+                assert!(errors.is_empty(), "{errors:?}");
+                let installed = plan.handles["T2"];
+                assert_eq!(host.harness().resolve("T2"), Ok(installed));
+                if slots == 2 {
+                    assert!(host.kernel_mut().revoke(None, installed, Rights::ALL, |_, _, _| true));
+                    assert_eq!(host.harness_mut().tg(&mut turn, "copy T1", NOW + 2), Ok(json!("T2.2")));
+                    assert!(!host.kernel_mut().revoke(None, installed, Rights::ALL, |_, _, _| true));
+                }
+                host.kernel_mut().fail(turn);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_one_plan_frees_only_its_vacancy_and_never_revokes_a_new_generation() {
+        let (mut host, shared) = start(2);
+        let plan = registrar(&shared);
+        let mut waiting = BTreeMap::from([(100, vec![plan.plan[1].clone()])]);
+        let manager = plan.handles["T1"];
+        let event = Event::ExternalChannel { channel: "admin".into() };
+        let mut turn = host.kernel_mut().trigger(manager, event, NOW, || true).unwrap();
+        assert!(take_pending(&mut host, &mut waiting, 101).is_empty());
+        assert_eq!(host.harness_mut().tg(&mut turn, "copy T1", NOW), Err(Error::Capacity));
+        assert_eq!(take_pending(&mut host, &mut waiting, 100).len(), 1);
+        assert_eq!(host.harness_mut().tg(&mut turn, "copy T1", NOW), Ok(json!("T2")));
+        let first = host.harness().resolve("T2").unwrap();
+        assert!(host.kernel_mut().revoke(None, first, Rights::ALL, |_, _, _| true));
+        assert_eq!(host.harness_mut().tg(&mut turn, "copy T1", NOW), Ok(json!("T2.2")));
+        let second = host.harness().resolve("T2.2").unwrap();
+        assert!(take_pending(&mut host, &mut waiting, 100).is_empty());
+        assert!(!host.kernel_mut().revoke(None, first, Rights::ALL, |_, _, _| true));
+        assert!(host.kernel().permits(second, Rights::FIRE));
+        host.kernel_mut().fail(turn);
     }
 }
 
@@ -1335,6 +1481,7 @@ mod managed_host {
 
     impl ManagedHost {
         fn activate(&mut self, host: &mut Host, id: SubmissionId, now: u64) {
+            let triggers = super::take_pending(host, &mut self.pending, id.0);
             if let Err(error) = self.runner.deployer_mut().switch(host.kernel_mut(), id) {
                 self.state
                     .fail(format!("managed program {} cannot be activated: {error:?}", id.0));
@@ -1342,7 +1489,6 @@ mod managed_host {
             }
             self.activated.insert(id.0);
             self.state.deploying.store(false, Ordering::SeqCst);
-            let triggers = self.pending.remove(&id.0).unwrap_or_default();
             // Explicit tables are closed. Legacy workers keep their
             // existing startup-derived function names and FIFO framing.
             let exports = self.entries.take().unwrap_or_else(|| {
@@ -1579,10 +1725,13 @@ mod managed_host {
             for status in versions {
                 match status.phase {
                     Phase::Ready if !self.activated.contains(&status.id.0) => self.activate(host, status.id, now),
-                    Phase::Failed | Phase::Cancelled => self.state.fail(format!(
-                        "managed program {} did not deploy: {}",
-                        status.id.0, status.detail
-                    )),
+                    Phase::Failed | Phase::Cancelled => {
+                        super::take_pending(host, &mut self.pending, status.id.0);
+                        self.state.fail(format!(
+                            "managed program {} did not deploy: {}",
+                            status.id.0, status.detail
+                        ));
+                    }
                     _ => {}
                 }
             }
@@ -1709,6 +1858,7 @@ mod managed_host {
         }
 
         fn cancel_all(&mut self, host: &mut Host, reason: &str) {
+            super::take_pending(host, &mut self.pending, self.program);
             let now = host.now();
             self.end_all(host, now, reason);
             self.runner.cancel_all(host, reason);
@@ -1747,6 +1897,7 @@ mod managed_host {
         }
 
         fn shutdown(&mut self, host: &mut Host) {
+            super::take_pending(host, &mut self.pending, self.program);
             let now = host.now();
             self.end_all(host, now, "shutdown");
             self.runner.shutdown(host);
@@ -1861,6 +2012,10 @@ mod managed_host {
                 args.windows(2).any(|pair| pair[0] == "--device-scale-factor" && pair[1] == "1.5"),
                 "{args:?}"
             );
+            let args = prepared(json!({"viewport": "native"}));
+            assert!(args.windows(2).any(|pair| pair[0] == "--viewport" && pair[1] == "native"));
+            assert!(!args.iter().any(|arg| arg == "--device-scale-factor"), "{args:?}");
+            // Custom adapters decide which combinations they can support.
             let args = prepared(json!({"viewport": "native", "device_scale_factor": 2}));
             assert!(
                 args.windows(2).any(|pair| pair[0] == "--viewport" && pair[1] == "native"),
@@ -3011,6 +3166,7 @@ fn run(args: Args) -> i32 {
     let recovered = host.recovery_report().is_some();
     {
         let mut registrar = registrar(&shared);
+        registrar.reserve_pending(&mut host, &mut errors);
         if recovered {
             // Host::try_new restored every contract slot from the checkpoint,
             // including the static Triggers registered by this binary on the

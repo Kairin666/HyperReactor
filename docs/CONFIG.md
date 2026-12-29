@@ -10,6 +10,7 @@
 
 ## 1. 约定
 
+- **宿主配置文件使用 UTF-8。** 文件开头可以有一个字节顺序标记（BOM），字符串中的同一字符会原样保留。
 - **每一节都可省略。** 省略即取默认值，不是“关闭”。唯一的“关闭”写法是显式的：`"model": null`、`"panel": {"port": 0}`。
 - **未知字段一律拒绝。** 配置文件里没有的字段名不会被悄悄忽略。
 - **相对路径以配置文件所在目录为基准**，不是以当前工作目录为基准。适用于 `device.adapter`、`device.url`（不带协议时）、`device.user_data_dir`、`model.path`、`model.key_file`、`obs.dir`、`obs.jsonl`、`programs.managed.root` 与托管源码。
@@ -54,6 +55,8 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 
 省略 `device.kind` 时沿用 `browser`。例如，将 `device.channel` 设为 `msedge` 可让随附的浏览器适配器请求该通道。适配器使用 Chromium 的 CDP，其他浏览器引擎需要相应的适配器。
 
+随附适配器在 `device.viewport` 为 `native` 时使用浏览器实际的视口和缩放比例。请省略 `device.device_scale_factor` 或设为 `null`。若要指定倍率，请使用固定视口（例如 `1024x768`）或默认视口。自定义适配器仍会收到显式配置的两个参数。
+
 要运行其他受信设备，把现有配置中的 `device` 对象替换为类似 `{"kind":"stdio","command":["./runtime/node","./devices/local.mjs","--label","window one"]}` 的对象。Windows 使用可执行文件路径，例如 `./runtime/node.exe`。也可以直接指定编译好的设备程序。宿主只在启动时从本地配置读取该命令。可执行文件首项支持绝对路径，或按配置目录解析的文件路径。宿主不搜索 PATH，参数逐项传入，设备工作目录为配置文件所在目录。参数可以包含空格，命令中不要放凭据。
 
 - 设备需要实现[适配器协议](ADAPTER-PROTOCOL.md)的 `hello`、场景与回执，并声明实际支持的操作。两种启动方式共用 Trigger、能力检查、释放及急停路径。进程生命周期管理只适用于受信设备。
@@ -83,10 +86,10 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 | `device.adapter` | string | `"browser/adapter.mjs"` | 适配器脚本路径；相对路径以配置文件所在目录为基准 |
 | `device.url` | string | `""` | 适配器打开的页面；不带协议时视为本地文件（以配置文件所在目录为基准） |
 | `device.headless` | bool | `true` | 无窗口运行浏览器 |
-| `device.user_data_dir` | string|null | `null` | 持久化浏览器配置目录 |
-| `device.channel` | string|null | `null` | 适配器启动的浏览器通道（`chrome`、`msedge` 等） |
+| `device.user_data_dir` | string|null | `null` | 持久化浏览器配置目录，省略或设为 `null` 使用临时目录，拒绝空白值和 NUL |
+| `device.channel` | string|null | `null` | 浏览器通道（`chrome`、`msedge` 等），省略或设为 `null` 使用适配器默认值，拒绝空白值和 NUL |
 | `device.viewport` | string|null | `null` | 适配器请求的视口：`native` 或 `WxH`（两边为正整数）；`null` 表示适配器默认 1280x720 |
-| `device.device_scale_factor` | number|null | `null` | 适配器请求的设备像素比（显示缩放）；`null` 表示适配器默认 1，必须是正的有限数 |
+| `device.device_scale_factor` | number|null | `null` | 设备像素比，指定时须为正的有限数。随附适配器在固定视口下默认使用 1，`native` 下须留为 `null` 并使用浏览器实际值 |
 | `device.capture_format` | string | `"jpeg"` | `capture` 请求的图像格式 |
 | `device.capture_quality` | uint | `90` | `capture` 请求的 JPEG 质量 |
 | `device.scene_max_age_us` | uint | `0` | 场景观测可用于规划效果的最长微秒数；0 表示总是用最近一次观测 |

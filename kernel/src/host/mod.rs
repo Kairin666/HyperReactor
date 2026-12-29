@@ -867,6 +867,9 @@ pub struct Host {
     /// live handle, with the original grant anchor of any active raise. Host
     /// state only: admission is the authority for whether the grant is live.
     budget_applied: HashMap<Handle, AppliedBudget>,
+    /// Failed first program-to-model bindings only. The full handle prevents
+    /// a later unbound model in the same slot from inheriting a retry.
+    pending_model_bindings: HashMap<usize, Handle>,
     /// Shared context archive (SQL text, Keep/Delete/Edit, commit history).
     #[cfg(feature = "sqlite")]
     archive: crate::archive_host::ArchiveHost,
@@ -881,10 +884,9 @@ pub struct Host {
     /// not receive automatic Edit grants on the source branch.
     #[cfg(feature = "sqlite")]
     archive_owned: HashSet<Handle>,
-    /// Last recipe-point node for which a dynamic (model-created) Trigger was
-    /// given node-level read access to the context it authored. Kept separate
-    /// from archive_owned so dynamic triggers stay read-only on inherited
-    /// branches while their own continuation remains readable.
+    /// Per-handle, per-node bootstrap attempts already completed. Membership
+    /// never proves access. A restored prefix has already had its opportunity
+    /// and only live archive rows can authorize it.
     #[cfg(feature = "sqlite")]
     archive_prefix_reads: HashSet<(Handle, i64)>,
     /// Archive ACL rows created by this host and their live authorization
@@ -926,6 +928,8 @@ pub struct Host {
     sql_registry: Option<crate::history::SqlRegistry>,
     rounds: RoundTable,
     scene: SceneState,
+    /// Last device version for which a superseded scene reply caused a retry.
+    scene_retry: Option<(u64, u64)>,
     bridge: DeviceBridge,
     preroll: PreRoll,
     bus: EventBus,
@@ -1324,6 +1328,7 @@ impl Host {
             config,
             harness,
             budget_applied: HashMap::new(),
+            pending_model_bindings: HashMap::new(),
             #[cfg(feature = "sqlite")]
             archive,
             #[cfg(feature = "sqlite")]
@@ -1354,6 +1359,7 @@ impl Host {
             sql_registry: None,
             rounds: RoundTable::new(),
             scene: SceneState::new(),
+            scene_retry: None,
             bridge,
             preroll,
             bus,
@@ -2039,21 +2045,15 @@ impl Host {
         self.runners.iter().any(|runner| runner.busy())
     }
 
-    /// Bind a configuration to a vacant slot. The kernel validates it; the
-    /// host reports the creation on the bus.
-    pub fn register(
-        &mut self,
-        slot: usize,
-        ring: Ring,
+    fn check_symbol_offers(
+        &self,
+        config: &TriggerConfig,
         rights: crate::Rights,
-        config: Arc<TriggerConfig>,
-        now: u64,
-    ) -> Result<Handle, RegisterError> {
-        // A Symbols Trigger must bind something it may execute before it is
-        // registered: no request is sent for an inert table.
+    ) -> Result<(), RegisterError> {
+        // A Symbols Trigger must bind something it may execute.
         let symbol_offers = self
             .kernel()
-            .config_symbol_offers(&config)
+            .config_symbol_offers(config)
             .map_err(RegisterError::Binding)?;
         // A static symbol whose action has no host effect mapping would be
         // advertised and then refused only after a model round was paid for.
@@ -2071,8 +2071,24 @@ impl Host {
                 .iter()
                 .any(|(_, offer)| rights.contains(crate::prompt::offer_rights(offer)))
         {
-            return Err(RegisterError::Binding(crate::prompt::BindError::NoUsableSymbol));
+            return Err(RegisterError::Binding(
+                crate::prompt::BindError::NoUsableSymbol,
+            ));
         }
+        Ok(())
+    }
+
+    /// Bind a configuration to a vacant slot. The kernel validates it; the
+    /// host reports the creation on the bus.
+    pub fn register(
+        &mut self,
+        slot: usize,
+        ring: Ring,
+        rights: crate::Rights,
+        config: Arc<TriggerConfig>,
+        now: u64,
+    ) -> Result<Handle, RegisterError> {
+        self.check_symbol_offers(&config, rights)?;
         // Voice and temporary-raise budgets are binding effects of the host.
         // Refuse a value the configured admission cannot honour before any
         // slot is taken, instead of accepting a field that can never apply.
@@ -3510,52 +3526,55 @@ impl Host {
                 _ => {}
             }
         }
-        // A model-created Trigger is not archive_owned (so it never gets the
-        // automatic branch Edit grant above). Its own authored continuation and
-        // any trimmed derived root must still be readable by that Trigger; grant
-        // only that exact node Read, once per new recipe-point node. Category
-        // and clearance masks remain checked at read time.
-        let dynamic: Vec<(Handle, i64)> = {
-            let kernel = self.harness.kernel();
-            kernel
-                .slots
-                .iter()
-                .enumerate()
-                .filter_map(|(index, slot)| {
-                    let recipe = slot.recipe.as_ref()?;
-                    let node = self.archive.node_of(&recipe.point)?;
-                    Some((Handle { kernel: kernel.id, slot: index, generation: slot.generation }, node))
-                })
-                .filter(|(handle, _)| !self.archive_owned.contains(handle))
-                .collect()
-        };
-        for (handle, node) in dynamic {
-            let Ok(chain) = self.archive.chain(node) else { continue; };
-            let holder = crate::harness::id(handle);
-            for prefix_node in chain {
-                let key = (handle, prefix_node);
-                if self.archive_prefix_reads.contains(&key) {
-                    continue;
-                }
-                if self
-                    .archive
-                    .grant(
-                        &crate::history::Principal::host(),
-                        &holder,
-                        crate::history::Verb::Read,
-                        crate::history::Scope::Node,
-                        prefix_node,
-                        None,
-                    )
-                    .is_ok()
-                {
-                    self.archive_prefix_reads.insert(key);
-                }
-            }
+        for (handle, node) in self.new_dynamic_prefixes() {
+            // Retry an incomplete chain on the next step. Other independent
+            // Triggers can still proceed.
+            let _ = self.bind_dynamic_prefix(handle, node);
         }
         // P08: carry still-live delegated branch reads onto a new committed
         // archive branch after recovery before stale reads are withdrawn.
         self.extend_archive_acl_lineage();
+    }
+
+    /// Keep the original owner classification across revocation and restart.
+    /// A withdrawn branch grant must not turn its holder into a new child.
+    #[cfg(feature = "sqlite")]
+    fn static_archive_owner(&self, handle: Handle) -> bool {
+        self.archive_owned.contains(&handle) || self.archive_grants.contains_key(&handle)
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn new_dynamic_prefixes(&self) -> Vec<(Handle, i64)> {
+        let kernel = self.harness.kernel();
+        kernel.slots.iter().enumerate().filter_map(|(index, slot)| {
+            let recipe = slot.recipe.as_ref()?;
+            let handle = Handle { kernel: kernel.id, slot: index, generation: slot.generation };
+            if self.static_archive_owner(handle) {
+                return None;
+            }
+            // Without a durable checkpoint, an accepted handoff can precede
+            // its writer. Bind the already stored part without waiting.
+            let node = std::iter::successors(Some(&recipe.point), |p| p.parent())
+                .find_map(|p| self.archive.node_of(p))?;
+            (!self.archive_prefix_reads.contains(&(handle, node))).then_some((handle, node))
+        }).collect()
+    }
+
+    /// A dynamic Trigger gets exact node reads for its own continuation or
+    /// trimmed root, never branch Edit. The chain runs oldest first, so the
+    /// tip is recorded only after all required nodes were handled once.
+    #[cfg(feature = "sqlite")]
+    fn bind_dynamic_prefix(&mut self, handle: Handle, node: i64) -> Result<(), crate::archive_host::Error> {
+        use crate::history::{Principal, Scope, Verb};
+        let holder = crate::harness::id(handle);
+        for prefix_node in self.archive.chain(node)? {
+            let key = (handle, prefix_node);
+            if !self.archive_prefix_reads.contains(&key) {
+                self.archive.grant(&Principal::host(), &holder, Verb::Read, Scope::Node, prefix_node, None)?;
+                self.archive_prefix_reads.insert(key);
+            }
+        }
+        Ok(())
     }
 
     /// Subscriptions of every live Trigger's enabled `sql:` input blocks, with
@@ -4046,9 +4065,28 @@ impl Host {
         for event in &events {
             match event {
                 BridgeEvent::Scene(info) => {
+                    if self.scene.stale_reply(info) {
+                        // A priority event may contain only a revision. Fetch
+                        // the matching full scene once, never spin on a device
+                        // that repeatedly returns the same outdated snapshot.
+                        let current = (self.scene.epoch, self.scene.revision);
+                        if self.scene_retry != Some(current)
+                            && !self.bridge.is_estopped()
+                            && self.bridge.request_scene(now).is_some()
+                        {
+                            self.scene_retry = Some(current);
+                        }
+                        continue;
+                    }
+                    self.scene_retry = None;
                     self.observe_device_scene(now, |scene| scene.observe(info, now));
                 }
                 BridgeEvent::Event(adapter_event) => {
+                    // An old input cannot become a glyph or anchor in the
+                    // current generation, even when its payload looks valid.
+                    if self.scene.stale_event(adapter_event) {
+                        continue;
+                    }
                     self.observe_device_scene(now, |scene| scene.observe_event(adapter_event, now));
                     // Real user input from the trusted device link feeds the
                     // glyph overlay of later captures. Recorded after the
@@ -5831,6 +5869,16 @@ impl Host {
         // advanceable inside the step that ended, and nothing outside the host
         // will wake the loop for it.
         for round in &self.llm_rounds {
+            #[cfg(feature = "sqlite")]
+            if let Some(llm::PendingPublication { point, deadline }) = &round.pending_publication {
+                // Normally the writer wakes us. Check the stamp as well in
+                // case that wake raced with the end of the preceding step.
+                offer(if self.archive.node_of(point).is_some() {
+                    now.saturating_add(1)
+                } else {
+                    *deadline
+                });
+            }
             if round.can_advance(self.harness.kernel()) {
                 offer(now.saturating_add(1));
                 break;
@@ -7421,6 +7469,43 @@ impl Host {
         }
     }
 
+    // A Trigger registered as a program has no model recipe. Bind it on the
+    // first effective switch, before admission snapshots the next turn. Read
+    // the live config because a second edit may already have superseded it.
+    fn bind_first_model_after_program(&mut self, handle: Handle) {
+        self.pending_model_bindings.remove(&handle.slot);
+        let Some(slot) = self.kernel().lookup(handle) else {
+            return;
+        };
+        let Some(config) = slot.config.as_ref() else {
+            return;
+        };
+        if slot.recipe.is_some() || config.target.kind != TargetKind::Llm {
+            return;
+        }
+        // Only a fresh base needs no source authority. Keep existing history
+        // and archive ownership untouched, including any revoked grants.
+        if slot.active == 0
+            && config.context.anchor == "base"
+            && self.check_symbol_offers(config, slot.rights).is_ok()
+        {
+            let protocol = assembly::protocol_of(config);
+            let names = assembly::core_tool_names_for(self, slot.ring, protocol);
+            if let Some(point) = assembly::prefix_for_names(config, &names) {
+                let allowed = assembly::allowed_core_names(self, handle, slot.ring, protocol);
+                if self
+                    .kernel_mut()
+                    .bind_config_prompt_with_core(handle, point, Arc::new(allowed))
+                {
+                    return;
+                }
+            }
+        }
+        // Retry only on a subsequent effective edit. Never poll or infer
+        // eligibility from an empty recipe alone.
+        self.pending_model_bindings.insert(handle.slot, handle);
+    }
+
     fn drain_config_events(&mut self) {
         let kernel_id = self.harness.kernel().id;
         let events: Vec<_> = self.harness.kernel_mut().drain_config_queue().collect();
@@ -7464,9 +7549,20 @@ impl Host {
             {
                 let now = self.now.max(event.at_us);
                 self.sync_effective_budget(handle, config, event.at_us, now);
+                let switched = config.target.kind == TargetKind::Llm
+                    && event
+                        .before
+                        .as_ref()
+                        .is_some_and(|c| c.target.kind == TargetKind::Program);
+                if switched || self.pending_model_bindings.get(&handle.slot) == Some(&handle) {
+                    self.bind_first_model_after_program(handle);
+                }
             }
             match event.kind {
                 ConfigEventKind::Created => {
+                    if let Some(handle) = handle {
+                        self.pending_model_bindings.remove(&handle.slot);
+                    }
                     let source = event
                         .after
                         .as_ref()
@@ -7599,6 +7695,9 @@ impl Host {
                             self.harness.kernel_mut().unbind_voice(handle);
                             self.harness.kernel_mut().withdraw_burst(handle);
                             self.budget_applied.remove(&handle);
+                            if self.pending_model_bindings.get(&handle.slot) == Some(&handle) {
+                                self.pending_model_bindings.remove(&handle.slot);
+                            }
                         }
                         self.bus.emit(
                             event.at_us,
