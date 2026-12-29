@@ -16,6 +16,8 @@ Fork the repository, create a branch and keep the first change focused. For a fa
 
 ## Starter tasks
 
+Read the [shared scenario](ROADMAP.md#one-scenario-for-contributors) and check open pull requests before choosing an interface. A small contribution can demonstrate one boundary, such as a stale frame after a browser switch or an unsupported image on a text-only route. Include the caller and the observable result.
+
 | Task | Where to start | Evidence that would help |
 | --- | --- | --- |
 | Document one request from event to receipt | [Host](kernel/src/host/mod.rs), [browser test](kernel/tests/fixtures/chrome.rs) | A sequence diagram tied to the actual event names, including a refusal |
