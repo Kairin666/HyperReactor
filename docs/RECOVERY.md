@@ -135,6 +135,14 @@ hr-host --config <你的durable配置.json> --recovery-check --recovery-receipts
 - `uncertain` 包括派发前的保守记录（`device_request`）和等待设备回执的动作（`device_effect`）。候选可能因资源冲突、依赖或守卫未通过而未发出。重启不重放动作，已经发生的物理效果不能回滚。轮次归属与设备所有权分别记录，详见 [OBSERVABILITY.md](OBSERVABILITY.md)。
 - `interrupted`：在途模型/模型请求等被中断的工作；同样报告一次，不把旧模型请求重放。`pending.dispatches` 中仍有 live 粒度的描述符会覆盖对应的粗粒度描述符；恢复报告不是设备收据。
 
+**组合崩溃窗口（真实子进程硬杀）。** 两个重叠模型轮与真实设备动作并存时，恢复只读 durable 文件且不重放；三个回归分别核对：
+
+- winner 的点击已 Applied 且归档分支已提交、迟到轮只有 Pending 设备票据：winner 前缀保留，迟到轮的 Pending 收据恢复为 `uncertain` 并保留原 `action_id`/票据/轮次/归属（`kernel/tests/recovery_process/combined_winner_late.rs`）。
+- winner 的点击已 Applied 且归档分支已提交、迟到轮也已 Applied 但模型流未结束且未 abort 时被硬杀：两条收据都保持 `Applied`，`uncertain` 为空，`interrupted` 仅报告一条迟到 `model_request`（`kernel/tests/recovery_process/combined_late_applied.rs`）。
+- winner 的点击已 Applied 且归档分支已提交、迟到轮已完成模型流并 Applied、停在 `Committing` 等待下一次 step 的归档冲突拒绝时被硬杀：两条收据保持 `Applied`，迟到轮的完成输出未进入归档，`interrupted` 仅报告一条粗粒度 `model_round`（流完成时已清除粒度 `model_request` 描述符），`uncertain` 与 `abandoned` 为空（`kernel/tests/recovery_process/combined_conflict_commit.rs`）。
+
+三者都断言恢复后 Trigger 为 paused、显式 resume 不发出动作或模型请求、新交付只携带 winner 已提交前缀、新动作分配比旧 lineage 更大的 `action_id.session`；不模拟操作系统掉电或磁盘损坏。
+
 **跨重启核对动作。** 持久模式下，按派发或终态事件的 `action_id` 在 `Host::device_receipts()` 中查找。最近 256 条历史和当前未完成的票据随检查点保存。崩溃时以最后一次成功保存为准。已返回票据但无终态的动作恢复为 `uncertain`，只有派发前证据的候选保留为 `possible`。两者均不可重放。历史记录没有设备操作权。字段、保留范围与降级限制见 [OBSERVABILITY.md](OBSERVABILITY.md)。
 
 ## 4. Fail-closed 与排查
