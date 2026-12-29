@@ -1548,6 +1548,144 @@ fn system_manager(mut admin: Value) -> Value {
     admin
 }
 
+fn edit_renewal_in_flight(from: &str, to: &str) -> (Host, Arc<ManualTransport>, Handle, u64) {
+    let transport = Arc::new(ManualTransport::default());
+    let mut worker = external_trigger("go", Value::Null);
+    worker["identity"] = json!({"scope": "shared"});
+    worker["context"] = json!({"follow": false});
+    worker["lifecycle"]["renew_mode"] = json!(from);
+    let doc = json!({
+        "model": model_section(),
+        "triggers": [worker, system_manager(external_trigger("admin", Value::Null))]
+    });
+    let (mut host, handles) = boot(doc, transport.clone());
+    let (worker, manager) = (handles[0], handles[1]);
+    grant_all_management(&mut host, manager, worker);
+    let mut now = NOW;
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 1);
+
+    let label = host.trigger_label(worker);
+    let patch = json!({"v": 1, "lifecycle": {"renew_mode": to}});
+    run_tg_probe(
+        &mut host,
+        manager,
+        "admin",
+        &format!("set {label} {patch}"),
+        now,
+    )
+    .unwrap();
+    assert_eq!(host.kernel().config_version(worker), Some(2));
+    assert_eq!(host.rounds().iter().next().unwrap().version.get(), 1);
+    (host, transport, worker, now)
+}
+
+fn edit_renewal_during_silent_round(from: &str, to: &str) {
+    let (mut host, transport, worker, mut now) = edit_renewal_in_flight(from, to);
+    transport.complete(0);
+    pump(&mut host, &mut now, |host| {
+        host.bus()
+            .snapshot(0)
+            .iter()
+            .any(|e| e.trigger == Some(worker) && e.kind == EventKind::RoundFinished)
+    });
+    let fired = host
+        .bus()
+        .snapshot(0)
+        .into_iter()
+        .find(|e| e.trigger == Some(worker) && e.kind == EventKind::RoundFinished)
+        .unwrap();
+    if from == "auto" {
+        assert_eq!(fired.data["outcome"], "Continued");
+        assert_eq!(
+            host.kernel().state(worker).unwrap().status(),
+            Status::Running
+        );
+        assert_eq!(transport.streams(), 1);
+        // The next external event is the first round fired in explicit mode.
+        assert_eq!(host.deliver(channel_event("go"), now), 1);
+        pump(&mut host, &mut now, |_| transport.streams() == 2);
+        transport.complete(1);
+    } else {
+        assert_eq!(fired.data["outcome"], "ScheduleGrace");
+    }
+    let expected = if from == "auto" { 3 } else { 2 };
+    pump(&mut host, &mut now, |_| transport.streams() == expected);
+    let starts: Vec<_> = host
+        .bus()
+        .snapshot(0)
+        .into_iter()
+        .filter(|e| e.trigger == Some(worker) && e.kind == EventKind::RoundStarted)
+        .collect();
+    assert_eq!(starts.len(), expected);
+    assert_eq!(starts[0].data["version"], 1);
+    assert!(starts[1..].iter().all(|e| e.data["version"] == 2));
+    assert_eq!(starts.iter().filter(|e| e.data["grace"] == true).count(), 1);
+    assert_eq!(starts.last().unwrap().data["grace"], true);
+    transport.complete(expected - 1);
+    pump(&mut host, &mut now, |host| host.rounds().is_empty());
+    assert_eq!(transport.streams(), expected);
+}
+
+#[test]
+fn silent_auto_round_keeps_its_renewal_after_tg_set_explicit() {
+    edit_renewal_during_silent_round("auto", "explicit");
+}
+
+#[test]
+fn silent_explicit_round_keeps_its_confirmation_after_tg_set_auto() {
+    edit_renewal_during_silent_round("explicit", "auto");
+}
+
+#[test]
+fn silent_explicit_round_cannot_request_grace_after_a_newer_auto_round_settles() {
+    let (mut host, transport, worker, mut now) = edit_renewal_in_flight("explicit", "auto");
+    assert_eq!(host.deliver(channel_event("go"), now), 1);
+    pump(&mut host, &mut now, |_| transport.streams() == 2);
+    transport.complete(1);
+    pump(&mut host, &mut now, |host| {
+        host.rounds().iter().count() == 1
+    });
+    transport.complete(0);
+    pump(&mut host, &mut now, |host| host.rounds().is_empty());
+    let outcomes: Vec<_> = host
+        .bus()
+        .snapshot(0)
+        .into_iter()
+        .filter(|e| e.trigger == Some(worker) && e.kind == EventKind::RoundFinished)
+        .map(|e| e.data["outcome"].clone())
+        .collect();
+    assert_eq!(outcomes, [json!("Continued"), json!("Stale")]);
+    assert_eq!(transport.streams(), 2);
+    assert_eq!(
+        host.kernel().state(worker).unwrap().status(),
+        Status::Running
+    );
+}
+
+#[test]
+fn silent_explicit_round_cannot_schedule_grace_past_a_lowered_fire_limit() {
+    let (mut host, transport, worker, mut now) = edit_renewal_in_flight("explicit", "auto");
+    let mut limited = (**host.kernel().config(worker).unwrap()).clone();
+    limited.limits.max_fires = Some(1);
+    host.kernel_mut()
+        .replace_config(
+            worker,
+            Arc::new(limited),
+            ConfigVersion::new(3).unwrap(),
+            now,
+        )
+        .unwrap();
+    transport.complete(0);
+    pump(&mut host, &mut now, |host| host.rounds().is_empty());
+    assert_eq!(
+        host.kernel().state(worker).unwrap().status(),
+        Status::Exhausted
+    );
+    assert_eq!(host.deliver(channel_event("go"), now), 0);
+    assert_eq!(transport.streams(), 1);
+}
+
 #[test]
 fn cancelling_a_parked_edit_keeps_tg_versions_monotonic_through_the_next_dispatch() {
     let transport = Arc::new(ManualTransport::default());
