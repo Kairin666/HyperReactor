@@ -27,6 +27,16 @@ After dependencies have been fetched, add `--offline` to Cargo commands. The def
 
 For a broader check use `cargo test --manifest-path kernel/Cargo.toml --locked --release --all-features --tests --no-fail-fast -- --test-threads=1`. Review the test set first. Some integration tests start subprocesses, manage local worker jobs, open loopback sockets or use an installed browser. Platform-specific tests and intentionally ignored cases require separate attention.
 
+### Linux and Windows
+
+On Ubuntu, install `build-essential`, `pkg-config` and `libssl-dev` alongside stable Rust and Node.js 24. Run the core checks above from the repository root. To exercise program cutover, including pending configuration changes and in-flight turns, run
+
+```sh
+cargo test --locked --all-features --manifest-path kernel/Cargo.toml --test trigger_wiring --test contract_slots
+```
+
+Linux supports routing between registered programs. The Windows managed worker launcher and its isolation policy remain Windows-only. On Linux, `managed_lifecycle` checks artifact hashing without launching a worker.
+
 On Windows the default suites build and launch reviewed worker fixtures in `host_program` and `managed_lifecycle`. The latter includes cutover with an in-flight call, the new entry grant and retry after a rejected switch. These tests require `rustc` on `PATH` and a writable temporary directory and deployment root. The host supplies the inheritable Low mandatory label on its fresh disposable staging and TrustedLowIntegrity version directories. See [MANAGED.md](MANAGED.md) for the scope and same-user race considerations.
 
 The compile timeout, resource limit, cancelled build, two watchdog, hang detection, CPU and output quota tests depend on scheduling or resource usage. Preserve a failure log and diagnose the cause under comparable load before drawing conclusions.
