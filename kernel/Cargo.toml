@@ -17,7 +17,7 @@ ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1", default-features = false, features = ["time"] }
+rustix = { version = "1", default-features = false, features = ["param", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = {version="0.61.2", features=["Win32_Foundation","Win32_System_Threading","Win32_Security","Win32_Security_Isolation","Win32_Security_Authorization","Win32_System_JobObjects","Win32_System_Pipes","Win32_System_Memory"]}

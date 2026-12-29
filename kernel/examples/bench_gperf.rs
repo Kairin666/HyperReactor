@@ -56,6 +56,10 @@
 //! denominator. T_local_finish is the primary local completion proxy, not
 //! first action or Provider TTFA.
 //!
+//! Linux process CPU readings use /proc/self/stat ticks. A short interval
+//! can have a zero delta. RSS and peak RSS come from /proc/self/status.
+//! No Linux private-bytes counter is inferred from these resident sizes.
+//!
 //! This is a pilot/diagnostic tool, not proof of G-Perf-1/2 acceptance. It does
 //! not use a GPU, cloud, network or real model, and it does not claim P99<1ms.
 #![recursion_limit = "256"]
@@ -1974,10 +1978,48 @@ fn proc_sample() -> ProcSample {
     out
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn linux_proc_sample(stat: &str, status: &str, ticks_per_second: u64) -> ProcSample {
+    // Field 2 (comm) may contain spaces and closing parentheses. The suffix
+    // starts with state (field 3), then utime and stime are fields 14 and 15.
+    let mut times = stat
+        .rsplit_once(") ")
+        .map_or("", |(_, rest)| rest)
+        .split_ascii_whitespace()
+        .skip(11);
+    let micros = |s: &str| {
+        let ticks = u128::from(s.parse::<u64>().ok()?);
+        let us = (ticks * 1_000_000).checked_div(u128::from(ticks_per_second))?;
+        u64::try_from(us).ok()
+    };
+    let bytes = |field: &str| {
+        let line = status.lines().find_map(|s| s.strip_prefix(field))?;
+        let kib = line.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()?;
+        kib.checked_mul(1024)
+    };
+    ProcSample {
+        user_us: times.next().and_then(micros),
+        system_us: times.next().and_then(micros),
+        rss_bytes: bytes("VmRSS:"),
+        peak_rss_bytes: bytes("VmHWM:"),
+        private_bytes: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn proc_sample() -> ProcSample {
-    // This pilot was exercised on Windows; no other platform CPU/memory is
-    // inferred. Missing values stay null in the report.
+    let stat = std::fs::read("/proc/self/stat").unwrap_or_default();
+    let status = std::fs::read("/proc/self/status").unwrap_or_default();
+    linux_proc_sample(
+        &String::from_utf8_lossy(&stat),
+        &String::from_utf8_lossy(&status),
+        rustix::param::clock_ticks_per_second(),
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn proc_sample() -> ProcSample {
+    // Missing values stay null on platforms without process sampling.
     ProcSample::default()
 }
 
@@ -3554,6 +3596,43 @@ fn main() {
 #[cfg(test)]
 mod harness_contract_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_process_ticks_and_resident_kib_use_the_report_units() {
+        let stat = "42 (name ) with spaces) S 1 2 3 4 5 6 7 8 9 10 75 25 500 600\n";
+        let status = "VmSize:\t999 kB\nVmHWM:\t 80 kB\nVmRSS:\t 64 kB\nRssAnon:\t40 kB\n";
+        let start = linux_proc_sample(stat, status, 250);
+        assert_eq!(start.user_us, Some(300_000));
+        assert_eq!(start.system_us, Some(100_000));
+        assert_eq!(start.rss_bytes, Some(64 * 1024));
+        assert_eq!(start.peak_rss_bytes, Some(80 * 1024));
+        assert_eq!(start.private_bytes, None);
+        let end = linux_proc_sample(&stat.replace("75 25", "80 28"), status, 250);
+        let report = proc_delta_json(&start, &end);
+        assert_eq!(report["cpu_user_ms"], 20.0);
+        assert_eq!(report["cpu_system_ms"], 12.0);
+        assert_eq!(report["cpu_total_ms"], 32.0);
+        assert!(report["private_end_bytes"].is_null());
+        assert!(report["peak_private_bytes"].is_null());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_process_counters_do_not_fabricate_missing_samples() {
+        let bad = linux_proc_sample("incomplete", "VmRSS: 7 MB\nVmHWM: 8 kB\n", 100);
+        assert_eq!(bad.user_us, None);
+        assert_eq!(bad.system_us, None);
+        assert_eq!(bad.rss_bytes, None);
+        assert_eq!(bad.peak_rss_bytes, Some(8192));
+        let stat = "1 (test) S 1 2 3 4 5 6 7 8 9 10 1 0";
+        let no_hz = linux_proc_sample(stat, "VmRSS: 18446744073709551615 kB", 0);
+        assert_eq!(no_hz.user_us, None);
+        assert_eq!(no_hz.rss_bytes, None);
+        let end = linux_proc_sample(stat, "", 100);
+        assert_eq!(end.system_us, Some(0));
+        assert!(proc_delta_json(&bad, &end)["cpu_total_ms"].is_null());
+    }
 
     fn clean_sample(class: &str, local_us: u64, ser_us: u64) -> Sample {
         let mut sample = Sample::default();
