@@ -14,6 +14,7 @@
 //! `--smoke`, `--out PATH` (the complete output, also on disk),
 //! `--raw PATH` (one JSON line per measured row). For stage rows, split
 //! `samples_us` by `group_sizes` and omit empty groups from quantiles.
+//! Counts must be positive except `--long 0`, which uses `--samples` instead.
 use hyperreactor_kernel::host::testing::perf::{self, Options, Section};
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -145,37 +146,80 @@ fn render_raw(name: &str, section: &Section, out: &mut String) {
     }
 }
 
-fn main() {
+struct Args {
+    opts: Options,
+    out_path: Option<String>,
+    raw_path: Option<String>,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut opts = Options::default();
     let mut out_path: Option<String> = None;
     let mut raw_path: Option<String> = None;
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        let mut number = |name: &str| {
+        let mut value = || {
             args.next()
-                .unwrap_or_else(|| panic!("{name} needs a number"))
-                .parse::<usize>()
-                .unwrap_or_else(|_| panic!("{name} needs a number"))
+                .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                .ok_or_else(|| format!("{arg} needs a value"))
         };
         match arg.as_str() {
-            "--samples" => opts.samples = number("--samples"),
-            "--long" => opts.long_samples = number("--long"),
-            "--heavy" => opts.heavy_samples = number("--heavy"),
-            "--repeats" => opts.repeats = number("--repeats"),
-            "--stress" => opts.stress_count = number("--stress"),
-            "--stage-repeats" => opts.stage_repeats = number("--stage-repeats"),
             "--saturate" => opts.saturate = true,
             "--no-cross" => opts.cross_process = false,
             "--no-load" => opts.load = false,
-            "--only" => opts.only = Some(args.next().expect("--only needs a prefix")),
-            "--out" => out_path = Some(args.next().expect("--out needs a path")),
-            "--raw" => raw_path = Some(args.next().expect("--raw needs a path")),
+            "--only" => opts.only = Some(value()?),
+            "--out" => out_path = Some(value()?),
+            "--raw" => raw_path = Some(value()?),
             "--smoke" => opts = Options::smoke(),
-            other => panic!("unknown switch {other}"),
+            flag => {
+                let target = match flag {
+                    "--samples" => &mut opts.samples,
+                    "--long" => &mut opts.long_samples,
+                    "--heavy" => &mut opts.heavy_samples,
+                    "--repeats" => &mut opts.repeats,
+                    "--stress" => &mut opts.stress_count,
+                    "--stage-repeats" => &mut opts.stage_repeats,
+                    _ => return Err(format!("unknown switch {flag}")),
+                };
+                let count = value()?
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid count for {flag}"))?;
+                if count == 0 && flag != "--long" {
+                    return Err(format!("{flag} must be positive"));
+                }
+                if count > isize::MAX as usize / size_of::<u64>() {
+                    return Err(format!("{flag} is too large for the sample buffer"));
+                }
+                *target = count;
+            }
         }
     }
+    // The stress Trigger stores max_fires as u32. M2 reserves 16 extra fires.
+    if u32::try_from(opts.stress_count).is_err() {
+        return Err("--stress exceeds the Trigger fire limit".into());
+    }
+    let long = if opts.long_samples == 0 { opts.samples } else { opts.long_samples };
+    if long > (u32::MAX - 16) as usize {
+        return Err("the M2 workload exceeds the Trigger fire limit".into());
+    }
+    if out_path.is_some() && out_path == raw_path {
+        return Err("--out and --raw need different paths".into());
+    }
+    Ok(Args { opts, out_path, raw_path })
+}
+
+fn usage_error(error: String) -> ! {
+    eprintln!("bench_host: {error}");
+    std::process::exit(2)
+}
+
+fn main() {
+    let Args { opts, out_path, raw_path } = parse_args(std::env::args().skip(1))
+        .unwrap_or_else(|error| usage_error(error));
     let started = Instant::now();
     let sections = perf::run_all(&opts);
+    if sections.is_empty() {
+        usage_error(format!("--only {:?} matched no section", opts.only.as_deref().unwrap_or("")));
+    }
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -208,6 +252,30 @@ fn main() {
         std::fs::write(&path, &raw).unwrap_or_else(|error| panic!("cannot write {path}: {error}"));
         println!("原始样本已写入 {path}");
     }
+}
+
+#[test]
+fn counts_require_real_work_and_preserve_the_long_run_fallback() {
+    let parse = |s: &str| parse_args(s.split_whitespace().map(String::from));
+    for flag in ["--samples", "--long", "--heavy", "--repeats", "--stress", "--stage-repeats"] {
+        assert!(parse(flag).is_err());
+        for invalid in ["-1", "x", &usize::MAX.to_string()] {
+            assert!(parse(&format!("{flag} {invalid}")).is_err());
+        }
+        assert_eq!(parse(&format!("{flag} 0")).is_ok(), flag == "--long");
+    }
+    for invalid in [
+        "--only", "--out", "--raw", "--other", "--out same --raw same",
+        "--out --raw", "--raw --only", "--only --no-cross",
+        "--stress 4294967296", "--long 4294967280", "--samples 4294967280 --long 0",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+    let args = parse("--smoke --only stages --samples 129 --long 0 --stage-repeats 2").unwrap();
+    assert_eq!(args.opts.only.as_deref(), Some("stages"));
+    assert_eq!(args.opts.samples, 129);
+    assert_eq!(args.opts.long_samples, 0);
+    assert_eq!(args.opts.stage_repeats, 2);
 }
 
 #[test]
