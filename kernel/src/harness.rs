@@ -1527,10 +1527,7 @@ impl Harness {
                 }
                 _ => false,
             };
-            if stale {
-                self.configs.remove(&text);
-            }
-            if self.configs.contains_key(&text) {
+            if !stale && self.configs.contains_key(&text) {
                 continue;
             }
             let config = match (&s.config, &s.schedule) {
@@ -1553,14 +1550,17 @@ impl Harness {
             let Ok((store, _, _)) = ConfigStore::create(config, self.clock, Actor::Host) else {
                 continue;
             };
-            self.configs.insert(text.clone(), store);
+            // The store follows host edits. Grants belong to the generation,
+            // so only its first adoption may seed the default self rights.
+            if self.configs.insert(text.clone(), store).is_some() {
+                continue;
+            }
             let holder = Principal::trigger(text.clone());
             let seeds: Vec<Seed> = BASE_SELF_RIGHTS
                 .iter()
                 .filter(|verb| {
                     self.perms
-                        .holds(&holder, &text, &Right::whole(**verb), Level::Use)
-                        .is_none()
+                        .never_granted_use(&holder, &text, &Right::whole(**verb))
                 })
                 .map(|verb| Seed::Root {
                     holder: holder.clone(),
