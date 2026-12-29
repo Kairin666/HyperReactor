@@ -8162,7 +8162,7 @@ fn inherited_generation_llm_stream_queued_raw_click_expires_on_scene_move() {
         Ok(())
     });
     programs.install(ProgramSpec::new(90, limits.clone()).entry(EntrySpec {
-        name: "hold-click".to_owned(), access: Access::Concurrent(NonZeroUsize::new(4).unwrap()), default: ProgramPolicy::Parallel, rights: Rights::ALL, body: Body::Thread(holder),
+        name: "hold_click".to_owned(), access: Access::Concurrent(NonZeroUsize::new(4).unwrap()), default: ProgramPolicy::Parallel, rights: Rights::ALL, body: Body::Thread(holder),
     }));
     let parent_log = log.clone();
     let parent_llm = llm_cell.clone();
@@ -8185,7 +8185,7 @@ fn inherited_generation_llm_stream_queued_raw_click_expires_on_scene_move() {
     holder_cfg.source.kind = SourceKind::External;
     holder_cfg.source.external = Some(ExternalSpec { channel: "hold-go".to_owned() });
     holder_cfg.target.kind = TargetKind::Program;
-    holder_cfg.target.program = Some(ProgramRef { id: 90, version: None, function: "hold-click".to_owned() });
+    holder_cfg.target.program = Some(ProgramRef { id: 90, version: None, function: "hold_click".to_owned() });
     holder_cfg.limits.max_fires = Some(20);
     holder_cfg.limits.expires_at_us = Some(1_000_000_000);
     holder_cfg.lifecycle.renew_mode = RenewMode::Auto;
