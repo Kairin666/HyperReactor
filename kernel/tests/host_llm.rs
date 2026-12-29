@@ -8001,3 +8001,461 @@ fn request_cache_shadow_requires_the_transport_to_declare_its_tool_policy() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn own_image_llm_macro_intent_is_refused_after_its_evidence_deadline() {
+    use hyperreactor_kernel::{
+        contract::perm::Level,
+        macros::{MacroDef, Principal},
+    };
+    let transport = ManualTransport::default();
+    let mut fixture = Fixture::manual(transport.clone(), Arc::new(ManualClock::new(NOW)));
+    let t0 = (fixture.now + 200_000) / 1_000 * 1_000;
+    let mut config = once_test_config(t0 / 1_000);
+    config.capture.feeds = vec![feed()];
+    config.input.blocks.push(BlockSpec {
+        kind: BlockKind::Image,
+        source: Some("feed:0".to_owned()),
+        max_age_ms: Some(50),
+        ..Default::default()
+    });
+    config.validity.max_age_ms = Some(1_000);
+    let handle = fixture.register(0, Ring::Reactor, config);
+    let definition: MacroDef = serde_json::from_value(json!({
+        "id": "90", "version": 1, "name": "90", "description": "post-deadline click probe",
+        "owner": "T1", "ring": "supervisor", "params": [], "returns": "bool",
+        "steps": [
+            {"id": "click", "after": [], "rights": ["hid"], "body": {"kind": "effect", "op": "click", "args": {"x": 21, "y": 22}, "resources": ["hid"], "high_risk": false}},
+            {"id": "ret", "after": ["click"], "rights": [], "body": {"kind": "return", "value": true}}
+        ],
+        "effects": {"actions": ["click"], "resources": ["hid"], "max_effects": 1, "allow_high_risk": false},
+        "data_scope": {"services": [], "origins": ["https://example.com"], "denied_origins": [], "read_only": false},
+        "budget": {"max_model_rounds": 2, "max_program_calls": 2, "max_effects": 2, "max_wall_ms": 5000, "max_steps": 8},
+        "lifetime": {}, "required_rights": ["hid"]
+    })).expect("valid clicking MacroDef");
+    fixture.host.macro_runner_mut().publish_approved(definition, fixture.now).expect("publish probe");
+    fixture.host.macro_runner_mut().grant(None, Principal::Trigger(handle), "90", 1, Level::Use, fixture.now).expect("use grant");
+    let generation = fixture.host.scene().generation;
+    fixture.host.staged_for_mut(handle).expect("live Trigger staging").install(PreparedBlock {
+        feed: capture_feed_key(0),
+        sample: PreparedSample::Images(vec![PreparedImage {
+            url: "data:image/jpeg;base64,VEwtT1dOLUlNQUdF".to_owned(),
+            width: 8, height: 8, pinned: false, captured_us: t0, annotations: Vec::new(),
+        }]),
+        prepared_us: t0,
+        generation,
+    });
+    fixture.now = t0;
+    fixture.host.step(t0);
+    let sink = transport.sink(0);
+    let active = fixture.host.rounds().iter().find(|round| round.source == handle).expect("real model round started from its own image");
+    assert_eq!(active.evidence_us, Some(t0), "the model actually assembled its own image into evidence");
+    assert_eq!(active.evidence_deadline_us, Some(t0 + 50_000), "own image block supplied the tight evidence deadline");
+    assert_eq!(active.action_deadline_us(), Some(t0 + 50_000), "the image deadline precedes the looser validity window");
+    assert!(sink.send(TransportEvent::FunctionArgsDone {
+        call_id: "late-macro".to_owned(), name: "macro".to_owned(),
+        arguments: r#"{"id":"90"}"#.to_owned(),
+    }));
+    assert!(sink.send(TransportEvent::Completed { usage: None }));
+    let action_at = t0 + 50_000;
+    for _ in 0..64 {
+        fixture.host.step(action_at);
+        if !fixture.events(&EventKind::Other("intent.refused".to_owned())).is_empty() && fixture.host.llm_rounds().is_empty() { break; }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let refused = fixture.events(&EventKind::Other("intent.refused".to_owned()));
+    assert_eq!(refused.len(), 1, "the expired own-image Macro intent has one refusal: {refused:?}");
+    assert_eq!(refused[0].data["reason"], json!("stale_frame_evidence"), "the refreshed model twin supplies the actual own-image deadline: {}", refused[0].data);
+    assert!(fixture.events(&EventKind::Other("macro.invoked".to_owned())).is_empty(), "no Macro invocation may start from the stale own-image model");
+    assert!(fixture.events(&EventKind::Other("macro.finished".to_owned())).is_empty());
+    assert!(fixture.acts().is_empty(), "the stale own-image model Macro cannot dispatch its click");
+    // The direct Host steps above ran at action_at; continue cleanup at the
+    // following tick instead of fixture.now's earlier pre-step value.
+    fixture.now = action_at + 1_000;
+    cancel_all_manual_rounds(&mut fixture);
+}
+
+#[test]
+fn validity_only_expired_llm_can_still_call_and_signal() {
+    let transport = ManualTransport::default();
+    let mut fixture = Fixture::manual(transport.clone(), Arc::new(ManualClock::new(NOW)));
+    let t0 = (fixture.now + 200_000) / 1_000 * 1_000;
+    let mut sender = model(Protocol::Functions);
+    sender.input.tools.core = false;
+    sender.input.tools.tail = vec!["signal".to_owned(), "call".to_owned()];
+    sender.validity.max_age_ms = Some(10);
+    let sender_handle = fixture.register(0, Ring::Reactor, sender);
+    let mut listener = model(Protocol::Functions);
+    listener.source.kind = SourceKind::Signal;
+    listener.source.external = None;
+    listener.source.signal = Some(SignalSpec { name: "wake".to_owned() });
+    let listener_handle = fixture.register(1, Ring::Reactor, listener);
+    fixture.host.harness_mut().allow(sender_handle, listener_handle, "signal").expect("sender may call target T2");
+    fixture.now = t0;
+    assert_eq!(fire(&mut fixture.host, t0), 1, "the evidence-free model round starts");
+    fixture.host.step(t0);
+    let sink = transport.sink(0);
+    let active = fixture.host.rounds().iter().find(|round| round.source == sender_handle).expect("active text-only model");
+    assert!(active.evidence_us.is_none() && active.evidence_deadline_us.is_none(), "text-only model has no frame evidence");
+    assert_eq!(active.action_deadline_us(), Some(t0 + 10_000), "validity alone supplies an action deadline");
+    let after_validity = t0 + 10_000;
+    assert!(sink.send(TransportEvent::FunctionArgsDone {
+        call_id: "s1".to_owned(), name: "signal".to_owned(),
+        arguments: r#"{"to":"wake","payload":{"ordinary":true}}"#.to_owned(),
+    }));
+    assert!(sink.send(TransportEvent::FunctionArgsDone {
+        call_id: "c1".to_owned(), name: "call".to_owned(),
+        arguments: r#"{"to":"T2","args":{"ordinary":true}}"#.to_owned(),
+    }));
+    assert!(sink.send(TransportEvent::Completed { usage: None }));
+    for _ in 0..64 {
+        fixture.host.step(after_validity);
+        if transport.streams() >= 3 { break; }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let refused = fixture.events(&EventKind::Other("intent.refused".to_owned()));
+    assert!(refused.iter().all(|event| event.data["reason"] != json!("stale_frame_evidence")), "validity alone never becomes a frame-evidence refusal: {refused:?}");
+    assert_eq!(transport.streams(), 3, "the text-only model signal and call started their T2 listener children after validity elapsed");
+    // The direct Host steps above ran at after_validity; continue cleanup at the
+    // following tick instead of fixture.now's earlier pre-step value.
+    fixture.now = after_validity + 1_000;
+    cancel_all_manual_rounds(&mut fixture);
+}
+
+/// Manual-transport Host fixture with a real in-process Program registry.
+/// Same dependency wiring as Fixture::manual_with_config plus the supplied
+/// programs; used by the inherited-generation LLM stream regressions.
+fn manual_fixture_with_programs(transport: ManualTransport, programs: ProgramRegistry) -> Fixture {
+    let mut config = HostConfig::default();
+    config.security.policy = open_policy();
+    let device = Arc::new(RecordingDevice::default());
+    let output = Arc::new(RecordingOutput::new());
+    let host = Host::new(
+        config,
+        HostDeps {
+            device: device.clone(), output: output.clone(),
+            model: Some(Arc::new(transport.clone())),
+            bus: EventBus::default(), programs,
+            runners: Vec::new(), clock: Arc::new(ManualClock::new(NOW)),
+        },
+    );
+    let mut fixture = Fixture {
+        host, device, output,
+        transport: ScriptedTransport::new(Vec::new()),
+        now: NOW,
+    };
+    fixture.observe();
+    fixture
+}
+
+#[test]
+fn inherited_generation_llm_stream_queued_raw_click_expires_on_scene_move() {
+    use hyperreactor_kernel::{adapter::{self, DeviceMessage}, media::frame::StoredFrame, roi::Roi};
+    let transport = ManualTransport::default();
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let llm_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let limits = ProgramLimits {
+        concurrency: NonZeroUsize::MAX,
+        pending_per_trigger: NonZeroUsize::new(128).unwrap(),
+        default: ProgramPolicy::Ordered,
+        rights: Rights::ALL,
+    };
+    let mut programs = ProgramRegistry::new();
+    let holder_log = log.clone();
+    let holder = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+        let status = ctx.act(Action::Click { x: 5, y: 6 }).map_err(|error| format!("{error:?}"))?;
+        holder_log.lock().unwrap().push(format!("holder:click:{status:?}"));
+        Ok(())
+    });
+    programs.install(ProgramSpec::new(90, limits.clone()).entry(EntrySpec {
+        name: "hold_click".to_owned(), access: Access::Concurrent(NonZeroUsize::new(4).unwrap()), default: ProgramPolicy::Parallel, rights: Rights::ALL, body: Body::Thread(holder),
+    }));
+    let parent_log = log.clone();
+    let parent_llm = llm_cell.clone();
+    let parent = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+        if ctx.latest_frame().is_none() { return Err("the G1 Program could not read its fresh latest frame".to_owned()); }
+        parent_log.lock().unwrap().push("parent:read-g1".to_owned());
+        let llm = parent_llm.lock().unwrap().expect("LLM Trigger handle registered");
+        let ticket = ctx.call(llm, json!({"question": "emit a raw click"})).map_err(|error| format!("{error:?}"))?;
+        parent_log.lock().unwrap().push("parent:called-llm".to_owned());
+        let reply = ctx.wait_call(ticket);
+        parent_log.lock().unwrap().push(format!("parent:reply:{reply:?}"));
+        Ok(())
+    });
+    programs.install(ProgramSpec::new(91, limits).entry(EntrySpec {
+        name: "run".to_owned(), access: Access::Concurrent(NonZeroUsize::new(4).unwrap()), default: ProgramPolicy::Parallel, rights: Rights::ALL, body: Body::Thread(parent),
+    }));
+    let mut fixture = manual_fixture_with_programs(transport.clone(), programs);
+
+    let mut holder_cfg = TriggerConfig::default();
+    holder_cfg.source.kind = SourceKind::External;
+    holder_cfg.source.external = Some(ExternalSpec { channel: "hold-go".to_owned() });
+    holder_cfg.target.kind = TargetKind::Program;
+    holder_cfg.target.program = Some(ProgramRef { id: 90, version: None, function: "hold_click".to_owned() });
+    holder_cfg.limits.max_fires = Some(20);
+    holder_cfg.limits.expires_at_us = Some(1_000_000_000);
+    holder_cfg.lifecycle.renew_mode = RenewMode::Auto;
+    fixture.register(0, Ring::Reactor, holder_cfg);
+    let mut llm_cfg = model(Protocol::Functions);
+    llm_cfg.source.kind = SourceKind::Signal;
+    llm_cfg.source.external = None;
+    llm_cfg.source.signal = Some(SignalSpec { name: "*".to_owned() });
+    llm_cfg.source.call_only = Some(true);
+    let llm = fixture.register(1, Ring::Reactor, llm_cfg);
+    *llm_cell.lock().unwrap() = Some(llm);
+    let mut parent_cfg = TriggerConfig::default();
+    parent_cfg.source.kind = SourceKind::External;
+    parent_cfg.source.external = Some(ExternalSpec { channel: "go".to_owned() });
+    parent_cfg.target.kind = TargetKind::Program;
+    parent_cfg.target.program = Some(ProgramRef { id: 91, version: None, function: "run".to_owned() });
+    parent_cfg.limits.max_fires = Some(20);
+    parent_cfg.limits.expires_at_us = Some(1_000_000_000);
+    parent_cfg.lifecycle.renew_mode = RenewMode::Auto;
+    fixture.register(2, Ring::Reactor, parent_cfg);
+
+    fixture.device.hold_acts(true);
+    let mut clock = fixture.now;
+    assert_eq!(fixture.host.deliver(Event::ExternalChannel { channel: "hold-go".to_owned() }, clock), 1);
+    let wall = Instant::now() + Duration::from_secs(20);
+    while fixture.device.held() < 1 {
+        assert!(Instant::now() < wall, "the independent holder Program click did not reach the held device");
+        fixture.host.step(clock);
+        clock += 1_000;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fixture.acts().len(), 1);
+    assert_eq!(fixture.device.held(), 1);
+    let captured_us = clock;
+    let deadline = captured_us + 1_000 * 1_000;
+    let old_gen = fixture.host.scene().generation;
+    let old_epoch = fixture.host.scene().epoch;
+    let fresh = Arc::new(StoredFrame {
+        id: 1, width: 32, height: 32, pixels: vec![17; 32 * 32 * 4], encoded: false,
+        captured_us, sequence: 1, scene: old_epoch, geometry: Roi::new(0, 0, 32, 32).unwrap(),
+    });
+    fixture.host.frames().publish_in_scene(fresh, old_gen);
+    assert_eq!(fixture.host.deliver(Event::ExternalChannel { channel: "go".to_owned() }, clock), 1);
+    let wall = Instant::now() + Duration::from_secs(20);
+    while transport.streams() < 1 || !log.lock().unwrap().iter().any(|line| line.as_str() == "parent:called-llm") {
+        assert!(Instant::now() < wall, "the G1 Program's live LLM call did not start its real model stream");
+        assert!(clock < deadline);
+        fixture.host.step(clock);
+        clock += 1_000;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let sink = transport.sink(0);
+    let active = fixture.host.rounds().iter().find(|round| round.source == llm).expect("the inherited-evidence LLM round is active");
+    assert_eq!(active.evidence_us, Some(captured_us), "the LLM round inherited the G1 capture anchor");
+    assert_eq!(active.evidence_deadline_us, Some(deadline), "the LLM round inherited the G1 absolute deadline");
+    assert_eq!(active.action_deadline_us(), Some(deadline));
+    assert!(sink.send(TransportEvent::FunctionArgsDone {
+        call_id: "raw-click".to_owned(), name: "click".to_owned(), arguments: r#"{"x":41,"y":42}"#.to_owned(),
+    }));
+    assert!(sink.send(TransportEvent::Completed { usage: None }));
+    let wall = Instant::now() + Duration::from_secs(20);
+    while !fixture.events(&EventKind::EffectQueued).iter().any(|event| event.trigger == Some(llm)) {
+        assert!(Instant::now() < wall, "the LLM raw click was not queued in its open model stream round");
+        assert!(clock < deadline);
+        fixture.host.step(clock);
+        clock += 1_000;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fixture.acts().len(), 1, "the raw LLM click is queued behind the held hid lane, not dispatched");
+    assert_eq!(fixture.device.held(), 1);
+    assert!(fixture.host.llm_rounds().iter().any(|round| round.source == llm), "the LLM stream is still open while its raw effect waits");
+    // Pin the original stream now. This fixture has renew_mode=explicit and
+    // completes silently, so finishing the original round legitimately schedules
+    // an independent Grace confirmation as a fresh round. Waiting for every LLM
+    // round to vanish would wait on that new, deliberately unfed stream. The
+    // original round's stale rejection and removal are the correct boundary;
+    // the Grace round is checked separately below to carry no inherited work or
+    // evidence.
+    let original = fixture.host.llm_rounds().iter().find(|round| round.source == llm)
+        .expect("the original inherited-evidence LLM round is active while its raw effect waits");
+    let original_round = original.id;
+    let original_stream = original.stream;
+
+    fixture.device.push(DeviceMessage::Event(adapter::Event {
+        kind: adapter::EventKind::Scene, epoch: Some(old_epoch + 1), revision: Some(2),
+        data: json!({"type": "event", "kind": "scene", "url": "https://example.com/llm-after-g1"}),
+    }));
+    let wall = Instant::now() + Duration::from_secs(20);
+    while fixture.host.scene().generation == old_gen {
+        assert!(Instant::now() < wall);
+        assert!(clock < deadline);
+        fixture.host.step(clock);
+        clock += 1_000;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fixture.host.scene().generation, old_gen + 1);
+    assert!(clock < deadline, "G2 is observed while the inherited time deadline remains live");
+    assert_eq!(fixture.acts().len(), 1);
+    assert!(fixture.host.llm_rounds().iter().any(|round| round.source == llm), "scene expiry marks the waiting call, not by rewriting the open LLM stream deadline");
+    fixture.device.start_acts();
+    let wall = Instant::now() + Duration::from_secs(20);
+    while !fixture.events(&EventKind::EffectRejected).iter().any(|event|
+        event.trigger == Some(llm) && event.round == Some(original_round.get()))
+        || fixture.host.llm_rounds().iter().any(|round| round.id == original_round)
+    {
+        assert!(Instant::now() < wall, "the stale LLM click did not reject and let its original stream finish normally");
+        fixture.host.step(clock);
+        clock += 1_000;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let rejected = fixture.events(&EventKind::EffectRejected);
+    let raw = rejected.iter()
+        .find(|event| event.trigger == Some(llm) && event.round == Some(original_round.get()))
+        .expect("the original LLM round's raw effect rejection");
+    assert!(raw.data.to_string().to_ascii_lowercase().contains("stale"), "the raw LLM click rejects as stale: {}", raw.data);
+    assert_eq!(fixture.acts().len(), 1, "only the independent no-evidence holder click ever reached the device");
+    assert_eq!(fixture.device.held(), 0, "the expired inherited-generation LLM click never reached the device lane");
+    assert!(fixture.events(&EventKind::Other("intent.refused".to_owned())).is_empty());
+    assert!(fixture.events(&EventKind::EffectDispatched).iter().all(|event| event.round != Some(original_round.get())),
+        "the stale original raw effect was never dispatched");
+    assert!(fixture.events(&EventKind::EffectApplied).iter().all(|event| event.round != Some(original_round.get())),
+        "the stale original raw effect was never applied");
+    let original_finished = fixture.events(&EventKind::RoundFinished).into_iter()
+        .find(|event| event.trigger == Some(llm) && event.round == Some(original_round.get()))
+        .expect("the original LLM round finished normally instead of timing out");
+    assert_eq!(original_finished.data["outcome"], json!("ScheduleGrace"), "a silent explicit-renew model completion schedules the separate Grace confirmation");
+    assert_eq!(original_finished.data["effect_ledger"],
+        json!({"queued": 1, "dispatched": 0, "applied": 0, "rejected": 1, "uncertain": 0}),
+        "the original round counted its queued raw click exactly once as rejected without dispatch");
+
+    // The only allowed successor is the fresh confirmation round. It is not a
+    // continuation or retry of the stale stream: it inherits no evidence anchor,
+    // deadline or work, has queued no calls and holds no dispatch/receipt state.
+    // The manual transport deliberately sends it nothing; cleanup cancels it.
+    let successors = fixture.host.llm_rounds();
+    assert_eq!(successors.len(), 1, "after the stale original finishes, only its independent Grace confirmation remains");
+    let grace = &successors[0];
+    assert_eq!(grace.source, llm, "the successor belongs to the same model Trigger");
+    assert_ne!(grace.id, original_round, "the successor is a new independent round, not the original stale round");
+    assert_ne!(grace.stream, original_stream, "the successor is a new transport stream");
+    assert!(matches!(grace.state, llm::ModelState::Streaming), "the unfed confirmation waits on its own fresh stream");
+    assert!(grace.calls.is_empty(), "the Grace round inherited no calls from the stale original");
+    assert_eq!(grace.next_effect_id, 0, "the Grace round has allocated no effects");
+    assert!(grace.dispatched_effects.is_empty() && grace.settled_effects.is_empty(),
+        "the Grace round holds no dispatch or receipt bookkeeping from the original");
+    assert!(grace.held.is_empty() && grace.deferred.is_empty() && grace.after_deferred.is_empty()
+        && grace.barrier.is_none() && grace.pending_calls.is_empty() && grace.pending_macros.is_empty(),
+        "the Grace round carries no held, deferred or pending work from the original");
+    let grace_state = fixture.host.rounds().iter().find(|round| round.id == grace.id)
+        .expect("the independent Grace round is tracked by the Host");
+    assert_eq!(grace_state.source, llm);
+    assert_eq!(grace_state.stream, Some(grace.stream));
+    assert_eq!(grace_state.evidence_us, None, "the Grace confirmation inherits no capture anchor");
+    assert_eq!(grace_state.evidence_deadline_us, None, "the Grace confirmation inherits no evidence deadline");
+    assert_eq!(grace_state.action_deadline_us(), None, "the Grace confirmation inherits no action deadline or validity-bound evidence gate");
+    assert_eq!((grace_state.ledger.queued, grace_state.ledger.dispatched, grace_state.ledger.applied,
+        grace_state.ledger.rejected, grace_state.ledger.uncertain), (0, 0, 0, 0, 0),
+        "the Grace confirmation has queued, dispatched and settled no effects of its own");
+    // The bounded waits above advance the local clock directly, not fixture.now.
+    // Hand cleanup the same next monotonic instant so cancel/settle never rewind.
+    fixture.now = clock;
+    cancel_all_manual_rounds(&mut fixture);
+}
+
+#[test]
+fn inherited_generation_llm_raw_click_after_scene_move_is_refused_before_queue() {
+    use hyperreactor_kernel::{adapter::{self, DeviceMessage}, media::frame::StoredFrame, roi::Roi};
+    let transport = ManualTransport::default();
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let llm_cell: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let limits = ProgramLimits {
+        concurrency: NonZeroUsize::MAX,
+        pending_per_trigger: NonZeroUsize::new(128).unwrap(),
+        default: ProgramPolicy::Ordered,
+        rights: Rights::ALL,
+    };
+    let mut programs = ProgramRegistry::new();
+    let parent_log = log.clone();
+    let parent_llm = llm_cell.clone();
+    let parent = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+        if ctx.latest_frame().is_none() { return Err("the G1 Program could not read its fresh latest frame".to_owned()); }
+        parent_log.lock().unwrap().push("parent:read-g1".to_owned());
+        let llm = parent_llm.lock().unwrap().expect("LLM Trigger handle registered");
+        let ticket = ctx.call(llm, json!({"question": "emit after the move"})).map_err(|error| format!("{error:?}"))?;
+        parent_log.lock().unwrap().push("parent:called-llm".to_owned());
+        let reply = ctx.wait_call(ticket);
+        parent_log.lock().unwrap().push(format!("parent:reply:{reply:?}"));
+        Ok(())
+    });
+    programs.install(ProgramSpec::new(91, limits).entry(EntrySpec {
+        name: "run".to_owned(), access: Access::Concurrent(NonZeroUsize::new(4).unwrap()), default: ProgramPolicy::Parallel, rights: Rights::ALL, body: Body::Thread(parent),
+    }));
+    let mut fixture = manual_fixture_with_programs(transport.clone(), programs);
+    let mut llm_cfg = model(Protocol::Functions);
+    llm_cfg.source.kind = SourceKind::Signal;
+    llm_cfg.source.external = None;
+    llm_cfg.source.signal = Some(SignalSpec { name: "*".to_owned() });
+    llm_cfg.source.call_only = Some(true);
+    let llm = fixture.register(0, Ring::Reactor, llm_cfg);
+    *llm_cell.lock().unwrap() = Some(llm);
+    let mut parent_cfg = TriggerConfig::default();
+    parent_cfg.source.kind = SourceKind::External;
+    parent_cfg.source.external = Some(ExternalSpec { channel: "go".to_owned() });
+    parent_cfg.target.kind = TargetKind::Program;
+    parent_cfg.target.program = Some(ProgramRef { id: 91, version: None, function: "run".to_owned() });
+    parent_cfg.limits.max_fires = Some(20);
+    parent_cfg.limits.expires_at_us = Some(1_000_000_000);
+    parent_cfg.lifecycle.renew_mode = RenewMode::Auto;
+    fixture.register(1, Ring::Reactor, parent_cfg);
+    let mut clock = fixture.now;
+    let captured_us = clock;
+    let deadline = captured_us + 1_000 * 1_000;
+    let old_gen = fixture.host.scene().generation;
+    let old_epoch = fixture.host.scene().epoch;
+    let fresh = Arc::new(StoredFrame {
+        id: 1, width: 32, height: 32, pixels: vec![19; 32 * 32 * 4], encoded: false,
+        captured_us, sequence: 1, scene: old_epoch, geometry: Roi::new(0, 0, 32, 32).unwrap(),
+    });
+    fixture.host.frames().publish_in_scene(fresh, old_gen);
+    assert_eq!(fixture.host.deliver(Event::ExternalChannel { channel: "go".to_owned() }, clock), 1);
+    let wall = Instant::now() + Duration::from_secs(20);
+    while transport.streams() < 1 || !log.lock().unwrap().iter().any(|line| line.as_str() == "parent:called-llm") {
+        assert!(Instant::now() < wall, "the G1 Program's live LLM call did not start its real model stream");
+        assert!(clock < deadline);
+        fixture.host.step(clock);
+        clock += 1_000;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let sink = transport.sink(0);
+    let active = fixture.host.rounds().iter().find(|round| round.source == llm).expect("the inherited-evidence LLM round is active");
+    assert_eq!(active.evidence_us, Some(captured_us));
+    assert_eq!(active.evidence_deadline_us, Some(deadline));
+    assert!(fixture.events(&EventKind::EffectQueued).is_empty(), "no raw action was emitted before the move");
+    fixture.device.push(DeviceMessage::Event(adapter::Event {
+        kind: adapter::EventKind::Scene, epoch: Some(old_epoch + 1), revision: Some(2),
+        data: json!({"type": "event", "kind": "scene", "url": "https://example.com/llm-after-move"}),
+    }));
+    let wall = Instant::now() + Duration::from_secs(20);
+    while fixture.host.scene().generation == old_gen {
+        assert!(Instant::now() < wall);
+        assert!(clock < deadline);
+        fixture.host.step(clock);
+        clock += 1_000;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fixture.host.scene().generation, old_gen + 1);
+    assert!(clock < deadline, "the raw action is emitted only after G2 but while the inherited time deadline is live");
+    assert!(sink.send(TransportEvent::FunctionArgsDone {
+        call_id: "post-move-click".to_owned(), name: "click".to_owned(), arguments: r#"{"x":41,"y":42}"#.to_owned(),
+    }));
+    assert!(sink.send(TransportEvent::Completed { usage: None }));
+    let wall = Instant::now() + Duration::from_secs(20);
+    while !fixture.events(&EventKind::Other("intent.refused".to_owned())).iter().any(|event| event.trigger == Some(llm)) {
+        assert!(Instant::now() < wall, "the stale-generation raw LLM effect was not refused");
+        fixture.host.step(clock);
+        clock += 1_000;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let refused = fixture.events(&EventKind::Other("intent.refused".to_owned()));
+    let raw = refused.iter().find(|event| event.trigger == Some(llm)).expect("raw LLM effect refusal");
+    assert_eq!(raw.data["reason"], json!("stale_frame_evidence"), "effect_intent refuses the raw model action before enqueue: {}", raw.data);
+    assert!(fixture.events(&EventKind::EffectQueued).iter().all(|event| event.trigger != Some(llm)), "the refused raw LLM click is never queued");
+    assert!(fixture.events(&EventKind::EffectRejected).is_empty());
+    assert!(fixture.acts().is_empty(), "the post-move raw LLM click never dispatches to the device");
+    fixture.now = clock;
+    cancel_all_manual_rounds(&mut fixture);
+}

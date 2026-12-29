@@ -178,11 +178,78 @@ Trigger age limits to this invocation. A subsequent effect waiting for a resourc
 Later captures and repeat reads cannot refresh that deadline. Unread samples and failed
 reads add no limit to the program's actions.
 
-When the host detects a new scene generation, it expires program input still waiting
-for dispatch. A program that read the old change sample also gets `Stale` for new
-input based on that invocation, even if the page returns to its previous URL. A DOM
-revision alone does not change the generation. In-flight actions keep their actual
-receipts. Output and explicit key or button releases keep their existing checks.
+Reading either `change_frame()` or a latest frame taints the whole Program invocation,
+not only its frame requests. Once its evidence is no longer live (at the absolute
+deadline, or after an observed scene identity change whose generation differs from the
+inherited evidence generation, including a change-frame sample from an older scene),
+an ordinary `signal` delivers zero and emits a payload-free
+`intent.refused` with reason `stale_frame_evidence`; an ordinary `call` returns
+`CallFailed` with that reason and the same audit event. No subscriber, builtin intent,
+child round or effect is created, and arguments are not copied into the audit record.
+Effects keep their existing `Stale` settlement and real receipts. Reply, text and renew
+are not widened into side effects by this taint rule.
+
+Before the deadline, every plain call and signal from an evidence-bearing turn carries
+the same minima through every Target kind: Program, Function and Kernel builtin children
+receive the caller's earliest evidence anchor, absolute action deadline and issued
+generation before `dispatch_turn` starts, and Macro or LLM turns retain and relay those
+values instead of laundering or overwriting them. Macro's program, signal and model
+steps check the inherited deadline and current scene generation before kernel delivery
+or starting external inference, as do its new physical effect steps before a device
+effect. Output-only Macro effects (`speak`/`display`/`announce`/`capture`) and explicit
+`key_up`/`button_up` cleanup are exempt from that new evidence refusal only: existing
+ticket, rights, scope, time and kernel/receipt checks still decide them, so a key held
+before a scene move can still be explicitly released. This cleanup exemption is not
+permission for a new physical action. A pending Macro model step
+is checked again before admission actually starts its transport; inference already sent
+is not retracted. Its model tool events are ignored and only text returns to the runner,
+so later physical steps still face these gates. LLM assembly takes minima of its own
+images and any inherited bounds; after merging it refreshes the caller twin used by model
+intents. An expired model `macro`/`define`/`publish` intent is refused with
+`stale_frame_evidence` by `macro_host::handle_intent`'s own live-evidence gate before
+invocation or publication; these intents do not go through `start_call`. A plain
+physical raw model effect (Functions/Compact/Symbols) whose recorded or inherited
+evidence generation is `Some(g)` with `g != host.scene().generation` is likewise
+refused with `stale_frame_evidence` in `effect_intent` before permission checks,
+dependency parking or kernel enqueue (and emits no `effect.queued`). When that
+generation is `None` or equals the current `scene.generation`, a merely time-expired
+raw effect does not trigger this top-level refusal. One that passes the other ordinary
+checks (including allowed-action, action-budget, dependency, translation and codec
+checks) and is actually admitted at the kernel/Tools enqueue emits `effect.queued`;
+when kernel reserve/final dispatch validates it with `now >= deadline`, it settles as
+`Stale` and emits `effect.rejected` with reason
+`stale before dispatch: the effect missed its freshness window`, preserving the
+round's `stale_actions`, timeline and ledger accounting; it never dispatches or acts.
+Other earlier refusals (such as a disallowed action or exhausted action budget),
+dependency parking, cancellation or existing settlement paths can still decide an
+effect first: not every time-expired raw effect is necessarily queued or settled as
+Stale. Selector effects (`Any`/`Track`) still take the complete live-evidence gate through
+`with_turn`, `tool_effect` and `start_call`, so an expired selector is refused before
+its call is created whether time or generation has expired. Output-only delivery and
+explicit KeyUp cleanup keep their existing checks rather than acquiring this new refusal.
+A grandchild inherits through its own call or signal, taking minima only:
+it can neither revive an older ancestor's provenance nor extend it with a later frame.
+These new gates only apply to turns that actually carry frame evidence; validity alone on an evidence-free LLM or Macro turn
+still follows its prior call/signal/effect path and is not labelled `stale_frame_evidence`.
+Evidence-free Programs and periodic RPC/model paths remain unchanged. A replacement of
+a change-frame sample within the same scene generation is not itself a generation move;
+the absolute captured deadline still bounds all outbound egress.
+
+When the host detects a new scene generation, it expires program input and local
+Macro/LLM effect rounds carrying an inherited generation that are still waiting for
+dispatch; queued Macro effects expire even though their target is not a Program. An
+ordinary LLM model stream is not a local effect round: if it carries inherited generation,
+each Waiting physical tool call in its open round expires individually (Output-only and
+explicit release calls stay exempt; calls enqueued later inherit the same rule). The
+stream's time deadline, open lifecycle and already Running/Success receipts are not
+rewritten by that per-call expiry, and the stale call settles as rejected rather than
+applied. Physical raw LLM effects emitted only after the move are refused by the host
+before enqueue; Output-only and explicit release calls remain subject to their existing
+checks instead. A program that read the old change sample also gets `Stale` for new input based
+on that invocation, even if the page returns to its previous URL. A DOM revision alone
+does not change the generation. In-flight physical actions keep their actual receipts;
+already-sent inference is not retracted. Output and explicit key or button releases keep
+their existing checks.
 
 Ordinary captures continue to supply `latest_frame()`. Watcher samples remain in the
 bounded media timeline and never replace the program publisher. A program that needs
@@ -234,8 +301,15 @@ revive its inherited old resource.
 
 Managed ROI paths use the same kernel invariant. Auto-attached managed input reads only the
 current-generation latest frame, requires `age < min(feed.window.latest.max_age_ms,
-validity)`, and binds the turn/round capture time, earliest generation and deadline while
-issuing the resource's generation and absolute deadline. `grant_managed_roi` checks
+validity)`, and adopts the earliest capture time, evidence deadline and generation into the
+live Turn while issuing the resource with that adopted generation and absolute deadline.
+A successful attach also merges the same triple into the host-owned `RoundState` field by
+field with `min`: an earlier anchor/deadline or older generation already recorded on the
+round is never replaced, generation zero remains a real value, and a failed attach adds
+nothing. The merge makes `action_deadline_us()`, `next_wake_us()` and on-time `Stale`
+settlement of queued local effects see the same hard deadline as the Turn. A managed runner
+that moved its round out of the host table keeps that `RoundState` and applies the same
+update; the Turn remains the final action gate. `grant_managed_roi` checks
 `frame_argument_live` before mapping or duplicating any ROI, and the FWD1 relay checks that
 gate before consuming the parent delegation or calling `Kernel::call`. An expired or
 old-generation managed frame is refused without granting pixels to worker or sink.

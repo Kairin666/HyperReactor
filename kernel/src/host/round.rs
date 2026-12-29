@@ -136,6 +136,39 @@ pub(super) struct FunctionEffect {
     pub device: Option<crate::checkpoint::DeviceOutcome>,
 }
 
+/// Evidence actually adopted by one successful managed auto-attach.
+/// These are the values merged into the live `Turn` (all three already take
+/// the minimum against prior evidence); keeping the adopted triple separate
+/// lets the host mirror the same facts onto the owning round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedInputEvidence {
+    /// Oldest capture anchor used by the invocation.
+    pub oldest_us: u64,
+    /// Earliest hard capture-age deadline adopted from this input (or prior ones).
+    pub deadline_us: u64,
+    /// Earliest issuance generation adopted; zero is a valid generation.
+    pub generation: u64,
+}
+
+/// Merge an adopted evidence triple into optional round fields. Each field
+/// moves only toward the earlier value; `None` means "no evidence yet", not
+/// zero, and an existing earlier anchor/deadline/generation is never replaced
+/// by a later read. In particular generation 0 stays `Some(0)` and later
+/// generations cannot raise it.
+fn merge_evidence(
+    oldest: Option<u64>,
+    deadline: Option<u64>,
+    generation: Option<u64>,
+    adopted: ManagedInputEvidence,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let min = |old: Option<u64>, new: u64| Some(old.map_or(new, |known| known.min(new)));
+    (
+        min(oldest, adopted.oldest_us),
+        min(deadline, adopted.deadline_us),
+        min(generation, adopted.generation),
+    )
+}
+
 /// One in-flight round.
 #[derive(Debug)]
 pub struct RoundState {
@@ -318,6 +351,22 @@ impl RoundState {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// Mirror a successful managed auto-attach onto the host-owned round.
+    /// The live Turn remains the final gate; this record makes the same
+    /// earliest anchor/deadline/generation visible to `action_deadline_us`,
+    /// `next_wake_us` and stale-effect settlement. Repeated inputs only tighten.
+    pub fn merge_managed_evidence(&mut self, adopted: ManagedInputEvidence) {
+        let (oldest, deadline, generation) = merge_evidence(
+            self.evidence_us,
+            self.evidence_deadline_us,
+            self.evidence_generation,
+            adopted,
+        );
+        self.evidence_us = oldest;
+        self.evidence_deadline_us = deadline;
+        self.evidence_generation = generation;
     }
 
     /// Record the stable queued effect id for one kernel call on one stream.
@@ -558,5 +607,77 @@ impl RoundTable {
     pub fn remove(&mut self, id: RoundId) -> Option<RoundState> {
         let index = self.rounds.iter().position(|r| r.id == id)?;
         Some(self.rounds.remove(index))
+    }
+}
+
+#[cfg(test)]
+mod managed_evidence_merge_tests {
+    use super::*;
+
+    const T: u64 = 10_000;
+
+    fn adopted(oldest_us: u64, deadline_us: u64, generation: u64) -> ManagedInputEvidence {
+        ManagedInputEvidence { oldest_us, deadline_us, generation }
+    }
+
+    #[test]
+    fn empty_round_takes_the_whole_adopted_triple_including_valid_generation_zero() {
+        let expected = (Some(T), Some(T + 400), Some(0));
+        assert_eq!(merge_evidence(None, None, None, adopted(T, T + 400, 0)), expected);
+        assert_eq!(
+            merge_evidence(None, None, None, adopted(T + 10, T + 300, 2)),
+            (Some(T + 10), Some(T + 300), Some(2))
+        );
+    }
+
+    #[test]
+    fn earlier_anchor_is_never_overwritten_by_a_later_read() {
+        let existing = (Some(T), Some(T + 100), Some(1));
+        let later = adopted(T + 20, T + 80, 2);
+        // The anchor stays T while the independently shorter deadline and the
+        // old generation both win (generation is never upgraded).
+        assert_eq!(merge_evidence(existing.0, existing.1, existing.2, later), (Some(T), Some(T + 80), Some(1)));
+    }
+
+    #[test]
+    fn old_generation_with_a_new_shorter_deadline_stays_old() {
+        let existing = (Some(T), Some(T + 400), Some(1));
+        let later = adopted(T + 50, T + 100, 2);
+        assert_eq!(merge_evidence(existing.0, existing.1, existing.2, later), (Some(T), Some(T + 100), Some(1)));
+        let later_only = adopted(T + 50, T + 50, 3);
+        assert_eq!(merge_evidence(existing.0, existing.1, existing.2, later_only), (Some(T), Some(T + 50), Some(1)));
+    }
+
+    #[test]
+    fn zero_generation_is_a_real_minimum_not_absence() {
+        let zero = (Some(T), Some(T + 400), Some(0));
+        // Each field still takes its own minimum: generation 0 remains Some(0)
+        // and cannot be raised by 2, while the new shorter deadline T+300
+        // independently tightens the old T+400 deadline.
+        assert_eq!(
+            merge_evidence(zero.0, zero.1, zero.2, adopted(T + 10, T + 300, 2)),
+            (Some(T), Some(T + 300), Some(0)),
+            "generation zero is not absence: it stays zero while the shorter deadline still tightens"
+        );
+        assert_eq!(
+            merge_evidence(Some(T + 30), Some(T + 90), None, adopted(T + 10, T + 150, 0)),
+            (Some(T + 10), Some(T + 90), Some(0))
+        );
+    }
+
+    #[test]
+    fn each_field_only_tightens_independently() {
+        assert_eq!(
+            merge_evidence(Some(T + 5), Some(T + 500), Some(2), adopted(T + 50, T + 300, 1)),
+            (Some(T + 5), Some(T + 300), Some(1))
+        );
+        assert_eq!(
+            merge_evidence(Some(T + 50), None, Some(3), adopted(T + 10, T + 150, 1)),
+            (Some(T + 10), Some(T + 150), Some(1))
+        );
+        assert_eq!(
+            merge_evidence(None, Some(T + 100), None, adopted(T + 200, T + 100, 4)),
+            (Some(T + 200), Some(T + 100), Some(4))
+        );
     }
 }
