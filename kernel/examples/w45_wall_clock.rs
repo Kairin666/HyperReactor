@@ -5,6 +5,7 @@
 //! It prints one W45ROUND line per assembled round and one W45WALL summary
 //! line per (fps, format group). Missing/aborted rounds are printed as they
 //! happen; the tool never lowers the requested FPS or hides a failure.
+//! The last 300 ms let outstanding work settle without starting extra rounds.
 //!
 //! cargo run --offline --release --all-features --example w45_wall_clock -- \
 //!   --rounds 12 --lead-us 30000 --delay-us 15000 --window-ms 200 --period-ms 400
@@ -288,15 +289,15 @@ impl Default for Options {
     }
 }
 
-fn trigger_config(period_ms: u64, window_ms: u64, fps: f64, formats: &[&str]) -> TriggerConfig {
+fn trigger_config(options: &Options, fps: f64, formats: &[&str]) -> TriggerConfig {
     let mut config = TriggerConfig::default();
     config.source.kind = SourceKind::Periodic;
     config.source.first_ms = Some(1_000);
-    config.source.period_ms = Some(period_ms);
+    config.source.period_ms = Some(options.period_ms);
     config.limits.budget.rpm_class = RpmClass::Reserved;
-    // Recurring model rounds need auto renewal; max_fires None keeps the
-    // periodic Trigger firing for the whole wall-clock run.
-    config.limits.max_fires = None;
+    // Cap work at the source. Filtering the results would still let short
+    // periods add extra rounds while the final samples settle.
+    config.limits.max_fires = Some(options.rounds);
     config.lifecycle.renew_mode = RenewMode::Auto;
     config.limits.expires_at_us = Some(u64::MAX / 2);
     config.target.kind = TargetKind::Llm;
@@ -309,7 +310,7 @@ fn trigger_config(period_ms: u64, window_ms: u64, fps: f64, formats: &[&str]) ->
     config.capture.feeds = vec![ContractFeed {
         id: 1,
         window: FeedWindow {
-            preroll_ms: Some(window_ms),
+            preroll_ms: Some(options.window_ms),
             fps: Some(fps),
             ..FeedWindow::default()
         },
@@ -319,6 +320,17 @@ fn trigger_config(period_ms: u64, window_ms: u64, fps: f64, formats: &[&str]) ->
     config.schedule.max_inflight = Some(1);
     config.context.follow = false;
     config
+}
+
+#[test]
+fn short_periods_cannot_add_rounds_during_settlement() {
+    for rounds in [1, 3, 12] {
+        let options = Options { rounds, period_ms: 100, ..Options::default() };
+        let config = trigger_config(&options, 10.0, &["raw"]);
+        assert_eq!(config.source.period_ms, Some(100));
+        assert_eq!(config.limits.max_fires, Some(rounds));
+        assert!(hyperreactor_kernel::contract::validate(&config).is_ok());
+    }
 }
 
 fn number_arg(args: &mut impl Iterator<Item = String>, name: &str) -> u64 {
@@ -392,7 +404,7 @@ fn main() {
             deps.clock = clock.clone();
             deps.output = Arc::new(RecordingOutput::new());
             let mut host = Host::new(config, deps);
-            let trigger = trigger_config(options.period_ms, options.window_ms, fps, formats);
+            let trigger = trigger_config(&options, fps, formats);
             host.register(0, Ring::Reactor, Rights::ALL, Arc::new(trigger), clock.now_us())
                 .expect("the periodic wall-clock Trigger registers");
             for _ in 0..2_000 {
