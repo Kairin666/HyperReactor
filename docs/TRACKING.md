@@ -226,6 +226,10 @@ pub trait Predictor: Send {
 
 ## 3. 绑定生命周期与隔离
 
+宿主发布每帧时，按命名空间、对象和代次查找候选，在对应位置核对原图标。只有图标匹配且从上次实测位置可达，才更新模板的实测记录。候选列表本身不能推进位置或延长遮挡窗口。默认算法自动重绑同一对象和显式新建绑定都遵守 `speed_px_s` 与 `max_gap_us`。超时后，同一身份需等场景或视图重置、重新采样后才能再次绑定。
+
+切换算法时先检查当前帧是否有实测结果、候选位置、签发权限和时限，再由新算法在这张图上独立核对图标。即使上一算法已经停用，只要新算法可用且证据有效，仍能建立新绑定。实际点击必须经过图像测量和设备预约时的再次核对。
+
 - vision producer 仍主动按 config 绑定每个 `tools.vision.tracks[]` 名字，但只用 `tracking.default` 的有效算法实例化：TrackRef 保存 chosen(name,version) 与工厂对应 live token；`TrackRef::algorithm()` 可读；`vision.track_bound` 事件含 `algorithm:{name,version}` 与 `materialized`。默认算法被禁用/未注册时不回退 last_position，而是跳过绑定并记 reason。
 - 显式选择其它算法时，宿主从 vision producer 保存的 host-private 模板（最近授权帧、图标补丁、身份源、中心、固定策略）惰性实例化**新 binding**；`ToolState` 用 (binding name, algorithm name, version) 保存独立 TrackRef，原 primary/其它算法引用不变（“切换仅影响新绑定”）。`{"name":"go","algorithm":"kalman_v1"}` 与 `{"name":"go","algorithm":"constant_velocity"}` 各自有 tracker，可同时存在；再次选择同算法复用它的 live binding。没有模板/未绑定对应算法时明确拒绝（`binding_algorithm_mismatch`/no_track_binding），不静默换 last_position。
 - 每个新 tracker 用 `Tracker::start_with_prediction_check`：先要求 Predictor 对初始帧的预测非 None 且与实测中心距离 ≤ 宿主 `max_error_px`；恶意越界预测器在绑定前被否决（`target_not_visible`，零设备动作、无绑定）。持续 observe 仍由原 Tracker 的可达范围/身份/运动门/预测误差检查决定；预测器只能否决已通过身份/物理边界检查的候选，绝不产生提交坐标。实际点击坐标始终是最近确认的实测候选中心（`_recheck` 仍在提交前复核）。
