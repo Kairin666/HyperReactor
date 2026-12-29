@@ -193,9 +193,14 @@ Before the deadline, every plain call and signal from an evidence-bearing turn c
 the same minima through every Target kind: Program, Function and Kernel builtin children
 receive the caller's earliest evidence anchor, absolute action deadline and issued
 generation before `dispatch_turn` starts, and Macro or LLM turns retain and relay those
-values instead of laundering or overwriting them. Macro's program, signal, effect and
-model steps check the inherited deadline and current scene generation before kernel
-delivery, any device effect or starting external inference. A pending Macro model step
+values instead of laundering or overwriting them. Macro's program, signal and model
+steps check the inherited deadline and current scene generation before kernel delivery
+or starting external inference, as do its new physical effect steps before a device
+effect. Output-only Macro effects (`speak`/`display`/`announce`/`capture`) and explicit
+`key_up`/`button_up` cleanup are exempt from that new evidence refusal only: existing
+ticket, rights, scope, time and kernel/receipt checks still decide them, so a key held
+before a scene move can still be explicitly released. This cleanup exemption is not
+permission for a new physical action. A pending Macro model step
 is checked again before admission actually starts its transport; inference already sent
 is not retracted. Its model tool events are ignored and only text returns to the runner,
 so later physical steps still face these gates. LLM assembly takes minima of its own

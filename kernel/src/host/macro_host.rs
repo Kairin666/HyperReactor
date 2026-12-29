@@ -2949,11 +2949,20 @@ impl StepHost for MacroStepHost<'_> {
                 detail: "the macro invocation was cancelled before the effect".to_owned(),
             });
         }
-        // Scene-bound inherited evidence fences a Macro device effect just as
-        // it fences its program/signal relays. Refuse before ticket/rights/scope
-        // work or macro_effect opens a local tools round. A caller with no
-        // frame evidence (even one whose validity window elapsed) is unchanged.
-        if self.caller.has_frame_evidence()
+        // Scene-bound inherited evidence fences a new Macro physical effect
+        // just as it fences its program/signal relays. Output-only delivery
+        // (speak/display/announce/capture) and explicit key_up/button_up
+        // release are cleanup, not fresh authority for a physical action: skip
+        // only this new evidence refusal so the existing ticket, rights, scope,
+        // time and kernel/receipt checks below settle them as before. Kernel
+        // expiry/enqueue and the model effect_intent gate use the same cleanup
+        // classes. A caller with no frame evidence keeps its prior path too.
+        let cleanup = matches!(
+            request.op.as_str(),
+            "speak" | "display" | "announce" | "capture" | "key_up" | "button_up"
+        );
+        if !cleanup
+            && self.caller.has_frame_evidence()
             && !self.host.turn_frame_evidence_live(&self.caller, self.now)
         {
             return Err(StepError::Rejected {

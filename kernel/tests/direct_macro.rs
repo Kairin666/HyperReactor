@@ -130,6 +130,7 @@ fn direct_only_without_model(id: u64, version: Option<u64>, renew_mode: &str, ma
 struct Rig {
     host: Host,
     device: Arc<RecordingDevice>,
+    output: Arc<RecordingOutput>,
     transport: ScriptedTransport,
     handles: HashMap<String, Handle>,
     now: u64,
@@ -156,7 +157,7 @@ impl Rig {
         let output = Arc::new(RecordingOutput::new());
         let transport = ScriptedTransport::new(scripts);
         let mut deps = HostDeps::new(device.clone());
-        deps.output = output;
+        deps.output = output.clone();
         deps.model = if with_model { Some(Arc::new(transport.clone())) } else { None };
         deps.programs = programs;
         deps.clock = Arc::new(ManualClock::new(NOW));
@@ -164,6 +165,7 @@ impl Rig {
         let mut rig = Self {
             host,
             device,
+            output,
             transport,
             handles: HashMap::new(),
             now: NOW,
@@ -2861,4 +2863,316 @@ fn inherited_evidence_macro_model_step_after_scene_move_is_refused_before_reques
     assert!(rig.transport.requests().is_empty(), "no external inference request leaves the host for the stale inherited Macro model step");
     assert!(rig.host.llm_rounds().is_empty(), "no model round was opened by the rejected Macro step");
     assert!(log.lock().unwrap().iter().any(|line| line.as_str() == "wait:release"), "the pre-move first step really ran and returned before the rejected model step");
+}
+
+#[test]
+fn inherited_macro_cleanup_releases_held_input_after_scene_move() {
+    use hyperreactor_kernel::{
+        adapter::{self, DeviceMessage, DeviceRequest, MouseButton, ReleaseRequest},
+        contract::config::ExternalSpec,
+        media::frame::StoredFrame,
+        roi::Roi,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    // Both explicit lifts supported by the Macro parser must skip only the new
+    // inherited-evidence refusal. A key_up is a normal Act, button_up uses the
+    // adapter Release request; whichever was held in G1 must really be lifted
+    // after the G2 move, without a host fallback release keeping the key down.
+    for (down, up, text, hold_op) in [
+        ("hold_key", "key_up", "Shift", ActOp::HoldKey),
+        ("hold_button", "button_up", "left", ActOp::HoldButton),
+    ] {
+        let gate = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let limits = ProgramLimits {
+            concurrency: NonZeroUsize::MAX,
+            pending_per_trigger: NonZeroUsize::new(128).unwrap(),
+            default: ProgramPolicy::Ordered,
+            rights: Rights::ALL,
+        };
+        let mut programs = ProgramRegistry::new();
+        let parent_log = log.clone();
+        let parent = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+            if ctx.latest_frame().is_none() { return Err("the G1 Program could not read the fresh latest frame".to_owned()); }
+            parent_log.lock().unwrap().push("parent:read-g1".to_owned());
+            let delivered = ctx.signal("relay-release-cleanup", json!({"go": true})).map_err(|error| format!("{error:?}"))?;
+            parent_log.lock().unwrap().push(format!("parent:signal:{delivered}"));
+            Ok(())
+        });
+        programs.install(ProgramSpec::new(76, limits.clone()).entry(EntrySpec {
+            name: "run".to_owned(), access: Access::Concurrent(NonZeroUsize::new(4).unwrap()), default: ProgramPolicy::Parallel, rights: Rights::ALL, body: Body::Thread(parent),
+        }));
+        let wait_log = log.clone();
+        let wait_gate = gate.clone();
+        let waiter = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+            wait_log.lock().unwrap().push("wait:enter".to_owned());
+            while !wait_gate.load(Ordering::SeqCst) && !ctx.cancelled() { std::thread::sleep(Duration::from_millis(1)); }
+            wait_log.lock().unwrap().push("wait:release".to_owned());
+            ctx.reply(json!({"released": true}));
+            Ok(())
+        });
+        programs.install(ProgramSpec::new(78, limits).entry(EntrySpec {
+            name: "hold".to_owned(), access: Access::Concurrent(NonZeroUsize::new(4).unwrap()), default: ProgramPolicy::Parallel, rights: Rights::ALL, body: Body::Thread(waiter),
+        }));
+
+        let mut macro_json = direct_trigger(Some(0), 36, None, "unused-release-cleanup", "auto", 20, all_rights());
+        macro_json["source"] = json!({"kind": "signal", "signal": {"name": "relay-release-cleanup"}});
+        let config = host_config(vec![macro_json]);
+        let mut rig = Rig::start_with_programs(&config, vec![], programs);
+        let macro_handle = rig.handle("T1");
+        let def = macro_def(
+            "36", 1, json!([]), "bool",
+            json!([
+                {"id": "down", "after": [], "rights": ["hid"], "body": {"kind": "effect", "op": down, "args": {"text": text}, "resources": ["hid"], "high_risk": true}},
+                {"id": "suspend", "after": ["down"], "rights": ["run", "signal"], "body": {"kind": "program", "program": "78", "function": "hold", "args": []}},
+                {"id": "lift", "after": ["suspend"], "rights": ["hid"], "body": {"kind": "effect", "op": up, "args": {"text": text}, "resources": ["hid"], "high_risk": true}},
+                {"id": "ret", "after": ["lift"], "rights": [], "body": {"kind": "return", "value": true}}
+            ]),
+            json!(["run", "signal", "hid"]),
+            json!({"actions": [down, up], "resources": ["hid"], "max_effects": 2, "allow_high_risk": true}),
+        );
+        publish(&mut rig, &def, &[macro_handle]);
+        let mut parent_cfg = TriggerConfig::default();
+        parent_cfg.source.kind = SourceKind::External;
+        parent_cfg.source.external = Some(ExternalSpec { channel: "go".to_owned() });
+        parent_cfg.target.kind = TargetKind::Program;
+        parent_cfg.target.program = Some(ProgramRef { id: 76, version: None, function: "run".to_owned() });
+        parent_cfg.limits.max_fires = Some(20);
+        parent_cfg.limits.expires_at_us = Some(LATE);
+        parent_cfg.lifecycle.renew_mode = RenewMode::Auto;
+        rig.register_manual("Parent", 1, Ring::Reactor, Rights::ALL, parent_cfg);
+        let mut wait_cfg = TriggerConfig::default();
+        wait_cfg.source.kind = SourceKind::Signal;
+        wait_cfg.source.signal = Some(SignalSpec { name: "*".to_owned() });
+        wait_cfg.source.call_only = Some(true);
+        wait_cfg.target.kind = TargetKind::Program;
+        wait_cfg.target.program = Some(ProgramRef { id: 78, version: None, function: "hold".to_owned() });
+        wait_cfg.limits.max_fires = Some(20);
+        wait_cfg.limits.expires_at_us = Some(LATE);
+        wait_cfg.lifecycle.renew_mode = RenewMode::Auto;
+        rig.register_manual("Wait", 2, Ring::Reactor, Rights::ALL, wait_cfg);
+
+        let captured_us = rig.now;
+        let deadline = captured_us + 1_000 * MS;
+        let old_gen = rig.host.scene().generation;
+        let old_epoch = rig.host.scene().epoch;
+        let fresh = Arc::new(StoredFrame {
+            id: 1, width: 32, height: 32, pixels: vec![29; 32 * 32 * 4], encoded: false,
+            captured_us, sequence: 1, scene: old_epoch, geometry: Roi::new(0, 0, 32, 32).unwrap(),
+        });
+        rig.host.frames().publish_in_scene(fresh, old_gen);
+        assert_eq!(rig.start_delivery("go"), 1, "the G1-reading Parent starts");
+        let wall = Instant::now() + Duration::from_secs(20);
+        while !rig.acts().iter().any(|act| act.op == hold_op)
+            || !log.lock().unwrap().iter().any(|line| line.as_str() == "wait:enter")
+        {
+            assert!(Instant::now() < wall, "the inherited-evidence Macro did not apply {down} before {up}: {:?}", rig.acts());
+            assert!(rig.now < deadline, "the hold and its first-step receipt must settle before the inherited deadline");
+            rig.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(rig.now < deadline);
+        assert_eq!(rig.acts().iter().filter(|act| act.op == hold_op).count(), 1, "the hold reached the real device once");
+        assert!(rig.device.requests().iter().all(|(_, request, _)| !matches!(request, DeviceRequest::Release(_))), "no release before the explicit lift");
+        assert!(rig.events("input.released").is_empty());
+
+        rig.device.push(DeviceMessage::Event(adapter::Event {
+            kind: adapter::EventKind::Scene, epoch: Some(old_epoch + 1), revision: Some(2),
+            data: json!({"type": "event", "kind": "scene", "url": "https://example.com/cleanup-after-g1"}),
+        }));
+        let wall = Instant::now() + Duration::from_secs(20);
+        while rig.host.scene().generation == old_gen {
+            assert!(Instant::now() < wall, "the host did not observe G2 while the held input awaited explicit cleanup");
+            assert!(rig.now < deadline, "G2 must be observed before the inherited time deadline");
+            rig.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(rig.host.scene().generation, old_gen + 1);
+        assert!(rig.now < deadline, "the {up} step is evaluated after G2 but before D");
+        assert!(rig.device.requests().iter().all(|(_, request, _)| !matches!(request, DeviceRequest::Release(_))), "G2 alone must not lift the held input");
+        gate.store(true, Ordering::SeqCst);
+        let wall = Instant::now() + Duration::from_secs(20);
+        while rig.events("macro.finished").len() < 1 {
+            assert!(Instant::now() < wall, "the inherited Macro did not settle its explicit {up} cleanup");
+            rig.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let finished = rig.events("macro.finished");
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].data["kind"], "returned", "the explicit {up} cleanup was not refused as stale: {}", finished[0].data);
+        assert!(!finished[0].data.to_string().contains("stale_frame_evidence"), "cleanup skips only the new evidence refusal: {}", finished[0].data);
+        assert_eq!(finished[0].data["derived_effect_ledger"]["queued"], 2, "hold and explicit lift both entered the real local effect lane");
+        assert_eq!(finished[0].data["derived_effect_ledger"]["applied"], 2, "the explicit lift received a real applied receipt");
+        assert!(rig.events("intent.refused").is_empty(), "{:?}", rig.events("intent.refused"));
+        assert!(rig.events_of(EventKind::EffectRejected).is_empty(), "no kernel stale/rejected terminal for the cleanup");
+        let requests = rig.device.requests();
+        let releases: Vec<ReleaseRequest> = requests.into_iter().filter_map(|(_, request, _)| match request { DeviceRequest::Release(release) => Some(release), _ => None }).collect();
+        if up == "key_up" {
+            assert_eq!(rig.acts().iter().map(|act| act.op).collect::<Vec<_>>(), vec![ActOp::HoldKey, ActOp::KeyUp], "the real KeyUp act reaches the device after hold_key");
+            assert!(releases.is_empty(), "an applied explicit key_up needs no host fallback release");
+        } else {
+            assert_eq!(rig.acts().iter().map(|act| act.op).collect::<Vec<_>>(), vec![ActOp::HoldButton], "hold_button was the only Act; button_up uses the adapter release request");
+            assert_eq!(releases, vec![ReleaseRequest::buttons(&[MouseButton::Left])], "the real explicit button_up release reaches the adapter once");
+        }
+        assert!(rig.events("input.released").is_empty(), "only the explicit cleanup lifted the input; no host cleanup fallback was needed");
+        let settled_requests = rig.device.requests().len();
+        for _ in 0..8 { rig.step(); std::thread::sleep(Duration::from_millis(1)); }
+        assert_eq!(rig.device.requests().len(), settled_requests, "no delayed fallback release after the applied explicit lift");
+        assert!(rig.events("input.released").is_empty());
+        rig.host.shutdown();
+    }
+}
+
+#[test]
+fn inherited_macro_output_cleanup_after_scene_move_is_not_refused() {
+    use hyperreactor_kernel::{
+        adapter::{self, DeviceMessage, DeviceRequest},
+        contract::config::ExternalSpec,
+        media::frame::StoredFrame,
+        roi::Roi,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    for op in ["speak", "display", "announce", "capture"] {
+        let payload = "cleanup after G2";
+        let (step_rights, resources, args, expected_spoken, expected_displayed) = match op {
+            "speak" => (json!(["tts"]), json!(["voice"]), json!({"text": payload}), vec![payload.to_owned()], Vec::<String>::new()),
+            "display" => (json!(["hud"]), json!(["hud"]), json!({"text": payload}), Vec::<String>::new(), vec![payload.to_owned()]),
+            "announce" => (json!(["tts", "hud"]), json!(["voice", "hud"]), json!({"text": payload}), vec![payload.to_owned()], vec![payload.to_owned()]),
+            "capture" => (json!(["view"]), json!(["view"]), json!({}), Vec::<String>::new(), Vec::<String>::new()),
+            _ => unreachable!("listed output cleanup op"),
+        };
+        let gate = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let limits = ProgramLimits {
+            concurrency: NonZeroUsize::MAX,
+            pending_per_trigger: NonZeroUsize::new(128).unwrap(),
+            default: ProgramPolicy::Ordered,
+            rights: Rights::ALL,
+        };
+        let mut programs = ProgramRegistry::new();
+        let parent_log = log.clone();
+        let parent = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+            if ctx.latest_frame().is_none() { return Err("the G1 Program could not read the fresh latest frame".to_owned()); }
+            parent_log.lock().unwrap().push("parent:read-g1".to_owned());
+            let delivered = ctx.signal("relay-output-cleanup", json!({"go": true})).map_err(|error| format!("{error:?}"))?;
+            parent_log.lock().unwrap().push(format!("parent:signal:{delivered}"));
+            Ok(())
+        });
+        programs.install(ProgramSpec::new(76, limits.clone()).entry(EntrySpec {
+            name: "run".to_owned(), access: Access::Concurrent(NonZeroUsize::new(4).unwrap()), default: ProgramPolicy::Parallel, rights: Rights::ALL, body: Body::Thread(parent),
+        }));
+        let wait_log = log.clone();
+        let wait_gate = gate.clone();
+        let waiter = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
+            wait_log.lock().unwrap().push("wait:enter".to_owned());
+            while !wait_gate.load(Ordering::SeqCst) && !ctx.cancelled() { std::thread::sleep(Duration::from_millis(1)); }
+            wait_log.lock().unwrap().push("wait:release".to_owned());
+            ctx.reply(json!({"released": true}));
+            Ok(())
+        });
+        programs.install(ProgramSpec::new(78, limits).entry(EntrySpec {
+            name: "hold".to_owned(), access: Access::Concurrent(NonZeroUsize::new(4).unwrap()), default: ProgramPolicy::Parallel, rights: Rights::ALL, body: Body::Thread(waiter),
+        }));
+
+        let mut macro_json = direct_trigger(Some(0), 37, None, "unused-output-cleanup", "auto", 20, all_rights());
+        macro_json["source"] = json!({"kind": "signal", "signal": {"name": "relay-output-cleanup"}});
+        let config = host_config(vec![macro_json]);
+        let mut rig = Rig::start_with_programs(&config, vec![], programs);
+        let macro_handle = rig.handle("T1");
+        let def = macro_def(
+            "37", 1, json!([]), "bool",
+            json!([
+                {"id": "suspend", "after": [], "rights": ["run", "signal"], "body": {"kind": "program", "program": "78", "function": "hold", "args": []}},
+                {"id": "emit", "after": ["suspend"], "rights": step_rights, "body": {"kind": "effect", "op": op, "args": args, "resources": resources.clone(), "high_risk": false}},
+                {"id": "ret", "after": ["emit"], "rights": [], "body": {"kind": "return", "value": true}}
+            ]),
+            json!(["run", "signal", "tts", "hud", "view"]),
+            json!({"actions": [op], "resources": resources, "max_effects": 1, "allow_high_risk": false}),
+        );
+        publish(&mut rig, &def, &[macro_handle]);
+        let mut parent_cfg = TriggerConfig::default();
+        parent_cfg.source.kind = SourceKind::External;
+        parent_cfg.source.external = Some(ExternalSpec { channel: "go".to_owned() });
+        parent_cfg.target.kind = TargetKind::Program;
+        parent_cfg.target.program = Some(ProgramRef { id: 76, version: None, function: "run".to_owned() });
+        parent_cfg.limits.max_fires = Some(20);
+        parent_cfg.limits.expires_at_us = Some(LATE);
+        parent_cfg.lifecycle.renew_mode = RenewMode::Auto;
+        rig.register_manual("Parent", 1, Ring::Reactor, Rights::ALL, parent_cfg);
+        let mut wait_cfg = TriggerConfig::default();
+        wait_cfg.source.kind = SourceKind::Signal;
+        wait_cfg.source.signal = Some(SignalSpec { name: "*".to_owned() });
+        wait_cfg.source.call_only = Some(true);
+        wait_cfg.target.kind = TargetKind::Program;
+        wait_cfg.target.program = Some(ProgramRef { id: 78, version: None, function: "hold".to_owned() });
+        wait_cfg.limits.max_fires = Some(20);
+        wait_cfg.limits.expires_at_us = Some(LATE);
+        wait_cfg.lifecycle.renew_mode = RenewMode::Auto;
+        rig.register_manual("Wait", 2, Ring::Reactor, Rights::ALL, wait_cfg);
+
+        let captured_us = rig.now;
+        let deadline = captured_us + 1_000 * MS;
+        let old_gen = rig.host.scene().generation;
+        let old_epoch = rig.host.scene().epoch;
+        let fresh = Arc::new(StoredFrame {
+            id: 1, width: 32, height: 32, pixels: vec![31; 32 * 32 * 4], encoded: false,
+            captured_us, sequence: 1, scene: old_epoch, geometry: Roi::new(0, 0, 32, 32).unwrap(),
+        });
+        rig.host.frames().publish_in_scene(fresh, old_gen);
+        let captures_before = rig.device.requests().iter().filter(|(_, request, _)| matches!(request, DeviceRequest::Capture(_))).count();
+        assert_eq!(rig.start_delivery("go"), 1, "the G1-reading Parent starts");
+        let wall = Instant::now() + Duration::from_secs(20);
+        while !log.lock().unwrap().iter().any(|line| line.as_str() == "wait:enter") {
+            assert!(Instant::now() < wall, "the inherited Macro did not reach its pre-move hold step before {op}");
+            assert!(rig.now < deadline);
+            rig.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(rig.now < deadline);
+        assert!(rig.events_of(EventKind::EffectQueued).is_empty(), "no output cleanup was emitted in G1");
+        assert!(rig.output.spoken().is_empty() && rig.output.displayed().is_empty());
+        assert!(rig.acts().is_empty());
+
+        rig.device.push(DeviceMessage::Event(adapter::Event {
+            kind: adapter::EventKind::Scene, epoch: Some(old_epoch + 1), revision: Some(2),
+            data: json!({"type": "event", "kind": "scene", "url": "https://example.com/output-after-g1"}),
+        }));
+        let wall = Instant::now() + Duration::from_secs(20);
+        while rig.host.scene().generation == old_gen {
+            assert!(Instant::now() < wall);
+            assert!(rig.now < deadline, "G2 must be observed before the inherited deadline");
+            rig.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(rig.host.scene().generation, old_gen + 1);
+        assert!(rig.now < deadline, "the {op} cleanup step is evaluated after G2 but before D");
+        gate.store(true, Ordering::SeqCst);
+        let wall = Instant::now() + Duration::from_secs(20);
+        while rig.events("macro.finished").len() < 1 {
+            assert!(Instant::now() < wall, "the inherited Macro did not settle its {op} output cleanup");
+            rig.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let finished = rig.events("macro.finished");
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].data["kind"], "returned", "the {op} output cleanup was not refused as stale: {}", finished[0].data);
+        assert!(!finished[0].data.to_string().contains("stale_frame_evidence"), "{op} retains its existing checks: {}", finished[0].data);
+        assert_eq!(finished[0].data["derived_effect_ledger"]["queued"], 1);
+        assert_eq!(finished[0].data["derived_effect_ledger"]["applied"], 1, "the real {op} cleanup reached its applied receipt");
+        assert!(rig.events("intent.refused").is_empty(), "{:?}", rig.events("intent.refused"));
+        assert!(rig.events_of(EventKind::EffectRejected).is_empty());
+        assert!(rig.events_of(EventKind::EffectQueued).iter().any(|event| event.data["op"] == json!(op)), "the Macro cleanup queued its real effect stream");
+        assert_eq!(rig.output.spoken(), expected_spoken, "{op} real host sink receipt");
+        assert_eq!(rig.output.displayed(), expected_displayed, "{op} real host sink receipt");
+        assert!(rig.acts().is_empty(), "output cleanup never became a physical HID act");
+        if op == "capture" {
+            let captures_after = rig.device.requests().iter().filter(|(_, request, _)| matches!(request, DeviceRequest::Capture(_))).count();
+            assert!(captures_after > captures_before, "capture cleanup reached a real adapter capture request");
+        }
+        rig.host.shutdown();
+    }
 }
