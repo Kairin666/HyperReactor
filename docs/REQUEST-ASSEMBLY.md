@@ -259,3 +259,20 @@ if let Some(result) = ticket.try_take() { /* 交给传输层 */ }
 测试：`kernel/tests/host_llm.rs` 末尾 `request_cache_shadow_*` 覆盖多轮 Functions 的 builds→hits 与 bytes+budget 全等（开/关影子在归一化 clock 后请求相同，clock 每轮不同）、Compact 指令轮不缓存不改输出、poison 后 mismatch→清缓存→下一轮恢复 matches 且权威请求正常发送、两个 reader 首批 `hits==0` 随后只复用自身、带 `pinned` 历史图在 provider 规范化后仍 matches、整项字符串历史（含 `#[cfg(feature = "sqlite")]` 下 `history::Archive::edit_as` 实产形态）matches、未声明工具策略的 `ManualTransport` 判 ineligible。`kernel/tests/request_cache.rs` 新增整项字符串 content 的增量/全量/naive/宿主 token 对照（及 sqlite 下 `edit_as` 形态）。`kernel/tests/transport.rs::sends_tools_reports_the_real_transport_policy_and_unknown_as_none` 直接覆盖 `ModelTransport::sends_tools` 默认 `None`、内置 `HttpTransport` 实际 true/false、`ScriptedTransport` 的 `Some(true)`、`ModelRouter` 委托实际 route transport 以及未声明 transport/未选路由为 `None`。
 
 未做/风险：尚无快路径（候选字节不交给传输层，无性能收益）；HTTP 默认走 shared-dispatch，目前整轮判 ineligible，真实 HTTP 轮覆盖还需先表示槽位/URL 等价；`request_cache` 的 suffix 线格式不支持 detail/annotations/audio/instructions，要覆盖需扩展 `SuffixBlock`/布局并重跑字节等价测试；开启影子会在已见存活历史/工具目录上保留序列化的额外副本，属验证期成本。标签：完整测试证据仍需 Rust 测试窗。
+
+### 10.1 用相同输入对比两种上下文策略
+
+在仓库根目录运行[宿主回归测试](../kernel/tests/host_llm.rs)。两组都从空锚点开始，使用相同的脚本回复，无需模型密钥。
+
+```sh
+cargo test --locked --manifest-path kernel/Cargo.toml --test host_llm request_cache_shadow_distinguishes_fixed_and_edited_prefixes_without_rewriting_history -- --exact
+```
+
+测试去掉请求里的动态时钟行后，逐项核对第二次发给传输层的输入。
+
+| 上下文策略 | 第二次请求中的消息，按发送顺序排列 |
+| --- | --- |
+| `follow=false` | 本轮提问 |
+| `follow=true`，`edit=[{"Keep":1},{"Edit":[1,"short summary"]}]` | 首轮提问、`short summary`、本轮提问 |
+
+第二轮提交后，两组按首轮原始节点 ID 回读归档，均应保留首轮提问和原答复 `first reply`。两组都复用了本地缓存片段。脚本首轮明确报告缓存 token 数为零，`round.committed` 的 `cache_receipt` 为 `true`、`cache_hit_tokens` 为 `0`。第二轮没有用量回执，这两个字段分别为 `false` 和 `null`。

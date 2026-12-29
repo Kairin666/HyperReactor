@@ -7844,6 +7844,99 @@ fn request_cache_shadow_matches_authoritative_wire_bytes_and_budget_across_round
     );
 }
 
+#[cfg(feature = "sqlite")]
+#[test]
+fn request_cache_shadow_distinguishes_fixed_and_edited_prefixes_without_rewriting_history() {
+    use hyperreactor_kernel::contract::config::EditOp;
+
+    let prompt = json!({
+        "role": "user", "content": [{"type": "input_text", "text": "look at the screen"}]
+    });
+    let reply = json!({
+        "role": "assistant", "content": [{"type": "output_text", "text": "first reply"}]
+    });
+    let summary = json!({"role": "user", "content": "short summary"});
+
+    // Start at the same empty anchor. One policy always forks there, the
+    // other keeps the first prompt and replaces only its reply for round two.
+    for follow in [false, true] {
+        let mut fixture = Fixture::new(vec![
+            vec![
+                text("first reply"),
+                Step::Event(TransportEvent::Completed {
+                    usage: Some(json!({"input_tokens_details": {"cached_tokens": 0}})),
+                }),
+            ],
+            vec![text("second reply"), completed()],
+        ]);
+        fixture.host.enable_request_cache_shadow(true);
+        let mut config = model(Protocol::Functions);
+        config.input.tools.tail.clear();
+        config.lifecycle.renew_mode = RenewMode::Auto;
+        config.context.follow = follow;
+        if follow {
+            config.context.edit = vec![EditOp::Keep(1), EditOp::Edit(1, "short summary".into())];
+        }
+        let handle = fixture.register(0, Ring::Reactor, config);
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        fixture.settle();
+        let archive = fixture.host.archive();
+        assert!(archive.await_writes(Duration::from_secs(5)));
+        let first_head = archive.head(Some(handle)).expect("first archived head");
+        let first_commit = if follow {
+            archive
+                .node(first_head)
+                .unwrap()
+                .expect("edited node")
+                .edited_from
+                .expect("source of the edit")
+        } else {
+            first_head
+        };
+
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        fixture.settle();
+        let requests = shadow_without_clock(fixture.transport.requests());
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].input, std::slice::from_ref(&prompt));
+        let expected = if follow {
+            vec![prompt.clone(), summary.clone(), prompt.clone()]
+        } else {
+            vec![prompt.clone()]
+        };
+        assert_eq!(requests[1].input, expected, "follow={follow}");
+
+        // Read the first commit by id after the head moves to another branch.
+        let archive = fixture.host.archive();
+        assert!(archive.await_writes(Duration::from_secs(5)));
+        let second_head = archive.head(Some(handle)).expect("second archived head");
+        assert_ne!(second_head, first_head);
+        let original = archive.prefix(first_commit).unwrap();
+        assert_eq!(original.items().collect::<Vec<_>>(), [&prompt, &reply]);
+
+        let stats = fixture.host.request_cache_shadow_stats();
+        assert_eq!((stats.eligible, stats.matches), (2, 2), "{stats:?}");
+        assert_eq!(
+            (stats.mismatches, stats.errors, stats.ineligible),
+            (0, 0, 0),
+            "{stats:?}"
+        );
+        assert!(stats.hits > 0, "local segment reuse: {stats:?}");
+
+        // A reported zero and an absent provider receipt are different,
+        // regardless of the local segment hits above.
+        let commits = fixture.events(&EventKind::RoundCommitted);
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].data["cache_receipt"], true);
+        assert_eq!(commits[0].data["cache_hit_tokens"], 0);
+        assert_eq!(commits[1].data["cache_receipt"], false);
+        assert_eq!(
+            commits[1].data.get("cache_hit_tokens"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+}
+
 #[test]
 fn request_cache_shadow_skips_protocol_instructions_without_changing_output() {
     let (baseline, off) = shadow_drive_protocol(Protocol::Compact, false, 2);
