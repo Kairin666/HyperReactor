@@ -679,6 +679,19 @@ async function candidates(msg) {
 
 // ---------------------------------------------------------------- capture
 
+// Playwright takes a whole CSS span. Extend it only when the centre of
+// the last captured pixel still maps short of the last requested CSS pixel.
+// At subunit DPR, some CSS pixels have no centre, so keep device-grid coverage.
+function captureSpan(start, span, limit, originDev, k) {
+  const far = start + span;
+  if (k === 1 || far === limit) return span;
+  const end = originDev + roundHalfUp(span * k);
+  const short = k < 1
+    ? end < Math.ceil(far * k - 0.5)
+    : Math.floor((end - 0.5) / k) < far - 1;
+  return short ? span + 1 : span;
+}
+
 async function capture(msg) {
   await syncScene();
   const epoch = scene.epoch;
@@ -704,25 +717,11 @@ async function capture(msg) {
   // size stays whole CSS pixels. At k = 1 nothing moves.
   const k = scale === "device" ? scene.viewport.dpr : 1;
   const originDev = { x: roundHalfUp(clip.x * k), y: roundHalfUp(clip.y * k) };
-  let cssWidth = clip.width;
-  let cssHeight = clip.height;
-  if (k !== 1) {
-    // One more CSS pixel when the far edge would otherwise stop short of
-    // the last device pixel that represents a CSS pixel of the roi.
-    const farX = (clip.x + clip.width) * k;
-    const farY = (clip.y + clip.height) * k;
-    if (clip.x + clip.width < scene.viewport.w && originDev.x + roundHalfUp(cssWidth * k) < Math.ceil(farX - 0.5)) {
-      cssWidth += 1;
-    }
-    if (clip.y + clip.height < scene.viewport.h && originDev.y + roundHalfUp(cssHeight * k) < Math.ceil(farY - 0.5)) {
-      cssHeight += 1;
-    }
-  }
   const aligned = {
     x: k === 1 || originDev.x === 0 ? clip.x : (originDev.x - 0.25) / k,
     y: k === 1 || originDev.y === 0 ? clip.y : (originDev.y - 0.25) / k,
-    width: cssWidth,
-    height: cssHeight,
+    width: captureSpan(clip.x, clip.width, scene.viewport.w, originDev.x, k),
+    height: captureSpan(clip.y, clip.height, scene.viewport.h, originDev.y, k),
   };
   const shot = { type: format, clip: aligned, scale, caret };
   if (format === "jpeg") shot.quality = quality;
