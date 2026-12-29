@@ -155,7 +155,7 @@ cargo test --offline --locked --all-features --manifest-path kernel/Cargo.toml -
 - `uncertain` 包括派发前的保守记录（`device_request`）和等待设备回执的动作（`device_effect`）。候选可能因资源冲突、依赖或守卫未通过而未发出。重启不重放动作，已经发生的物理效果不能回滚。轮次归属与设备所有权分别记录，详见 [OBSERVABILITY.md](OBSERVABILITY.md)。
 - `interrupted`：在途模型/模型请求等被中断的工作；同样报告一次，不把旧模型请求重放。`pending.dispatches` 中仍有 live 粒度的描述符会覆盖对应的粗粒度描述符；恢复报告不是设备收据。
 
-**组合崩溃窗口（真实子进程硬杀）。** 两个重叠轮次（模型轮、Program 轮或宏调用）与真实设备动作并存时，恢复只读 durable 文件且不重放；十二个回归分别核对：
+**组合崩溃窗口（真实子进程硬杀）。** 两个重叠轮次（模型轮、Program 轮或宏调用）与真实设备动作并存时，恢复只读 durable 文件且不重放；十三个回归分别核对：
 
 - winner 的点击已 Applied 且归档分支已提交、迟到轮只有 Pending 设备票据：winner 前缀保留，迟到轮的 Pending 收据恢复为 `uncertain` 并保留原 `action_id`/票据/轮次/归属（`kernel/tests/recovery_process/combined_winner_late.rs`）。
 - winner 的点击已 Applied 且归档分支已提交、迟到轮也已 Applied 但模型流未结束且未 abort 时被硬杀：两条收据都保持 `Applied`，`uncertain` 为空，`interrupted` 仅报告一条迟到 `model_request`（`kernel/tests/recovery_process/combined_late_applied.rs`）。
@@ -169,6 +169,7 @@ cargo test --offline --locked --all-features --manifest-path kernel/Cargo.toml -
 - winner 模型轮已提交、迟到轮是第二个模型 Trigger 的轮次且其 `press_then_wait` 宏的点击已 `Applied`、宏自身停在等待中的模型步骤时硬杀：两条收据都保持 `Applied` 并保留归属与 invocation id，`interrupted` 仅一条 `macro_model_step`（`macro_id`/版本/epoch 保留、归属第二个 Trigger），`abandoned` 与 `uncertain` 为空（粒度描述符覆盖粗粒度宏调用，不重复报告），宏定义与 use 授权随检查点恢复，winner 前缀保留；恢复后新交付分别产生新的模型点击与新的宏点击（`kernel/tests/recovery_process/combined_macro_applied.rs`）。
 - winner 模型轮已提交、迟到模型 Trigger 的轮次模型流已完成并调用 `press_twice` 宏，宏第一个点击已 `Applied`、第二个仍被适配器持有为 Pending 时硬杀：三条收据保留并各自保留归属/轮次/效果编号/invocation/票据（winner `Applied`、宏第一个 `Applied`、宏第二个恢复为 `Uncertain` 且共享同一 invocation id），`interrupted` 仅一条粗粒度 `model_round`、`abandoned` 仅一条 `macro_invocation`（`press_twice` v1）、`uncertain` 仅一条 `device_effect`（只对应仍 Pending 的第二个动作），三项均归属第二个 Trigger，宏定义与 use 授权随检查点恢复，winner 前缀保留；恢复后新交付产生新的模型点击与两个新的宏点击（`kernel/tests/recovery_process/combined_macro_partial.rs`）。
 - winner 模型轮已提交、迟到 Program 轮有两个动作且第一个被设备 `Rejected`、第二个仍被适配器持有为 Pending 时硬杀：三条收据保留并各自保留归属/轮次/效果编号/票据（winner `Applied`、Program 第一个 `Rejected`、Program 第二个恢复为 `Uncertain`），`abandoned` 仅一条 `program_request`，`uncertain` 仅一条 `device_effect`（只对应仍 Pending 的第二个动作，已 `Rejected` 的终态不转为不确定），`interrupted` 为空，winner 前缀保留；恢复后新交付产生新的模型点击与两个新的 Program 点击（`kernel/tests/recovery_process/combined_program_rejected.rs`）。
+- winner 已提交、迟到直接模型轮（同一 Trigger 的重叠轮次）在模型流仍未结束时发出两个自身点击，第一个已 `Applied`、第二个仍被适配器持有为 Pending 时硬杀：三条收据保留并各自保留归属/轮次/效果编号/票据（winner `Applied`、迟到轮第一个 `Applied`、第二个恢复为 `Uncertain`），`interrupted` 仅一条粒度 `model_request`（迟到轮仍打开），`uncertain` 仅一条 `device_effect`（只对应仍 Pending 的第二个动作），`abandoned` 为空，迟到输出不进入归档，winner 前缀保留；恢复后新交付产生新的模型请求与新的点击（`kernel/tests/recovery_process/combined_model_partial.rs`）。
 
 这些窗口都断言恢复后 Trigger 为 paused、显式 resume 不发出动作或模型请求、新模型交付只携带 winner 已提交前缀、新动作分配比旧 lineage 更大的 `action_id.session`；不模拟操作系统掉电或磁盘损坏。
 

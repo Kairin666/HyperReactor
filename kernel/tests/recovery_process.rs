@@ -366,3 +366,5 @@ mod combined_program_partial;
 mod combined_macro_partial;
 #[path = "recovery_process/combined_program_rejected.rs"]
 mod combined_program_rejected;
+#[path = "recovery_process/combined_model_partial.rs"]
+mod combined_model_partial;
