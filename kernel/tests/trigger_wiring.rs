@@ -976,6 +976,195 @@ fn context_edit_applies_to_the_next_request_and_leaves_the_committed_branch_unch
 }
 
 #[test]
+fn edit_and_append_context_policies_diverge_on_the_next_request_while_the_earlier_branch_stays_readable() {
+    let done = Step::Event(TransportEvent::Completed { usage: None });
+    let three_rounds = || {
+        ScriptedTransport::new(vec![
+            vec![
+                Step::Event(TransportEvent::TextDelta("first-output".to_owned())),
+                done.clone(),
+            ],
+            vec![
+                Step::Event(TransportEvent::TextDelta("second-output".to_owned())),
+                done.clone(),
+            ],
+            vec![
+                Step::Event(TransportEvent::TextDelta("third-output".to_owned())),
+                done.clone(),
+            ],
+        ])
+    };
+    let edit_transport = three_rounds();
+    let mut edit_trigger = external_trigger("go", json!({"rpm_class": "shared"}));
+    edit_trigger["context"] = json!({
+        "follow": true,
+        "edit": [{"Edit": [1, "summary of earlier context"]}]
+    });
+    let (mut edit_host, edit_handles) = boot(
+        json!({"model": model_section(), "triggers": [edit_trigger]}),
+        Arc::new(edit_transport.clone()),
+    );
+    let append_transport = three_rounds();
+    let mut append_trigger = external_trigger("go", json!({"rpm_class": "shared"}));
+    append_trigger["context"] = json!({"follow": true});
+    let (mut append_host, _append_handles) = boot(
+        json!({"model": model_section(), "triggers": [append_trigger]}),
+        Arc::new(append_transport.clone()),
+    );
+
+    let mut edit_now = NOW;
+    let mut append_now = NOW;
+    run_round(&mut edit_host, "go", &mut edit_now);
+    edit_now += 10_000;
+    #[cfg(feature = "sqlite")]
+    let archived_first = {
+        assert!(
+            edit_host.archive().await_writes(Duration::from_millis(1_000)),
+            "the first commit is visible before the edit derives from it"
+        );
+        let edited_head = edit_host
+            .archive()
+            .head(Some(edit_handles[0]))
+            .expect("the first commit and its derived edit node");
+        let archive = edit_host.harness_mut().archive_mut().expect("the harness reads the same archive");
+        let first_node = archive
+            .node(edited_head)
+            .unwrap()
+            .expect("edit node record")
+            .edited_from
+            .expect("the context edit derives from the round-1 commit node");
+        let items: Vec<String> = archive
+            .load(first_node)
+            .unwrap()
+            .items()
+            .map(|item| item.to_string())
+            .collect();
+        assert!(
+            items.iter().any(|item| item.contains("look at the screen go")),
+            "the first committed node holds the original prompt: {items:?}"
+        );
+        assert!(
+            items.iter().any(|item| item.contains("first-output")),
+            "the first committed node holds the round-1 output: {items:?}"
+        );
+        assert!(
+            !items.iter().any(|item| item.contains("summary of earlier context")),
+            "the original node was not edited in place: {items:?}"
+        );
+        let parent = archive.node(first_node).unwrap().expect("node record").parent;
+        (first_node, items, parent)
+    };
+    run_round(&mut append_host, "go", &mut append_now);
+    append_now += 10_000;
+    for _ in 0..2 {
+        run_round(&mut edit_host, "go", &mut edit_now);
+        edit_now += 10_000;
+        run_round(&mut append_host, "go", &mut append_now);
+        append_now += 10_000;
+    }
+
+    let edit_requests = edit_transport.requests();
+    let append_requests = append_transport.requests();
+    assert_eq!(
+        (edit_requests.len(), append_requests.len()),
+        (3, 3),
+        "three scripted rounds per policy"
+    );
+    assert_eq!(
+        edit_requests[0].input, append_requests[0].input,
+        "both policies start from the same prefix"
+    );
+    let summary = json!({"role": "user", "content": "summary of earlier context"});
+    // The outbound timing suffix is recomputed each round, so compare the
+    // committed history item from round 2 onward rather than round 1's suffix.
+    let append_first = append_requests[1].input[0].clone();
+    assert_ne!(append_first, summary);
+    assert!(
+        append_first.to_string().contains("look at the screen go"),
+        "the append policy keeps the original prompt: {append_first}"
+    );
+    for round in 0..3 {
+        assert_eq!(
+            edit_requests[round].input.len(),
+            append_requests[round].input.len(),
+            "the edit replaces one item with one message, round {round}"
+        );
+    }
+    for round in 1..3 {
+        assert_eq!(
+            edit_requests[round].input[0], summary,
+            "the edit policy starts round {round} from the summary"
+        );
+        assert_eq!(
+            append_requests[round].input[0], append_first,
+            "the append policy keeps the original first item in round {round}"
+        );
+        let edit_text = serde_json::to_string(&edit_requests[round].input).unwrap();
+        let append_text = serde_json::to_string(&append_requests[round].input).unwrap();
+        let previous = if round == 1 { "first-output" } else { "second-output" };
+        assert!(
+            edit_text.contains(previous),
+            "the edit policy keeps the previous commit's output in round {round}: {edit_text}"
+        );
+        assert!(
+            append_text.contains(previous),
+            "the append policy keeps the previous commit's output in round {round}: {append_text}"
+        );
+        assert!(
+            !append_text.contains("summary of earlier context"),
+            "the append policy never introduces the edit summary"
+        );
+    }
+    assert!(
+        edit_host
+            .bus()
+            .snapshot(0)
+            .iter()
+            .all(|event| event.kind != EventKind::Other("context.edit.refused".to_owned())),
+        "the edit was accepted in each round"
+    );
+
+    #[cfg(feature = "sqlite")]
+    {
+        let (first_node, first_items, first_parent) = archived_first;
+        assert!(
+            edit_host.archive().await_writes(Duration::from_millis(1_000)),
+            "the later commits and edits are visible"
+        );
+        let latest = edit_host
+            .archive()
+            .head(Some(edit_handles[0]))
+            .expect("the latest node");
+        assert_ne!(latest, first_node, "the edit policy descended into later nodes");
+        let latest_branch = edit_host.archive().branch_root(latest).unwrap();
+        let first_branch = edit_host.archive().branch_root(first_node).unwrap();
+        let archive = edit_host.harness_mut().archive_mut().expect("the harness reads the same archive");
+        let after: Vec<String> = archive
+            .load(first_node)
+            .unwrap()
+            .items()
+            .map(|item| item.to_string())
+            .collect();
+        assert_eq!(after, first_items, "the earlier committed node is unchanged after the edits");
+        assert_eq!(
+            archive.node(first_node).unwrap().expect("node record").parent,
+            first_parent,
+            "the earlier node's parent is unchanged"
+        );
+        assert!(
+            !archive.chain(latest).unwrap().contains(&first_node),
+            "the edited branch does not descend from or rewrite the earlier archive branch"
+        );
+        assert_ne!(
+            latest_branch, first_branch,
+            "the edit policy and the earlier committed node live on different branches"
+        );
+    }
+    edit_host.shutdown();
+    append_host.shutdown();
+}
+
+#[test]
 fn a_context_edit_that_runs_past_the_prefix_is_reported_and_does_not_change_it() {
     let transport = scripted();
     let mut trigger = external_trigger("go", json!({"rpm_class": "shared"}));
