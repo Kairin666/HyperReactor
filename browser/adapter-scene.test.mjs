@@ -153,6 +153,142 @@ function isolatedWorld(cdp, notify) {
   return { world, listeners, messages };
 }
 
+async function fieldFixture(t) {
+  const { cdp, page, reload, request, signal, wire } = await fixture(t);
+  const { world, listeners } = isolatedWorld(cdp, signal);
+  cdp.read = world.__hrReadScene;
+  const field = new EventEmitter();
+  field.addEventListener = field.on;
+  field.removeEventListener = field.off;
+  Object.assign(field, { value: "abc", selectionStart: 0, selectionEnd: 3 });
+  let tick = 0;
+  function key(key, target = field, extra = {}) {
+    world.document.activeElement = target;
+    const event = { isTrusted: true, target, key, timeStamp: ++tick, ...extra };
+    listeners.keydown(event);
+    target.emit("keydown", event);
+  }
+  const element = {
+    evaluate: async () => ({ connected: true, visible: true, hit: true, fillable: true, px: 20, py: 20 }),
+    evaluateHandle: async fn => {
+      const result = runInNewContext("(" + fn + ")(field)", { document: world.document, field, setTimeout, clearTimeout });
+      return { evaluate: async read => read(result), dispose: async () => {} };
+    },
+    dispose: async () => {},
+  };
+  page.evaluateHandle = async () => ({
+    evaluate: async () => [{ object_id: 1, kind: "field", x: 0, y: 0, w: 40, h: 40 }],
+    getProperties: async () => new Map([["0", { asElement: () => element }]]),
+    dispose: async () => {},
+  });
+  const { epoch } = await request("scene");
+  assert.equal((await request("candidates")).items[0].object_id, 1);
+  const act = (text = "") => request("act", { op: "fill", object_id: 1, text, epoch });
+  return { act, element, field, key, reload, request, wire };
+}
+
+test("clearing suppresses only the selected field's own Delete during a successful fill", async t => {
+  const { act, element, field, key, reload, wire } = await fieldFixture(t);
+  async function fill(action, text = "", expected = "applied") {
+    element.fill = async value => { assert.equal(value, text); action(); };
+    assert.equal((await act(text)).status, expected);
+    assert.equal(field.listenerCount("keydown"), 0);
+    key("Delete");
+    const inputs = wire.splice(0).filter(m => m.kind === "user_input");
+    assert.ok(inputs.every(m => !("clearStamp" in m)));
+    return inputs.map(m => m.key);
+  }
+  // Playwright selects the text and uses keyboard.press("Delete") for empty text.
+  assert.deepEqual(await fill(() => key("Delete")), ["Delete"]);
+  assert.deepEqual(await fill(() => {}), ["Delete"]);
+  assert.deepEqual(await fill(() => key("Delete"), "abc"), ["Delete", "Delete"]);
+  const other = Object.assign(new EventEmitter(), { value: "abc", selectionStart: 0, selectionEnd: 3 });
+  assert.deepEqual(await fill(() => key("Delete", other)), ["Delete", "Delete"]);
+  assert.deepEqual(await fill(() => key("Delete", field, { ctrlKey: true })), ["Delete", "Delete"]);
+  field.selectionEnd = 1;
+  assert.deepEqual(await fill(() => key("Delete")), ["Delete", "Delete"]);
+  field.selectionEnd = 3;
+  assert.deepEqual(await fill(() => { key("a"); key("Delete"); }), ["a", "Delete"]);
+  assert.deepEqual(await fill(() => { key("Delete"); key("Delete"); }), ["Delete", "Delete", "Delete"]);
+  assert.deepEqual(await fill(() => { throw new Error("field detached"); }, "", "uncertain"), ["Delete"]);
+  assert.deepEqual(await fill(() => { key("Delete"); throw new Error("timeout"); }, "", "uncertain"), ["Delete", "Delete"]);
+  const watch = element.evaluateHandle;
+  element.evaluateHandle = async () => { throw new Error("observer unavailable"); };
+  assert.deepEqual(await fill(() => key("Delete")), ["Delete", "Delete"]);
+  element.evaluateHandle = watch;
+  assert.deepEqual(await fill(() => { reload(); key("Delete"); }), ["Delete", "Delete"]);
+});
+
+test("late or unanswered clear checks cannot stall acts or take the next clear's input", async t => {
+  const { act, element, field, key, request, wire } = await fieldFixture(t);
+  const install = Promise.withResolvers();
+  const confirm = Promise.withResolvers();
+  const late = Promise.withResolvers();
+  const base = element.evaluateHandle;
+  const never = new Promise(() => {});
+  let watches = 0, disposed = 0;
+  element.evaluateHandle = async fn => {
+    const watch = await base(fn);
+    const index = ++watches;
+    if (index === 1) await install.promise;
+    return {
+      evaluate: async read => {
+        if (index === 2) await confirm.promise;
+        if (index === 3) await late.promise;
+        if (index > 3) return never;
+        return watch.evaluate(read);
+      },
+      dispose: async () => { disposed++; return never; },
+    };
+  };
+  element.fill = async value => { if (!value) key("Delete"); };
+  const reports = () => wire.filter(m => m.kind === "user_input" || m.type === "act").map(m => m.key ?? m.status);
+  assert.equal(await act(), undefined);
+  t.mock.timers.tick(100);
+  await settle();
+  assert.deepEqual(reports(), ["Delete", "applied"]);
+  assert.equal(await act(), undefined);
+  install.resolve();
+  await settle();
+  assert.equal(disposed, 1);
+  assert.deepEqual(reports(), ["Delete", "applied"]);
+  confirm.resolve();
+  await settle();
+  assert.deepEqual(reports(), ["Delete", "applied", "applied"]);
+  wire.length = 0;
+  assert.equal(await act(), undefined);
+  assert.equal(await act("next"), undefined);
+  assert.equal((await request("release")).type, "release");
+  t.mock.timers.tick(100);
+  await settle();
+  assert.deepEqual(reports(), ["Delete", "applied", "applied"]);
+  assert.equal(disposed, 3);
+  assert.equal(field.listenerCount("keydown"), 0);
+  wire.length = 0;
+  assert.equal(await act(), undefined);
+  late.resolve();
+  await settle();
+  assert.deepEqual(reports(), []);
+  await request("estop");
+  assert.deepEqual(reports(), ["Delete", "applied"]);
+});
+
+test("a lost cleanup cannot keep a field listener alive, even with no key", async t => {
+  const { act, element, field, key } = await fieldFixture(t);
+  const base = element.evaluateHandle;
+  element.evaluateHandle = async fn => ({
+    ...await base(fn), evaluate: async () => { throw new Error("cleanup failed"); },
+  });
+  element.fill = async () => key("Delete");
+  assert.equal((await act()).status, "applied");
+  assert.equal(field.listenerCount("keydown"), 0);
+  element.fill = async () => {};
+  assert.equal((await act()).status, "applied");
+  assert.equal(field.listenerCount("keydown"), 1);
+  t.mock.timers.tick(1500);
+  assert.equal(field.listenerCount("keydown"), 0);
+});
+
 test("the isolated script samples the URL at both input and scene observation", async t => {
   const { cdp } = await fixture(t);
   const { world, listeners, messages } = isolatedWorld(cdp);

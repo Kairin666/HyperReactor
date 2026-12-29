@@ -70,6 +70,7 @@ const DRAG_MAX_STEPS = 24;
 // How long a closing browser is given to leave by itself.
 const BROWSER_CLOSE_MS = 1000;
 const SCENE_READ_MS = 2500;
+const CLEAR_WATCH_MS = 100;
 const MAX_PENDING_INPUTS = 64;
 
 // Runs in the page before its own scripts, in every document of the main
@@ -150,6 +151,9 @@ const INIT_SCRIPT = `(() => {
     signal("user_input", {
       input,
       key: event.key ?? null,
+      clearStamp: input === "keydown" && event.key === "Delete" && !event.repeat && !event.isComposing &&
+        !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey &&
+        event.target === document.activeElement ? event.timeStamp : undefined,
       button: event.button ?? null,
       x: event.clientX ?? null,
       y: event.clientY ?? null,
@@ -1023,18 +1027,18 @@ async function movePointer(x, y, options) {
   position.y = y;
 }
 
-// An optional return trip must not hold the completed move's receipt
-// indefinitely when a scene read stalls. A late read never moves the mouse.
-async function verifyRestore() {
-  checkpoint();
+// Optional evidence must not hold the device queue or outlive an emergency stop.
+async function optionalRead(promise, timeoutMs) {
   const signal = stopController.signal;
+  const result = promise.catch(() => null);
+  if (signal.aborted) return null;
   let timer, stop;
   try {
     return await Promise.race([
-      syncScene().then(() => true, () => false),
+      result,
       new Promise(resolve => {
-        stop = () => resolve(false);
-        timer = setTimeout(stop, SCENE_READ_MS);
+        stop = () => resolve(null);
+        timer = setTimeout(stop, timeoutMs);
         signal.addEventListener("abort", stop, { once: true });
       }),
     ]);
@@ -1042,6 +1046,11 @@ async function verifyRestore() {
     clearTimeout(timer);
     signal.removeEventListener("abort", stop);
   }
+}
+
+function verifyRestore() {
+  checkpoint();
+  return optionalRead(syncScene().then(() => true), SCENE_READ_MS);
 }
 
 // Everything held goes up at once. Callers enter through releaseAll below,
@@ -1110,6 +1119,49 @@ function ownEvents(op, count) {
     default:
       return 0;
   }
+}
+
+// Playwright clears a text field by selecting all and pressing Delete. A count
+// would consume unrelated input if no key arrived. Corroborate the isolated
+// event with the same event on this exact candidate, never just its position.
+let clearing = null;
+async function watchClear(element) {
+  const pending = element.evaluateHandle(field => {
+    let stamp;
+    const stop = () => {
+      clearTimeout(timer);
+      field.removeEventListener("keydown", observe, true);
+      return stamp;
+    };
+    const observe = event => {
+      if (!event.isTrusted || event.target !== field || event.key !== "Delete") return;
+      stop();
+      if (field.selectionStart === 0 && field.selectionEnd === field.value.length) stamp = event.timeStamp;
+    };
+    // Also detach when the page survives but the control channel is gone.
+    const timer = setTimeout(stop, 1500);
+    field.addEventListener("keydown", observe, true);
+    return stop;
+  }).catch(() => null);
+  const watch = await optionalRead(pending, CLEAR_WATCH_MS);
+  if (!watch) pending.then(late => { if (late) stopWatchingClear(late); });
+  return watch;
+}
+
+function finishClear(stamp) {
+  const clear = clearing;
+  clearing = null;
+  if (clear?.key && clear.key.stamp !== stamp && !pendingDocument &&
+      clear.context === isolatedContext && clear.epoch === scene.epoch) {
+    reportInput(clear.key.payload, clear.key.url, clear.key.layout);
+  }
+}
+
+async function stopWatchingClear(watch) {
+  // Late cleanup owns only its handle, never a subsequent act's input.
+  const stamp = await optionalRead(watch.evaluate(stop => stop()), CLEAR_WATCH_MS);
+  watch.dispose().catch(() => {});
+  return stamp;
 }
 
 // Resolves and validates the target of an act without touching the device.
@@ -1457,6 +1509,7 @@ async function runAct(job) {
   // Set once the page holds a count of this act's own input events.
   let armed = false;
   let applied = false;
+  let clearWatch;
   let started = nowNs();
   try {
     if (stopped) return writeAct(id, "rejected", "estop", `the device is stopped: ${stopReason}`, started, started);
@@ -1490,6 +1543,7 @@ async function runAct(job) {
       throw error;
     }
     armed = true;
+    if (plan.op === "fill" && plan.text === "") clearWatch = await watchClear(plan.element);
     // Resolving the target took a round trip. The scene is read again, so
     // that a change up to here is caught before the first device step.
     await syncScene();
@@ -1506,10 +1560,18 @@ async function runAct(job) {
       return writeAct(id, "rejected", "estop", `the device is stopped: ${stopReason}`, started, started);
     }
     started = nowNs();
+    if (clearWatch) clearing = { context: isolatedContext, epoch: scene.epoch };
     await execute(plan, began);
     applied = true;
-    return writeAct(id, "applied", null, plan.notes.join("; "), started, nowNs());
+    const finished = nowNs();
+    if (clearWatch) {
+      if (clearing) clearing.closed = true;
+      finishClear(await stopWatchingClear(clearWatch));
+      clearWatch = null;
+    }
+    return writeAct(id, "applied", null, plan.notes.join("; "), started, finished);
   } catch (error) {
+    if (clearWatch) finishClear();
     const finished = nowNs();
     if (error instanceof Interrupted) {
       await releaseAll();
@@ -1526,6 +1588,7 @@ async function runAct(job) {
     // A failure after the first device step leaves the effect unknown.
     return writeAct(id, began.value ? "uncertain" : "rejected", "internal", message, started, finished);
   } finally {
+    if (clearWatch) stopWatchingClear(clearWatch);
     // An act that did not run leaves no count of its own input behind.
     if (armed && !applied) await resetOwn();
     job.state = "done";
@@ -1597,6 +1660,7 @@ async function estop(reason) {
     stopped = true;
     stopReason = reason;
     stopController.abort();
+    finishClear();
     const at = nowNs();
     for (const job of [...acts.values()]) {
       if (job.state !== "queued") continue;
@@ -1767,9 +1831,23 @@ function onSignal(kind, payload, url, layout) {
       emitEvent({ kind: "mutation" });
       break;
     }
-    case "user_input":
+    case "user_input": {
+      // Keep at most one provisional event. Preserve both on overlap, in
+      // arrival order. Never let a pending clear follow a new document.
+      if (clearing?.key) finishClear();
+      if (payload.key === "Delete") {
+        const stamp = payload.clearStamp;
+        delete payload.clearStamp;
+        if (Number.isFinite(stamp) && clearing && !clearing.closed && !pendingDocument &&
+            clearing.context === isolatedContext && clearing.epoch === scene.epoch &&
+            url === scene.url && layout === inputLayout && layout === observedLayout) {
+          clearing.key = { stamp, payload, url, layout };
+          break;
+        }
+      }
       reportInput(payload, url, layout);
       break;
+    }
     default:
       break;
   }
