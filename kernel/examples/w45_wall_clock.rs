@@ -43,6 +43,8 @@ use std::{
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
+const FIRST_MS: u64 = 1_000;
+const SETTLE_MS: u64 = 300;
 
 struct Pending {
     ticket: Ticket,
@@ -292,7 +294,7 @@ impl Default for Options {
 fn trigger_config(options: &Options, fps: f64, formats: &[&str]) -> TriggerConfig {
     let mut config = TriggerConfig::default();
     config.source.kind = SourceKind::Periodic;
-    config.source.first_ms = Some(1_000);
+    config.source.first_ms = Some(FIRST_MS);
     config.source.period_ms = Some(options.period_ms);
     config.limits.budget.rpm_class = RpmClass::Reserved;
     // Cap work at the source. Filtering the results would still let short
@@ -333,50 +335,141 @@ fn short_periods_cannot_add_rounds_during_settlement() {
     }
 }
 
-fn number_arg(args: &mut impl Iterator<Item = String>, name: &str) -> u64 {
+fn number_arg<T: std::str::FromStr>(args: &mut impl Iterator<Item = String>, name: &str) -> Result<T, String> {
     args.next()
-        .unwrap_or_else(|| panic!("{name} needs a value"))
+        .ok_or_else(|| format!("{name} needs a value"))?
         .parse()
-        .unwrap_or_else(|_| panic!("{name} needs a number"))
+        .map_err(|_| format!("{name} needs an in-range unsigned integer"))
 }
 
-fn parse_options() -> Options {
+fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(Options, Duration), String> {
     let mut options = Options::default();
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--rounds" => options.rounds = number_arg(&mut args, "--rounds") as u32,
-            "--lead-us" => options.lead_us = number_arg(&mut args, "--lead-us"),
-            "--delay-us" => options.delay_us = number_arg(&mut args, "--delay-us"),
-            "--window-ms" => options.window_ms = number_arg(&mut args, "--window-ms"),
-            "--period-ms" => options.period_ms = number_arg(&mut args, "--period-ms"),
+            "--rounds" => options.rounds = number_arg(&mut args, &arg)?,
+            "--lead-us" => options.lead_us = number_arg(&mut args, &arg)?,
+            "--delay-us" => options.delay_us = number_arg(&mut args, &arg)?,
+            "--window-ms" => options.window_ms = number_arg(&mut args, &arg)?,
+            "--period-ms" => options.period_ms = number_arg(&mut args, &arg)?,
             "--fps" => {
                 options.fps = args
                     .next()
-                    .expect("--fps needs a comma list")
+                    .ok_or("--fps needs a comma list")?
                     .split(',')
-                    .map(|value| value.parse::<f64>().expect("fps number"))
-                    .collect();
+                    .map(|value| {
+                        value
+                            .parse::<f64>()
+                            .map_err(|_| format!("invalid --fps value {value:?}"))
+                    })
+                    .collect::<Result<_, _>>()?;
             }
             "--modes" => {
-                let text = args.next().expect("--modes needs a comma list");
+                let text = args.next().ok_or("--modes needs a comma list")?;
                 options.modes = text
                     .split(',')
                     .map(|name| match name {
-                        "raw" => ("deterministic_raw", vec!["raw"]),
-                        "raw+flow" => ("real_encoder_raw_flow", vec!["raw", "flow"]),
-                        other => panic!("unknown mode {other}"),
+                        "raw" => Ok(("deterministic_raw", vec!["raw"])),
+                        "raw+flow" => Ok(("real_encoder_raw_flow", vec!["raw", "flow"])),
+                        other => Err(format!("unknown mode {other:?}")),
                     })
-                    .collect();
+                    .collect::<Result<_, _>>()?;
             }
-            other => panic!("unknown argument {other}"),
+            other => return Err(format!("unknown argument {other}")),
         }
     }
-    options
+
+    // Validate every requested combination before starting the first one.
+    for (_, formats) in &options.modes {
+        for &fps in &options.fps {
+            let config = trigger_config(&options, fps, formats);
+            hyperreactor_kernel::contract::validate(&config).map_err(|errors| {
+                errors
+                    .iter()
+                    .map(|error| format!("{}: {}", error.path, error.message))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })?;
+        }
+    }
+    // The host clock uses microseconds. Refuse times that would saturate it
+    // or wrap the wall-clock run length before conversion to a Duration.
+    let max_ms = u64::MAX / 1_000;
+    if options.period_ms > max_ms || options.window_ms > max_ms {
+        return Err("period and window must fit the host clock".into());
+    }
+    let intervals = options.rounds.checked_sub(1).ok_or("--rounds must be positive")?;
+    let run_ms = u64::from(intervals)
+        .checked_mul(options.period_ms)
+        .and_then(|ms| ms.checked_add(FIRST_MS + SETTLE_MS))
+        .filter(|ms| *ms <= max_ms)
+        .ok_or("the requested run exceeds the host clock")?;
+    Ok((options, Duration::from_millis(run_ms)))
+}
+
+#[test]
+fn wall_clock_options_preserve_defaults_and_exact_intervals() {
+    let (defaults, time) = parse_options(std::iter::empty()).unwrap();
+    assert_eq!(defaults.rounds, 12);
+    assert_eq!(time, Duration::from_millis(5_700));
+    let (options, time) = parse_options(
+        [
+            "--rounds",
+            "3",
+            "--period-ms",
+            "100",
+            "--delay-us",
+            "0",
+            "--lead-us",
+            "0",
+            "--fps",
+            "0.1,120",
+            "--modes",
+            "raw+flow,raw",
+        ]
+        .into_iter()
+        .map(String::from),
+    )
+    .unwrap();
+    assert_eq!((options.rounds, options.delay_us, options.lead_us), (3, 0, 0));
+    assert_eq!(options.fps, [0.1, 120.0]);
+    assert_eq!(options.modes[0].1, ["raw", "flow"]);
+    assert_eq!(options.modes[1].1, ["raw"]);
+    assert_eq!(time, Duration::from_millis(1_500));
+}
+
+#[test]
+fn invalid_wall_clock_plans_fail_before_any_round() {
+    for (flag, value) in [
+        ("--rounds", "0"),
+        ("--rounds", "4294967297"),
+        ("--rounds", "-1"),
+        ("--period-ms", "0"),
+        ("--window-ms", "0"),
+        ("--delay-us", "-1"),
+        ("--fps", "10,NaN"),
+        ("--fps", "0"),
+        ("--fps", "121"),
+        ("--fps", "10,"),
+        ("--modes", "raw,unknown"),
+        ("--unknown", "10"),
+    ] {
+        assert!(
+            parse_options([flag, value].into_iter().map(String::from)).is_err(),
+            "{flag} {value}"
+        );
+    }
+    assert!(parse_options(["--lead-us"].into_iter().map(String::from)).is_err());
+    for period in ["4294967295", "10000000000000"] {
+        let args = ["--rounds", "4294967295", "--period-ms", period];
+        assert!(parse_options(args.into_iter().map(String::from)).is_err());
+    }
 }
 
 fn main() {
-    let options = parse_options();
+    let (options, run_for) = parse_options(std::env::args().skip(1)).unwrap_or_else(|error| {
+        eprintln!("w45_wall_clock: {error}");
+        std::process::exit(2);
+    });
     println!(
         "W45WALL_ENV width={WIDTH} height={HEIGHT} clock=MonotonicClock delay_us={} lead_us={} window_ms={} period_ms={} rounds={} logical_cpus={}",
         options.delay_us,
@@ -416,7 +509,6 @@ fn main() {
             }
             assert!(host.scene().observed, "the synthetic device reported its scene");
             let started_wall = Instant::now();
-            let run_for = Duration::from_millis(1_000 + u64::from(options.rounds.saturating_sub(1)) * options.period_ms + 300);
             // (deadline_us -> (observed_now_us, submitted_us, complete, missing))
             let mut prepared_seen: BTreeMap<u64, (u64, u64, bool, usize)> = BTreeMap::new();
             while started_wall.elapsed() < run_for {
