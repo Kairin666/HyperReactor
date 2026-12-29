@@ -32,3 +32,33 @@ test("trigger filters use current metadata only in raw mode and escape it", () =
   assert.doesNotMatch(render("patrol", true), /T4\.2/);
   assert.match(render("new", true), /T4\.2/);
 });
+
+test("frame rates use each feed's capture span and sum across feeds", () => {
+  // Capture events from kernel/tests/obs.rs::fixture, in microseconds.
+  const events = [
+    [1_100_000, "screen"],
+    [1_150_000, "cursor"],
+    [1_200_000, "screen"],
+    [1_300_000, "screen"],
+    [1_350_000, "cursor"],
+    [1_400_000, "screen"],
+    [1_500_000, "screen"],
+    [1_550_000, "cursor"],
+  ].map(([at_us, feed], index) => ({
+    kind: "frame.captured", seq: index + 1, at_us, data: { feed },
+  }));
+  const { frames } = panel.summary(panel.project(events), 0);
+  const rates = Object.fromEntries(frames.feeds.map(f => [f.feed, f.actual_fps]));
+  assert.deepEqual(rates, { screen: 10, cursor: 5 });
+  assert.equal(frames.actual_fps, 15);
+});
+
+test("a single capture or coincident captures contribute zero fps", () => {
+  const events = ["screen", "cursor", "cursor"].map((feed, index) => ({
+    kind: "frame.captured", seq: index + 1, at_us: 1_000_000, data: { feed },
+  }));
+  const { frames } = panel.summary(panel.project(events), 0);
+  assert.equal(frames.feeds.length, 2);
+  for (const feed of frames.feeds) assert.equal(feed.actual_fps, 0);
+  assert.equal(frames.actual_fps, 0);
+});
