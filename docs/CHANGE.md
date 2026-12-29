@@ -206,12 +206,21 @@ is not retracted. Its model tool events are ignored and only text returns to the
 so later physical steps still face these gates. LLM assembly takes minima of its own
 images and any inherited bounds; after merging it refreshes the caller twin used by model
 intents. An expired model `macro`/`define`/`publish` intent is refused with
-`stale_frame_evidence` before invocation or publication, and stale physical raw model
-effects (Functions/Compact/Symbols or selector) are refused before permission checks,
-dependency parking or kernel enqueue. Output-only delivery and explicit KeyUp cleanup
-keep their existing checks rather than acquiring this new refusal. A grandchild inherits through
-its own call or signal, taking minima only: it can neither revive an older ancestor's
-provenance nor extend it with a later frame. These new gates only apply to turns that
+`stale_frame_evidence` before invocation or publication. A plain physical raw model
+effect (Functions/Compact/Symbols) whose evidence generation has already moved is
+likewise refused with `stale_frame_evidence` in `effect_intent` before permission checks,
+dependency parking or kernel enqueue (and emits no `effect.queued`). By contrast, a
+plain raw effect that is only time-expired while its generation has not moved is not
+refused at intent time: it reaches the kernel/Tools queue, emits `effect.queued`, and is
+settled as `Stale` before dispatch/reserve, emitting `effect.rejected` with reason
+`stale before dispatch: the effect missed its freshness window` and preserving the
+round's `stale_actions`, timeline and ledger accounting; it never dispatches or acts.
+Selector effects (`Any`/`Track`) still take the complete live-evidence gate through
+`with_turn`, `tool_effect` and `start_call`, so an expired selector is refused before
+its call is created whether time or generation has expired. Output-only delivery and
+explicit KeyUp cleanup keep their existing checks rather than acquiring this new refusal.
+A grandchild inherits through its own call or signal, taking minima only:
+it can neither revive an older ancestor's provenance nor extend it with a later frame. These new gates only apply to turns that
 actually carry frame evidence; validity alone on an evidence-free LLM or Macro turn
 still follows its prior call/signal/effect path and is not labelled `stale_frame_evidence`.
 Evidence-free Programs and periodic RPC/model paths remain unchanged. A replacement of

@@ -469,14 +469,18 @@ fn effect_intent(
     effect: &Effect,
     now: u64,
 ) {
-    // Raw device effects from any model protocol (Functions tool chunks,
-    // Compact/Symbol deltas, including selectors) are outbound actions. The
-    // refreshed caller twin carries the model's own image evidence and any
-    // inherited minima/generation. If its scene generation has already moved,
-    // refuse before action allow-checks, dependency parking or kernel enqueue:
-    // the effect cannot enter a successor scene. A merely time-expired effect
-    // stays on the normal kernel path, which queues it and settles it as Stale
-    // with the round's rejection event and stale-action accounting. Output-only
+    // Plain raw device effects from model protocols (Functions tool chunks and
+    // Compact/Symbol deltas) are outbound actions. The refreshed caller twin
+    // carries the model's own image evidence and any inherited minima/generation.
+    // If its scene generation has already moved, refuse before action
+    // allow-checks, dependency parking or kernel enqueue: the effect cannot
+    // enter a successor scene. A plainly time-expired raw effect that reaches
+    // the kernel enqueue path below stays on the normal kernel path, which
+    // queues it and settles it as Stale with the round's rejection event and
+    // stale-action accounting. Selector effects instead leave through with_turn,
+    // tool_effect and start_call, whose live-evidence gate still refuses them
+    // before a call is created when time or generation has expired; model
+    // macro/define/publish calls keep that start_call gate too. Output-only
     // delivery and explicit KeyUp cleanup keep their own existing checks, as in
     // the kernel expiry rule; validity alone on an evidence-free model round
     // keeps its prior path.
