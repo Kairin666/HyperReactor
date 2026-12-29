@@ -125,6 +125,8 @@
 - `reincarnate Tn {json}`：同槽位产生下一代 `T<n>.<g+1>`，不得把 Ring 升到调用者之上，需要 `reincarnate` 权。旧代的轮次可以在途（发出命令的那一轮），返回时按 stale 结束；别的在途轮次会拒绝。什么都不继承，宿主需要重新给新代授权。
 - 续订需要内核 RENEW 位与 `renew` 授权两者。
 
+对宿主已接管的模型流，`stop Tn all` 和 `delete Tn` 会让 `Host::next_wake_us` 安排下一步。宿主请求取消该代的模型流、撤回未开始的设备动作，并按轮次释放持有的输入，无须等待模型结束。已开始的设备动作仍按真实回执结算，随后该轮报告 `round.aborted`。其他代和其他任务不受影响。单独撤销模型的 RUN 权限或执行 `stop Tn fire` 都不触发这条取消路径。在 `kernel` 目录运行 `cargo test --offline --locked --test trigger_wiring -- unloading_a_` 可复验确认轮、独立流和迟到回执。
+
 ### 2.5 回执形状
 
 `new` / `copy` / `reincarnate` 返回 id 字符串；`list` 返回数组；`get` 返回对象（另带旧字段 `text`、`ms`、`effort`、`paused`、`remaining`、`expires_us`、`rights`、`capabilities`，以及 `anchor` 与 `anchor_pending`：生效配置里记的锚点文本、等在途轮次排空的锚点文本，调用者读不到 `context.anchor` 时不出现；`anchor` 是配置文本，不说明绑定的前缀来自哪里）；`perms` 返回对象；`revoke <Tn> <caps>` 返回对象（`id` 与 `revoked`）；其余返回 `true`。错误映射：`Budget`→`Capacity`，`Ring` / `Permission` / `NotFound`→`Denied`，其余→`Invalid`；超长行→`TooLong`。节点锚点按同一张表：裁不到预算内是 `Capacity`，其余拒绝是 `Denied`（不泄露节点是否存在），写法不合法是 `Invalid`。
