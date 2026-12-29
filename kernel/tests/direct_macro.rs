@@ -2035,11 +2035,15 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
         roi::Roi,
         tools::Action,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
 
     let gate = Arc::new(AtomicBool::new(false));
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    // Worker progress is observed through atomics, never by polling the log
+    // mutex: the log is an assertion record, not a cross-thread wake-up.
+    let wait_entered = Arc::new(AtomicUsize::new(0));
+    let log_progress = Arc::new(AtomicUsize::new(0));
     let target_status = Arc::new(Mutex::new(Vec::<String>::new()));
     let limits = ProgramLimits {
         concurrency: NonZeroUsize::MAX,
@@ -2049,14 +2053,23 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
     };
     let mut programs = ProgramRegistry::new();
     let parent_log = log.clone();
+    let parent_progress = log_progress.clone();
     let parent = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
         if ctx.latest_frame().is_none() {
             return Err("the tainted Program could not read the fresh latest frame".to_owned());
         }
-        parent_log.lock().unwrap().push("parent:read".to_owned());
+        {
+            let mut record = parent_log.lock().unwrap();
+            record.push("parent:read".to_owned());
+            parent_progress.fetch_add(1, Ordering::SeqCst);
+        }
         let delivered = ctx.signal("relay-to-macro", json!({"go": true}))
             .map_err(|error| format!("{error:?}"))?;
-        parent_log.lock().unwrap().push(format!("parent:signal:{delivered}"));
+        {
+            let mut record = parent_log.lock().unwrap();
+            record.push(format!("parent:signal:{delivered}"));
+            parent_progress.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     });
     programs.install(ProgramSpec::new(70, limits.clone()).entry(EntrySpec {
@@ -2068,12 +2081,25 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
     }));
     let wait_log = log.clone();
     let wait_gate = gate.clone();
+    let waiter_progress = log_progress.clone();
+    let waiter_entered = wait_entered.clone();
     let waiter = Arc::new(move |ctx: &mut ProgramCtx| -> Result<(), String> {
-        wait_log.lock().unwrap().push("wait:enter".to_owned());
+        {
+            let mut record = wait_log.lock().unwrap();
+            record.push("wait:enter".to_owned());
+            // Publish while still holding the log guard. Seeing both entries
+            // guarantees the assertion log already contains both real worker holds.
+            waiter_progress.fetch_add(1, Ordering::SeqCst);
+            waiter_entered.fetch_add(1, Ordering::SeqCst);
+        }
         while !wait_gate.load(Ordering::SeqCst) && !ctx.cancelled() {
             std::thread::sleep(Duration::from_millis(1));
         }
-        wait_log.lock().unwrap().push(format!("wait:release:cancelled={}", ctx.cancelled()));
+        {
+            let mut record = wait_log.lock().unwrap();
+            record.push(format!("wait:release:cancelled={}", ctx.cancelled()));
+            waiter_progress.fetch_add(1, Ordering::SeqCst);
+        }
         ctx.reply(json!({"held": true}));
         Ok(())
     });
@@ -2194,146 +2220,30 @@ fn tainted_program_relays_through_macro_cannot_call_or_signal_after_deadline() {
     assert_eq!(rig.start_delivery("go"), 1, "the tainted Program starts");
     let deadline = captured_us + 1_000 * MS;
     let wall = Instant::now() + Duration::from_secs(20);
-    // W5-1 v21 read-only, bounded diagnostics for the serial relay stall. They
-    // do not change the Host stepping, injected clock, grace/sleeps or waits.
-    let diagnostic_initial_log = log.lock().unwrap().clone();
-    eprintln!(
-        "[w51-v21-relay] start rig_now={} host_now={} deadline={} captured_us={} wall_remaining_ms={} wait_enter={} log={:?}",
-        rig.now,
-        rig.host.now(),
-        deadline,
-        captured_us,
-        wall.saturating_duration_since(Instant::now()).as_millis(),
-        diagnostic_initial_log.iter().filter(|line| line.as_str() == "wait:enter").count(),
-        diagnostic_initial_log,
-    );
-    let diagnostic_started = Instant::now();
-    let mut diagnostic_tick = 0usize;
-    while log.lock().unwrap().iter().filter(|line| line.as_str() == "wait:enter").count() < 2 {
-        let diagnostic_before_now = rig.now;
+    while wait_entered.load(Ordering::SeqCst) < 2 {
         assert!(Instant::now() < wall, "both Macro first steps did not reach the holding Program");
         assert!(rig.now < deadline, "the first Macro relay must start before the inherited deadline");
-        let seen = log.lock().unwrap().len();
+        let seen = log_progress.load(Ordering::SeqCst);
         // Host pumps are needed to carry the parent's worker request into the
         // two Macro starts, so advance the injected clock one normal Rig tick.
         rig.step();
         // A tick woke real workers (parent read, signal fan-out, Pool long
-        // threads). Give them bounded real time to append their next log entry
+        // threads). Give them bounded real time to publish atomic progress
         // before consuming another millisecond of the inherited validity window.
         // The grace is part of the original wall budget and stops as soon as a
         // worker makes progress; OS scheduling alone must not race the deadline.
+        // Only atomics are polled here; the assertion log is locked after exit.
         let grace_until = (Instant::now() + Duration::from_millis(10)).min(wall);
-        let diagnostic_grace_started = Instant::now();
-        let mut diagnostic_grace_polls = 0usize;
-        let mut diagnostic_break = "unknown";
         loop {
-            diagnostic_grace_polls += 1;
-            let seen_now = log.lock().unwrap();
-            if seen_now.iter().filter(|line| line.as_str() == "wait:enter").count() >= 2 {
-                diagnostic_break = "wait_enter";
+            if wait_entered.load(Ordering::SeqCst) >= 2
+                || log_progress.load(Ordering::SeqCst) > seen
+                || Instant::now() >= grace_until
+            {
                 break;
             }
-            if seen_now.len() > seen {
-                diagnostic_break = "log_grew";
-                break;
-            }
-            if Instant::now() >= grace_until {
-                diagnostic_break = "timeout";
-                break;
-            }
-            drop(seen_now);
             std::thread::sleep(Duration::from_millis(1));
         }
-        diagnostic_tick += 1;
-        let diagnostic_after = Instant::now();
-        let diagnostic_wall_left = wall.saturating_duration_since(diagnostic_after);
-        let diagnostic_tail = rig.now.saturating_add(20 * MS) >= deadline;
-        let diagnostic_report = diagnostic_tick <= 20
-            || diagnostic_tick % 50 == 0
-            || diagnostic_tail
-            || diagnostic_wall_left <= Duration::from_millis(50);
-        if diagnostic_report {
-            let current_log = log.lock().unwrap().clone();
-            let wait_count = current_log.iter().filter(|line| line.as_str() == "wait:enter").count();
-            let all_events = rig.host.bus().snapshot(0);
-            let count_kind = |kind: EventKind| all_events.iter().filter(|event| event.kind == kind).count();
-            let invoked_all = rig.events("macro.invoked");
-            let finished_all = rig.events("macro.finished");
-            let invoked_count = invoked_all.len();
-            let finished_count = finished_all.len();
-            let invoked_data = invoked_all.into_iter().take(8).map(|event| event.data).collect::<Vec<_>>();
-            let finished_data = finished_all.into_iter().take(8).map(|event| event.data).collect::<Vec<_>>();
-            let event_tail = all_events.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev()
-                .map(|event| format!("{}@{} trigger={:?} round={:?}", event.kind.as_str(), event.at_us, event.trigger, event.round))
-                .collect::<Vec<_>>();
-            let rounds = rig.host.rounds().iter().take(8).map(|state| format!(
-                "id={:?} source={:?} phase={:?} target={:?} ledger={:?} turn={}",
-                state.id, state.source, state.phase, state.target, state.ledger, state.turn.is_some(),
-            )).collect::<Vec<_>>();
-            let mut handles = rig.handles.iter().collect::<Vec<_>>();
-            handles.sort_by_key(|(label, _)| label.as_str());
-            let handle_states = handles.into_iter().take(10).map(|(label, handle)| format!(
-                "{label}: state={:?} target={:?}",
-                rig.host.kernel().state(*handle).map(|state| (state.status(), state.inflight(), state.fires())),
-                rig.host.kernel().target(*handle),
-            )).collect::<Vec<_>>();
-            let macro_ids = rig.host.macro_runner().invocations();
-            let macro_outcomes = macro_ids.iter().take(16).map(|id| format!(
-                "{id:?}={:?}", rig.host.macro_runner().outcome(*id),
-            )).collect::<Vec<_>>();
-            eprintln!(
-                "[w51-v21-relay] tick={} pre_now={} rig_now={} host_now={} deadline={} captured_us={} wall_elapsed_ms={} wall_left_ms={} seen={} log_len={} wait_enter={} grace_ms={} grace_polls={} grace_break={} log={:?}",
-                diagnostic_tick,
-                diagnostic_before_now,
-                rig.now,
-                rig.host.now(),
-                deadline,
-                captured_us,
-                diagnostic_started.elapsed().as_millis(),
-                diagnostic_wall_left.as_millis(),
-                seen,
-                current_log.len(),
-                wait_count,
-                diagnostic_grace_started.elapsed().as_millis(),
-                diagnostic_grace_polls,
-                diagnostic_break,
-                current_log,
-            );
-            eprintln!(
-                "[w51-v21-relay detail] tick={} acts={} held={} target_status={:?} events_total={} macro_invoked={} macro_finished={} effect_queued={} effect_dispatched={} effect_applied={} effect_rejected={} effect_uncertain={} program_started={} rounds={:?} handles={:?} macro_outcomes={:?} event_tail={:?} invoked_data={:?} finished_data={:?}",
-                diagnostic_tick,
-                rig.acts().len(),
-                rig.device.held(),
-                target_status.lock().unwrap().clone(),
-                all_events.len(),
-                invoked_count,
-                finished_count,
-                count_kind(EventKind::EffectQueued),
-                count_kind(EventKind::EffectDispatched),
-                count_kind(EventKind::EffectApplied),
-                count_kind(EventKind::EffectRejected),
-                count_kind(EventKind::EffectUncertain),
-                count_kind(EventKind::ProgramStarted),
-                rounds,
-                handle_states,
-                macro_outcomes,
-                event_tail,
-                invoked_data,
-                finished_data,
-            );
-        }
     }
-    let diagnostic_exit_log = log.lock().unwrap().clone();
-    eprintln!(
-        "[w51-v21-relay] exit tick={} rig_now={} host_now={} deadline={} wall_elapsed_ms={} wait_enter={} log={:?}",
-        diagnostic_tick,
-        rig.now,
-        rig.host.now(),
-        deadline,
-        diagnostic_started.elapsed().as_millis(),
-        diagnostic_exit_log.iter().filter(|line| line.as_str() == "wait:enter").count(),
-        diagnostic_exit_log,
-    );
     let before = log.lock().unwrap().clone();
     assert!(before.iter().any(|line| line == "parent:read"), "parent read frame evidence: {before:?}");
     assert!(before.iter().any(|line| line == "parent:signal:2"), "both Macro subscribers received the tainted Program signal: {before:?}");
