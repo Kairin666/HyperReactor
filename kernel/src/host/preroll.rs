@@ -2817,12 +2817,16 @@ impl PreRoll {
     /// Publish only ordinary captures. The newest timeline entry can be a
     /// private change sample, including when the watcher has no subscribers left.
     pub fn publish_latest(&mut self, host: &Host) {
+        self.publish_latest_in_scene(host.scene().generation);
+    }
+
+    pub(super) fn publish_latest_in_scene(&mut self, generation: u64) {
         let Some(frame) = &self.latest else { return; };
         if self.published == Some(frame.id) || !self.shared.contains_key(&frame.id) {
             return;
         }
         self.published = Some(frame.id);
-        self.frames.publish_in_scene(frame.clone(), host.scene().generation);
+        self.frames.publish_in_scene(frame.clone(), generation);
     }
 
     /// The prepared block of one trigger, version, deadline and feed. A block

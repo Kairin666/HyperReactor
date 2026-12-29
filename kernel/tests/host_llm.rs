@@ -2894,6 +2894,122 @@ fn an_external_round_refused_by_the_quota_waits_for_refund_without_a_denial() {
 }
 
 #[test]
+fn same_stream_budget_edit_withdraws_before_a_signal() {
+    check_stream_budget("signal", false);
+}
+
+#[test]
+fn same_stream_budget_edit_grants_before_a_signal() {
+    check_stream_budget("signal", true);
+}
+
+#[test]
+fn same_stream_budget_edit_withdraws_before_a_call() {
+    check_stream_budget("call", false);
+}
+
+#[test]
+fn same_stream_budget_edit_grants_before_a_call() {
+    check_stream_budget("call", true);
+}
+
+fn check_stream_budget(tool: &str, grant: bool) {
+    let transport = ManualTransport::default();
+    let mut config = HostConfig::default();
+    config.tools.enabled = false;
+    config.concurrency.admission = Some(AdmissionConfig {
+        base_rpm: 1,
+        hard_rpm: 2,
+        voice_rpm: 0,
+        concurrency: 2,
+        voice_slots: 0,
+    });
+    let mut fixture =
+        Fixture::manual_with_config(transport.clone(), Arc::new(ManualClock::new(NOW)), config);
+    let mut manager = model(Protocol::Functions);
+    manager.input.tools.tail = vec![tool.into(), "click".into()];
+    fixture.device.hold_acts(true);
+    let sender = fixture.register(0, Ring::System, manager);
+    let mut listener = model(Protocol::Functions);
+    listener.source.kind = SourceKind::Signal;
+    listener.source.external = None;
+    listener.source.signal = Some(SignalSpec {
+        name: if tool == "call" { "*" } else { "wake" }.into(),
+    });
+    listener.source.call_only = (tool == "call").then_some(true);
+    if !grant {
+        listener.limits.budget.burst = Some(1);
+        listener.limits.budget.burst_ttl_ms = Some(30_000);
+    }
+    let target = fixture.register(1, Ring::Reactor, listener);
+    fixture.host.allow_root(sender, target, "signal").unwrap();
+    fixture
+        .host
+        .allow_root(sender, target, "write:limits.budget")
+        .unwrap();
+    assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+    let sink = transport.sink(0);
+    let budget = if grant {
+        json!({"burst": 1, "burst_ttl_ms": 30_000})
+    } else {
+        json!({"burst": null, "burst_ttl_ms": null})
+    };
+    let patch = json!({"limits":{"budget":budget}});
+    let send = if tool == "call" {
+        json!({"to":"T2","args":{"sender":"model"}})
+    } else {
+        json!({"to":"wake","payload":{"sender":"model"}})
+    };
+    for (name, args) in [
+        ("click", json!({"x": 1, "y": 2})),
+        ("wait", json!({"ms": 10})),
+        ("tg", json!({"cmd":format!("set T2 {patch}")})),
+        (tool, send),
+    ] {
+        assert!(sink.send(TransportEvent::FunctionArgsDone {
+            call_id: name.into(),
+            name: name.into(),
+            arguments: args.to_string(),
+        }));
+    }
+    // Release both sealed intents in the same replay, independently of
+    // model stream batching and the host's wall-clock drain limit.
+    step_until(&mut fixture, Duration::from_secs(5), |f| {
+        f.acts().len() == 1 && f.host.llm_rounds()[0].held.len() == 2
+    });
+    assert_eq!(fixture.host.kernel().config_version(target), Some(1));
+    fixture.device.hold_acts(false);
+    fixture.device.start_acts();
+    step_until(&mut fixture, Duration::from_secs(5), |f| {
+        !f.events(&EventKind::AdmissionDenied).is_empty() || transport.streams() == 2
+    });
+    let kernel = fixture.host.kernel();
+    assert_eq!(kernel.config_version(target), Some(2));
+    assert_eq!(
+        kernel.config(target).unwrap().limits.budget.burst,
+        grant.then_some(1)
+    );
+    assert_eq!(
+        transport.streams(),
+        if grant { 2 } else { 1 },
+        "{tool} grant={grant}"
+    );
+    assert_eq!(kernel.active_burst().is_some(), grant);
+    assert!(!kernel.has_pending_event(target));
+    let denied = fixture.events(&EventKind::AdmissionDenied);
+    if grant {
+        assert!(denied.is_empty());
+        assert_eq!(kernel.admission_charges(), (2, 0));
+    } else {
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].trigger, Some(target));
+        assert_eq!(denied[0].data["wait"], false);
+        assert_eq!(kernel.admission_charges(), (1, 1));
+    }
+    cancel_all_manual_rounds(&mut fixture);
+}
+
+#[test]
 fn synchronous_signal_denial_stays_distinct_from_a_host_wait_on_the_same_trigger() {
     let transport = ManualTransport::default();
     let mut config = HostConfig::default();

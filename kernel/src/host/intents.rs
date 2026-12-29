@@ -859,7 +859,7 @@ fn signal(
         // The payload travels with the signal: the round it starts reads it
         // with `Turn::signal_payload`, and a `Signal` input block puts it into
         // the prompt. Dropping it here would make the host bypass the kernel.
-        let report = match host.kernel_mut().signal_with_report(
+        let report = match host.kernel_for_admission().signal_with_report(
             turn,
             handle,
             payload,
@@ -895,7 +895,7 @@ fn signal(
     }
     // A named signal reaches every instance subscribed to it; the kernel's
     // SIGNAL right is the gate, the host does not narrow it further.
-    let report = match host.kernel_mut().signal_named_with_report(
+    let report = match host.kernel_for_admission().signal_named_with_report(
         turn,
         to,
         payload,
@@ -1037,7 +1037,7 @@ fn start_call(
         round.refuse(queued, "the call was not authorized for this Trigger");
         return;
     }
-    let outcome = host.kernel_mut().call_via_host(turn, handle, args, now, model);
+    let outcome = host.kernel_for_admission().call_via_host(turn, handle, args, now, model);
     match outcome {
         Some((child, reply)) => {
             // Any and Track each request one device action. Spend the
