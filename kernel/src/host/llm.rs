@@ -586,25 +586,36 @@ pub fn start(host: &mut Host, id: RoundId, now: u64) {
 /// the next round must not send raw protected bytes merely because a stale
 /// recipe still points at them. Unarchived prefixes have nothing to gate.
 #[cfg(feature = "sqlite")]
-fn round_prefix_authorized(host: &Host, id: RoundId) -> bool {
+fn round_prefix_authorized(host: &mut Host, id: RoundId) -> bool {
     let Some(state) = host.round(id) else { return true; };
     let Some(turn) = state.turn.as_ref() else { return true; };
     let Some(recipe) = turn.recipe.as_ref() else { return true; };
-    // Only archive/anchored bindings carry provenance (`anchor_node`). A raw
-    // host-bound point (retarget_prompt / bind_prompt) is trusted-host supplied
-    // content; its Arc can acquire a storage stamp when the host later commits
-    // the same point, but it was not read from the archive for this Trigger.
-    if recipe.anchor_node.is_none() { return true; }
     if !host.archive().is_wired() { return true; }
-    let Some(who) = host.archive().principal_for(state.source, turn.ring()) else {
+    // A direct definition and its own follow history stay host-supplied.
+    // A different Trigger inheriting even that same root needs its own Read,
+    // including when the creator had no named archive anchor.
+    let source = state.source;
+    let dynamic = !host.static_archive_owner(source);
+    if recipe.anchor_node.is_none() && !dynamic { return true; }
+    let Some(who) = host.archive().principal_for(source, turn.ring()) else {
         return false;
     };
     let mut cursor = Some(&recipe.point);
     while let Some(point) = cursor {
         if let Some(node) = host.archive().node_of(point) {
-            if host.archive().prefix_for(&who, node).is_err() {
-                return false;
+            // A writer can stamp the point between the grant pass and this
+            // lookup. Only finish a first binding for the current recipe.
+            if dynamic && !host.archive_prefix_reads.contains(&(source, node)) {
+                let current = host.kernel().lookup(source).and_then(|s| s.recipe.as_ref());
+                if !current.is_some_and(|r| Arc::ptr_eq(&r.point, &recipe.point))
+                    || host.bind_dynamic_prefix(source, node).is_err()
+                {
+                    return false;
+                }
             }
+            // prefix_for checks the entire structural chain, including each
+            // ancestor. Do not load the same history again for every parent.
+            return host.archive().prefix_for(&who, node).is_ok();
         } else if let Some(provenance) = point.inherited_provenance() {
             // A budget-trimmed self-contained root is not persisted until its
             // first commit. It carries the source-lineage class union and max

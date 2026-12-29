@@ -51,7 +51,7 @@ fn event(channel: &str) -> Event {
     }
 }
 
-fn start_handoff(dir: &Durable, anchored: bool) -> (Rig, Handle, Option<i64>, u64) {
+fn start_handoff(host_config: HostConfig, anchored: bool) -> (Rig, Handle, Option<i64>, u64) {
     let mut scripts = Vec::new();
     if anchored {
         scripts.push(vec![text("BASE_MARK"), completed()]);
@@ -63,7 +63,7 @@ fn start_handoff(dir: &Durable, anchored: bool) -> (Rig, Handle, Option<i64>, u6
         completed(),
     ]);
     scripts.push(vec![text("LATER_PARENT_MARK"), completed()]);
-    let mut rig = Rig::new_with_config(scripts, NOW, dir.config());
+    let mut rig = Rig::new_with_config(scripts, NOW, host_config);
     let mut config = model(Protocol::Functions);
     config.lifecycle.renew_mode = RenewMode::Auto;
     config.source.external = Some(ExternalSpec {
@@ -88,7 +88,7 @@ fn start_handoff(dir: &Durable, anchored: bool) -> (Rig, Handle, Option<i64>, u6
 }
 
 fn committed_child(dir: &Durable, anchored: bool) -> (Rig, Handle, Option<i64>, i64) {
-    let (mut rig, parent, base, now) = start_handoff(dir, anchored);
+    let (mut rig, parent, base, now) = start_handoff(dir.config(), anchored);
     rig.settle_at(now);
     let child = rig.host.harness().resolve("T2").unwrap();
     let head = wait_head(&mut rig.host, parent, now);
@@ -144,7 +144,7 @@ fn a_slow_writer_does_not_publish_a_partial_handoff_or_enqueue_twice() {
         Outcome::Revoke,
     ] {
         let dir = Durable::new();
-        let (mut rig, parent, base, now) = start_handoff(&dir, true);
+        let (mut rig, parent, base, now) = start_handoff(dir.config(), true);
         let host = &mut rig.host;
         let original = base.unwrap();
         let release = pause_writer(host);
@@ -381,4 +381,268 @@ fn a_recovered_child_gets_the_exact_commit_and_its_paired_receipt() {
         assert_eq!(recipe["prefix_node"], child_head);
         assert!(!dir.snapshot().to_string().contains("CHILD_OUTPUT"));
     }
+}
+
+fn check_revoked_handoff(anchored: bool, restart: bool) {
+    let dir = Durable::new();
+    let (mut rig, parent, _, now) = start_handoff(dir.config(), anchored);
+    rig.settle_at(now);
+    let node = rig.host.archive().head(Some(parent)).unwrap();
+    check_revoked_child(&dir, rig, node, now, restart);
+}
+
+fn check_revoked_child(dir: &Durable, mut rig: Rig, node: i64, now: u64, restart: bool) {
+    let child = rig.host.harness().resolve("T2").unwrap();
+    let ring = rig.host.kernel().ring(child).unwrap();
+    let who = rig.host.archive().principal_for(child, ring).unwrap();
+    // The running Host already bound the child's reads at the handoff.
+    let inherited = rig.host.archive().prefix_for(&who, node).unwrap();
+    assert!(
+        inherited
+            .items()
+            .any(|item| item.to_string().contains("HANDOFF_MARK"))
+    );
+    // Recover from a snapshot that predates the withdrawal. The archive
+    // remains current, so the old snapshot must not authorize another send.
+    rig.host.checkpoint_now().unwrap();
+    assert_eq!(
+        dir.snapshot()["payload"]["kernel"]["slots"][child.slot()]["recipe"]["prefix_node"],
+        node
+    );
+    let chain = rig.host.archive().chain(node).unwrap();
+    assert_eq!(rig.host.archive_mut().revoke_reads_for(child), chain.len());
+    let now = now + 100_000;
+    if restart {
+        drop(rig);
+        rig = Rig::new_with_config(
+            vec![vec![text("unexpected"), completed()]],
+            now,
+            dir.config(),
+        );
+        rig.host.resume_recovered(child).unwrap();
+    }
+    rig.host.step(now);
+    assert!(matches!(
+        rig.host.archive().prefix_for(&who, node),
+        Err(hyperreactor_kernel::archive_host::Error::NotAuthorized)
+    ));
+    let before = rig.transport.requests().len();
+    assert_eq!(rig.host.deliver(event("child"), now), 1);
+    rig.settle_at(now);
+    assert_eq!(
+        rig.transport.requests().len(),
+        before,
+        "revoked handoff sent"
+    );
+    assert!(rig.events(&EventKind::RoundAborted).iter().any(|event| {
+        event.trigger == Some(child)
+            && event.data["reason"]
+                .as_str()
+                .is_some_and(|s| s.contains("history prefix is not authorized"))
+    }));
+}
+
+#[test]
+fn handoff_read_revocation_blocks_an_unanchored_child() {
+    check_revoked_handoff(false, false);
+}
+
+#[test]
+fn handoff_read_revocation_survives_restart_without_an_anchor() {
+    check_revoked_handoff(false, true);
+}
+
+#[test]
+fn handoff_read_revocation_still_blocks_an_anchored_child() {
+    for restart in [false, true] {
+        check_revoked_handoff(true, restart);
+    }
+}
+
+fn bind_host_root(rig: &mut Rig, actor: Handle, text: &str) -> i64 {
+    use hyperreactor_kernel::{inference, prompt::CachePoint};
+    let raw = CachePoint::committed(
+        vec![json!({"role": "user", "content": text})],
+        vec![hyperreactor_kernel::harness::schema()],
+        inference::Protocol::Functions,
+    )
+    .unwrap();
+    assert!(rig.host.kernel_mut().retarget_prompt(actor, raw.clone()));
+    let node = rig.host.archive_mut().save(None, &raw).unwrap();
+    rig.host.step(NOW);
+    node
+}
+
+fn check_trigger_transfer(raw_root: bool) {
+    for restart in [true, false] {
+        let dir = Durable::new();
+        // Unlike new self, new T1 takes the existing prefix,
+        // before the round issuing the command publishes its own branch.
+        let command = r#"new T1 {"source":{"kind":"external","external":{"channel":"child"}},"input":{"blocks":[{"kind":"text","text":"CHILD_START"}]},"lifecycle":{"renew_mode":"auto"}}"#;
+        let mut scripts = vec![
+            vec![tg_line("create", command), text("LATER_PARENT"), completed()],
+            vec![text("unexpected"), completed()],
+        ];
+        if !raw_root {
+            scripts.insert(0, vec![text("HANDOFF_MARK"), completed()]);
+        }
+        let mut rig = Rig::new_with_config(scripts, NOW, dir.config());
+        let mut config = model(Protocol::Functions);
+        config.lifecycle.renew_mode = RenewMode::Auto;
+        config.source.external = Some(ExternalSpec {
+            channel: "parent".into(),
+        });
+        let parent = rig.register(0, Ring::System, config);
+        let node = if raw_root {
+            let node = bind_host_root(&mut rig, parent, "HANDOFF_MARK");
+            assert_eq!(rig.host.archive().chain(node).unwrap(), [node]);
+            node
+        } else {
+            assert_eq!(rig.host.deliver(event("parent"), NOW), 1);
+            rig.settle_at(NOW);
+            rig.host.archive().head(Some(parent)).unwrap()
+        };
+        let now = NOW + 100_000;
+        assert_eq!(rig.host.deliver(event("parent"), now), 1);
+        rig.settle_at(now);
+        assert_ne!(rig.host.archive().head(Some(parent)).unwrap(), node);
+        check_revoked_child(&dir, rig, node, now, restart);
+    }
+}
+
+#[test]
+fn handoff_read_revocation_covers_an_existing_trigger_prefix() {
+    check_trigger_transfer(false);
+}
+
+#[test]
+fn handoff_read_revocation_covers_a_host_root_transferred_to_another_trigger() {
+    // The host supplied it to the parent. The new child still needs Read.
+    check_trigger_transfer(true);
+}
+
+fn check_async_handoff(anchored: bool) {
+    let mut config = HostConfig::default();
+    config.tools.enabled = false;
+    let (mut rig, parent, base, now) = start_handoff(config, anchored);
+    let release = pause_writer(&mut rig.host);
+    rig.settle_at(now);
+    let child = rig.host.harness().resolve("T2").unwrap();
+    assert!(rig.host.archive().head(Some(parent)).is_none());
+    let before = rig.transport.requests().len();
+    let now = now + 100_000;
+    assert_eq!(rig.host.deliver(event("child"), now), 1);
+    rig.settle_at(now);
+    // Without durable checkpoints the child need not wait for the writer.
+    assert!(rig.host.archive().head(Some(parent)).is_none());
+    let requests = rig.transport.requests();
+    assert_eq!(requests.len(), before + 1);
+    let text = request_text(&requests[before]);
+    assert!(text.contains("CHILD_START") && text.contains("HANDOFF_MARK"));
+    assert!(
+        rig.events(&EventKind::RoundCommitted)
+            .iter()
+            .any(|e| e.trigger == Some(child))
+    );
+    // Both new tips are still pending. Publishing them may attach reads to
+    // the new nodes, but cannot repeat the original grant on an ancestor.
+    assert!(rig.host.archive_mut().revoke_reads_for(child) > 0);
+    for after_flush in [false, true] {
+        if after_flush {
+            release.send(()).unwrap();
+            assert!(rig.host.archive().await_writes(Duration::from_secs(5)));
+        }
+        let at = now + if after_flush { 200_000 } else { 100_000 };
+        rig.host.step(at);
+        let head = rig.host.archive().head(Some(parent));
+        assert_eq!(head.is_some(), after_flush);
+        if after_flush {
+            assert_ne!(head, base);
+        }
+        let aborted = rig.events(&EventKind::RoundAborted).len();
+        assert_eq!(rig.host.deliver(event("child"), at), 1);
+        rig.settle_at(at);
+        assert_eq!(rig.transport.requests().len(), before + 1);
+        let events = rig.events(&EventKind::RoundAborted);
+        assert_eq!(events.len(), aborted + 1);
+        assert_eq!(events[aborted].trigger, Some(child));
+        assert!(events[aborted].data["reason"].as_str().unwrap()
+            .contains("history prefix is not authorized"));
+    }
+}
+
+#[test]
+fn handoff_read_rechecks_the_stored_ancestor_before_and_after_async_publication() {
+    for anchored in [false, true] {
+        check_async_handoff(anchored);
+    }
+}
+
+fn check_host_root(after_commit: bool) {
+    for restart in [false, true] {
+        let dir = Durable::new();
+        let make = || {
+            let scripts = vec![
+                vec![text("HOST_TURN"), completed()],
+                vec![text("ok"), completed()],
+            ];
+            Rig::new_with_config(scripts, NOW, dir.config())
+        };
+        let mut rig = make();
+        let mut config = model(Protocol::Functions);
+        config.lifecycle.renew_mode = RenewMode::Auto;
+        let actor = rig.register(0, Ring::System, config);
+        // The embedding application supplied these items directly. Saving
+        // the same Arc later does not turn it into an inherited archive read.
+        let node = bind_host_root(&mut rig, actor, "HOST_ROOT");
+        // A follow continuation of this same static actor is not a handoff.
+        let node = if after_commit {
+            assert_eq!(rig.host.deliver(event("raw"), NOW), 1);
+            rig.settle_at(NOW);
+            let head = rig.host.archive().head(Some(actor)).unwrap();
+            assert_ne!(head, node);
+            head
+        } else {
+            node
+        };
+        rig.host.checkpoint_now().unwrap();
+        let who = rig
+            .host
+            .archive()
+            .principal_for(actor, Ring::System)
+            .unwrap();
+        assert!(rig.host.archive().prefix_for(&who, node).is_ok());
+        assert!(rig.host.archive_mut().revoke_reads_for(actor) > 0);
+        if restart {
+            drop(rig);
+            rig = make();
+            rig.host.resume_recovered(actor).unwrap();
+        }
+        let now = NOW + 100_000;
+        rig.host.step(now);
+        assert!(matches!(
+            rig.host.archive().prefix_for(&who, node),
+            Err(hyperreactor_kernel::archive_host::Error::NotAuthorized)
+        ));
+        let before = rig.transport.requests().len();
+        assert_eq!(rig.host.deliver(event("raw"), now), 1);
+        rig.settle_at(now);
+        let requests = rig.transport.requests();
+        assert_eq!(requests.len(), before + 1, "restart={restart}");
+        assert_eq!(requests[before].input[0]["content"], "HOST_ROOT");
+        assert_eq!(
+            request_text(&requests[before]).contains("HOST_TURN"),
+            after_commit
+        );
+    }
+}
+
+#[test]
+fn handoff_read_checks_leave_host_supplied_roots_usable_after_an_archive_stamp() {
+    check_host_root(false);
+}
+
+#[test]
+fn handoff_read_checks_preserve_the_static_actors_own_follow_history_across_restart() {
+    check_host_root(true);
 }

@@ -3536,18 +3536,26 @@ impl Host {
         self.extend_archive_acl_lineage();
     }
 
+    /// Keep the original owner classification across revocation and restart.
+    /// A withdrawn branch grant must not turn its holder into a new child.
+    #[cfg(feature = "sqlite")]
+    fn static_archive_owner(&self, handle: Handle) -> bool {
+        self.archive_owned.contains(&handle) || self.archive_grants.contains_key(&handle)
+    }
+
     #[cfg(feature = "sqlite")]
     fn new_dynamic_prefixes(&self) -> Vec<(Handle, i64)> {
         let kernel = self.harness.kernel();
         kernel.slots.iter().enumerate().filter_map(|(index, slot)| {
             let recipe = slot.recipe.as_ref()?;
             let handle = Handle { kernel: kernel.id, slot: index, generation: slot.generation };
-            // A restored static owner whose grant was withdrawn is still a
-            // static owner. Never bootstrap it as a new dynamic child.
-            if self.archive_owned.contains(&handle) || self.archive_grants.contains_key(&handle) {
+            if self.static_archive_owner(handle) {
                 return None;
             }
-            let node = self.archive.node_of(&recipe.point)?;
+            // Without a durable checkpoint, an accepted handoff can precede
+            // its writer. Bind the already stored part without waiting.
+            let node = std::iter::successors(Some(&recipe.point), |p| p.parent())
+                .find_map(|p| self.archive.node_of(p))?;
             (!self.archive_prefix_reads.contains(&(handle, node))).then_some((handle, node))
         }).collect()
     }
