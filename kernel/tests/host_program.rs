@@ -3716,24 +3716,64 @@ fn managed_roi_case(mode: &'static str) {
         roi::Roi,
     };
     use std::{cell::RefCell, rc::Rc};
-    struct Driver(Rc<RefCell<ManagedRunner>>);
+
+    /// Actual Host-owned program-round evidence seen between `ManagedRunner::poll`
+    /// (which mirrors a successful auto-attach) and `ManagedRunner::pump` (which
+    /// may immediately complete a fast managed call in the same Host step).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct ObservedRoundEvidence {
+        round: u64,
+        program: u64,
+        evidence_us: Option<u64>,
+        evidence_deadline_us: Option<u64>,
+        validity_deadline_us: Option<u64>,
+        action_deadline_us: Option<u64>,
+    }
+
+    struct Driver {
+        runner: Rc<RefCell<ManagedRunner>>,
+        observed: Option<Arc<Mutex<Vec<ObservedRoundEvidence>>>>,
+    }
     impl ProgramRunner for Driver {
         fn programs(&self) -> Vec<u64> {
-            self.0.borrow().programs()
+            self.runner.borrow().programs()
         }
         fn poll(&mut self, host: &mut Host, now: u64) {
-            let mut runner = self.0.borrow_mut();
+            let mut runner = self.runner.borrow_mut();
             runner.poll(host, now);
+            if let Some(observed) = &self.observed {
+                let mut seen = observed.lock().unwrap();
+                let before = seen.len();
+                for round in host.rounds().iter() {
+                    let hyperreactor_kernel::triggers::Target::Program(program) = round.target else {
+                        continue;
+                    };
+                    let snapshot = ObservedRoundEvidence {
+                        round: round.id.get(),
+                        program,
+                        evidence_us: round.evidence_us,
+                        evidence_deadline_us: round.evidence_deadline_us,
+                        validity_deadline_us: round.validity_deadline_us(),
+                        action_deadline_us: round.action_deadline_us(),
+                    };
+                    if !seen.contains(&snapshot) {
+                        seen.push(snapshot);
+                    }
+                }
+                if seen.len() != before {
+                    eprintln!("W5-2 auto ROI actual round evidence between poll and pump: {:?}", &seen[before..]);
+                }
+            }
             runner.pump(host);
         }
         fn cancel_all(&mut self, host: &mut Host, why: &str) {
-            self.0.borrow_mut().cancel_all(host, why);
+            self.runner.borrow_mut().cancel_all(host, why);
         }
         fn busy(&self) -> bool {
-            self.0.borrow().busy()
+            self.runner.borrow().busy()
         }
         fn shutdown(&mut self, host: &mut Host) {
-            self.0.borrow_mut().shutdown(host);
+            self.runner.borrow_mut().shutdown(host);
         }
     }
     let root = std::env::temp_dir().join(format!(
@@ -3834,8 +3874,12 @@ fn main() {
         1,
         1,
     )));
+    let auto_round_evidence = Arc::new(Mutex::new(Vec::<ObservedRoundEvidence>::new()));
     let mut deps = HostDeps::new(device.clone());
-    deps.runners.push(Box::new(Driver(runner.clone())));
+    deps.runners.push(Box::new(Driver {
+        runner: runner.clone(),
+        observed: auto_stale.then(|| auto_round_evidence.clone()),
+    }));
     let mut sink_id = 19;
     // A fresh, exactly sized probe would be consumed if the downstream
     // deployment copied the already mapped second tile again.
@@ -3857,7 +3901,10 @@ fn main() {
         let status = d.wait(id, Duration::from_secs(60)).unwrap();
         assert_eq!(status.phase, Phase::Ready, "{status:?}");
         let downstream = Rc::new(RefCell::new(ManagedRunner::new(d)));
-        deps.runners.push(Box::new(Driver(downstream.clone())));
+        deps.runners.push(Box::new(Driver {
+            runner: downstream.clone(),
+            observed: None,
+        }));
         sink_id = id.0;
         (id, downstream)
     });
@@ -4084,21 +4131,25 @@ fn main() {
         let deadline = NOW + 400 * MS;
         wait_condition("managed auto ROI mirrors its evidence onto RoundState", || {
             host.step(clock.now());
-            host.rounds().iter().any(|round| {
-                matches!(round.target, hyperreactor_kernel::triggers::Target::Program(program) if program == id.0)
+            auto_round_evidence.lock().unwrap().iter().any(|round| {
+                round.program == id.0
                     && round.evidence_us == Some(NOW)
                     && round.evidence_deadline_us == Some(deadline)
-                    && round.action_deadline_us() == Some(deadline)
+                    && round.action_deadline_us == Some(deadline)
             })
         });
-        let parent = host.rounds().iter().find(|round| {
-            matches!(round.target, hyperreactor_kernel::triggers::Target::Program(program) if program == id.0)
-                && round.evidence_deadline_us == Some(deadline)
+        // Observe the real RoundState between runner.poll (the mirror) and
+        // runner.pump (which may complete a fast managed call in that same
+        // Host step). The snapshot is copied from host.rounds(), never
+        // synthesized from the expected deadline.
+        let parent = auto_round_evidence.lock().unwrap().iter().copied().find(|round| {
+            round.program == id.0 && round.evidence_deadline_us == Some(deadline)
         }).expect("managed round carries adopted evidence");
         assert_eq!(parent.evidence_us, Some(NOW), "attach adopted the exact frame anchor");
-        assert_eq!(parent.action_deadline_us(), Some(deadline), "round action gate matches the live Turn");
+        assert_eq!(parent.evidence_deadline_us, Some(deadline), "the round exposes the adopted hard age deadline");
+        assert_eq!(parent.action_deadline_us, Some(deadline), "round action gate matches the live Turn");
         assert_eq!(host.next_wake_us(), Some(deadline), "auto ROI deadline must be host-visible without another event");
-        auto_parent_round = Some(parent.id);
+        auto_parent_round = Some(parent.round);
         wait_condition("auto ROI relay reaches the thread sink", || {
             host.step(clock.now());
             seen.load(Ordering::SeqCst) == 1
@@ -4107,7 +4158,7 @@ fn main() {
             matches!(round.target, hyperreactor_kernel::triggers::Target::Program(program) if program == sink_id)
         }).expect("relay child round is registered");
         assert_eq!(sink_round.action_deadline_us(), Some(deadline), "the delegated child keeps the same deadline");
-        auto_sink_round = Some(sink_round.id);
+        auto_sink_round = Some(sink_round.id.get());
         assert_eq!(host.next_wake_us(), Some(deadline));
         // No timer/event producer fires here: move the simulated host clock to
         // the deadline next_wake announced and let the sink submit its action.
@@ -4179,7 +4230,7 @@ fn main() {
         let parent_id = auto_parent_round.expect("managed parent round id");
         let sink_round_id = auto_sink_round.expect("thread sink round id");
         assert_ne!(parent_id, sink_round_id);
-        assert_eq!(queued[0].round, Some(sink_round_id.get()), "the action belongs to the relay sink round");
+        assert_eq!(queued[0].round, Some(sink_round_id), "the action belongs to the relay sink round");
         let rejected: Vec<_> = events.iter().filter(|event| event.kind == EventKind::EffectRejected).collect();
         assert_eq!(rejected.len(), 1, "one Stale receipt for the queued effect: {events:?}");
         assert_eq!(rejected[0].data["reason"], json!("stale before dispatch"));
