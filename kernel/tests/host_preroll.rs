@@ -2685,14 +2685,22 @@ fn assert_real_size_same_tick_ready(width: u32, height: u32, formats: &[&str]) -
     eprintln!("REAL_SIZE {width}x{height} formats={formats:?} step_elapsed_us={} captured={} selected={} assembled={}", elapsed.as_micros(), captured.len(), selected.len(), assembled.len());
     if selected.len() != 1 || selected[0].data["filled"] != 3 {
         let tf: Vec<_> = world.host.preroll().timeline().frames().map(|f| (f.id, f.captured_us, f.width, f.height, f.sequence, f.scene, f.geometry, f.encoded)).collect();
-        eprintln!("REAL_SIZE_DEBUG timeline={tf:?} selected={:?}", selected[0].data);
+        eprintln!("REAL_SIZE_DEBUG timeline={tf:?} selected={:?}", selected.first().map(|e| &e.data));
     }
     assert_eq!(captured.last().map(|event| event.at_us), Some(overdue), "fresh last reply ingested at this step entry");
     assert_eq!(selected.len(), 1, "the ordinary-size freshly captured window was selected");
     assert_eq!(selected[0].data["complete"], true, "selection is complete: {}", selected[0].data);
     assert_eq!(selected[0].data["planned"], 3);
     assert_eq!(selected[0].data["filled"], 3);
-    assert_eq!(assembled.len(), 1, "the overdue trigger assembled one round");
+    assert_eq!(
+        assembled.len(),
+        1,
+        "the overdue trigger assembled one round, readiness outcomes and budgets (µs): {:?}",
+        world.events(EventKind::FrameMissing).iter().filter_map(|event| {
+            let outcome = event.data["readiness_outcome"].as_str()?;
+            Some((outcome, event.data["budget_us"].as_u64()))
+        }).collect::<Vec<_>>()
+    );
     assert_eq!(assembled[0].at_us, overdue);
     assert!(selected[0].seq < assembled[0].seq, "the prepared ordinary-size selection precedes round assembly");
     let media = &assembled[0].data["media"][0];

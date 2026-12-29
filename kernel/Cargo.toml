@@ -54,3 +54,8 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# A full-size raw + flow pair must be ready within the same 250 ms in dev
+# and tests as in release. Optimize only the existing scalar JPEG dependency.
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
