@@ -1890,8 +1890,13 @@ impl Kernel {
                 due.push((priority, at, slot));
             }
         }
-        due.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        let mut out = Vec::new();
+        if due.is_empty() {
+            return Vec::new();
+        }
+        if due.len() > 1 {
+            due.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        }
+        let mut out = Vec::with_capacity(due.len());
         for (_, _, slot) in due {
             let s = &self.slots[slot];
             let h = Handle {
@@ -2919,9 +2924,13 @@ impl Kernel {
         }
     }
 
-    /// Live contract instances of one source kind whose subscribed name passes
-    /// the test, in `schedule.priority` order.
-    fn subscribers(&self, kind: SourceKind, subscribed: impl Fn(&str) -> bool) -> Vec<Handle> {
+    /// Live contract instances of one source kind whose configuration and
+    /// subscribed name pass the test, in `schedule.priority` order.
+    fn subscribers_where(
+        &self,
+        kind: SourceKind,
+        subscribed: impl Fn(&TriggerConfig, &str) -> bool,
+    ) -> Vec<Handle> {
         let mut rows: Vec<(u8, usize, u64)> = self
             .slots
             .iter()
@@ -2938,10 +2947,12 @@ impl Kernel {
                     SourceKind::FrameChange => return None,
                     _ => return None,
                 };
-                subscribed(name).then(|| (c.schedule.priority, slot, s.generation))
+                subscribed(c, name).then(|| (c.schedule.priority, slot, s.generation))
             })
             .collect();
-        rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        if rows.len() > 1 {
+            rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        }
         rows.into_iter()
             .map(|(_, slot, generation)| Handle {
                 kernel: self.id,
@@ -2951,17 +2962,18 @@ impl Kernel {
             .collect()
     }
 
+    /// Live contract instances of one source kind whose subscribed name passes
+    /// the test, in `schedule.priority` order.
+    fn subscribers(&self, kind: SourceKind, subscribed: impl Fn(&str) -> bool) -> Vec<Handle> {
+        self.subscribers_where(kind, |_, name| subscribed(name))
+    }
+
     /// The contract instances a named signal reaches: the subscribers of the
     /// name, without the endpoints that take handle-addressed calls only.
     fn signal_subscribers(&self, name: &str) -> Vec<Handle> {
-        self.subscribers(SourceKind::Signal, |s| matches_name(s, name))
-            .into_iter()
-            .filter(|h| {
-                !self
-                    .lookup(*h)
-                    .is_some_and(|s| s.config.as_ref().is_some_and(|c| c.source.is_call_only()))
-            })
-            .collect()
+        self.subscribers_where(SourceKind::Signal, |config, sub_name| {
+            !config.source.is_call_only() && matches_name(sub_name, name)
+        })
     }
 
     /// Take an instance out of service and record why.

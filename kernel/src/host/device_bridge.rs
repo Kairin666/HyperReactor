@@ -43,6 +43,9 @@ use std::sync::Arc;
 pub trait OutputSink: Send + Sync {
     fn speak(&self, text: &str);
     fn display(&self, text: &str);
+    /// Stop any in-flight speech output (e.g. emergency stop or host barge-in).
+    /// Existing sinks without stoppable playback inherit a no-op default.
+    fn stop_speak(&self, _reason: &str) {}
 }
 
 /// Drops every output. The default: a host that has not wired speech or HUD.
@@ -1219,6 +1222,11 @@ impl DeviceBridge {
         }
     }
 
+    /// Notify the speech output sink to stop ongoing speech (e.g. voice barge-in).
+    pub fn stop_speak(&self, reason: &str) {
+        self.output.stop_speak(reason);
+    }
+
     /// Emergency stop: the device stops starting actions and releases every
     /// held input; the bridge cancels what has not started and asks for a full
     /// release as well. Already started actions keep their receipts and are
@@ -1228,6 +1236,7 @@ impl DeviceBridge {
         self.cancel_pending();
         self.held.clear();
         self.deferred_releases.clear();
+        self.output.stop_speak(reason);
         self.device.estop(reason);
         // The adapter also releases on its own estop channel. The explicit
         // full release is kept as a second line for adapters that only latch
@@ -2507,6 +2516,9 @@ fn element_kind(kind: &str) -> security::ElementKind {
 /// device protocol names keys. Unknown codes are reported as `code:<n>` so the
 /// device rejects them instead of guessing.
 pub fn key_name(code: u8) -> String {
+    const FN_KEYS: [&str; 12] = [
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    ];
     let named = match code {
         0x08 => "Backspace",
         0x09 => "Tab",
@@ -2528,11 +2540,41 @@ pub fn key_name(code: u8) -> String {
         0x2D => "Insert",
         0x2E => "Delete",
         0x5B => "Meta",
-        0x70..=0x7B => return format!("F{}", code - 0x6F),
-        0x30..=0x39 | 0x41..=0x5A => return (code as char).to_string(),
-        _ => return format!("code:{code}"),
+        0x70..=0x7B => FN_KEYS[usize::from(code - 0x70)],
+        0x30..=0x39 | 0x41..=0x5A => {
+            let single = [code];
+            if let Ok(ch) = std::str::from_utf8(&single) {
+                return ch.to_owned();
+            }
+            unreachable!("0..9 and A..Z are ASCII");
+        }
+        _ => return format_unknown_key_code(code),
     };
     named.to_owned()
+}
+
+fn format_unknown_key_code(code: u8) -> String {
+    let mut buf = [b'c', b'o', b'd', b'e', b':', 0, 0, 0];
+    let mut n = code;
+    let len = if n >= 100 {
+        buf[7] = b'0' + (n % 10);
+        n /= 10;
+        buf[6] = b'0' + (n % 10);
+        n /= 10;
+        buf[5] = b'0' + n;
+        8
+    } else if n >= 10 {
+        buf[6] = b'0' + (n % 10);
+        n /= 10;
+        buf[5] = b'0' + n;
+        7
+    } else {
+        buf[5] = b'0' + n;
+        6
+    };
+    std::str::from_utf8(&buf[..len])
+        .expect("ASCII code:<n> bytes")
+        .to_owned()
 }
 
 fn mouse_button_name(button: MouseButton) -> &'static str {
@@ -2557,5 +2599,72 @@ fn security_button(button: MouseButton) -> security::Button {
         MouseButton::Left => security::Button::Left,
         MouseButton::Right => security::Button::Right,
         MouseButton::Middle => security::Button::Middle,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::testing::RecordingDevice;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct TrackingOutput {
+        stops: Mutex<Vec<String>>,
+    }
+
+    impl OutputSink for TrackingOutput {
+        fn speak(&self, _text: &str) {}
+        fn display(&self, _text: &str) {}
+        fn stop_speak(&self, reason: &str) {
+            self.stops.lock().unwrap().push(reason.to_owned());
+        }
+    }
+
+    #[test]
+    fn estop_and_stop_speak_notify_output_sink_speech_cancellation() {
+        let output = Arc::new(TrackingOutput::default());
+        let mut bridge = DeviceBridge::new(
+            Arc::new(RecordingDevice::default()),
+            DeviceConfig::default(),
+            security::Policy::default(),
+            output.clone(),
+        );
+        bridge.stop_speak("voice_barge_in");
+        bridge.estop("emergency", 1_000);
+        let stops = output.stops.lock().unwrap().clone();
+        assert_eq!(stops, vec!["voice_barge_in".to_owned(), "emergency".to_owned()]);
+    }
+
+    #[test]
+    fn key_name_matches_expected_labels_across_all_byte_values() {
+        for code in 0..=u8::MAX {
+            let expected = match code {
+                0x08 => "Backspace".to_owned(),
+                0x09 => "Tab".to_owned(),
+                0x0D => "Enter".to_owned(),
+                0x10 => "Shift".to_owned(),
+                0x11 => "Control".to_owned(),
+                0x12 => "Alt".to_owned(),
+                0x14 => "CapsLock".to_owned(),
+                0x1B => "Escape".to_owned(),
+                0x20 => "Space".to_owned(),
+                0x21 => "PageUp".to_owned(),
+                0x22 => "PageDown".to_owned(),
+                0x23 => "End".to_owned(),
+                0x24 => "Home".to_owned(),
+                0x25 => "ArrowLeft".to_owned(),
+                0x26 => "ArrowUp".to_owned(),
+                0x27 => "ArrowRight".to_owned(),
+                0x28 => "ArrowDown".to_owned(),
+                0x2D => "Insert".to_owned(),
+                0x2E => "Delete".to_owned(),
+                0x5B => "Meta".to_owned(),
+                0x70..=0x7B => format!("F{}", code - 0x6F),
+                0x30..=0x39 | 0x41..=0x5A => (code as char).to_string(),
+                _ => format!("code:{code}"),
+            };
+            assert_eq!(key_name(code), expected, "code={code:#04x}");
+        }
     }
 }
