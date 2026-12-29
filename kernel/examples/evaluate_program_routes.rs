@@ -128,6 +128,7 @@ enum CallFailure {
 enum TrialFailure {
     InvalidCallLimit,
     BudgetBeforeTrial,
+    FireLimitBeforeTrial,
     BudgetRestored { revision: u64 },
     Edit(ReplaceError),
     NoRollbackRevision,
@@ -348,6 +349,18 @@ impl Trial {
         Ok(alert)
     }
 
+    // Each measurement may fire both Triggers. A verified route must still
+    // have a fire left on each side for the next caller.
+    fn can_spare_fires(&self, measurements: usize) -> bool {
+        [self.driver, self.worker].into_iter().all(|handle| {
+            self.host.kernel().state(handle).is_some_and(|state| {
+                state
+                    .remaining_fires()
+                    .is_none_or(|n| n > measurements as u64)
+            })
+        })
+    }
+
     fn compare(
         &mut self,
         active: Route,
@@ -371,8 +384,12 @@ impl Trial {
             return Err(TrialFailure::Baseline(CallFailure::Unverified));
         }
         // A complete baseline, at least one candidate input and a confirmation.
-        if self.calls_left < CALIBRATION.len() + held_out.len() + 2 {
+        let per_arm = CALIBRATION.len() + held_out.len();
+        if self.calls_left < per_arm + 2 {
             return Err(TrialFailure::BudgetBeforeTrial);
+        }
+        if !self.can_spare_fires(self.calls_left.min(2 * per_arm + 1)) {
+            return Err(TrialFailure::FireLimitBeforeTrial);
         }
         let scores = |trial: &mut Trial, route| -> Result<_, CallFailure> {
             Ok([
@@ -399,6 +416,11 @@ impl Trial {
                 let revision = self
                     .select(candidate_version, active)
                     .map_err(TrialFailure::Edit)?;
+                // A failed candidate confirmation can make this an extra
+                // measurement. Restore the pin even if we cannot verify it.
+                if !self.can_spare_fires(1) {
+                    return Err(TrialFailure::RestoreUnconfirmed { revision });
+                }
                 let alert = self
                     .confirm(active)
                     .map_err(|_| TrialFailure::RestoreUnconfirmed { revision })?;
@@ -440,13 +462,15 @@ fn evaluate(trial: &mut Trial, trials: [(Route, [Case; 4]); 2]) -> Result<(), Tr
     let mut active = ORIGINAL;
     let mut revision = trial.revision();
     for (proposal, held_out) in trials {
+        let previous = revision;
         let report;
         (active, revision, report) = trial.compare(active, revision, proposal, &held_out)?;
         assert_eq!(report["confirmation_alert"], active != ORIGINAL);
         assert_eq!(report["keep"], proposal == CONTRAST);
+        assert_eq!(revision - previous, if active == proposal { 1 } else { 2 });
         println!("{report}");
     }
-    assert_eq!((active, revision), (CONTRAST, 4));
+    assert_eq!((active, revision), (CONTRAST, trial.revision()));
     Ok(())
 }
 
@@ -517,6 +541,90 @@ fn the_call_limit_spans_trials_and_reserves_a_real_rollback_confirmation() {
         let target = &trial.host.kernel().config(trial.worker).unwrap().target;
         let program = target.program.as_ref().unwrap();
         assert_eq!((program.id, program.version), (active.id, Some(active.pin)));
+    }
+}
+
+#[cfg(test)]
+fn limit_fires(trial: &mut Trial, handle: Handle, limit: u32) {
+    let mut cfg = trial.host.kernel().config(handle).unwrap().clone();
+    Arc::make_mut(&mut cfg).limits.max_fires = Some(limit);
+    trial
+        .host
+        .kernel_mut()
+        .replace_config(
+            handle,
+            cfg,
+            ConfigVersion::FIRST.next().unwrap(),
+            trial.clock.now_us(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn each_trigger_needs_one_fire_after_adoption_or_rollback() {
+    for (proposal, held_out) in TRIALS {
+        for worker in [false, true] {
+            for (budget, fires, used) in [
+                (34, 16, 0),
+                (34, 17, 0),
+                (34, 18, 17),
+                (10, 10, 0),
+                (10, 11, 10),
+            ] {
+                let mut trial = Trial::new();
+                let handle = if worker { trial.worker } else { trial.driver };
+                limit_fires(&mut trial, handle, fires);
+                trial.calls_left = budget;
+                let revision = trial.revision();
+                let result = trial.compare(ORIGINAL, revision, proposal, &held_out);
+                check_calls(&trial, used, used);
+                assert_eq!(trial.calls_left, budget - used);
+                let active = if used == 0 {
+                    assert_eq!(result, Err(TrialFailure::FireLimitBeforeTrial));
+                    assert_eq!(trial.revision(), revision);
+                    ORIGINAL
+                } else if used == budget {
+                    assert_eq!(
+                        result,
+                        Err(TrialFailure::BudgetRestored {
+                            revision: revision + 2
+                        })
+                    );
+                    ORIGINAL
+                } else {
+                    let (active, _, _) = result.unwrap();
+                    let expected = if proposal == CONTRAST {
+                        CONTRAST
+                    } else {
+                        ORIGINAL
+                    };
+                    assert_eq!(active, expected);
+                    active
+                };
+                // The next caller supplies its own measurement budget.
+                trial.calls_left = 1;
+                assert_eq!(trial.classify(active, (6, 2)), Ok(active != ORIGINAL));
+                check_calls(&trial, used + 1, used + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn consecutive_trials_honor_prior_edits_and_already_spent_fires() {
+    for (fires, calls) in [(34, 17), (35, 34)] {
+        let mut trial = Trial::new();
+        let worker = trial.worker;
+        limit_fires(&mut trial, worker, fires);
+        let result = evaluate(&mut trial, TRIALS);
+        check_calls(&trial, calls, calls);
+        if fires == 34 {
+            assert_eq!(result, Err(TrialFailure::FireLimitBeforeTrial));
+            assert_eq!(trial.revision(), 4);
+        } else {
+            assert_eq!(result, Ok(()));
+            assert_eq!(trial.revision(), 5);
+        }
     }
 }
 
@@ -669,6 +777,22 @@ fn a_finished_call_with_the_wrong_confirmation_also_rolls_back() {
     check_calls(&capped, 17, 17);
     let target = &capped.host.kernel().config(capped.worker).unwrap().target;
     assert_eq!(target.program.as_ref().unwrap().id, ORIGINAL.id);
+
+    // A second confirmation also needs another fire on both Triggers.
+    for (fires, used, outcome) in [
+        (18, 17, TrialFailure::RestoreUnconfirmed { revision: 4 }),
+        (19, 18, TrialFailure::Restored { revision: 4 }),
+    ] {
+        let mut limited = Trial::with_detectors(detectors);
+        let worker = limited.worker;
+        limit_fires(&mut limited, worker, fires);
+        assert_eq!(
+            limited.compare(ORIGINAL, 2, CONTRAST, &TRIALS[1].1),
+            Err(outcome)
+        );
+        check_calls(&limited, used, used);
+        assert_eq!(limited.classify(ORIGINAL, (6, 2)), Ok(false));
+    }
 }
 
 #[test]
