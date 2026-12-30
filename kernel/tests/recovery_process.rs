@@ -472,3 +472,9 @@ mod combined_macro_completed_applied_uncertain;
 mod combined_macro_completed_uncertain;
 #[path = "recovery_process/combined_macro_completed_pending.rs"]
 mod combined_macro_completed_pending;
+#[path = "recovery_process/combined_macro_completed_step_returned.rs"]
+mod combined_macro_completed_step_returned;
+#[path = "recovery_process/combined_macro_step_pending.rs"]
+mod combined_macro_step_pending;
+#[path = "recovery_process/combined_macro_step_then_pending.rs"]
+mod combined_macro_step_then_pending;
