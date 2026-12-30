@@ -94,9 +94,6 @@ impl AuditIndex {
         self.latest_seq = Some(event.seq);
         self.entries.push_back(record);
         self.oldest_seq = self.entries.front().map(|record| record.seq);
-        if self.entries.is_empty() {
-            self.oldest_seq = None;
-        }
     }
 
     pub fn stats(&self) -> AuditStats {
@@ -145,63 +142,80 @@ impl AuditIndex {
     }
 }
 
-/// Fields whose scalar values are structural identifiers or numbers. They are
-/// host-controlled enum names, ids, timestamps and counts, never free text.
-const SAFE_NUMBER_BOOL_FIELDS: &[&str] = &[
-    "config_version",
-    "version",
-    "count",
-    "feed",
-    "frame_id",
-    "next_due_us",
-    "root_round",
-    "parent_round",
-    "invocation",
-    "step",
-    "effect_id",
-    "wait_us",
-    "waited_ms",
-    "waited_us",
-    "deadline_us",
-    "started_us",
-    "outcome_us",
-    "device_end_us",
-    "finished_us",
-    "requested_version",
-    "numeric_id",
-    "tokens",
-    "direct",
-    "cascaded",
-    "renew",
-    "drained",
-    "uncertain",
-    "authenticated",
-    // AnyMatching lifecycle projections: numeric task/member keys and counts.
-    "task_scope",
-    "task_id",
-    "member_namespace",
-    "member_object",
-    "member_generation",
-    "since_us",
-    "consumed",
-    "quarantined",
-];
+fn is_safe_number_bool_field(key: &str) -> bool {
+    matches!(
+        key,
+        "config_version"
+            | "version"
+            | "count"
+            | "feed"
+            | "frame_id"
+            | "next_due_us"
+            | "root_round"
+            | "parent_round"
+            | "invocation"
+            | "step"
+            | "effect_id"
+            | "wait_us"
+            | "waited_ms"
+            | "waited_us"
+            | "deadline_us"
+            | "started_us"
+            | "outcome_us"
+            | "device_end_us"
+            | "finished_us"
+            | "requested_version"
+            | "numeric_id"
+            | "tokens"
+            | "direct"
+            | "cascaded"
+            | "renew"
+            | "drained"
+            | "uncertain"
+            | "authenticated"
+            // AnyMatching lifecycle projections: numeric task/member keys and counts.
+            | "task_scope"
+            | "task_id"
+            | "member_namespace"
+            | "member_object"
+            | "member_generation"
+            | "since_us"
+            | "consumed"
+            | "quarantined"
+    )
+}
 
-/// Fields that are host-generated identifiers or enum-like names. The
-/// sanitizer accepts only a short safe ASCII token; anything else becomes
-/// "other" rather than being copied.
-const SAFE_TOKEN_FIELDS: &[&str] = &[
-    "action", "actor", "branch", "function", "holder", "id", "kind", "level", "op", "origin",
-    "program", "source", "status", "target", "to", "verb", "via", "from",
-    // AnyMatching quarantine decision enum (consumed/released). The dedicated
-    // closed quarantine-cause enum is handled separately below, never through
-    // this generic safe-token copy.
-    "resolution",
-    // Local operator control-plane fixed command/result vocabulary. These are
-    // only emitted by the explicit Host-thread controller, never model input;
-    // if a forged raw event uses them they still pass through `safe_token`.
-    "operation", "decision", "result",
-];
+fn is_safe_token_field(key: &str) -> bool {
+    matches!(
+        key,
+        "action"
+            | "actor"
+            | "branch"
+            | "function"
+            | "holder"
+            | "id"
+            | "kind"
+            | "level"
+            | "op"
+            | "origin"
+            | "program"
+            | "source"
+            | "status"
+            | "target"
+            | "to"
+            | "verb"
+            | "via"
+            | "from"
+            // AnyMatching quarantine decision enum (consumed/released). The dedicated
+            // closed quarantine-cause enum is handled separately below, never through
+            // this generic safe-token copy.
+            | "resolution"
+            // Local operator control-plane fixed command/result vocabulary.
+            | "operation"
+            | "decision"
+            | "result"
+    )
+}
 
 /// The only allowed projections for `quarantine_reason`.
 const QUARANTINE_REASONS: &[&str] = &[
@@ -221,30 +235,33 @@ fn project(event: &ObsEvent) -> AuditRecord {
         for (key, value) in data {
             if key == "reason" || key == "error" {
                 if let Some(text) = value.as_str() {
-                    safe.insert(key.clone(), json!(reason_category(text)));
+                    safe.insert(key.clone(), Value::String(reason_category(text)));
                 } else if !value.is_null() {
-                    safe.insert(key.clone(), json!("other"));
+                    safe.insert(key.clone(), Value::String("other".to_owned()));
                 }
                 continue;
             }
             if key == "changes" {
                 if let Some(paths) = config_paths(value) {
-                    safe.insert("paths".to_owned(), json!(paths));
+                    safe.insert("paths".to_owned(), Value::Array(paths.into_iter().map(Value::String).collect()));
                 }
                 continue;
             }
             if key == "stream" || key == "frame_ids" || key == "child_rounds" {
                 if let Some(values) = number_array(value) {
-                    safe.insert(key.clone(), json!(values));
+                    safe.insert(
+                        key.clone(),
+                        Value::Array(values.into_iter().map(|n| Value::Number(n.into())).collect()),
+                    );
                 }
                 continue;
             }
             if key == "outcome" {
                 let text = value
                     .as_str()
-                    .map(outcome_category)
-                    .unwrap_or_else(|| "other".to_owned());
-                safe.insert("outcome".to_owned(), json!(text));
+                    .map(outcome_category_str)
+                    .unwrap_or("other");
+                safe.insert("outcome".to_owned(), Value::String(text.to_owned()));
                 continue;
             }
             // Closed quarantine-cause enum, normalized at projection time as
@@ -256,27 +273,27 @@ fn project(event: &ObsEvent) -> AuditRecord {
                 if let Some(text) = value.as_str()
                     && QUARANTINE_REASONS.contains(&text)
                 {
-                    safe.insert("quarantine_reason".to_owned(), json!(text));
+                    safe.insert("quarantine_reason".to_owned(), Value::String(text.to_owned()));
                 }
                 continue;
             }
             if key == "path" {
                 if let Some(path) = value.as_str() {
-                    safe.insert("path".to_owned(), json!(path_component(path)));
+                    safe.insert("path".to_owned(), Value::String(path_component_str(path).to_owned()));
                 }
                 continue;
             }
-            if SAFE_NUMBER_BOOL_FIELDS.contains(&key.as_str()) {
+            if is_safe_number_bool_field(key) {
                 if value.is_boolean() || value.is_u64() || value.is_i64() {
                     safe.insert(key.clone(), value.clone());
                 }
                 continue;
             }
-            if SAFE_TOKEN_FIELDS.contains(&key.as_str()) {
+            if is_safe_token_field(key) {
                 if let Some(text) = value.as_str()
-                    && let Some(token) = safe_token(text, 96)
+                    && is_safe_token(text, 96)
                 {
-                    safe.insert(key.clone(), json!(token));
+                    safe.insert(key.clone(), Value::String(text.to_owned()));
                 }
                 continue;
             }
@@ -308,7 +325,7 @@ fn project(event: &ObsEvent) -> AuditRecord {
 /// flags), never looks at or requires original sensitive input.
 pub(crate) fn validate_redacted_record(record: &AuditRecord) -> Result<(), String> {
     // sanitize_kind keeps a safe ASCII token <=64 bytes or maps to "other".
-    if record.kind != "other" && safe_token(&record.kind, 64).as_deref() != Some(record.kind.as_str()) {
+    if record.kind != "other" && !is_safe_token(&record.kind, 64) {
         return Err(format!("record.kind is not a sanitized safe token or 'other': {:?}", record.kind));
     }
     if record.config_change != (record.kind == "trigger.config_changed") {
@@ -332,7 +349,7 @@ pub(crate) fn validate_redacted_record(record: &AuditRecord) -> Result<(), Strin
                 if paths.len() > 64 { return Err(bad("has more than 64 paths")); }
                 for path in paths {
                     let text = path.as_str().ok_or_else(|| bad("path item must be a string"))?;
-                    if path_component(text) != text {
+                    if path_component_str(text) != text {
                         return Err(bad("path item is not path_component-normalized (raw/out-of-charset or oversize path)"));
                     }
                 }
@@ -347,7 +364,7 @@ pub(crate) fn validate_redacted_record(record: &AuditRecord) -> Result<(), Strin
             // Leading identifier only <=32 ASCII alphanumeric/underscore, or other.
             "outcome" => {
                 let text = value.as_str().ok_or_else(|| bad("must be an outcome_category string"))?;
-                if outcome_category(text) != text {
+                if outcome_category_str(text) != text {
                     return Err(bad("is not an outcome_category-normalized leading identifier (raw/arbitrary text forbidden)"));
                 }
             }
@@ -364,18 +381,18 @@ pub(crate) fn validate_redacted_record(record: &AuditRecord) -> Result<(), Strin
             // objects/numbers under raw `path` are dropped by the projection.
             "path" => {
                 let text = value.as_str().ok_or_else(|| bad("must be a sanitized path string"))?;
-                if path_component(text) != text {
+                if path_component_str(text) != text {
                     return Err(bad("is not path_component-normalized (raw/out-of-charset or oversize path forbidden)"));
                 }
             }
-            _ if SAFE_NUMBER_BOOL_FIELDS.contains(&key.as_str()) => {
+            _ if is_safe_number_bool_field(key) => {
                 if !(value.is_boolean() || value.is_i64() || value.is_u64()) {
                     return Err(bad("must be a JSON boolean or integer (float/null/string/container forbidden)"));
                 }
             }
-            _ if SAFE_TOKEN_FIELDS.contains(&key.as_str()) => {
+            _ if is_safe_token_field(key) => {
                 let text = value.as_str().ok_or_else(|| bad("must be a sanitized ASCII token string"))?;
-                if safe_token(text, 96).as_deref() != Some(text) {
+                if !is_safe_token(text, 96) {
                     return Err(bad("is not a safe_token-normalized token (raw/oversize/out-of-charset text forbidden)"));
                 }
             }
@@ -407,7 +424,11 @@ pub(crate) fn validate_redacted_record(record: &AuditRecord) -> Result<(), Strin
 }
 
 fn sanitize_kind(kind: &str) -> String {
-    safe_token(kind, 64).unwrap_or_else(|| "other".to_owned())
+    if is_safe_token(kind, 64) {
+        kind.to_owned()
+    } else {
+        "other".to_owned()
+    }
 }
 
 /// Keep only configured field paths; before/after values are never looked at.
@@ -416,38 +437,36 @@ fn config_paths(value: &Value) -> Option<Vec<String>> {
     let mut paths = Vec::new();
     for item in items.iter().take(64) {
         if let Some(path) = item.get("path").and_then(Value::as_str) {
-            paths.push(path_component(path));
+            paths.push(path_component_str(path).to_owned());
         }
     }
     Some(paths)
 }
 
-fn path_component(path: &str) -> String {
+fn path_component_str(path: &str) -> &str {
     if path.is_empty() || path.len() > 160 {
-        return "other".to_owned();
+        return "other";
     }
-    if path.chars().all(|c| {
-        c.is_ascii_alphanumeric()
-            || matches!(c, '_' | '-' | '.' | '[' | ']' | '*' | ':' | '@' | '/' | ',')
+    if path.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'_' | b'-' | b'.' | b'[' | b']' | b'*' | b':' | b'@' | b'/' | b',')
     }) {
-        path.to_owned()
+        path
     } else {
-        "other".to_owned()
+        "other"
     }
 }
 
-fn safe_token(text: &str, max: usize) -> Option<String> {
-    if text.is_empty() || text.len() > max {
-        return None;
-    }
-    (text.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'_' | b'-' | b'.' | b':' | b'@' | b'/' | b'=' | b';' | b',' | b'[' | b']'
-            )
-    }))
-    .then(|| text.to_owned())
+fn is_safe_token(text: &str, max: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= max
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'-' | b'.' | b':' | b'@' | b'/' | b'=' | b';' | b',' | b'[' | b']'
+                )
+        })
 }
 
 fn number_array(value: &Value) -> Option<Vec<u64>> {
@@ -523,17 +542,33 @@ const REASON_TABLE: &[(&str, &str)] = &[
     ("error", "error"),
 ];
 
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, tail)) = needle.split_first() else {
+        return true;
+    };
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w[0].eq_ignore_ascii_case(&first) && w[1..].eq_ignore_ascii_case(tail))
+}
+
+fn reason_category_str(raw: &str) -> &'static str {
+    let raw_bytes = raw.as_bytes();
+    for (needle, category) in REASON_TABLE {
+        if contains_ascii_ignore_case(raw_bytes, needle.as_bytes()) {
+            return category;
+        }
+    }
+    "other"
+}
+
 /// Closed error/reason category. Raw free text (which may include model output,
 /// page text, tool/SQL fragments, URLs or credentials) is never returned.
 /// Matching uses only stable keywords and returns a fixed label from REASON_TABLE.
 pub fn reason_category(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    for (needle, category) in REASON_TABLE {
-        if lower.contains(needle) {
-            return (*category).to_owned();
-        }
-    }
-    "other".to_owned()
+    reason_category_str(raw).to_owned()
 }
 
 
@@ -543,22 +578,62 @@ pub fn reason_category(raw: &str) -> String {
 /// underscore labels (`not_offered`) which are valid outputs but are not
 /// themselves raw needles (reclassification would incorrectly return other).
 pub(crate) fn is_reason_category(text: &str) -> bool {
-    text == "other" || REASON_TABLE.iter().any(|(_, category)| *category == text)
+    matches!(
+        text,
+        "other"
+            | "permission"
+            | "protected"
+            | "approval"
+            | "not_offered"
+            | "withdrawn"
+            | "revoked"
+            | "estop"
+            | "cancelled"
+            | "timeout"
+            | "clock"
+            | "stale"
+            | "not_visible"
+            | "not_wired"
+            | "no_archive"
+            | "admission"
+            | "quota"
+            | "budget"
+            | "limit"
+            | "expired"
+            | "not_found"
+            | "unknown"
+            | "missing"
+            | "malformed"
+            | "invalid"
+            | "unsupported"
+            | "unavailable"
+            | "transport"
+            | "provider"
+            | "assembly"
+            | "scene"
+            | "conflict"
+            | "closed"
+            | "refused"
+            | "rejected"
+            | "failed"
+            | "error"
+    )
+}
+
+fn outcome_category_str(raw: &str) -> &str {
+    let end = raw
+        .as_bytes()
+        .iter()
+        .take(32)
+        .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+        .count();
+    if end == 0 { "other" } else { &raw[..end] }
 }
 
 /// Keep only the leading result-enum identifier (Failed(Timeout) -> Failed,
 /// Done(...) -> Done, Committed -> Committed). Details are never copied.
 pub fn outcome_category(raw: &str) -> String {
-    let head: String = raw
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .take(32)
-        .collect();
-    if head.is_empty() {
-        "other".to_owned()
-    } else {
-        head
-    }
+    outcome_category_str(raw).to_owned()
 }
 
 fn is_failure(kind: &str, outcome: Option<&str>, status: Option<&str>, raw: &Value) -> bool {
@@ -641,8 +716,16 @@ mod tests {
         assert_eq!(outcome_category("Failed(Timeout)"), "Failed");
         assert_eq!(outcome_category("Done({text: secret})"), "Done");
         assert_eq!(outcome_category("CANARY secret with spaces"), "CANARY");
+        assert_eq!(outcome_category("!non_ident"), "other");
+        assert_eq!(outcome_category(&"A".repeat(40)), "A".repeat(32));
         assert_eq!(reason_category("stale edit: CANARY"), "stale");
+        assert_eq!(reason_category("Request TIMED OUT mid-turn"), "timeout");
+        assert_eq!(reason_category("HTTP 502 from gateway"), "transport");
         assert_eq!(reason_category("CANARY w/ spaces"), "other");
+        assert!(is_reason_category("other"));
+        for (_, category) in REASON_TABLE {
+            assert!(is_reason_category(category), "missing category {category}");
+        }
     }
 
     #[test]
