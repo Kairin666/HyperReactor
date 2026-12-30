@@ -6,6 +6,7 @@
 //! suffix, CachePoint and archive never receive them.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
 use crate::contract::config::{RenewMode, SourceKind};
 use crate::contract::state::Status;
@@ -60,19 +61,27 @@ pub struct AgingSnapshot {
     pub renew_mode: RenewMode,
 }
 
-/// Render one aging line. Threshold eligibility is decided by [`aging_for`];
-/// this function only formats a snapshot that already qualifies.
-pub fn aging_text(snapshot: &AgingSnapshot) -> String {
-    let max = snapshot
-        .max_fires
-        .map_or_else(|| "unbounded".to_owned(), |n| n.to_string());
-    let remaining = snapshot
-        .remaining
-        .map_or_else(|| "unbounded".to_owned(), |n| n.to_string());
-    let ttl = snapshot
-        .ttl_ms
-        .map_or_else(|| "none".to_owned(), |n| n.to_string());
-    let advice = match snapshot.renew_mode {
+struct OptU64(Option<u64>, &'static str);
+
+impl std::fmt::Display for OptU64 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(n) => write!(f, "{n}"),
+            None => f.write_str(self.1),
+        }
+    }
+}
+
+fn write_aging_line(
+    out: &mut String,
+    id: &str,
+    used: u64,
+    max_fires: Option<u64>,
+    remaining: Option<u64>,
+    ttl_ms: Option<u64>,
+    renew_mode: RenewMode,
+) {
+    let advice = match renew_mode {
         RenewMode::Auto => {
             "No renewal is needed; this Trigger stops automatically when fires or TTL run out. If finished call tg stop/delete; otherwise continue."
         }
@@ -83,24 +92,38 @@ pub fn aging_text(snapshot: &AgingSnapshot) -> String {
             "If finished call tg stop/delete. If still needed, use a permitted tg extend/reincarnate/new. Current renew does not add max_fires or TTL."
         }
     };
-    format!(
-        "[TG_AGING] id={} fires={}/{} remaining={} ttl_ms={} -> {}",
-        snapshot.id, snapshot.used, max, remaining, ttl, advice
-    )
+    let _ = write!(
+        out,
+        "[TG_AGING] id={id} fires={used}/{} remaining={} ttl_ms={} -> {advice}",
+        OptU64(max_fires, "unbounded"),
+        OptU64(remaining, "unbounded"),
+        OptU64(ttl_ms, "none"),
+    );
 }
 
-/// Whether a periodic round should carry an aging line. Eligibility is:
-/// non-once periodic, enabled, bounded, currently running (not Grace, paused,
-/// terminal or draining), at/after a fire threshold, and/or with a finite
-/// expiry at/below the TTL threshold. Legacy or clock-less rounds never fire.
-pub fn aging_for(
+/// Render one aging line. Threshold eligibility is decided by [`aging_for`];
+/// this function only formats a snapshot that already qualifies.
+pub fn aging_text(snapshot: &AgingSnapshot) -> String {
+    let mut out = String::with_capacity(192 + snapshot.id.len());
+    write_aging_line(
+        &mut out,
+        &snapshot.id,
+        snapshot.used,
+        snapshot.max_fires,
+        snapshot.remaining,
+        snapshot.ttl_ms,
+        snapshot.renew_mode,
+    );
+    out
+}
+
+fn eligible_aging(
     config: Option<&crate::contract::config::TriggerConfig>,
     state: Option<&crate::contract::TriggerState>,
     grace: bool,
     now_us: Option<u64>,
-    id: &str,
     policy: &NoticeConfig,
-) -> Option<String> {
+) -> Option<(u64, Option<u64>, Option<u64>, Option<u64>, RenewMode)> {
     if grace {
         return None;
     }
@@ -141,34 +164,52 @@ pub fn aging_for(
     if !fire_due && !ttl_due {
         return None;
     }
-    Some(aging_text(&AgingSnapshot {
-        id: id.to_owned(),
-        used,
-        max_fires: max,
-        remaining,
-        ttl_ms,
-        renew_mode: config.lifecycle.renew_mode,
-    }))
+    Some((used, max, remaining, ttl_ms, config.lifecycle.renew_mode))
+}
+
+/// Whether a periodic round should carry an aging line. Eligibility is:
+/// non-once periodic, enabled, bounded, currently running (not Grace, paused,
+/// terminal or draining), at/after a fire threshold, and/or with a finite
+/// expiry at/below the TTL threshold. Legacy or clock-less rounds never fire.
+pub fn aging_for(
+    config: Option<&crate::contract::config::TriggerConfig>,
+    state: Option<&crate::contract::TriggerState>,
+    grace: bool,
+    now_us: Option<u64>,
+    id: &str,
+    policy: &NoticeConfig,
+) -> Option<String> {
+    let (used, max, remaining, ttl_ms, renew_mode) =
+        eligible_aging(config, state, grace, now_us, policy)?;
+    let mut out = String::with_capacity(192 + id.len());
+    write_aging_line(&mut out, id, used, max, remaining, ttl_ms, renew_mode);
+    Some(out)
 }
 
 /// Every volatile line for this final request: clock always, then exactly one
 /// of Grace or Aging (Grace takes precedence and suppresses Aging).
 pub fn round_notice(host: &super::Host, round: &super::round::RoundState, now: u64) -> String {
-    let mut lines = vec![clock_notice(now)];
     let grace = round.turn.as_ref().is_some_and(|turn| turn.is_grace());
     if grace {
-        lines.push(grace_text().to_owned());
-    } else if let Some(aging) = aging_for(
+        let mut out = String::with_capacity(32 + grace_text().len());
+        let _ = write!(out, "[HR_CLOCK] now_ms={}\n{}", now / 1000, grace_text());
+        return out;
+    }
+    let state = host.kernel().state(round.source);
+    if let Some((used, max, remaining, ttl_ms, renew_mode)) = eligible_aging(
         round.config.as_deref(),
-        host.kernel().state(round.source).as_ref(),
+        state.as_ref(),
         false,
         Some(now),
-        &host.trigger_label(round.source),
         &host.config().notices,
     ) {
-        lines.push(aging);
+        let label = host.trigger_label(round.source);
+        let mut out = String::with_capacity(224 + label.len());
+        let _ = write!(out, "[HR_CLOCK] now_ms={}\n", now / 1000);
+        write_aging_line(&mut out, &label, used, max, remaining, ttl_ms, renew_mode);
+        return out;
     }
-    lines.join("\n")
+    clock_notice(now)
 }
 
 /// Append the volatile notice text to the final request's trailing user

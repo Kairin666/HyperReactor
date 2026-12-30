@@ -727,53 +727,72 @@ impl<'k, E: EffectSink, M: ModelStep, R: TargetResolver> KernelStepHost<'k, '_, 
         // A cancelled invocation takes the rounds it started with it.
         self.cancel_rounds();
 
-        let mut waiting = Vec::new();
-        for in_flight in std::mem::take(&mut self.parts.effects_in_flight) {
-            self.parts.observe(runner, in_flight.invocation);
-            match self.parts.effects.poll(&in_flight.inner) {
-                EffectOutcome::Pending => waiting.push(in_flight),
+        let mut idx = 0;
+        while idx < self.parts.effects_in_flight.len() {
+            let invocation = self.parts.effects_in_flight[idx].invocation;
+            self.parts.observe(runner, invocation);
+            let outcome = self
+                .parts
+                .effects
+                .poll(&self.parts.effects_in_flight[idx].inner);
+            match outcome {
+                EffectOutcome::Pending => {
+                    idx += 1;
+                }
                 EffectOutcome::Applied(receipt) => {
+                    let in_flight = self.parts.effects_in_flight.remove(idx);
                     results.push((in_flight.invocation, in_flight.ticket, Ok(receipt)));
                 }
-                EffectOutcome::Rejected(reason) => results.push((
-                    in_flight.invocation,
-                    in_flight.ticket,
-                    Err(StepError::Rejected { detail: reason }),
-                )),
-                EffectOutcome::Uncertain => results.push((
-                    in_flight.invocation,
-                    in_flight.ticket,
-                    Err(StepError::Uncertain {
-                        detail: "the device may or may not have applied the effect".to_string(),
-                    }),
-                )),
+                EffectOutcome::Rejected(reason) => {
+                    let in_flight = self.parts.effects_in_flight.remove(idx);
+                    results.push((
+                        in_flight.invocation,
+                        in_flight.ticket,
+                        Err(StepError::Rejected { detail: reason }),
+                    ));
+                }
+                EffectOutcome::Uncertain => {
+                    let in_flight = self.parts.effects_in_flight.remove(idx);
+                    results.push((
+                        in_flight.invocation,
+                        in_flight.ticket,
+                        Err(StepError::Uncertain {
+                            detail: "the device may or may not have applied the effect".to_string(),
+                        }),
+                    ));
+                }
             }
         }
-        self.parts.effects_in_flight = waiting;
 
-        let mut waiting = Vec::new();
-        for in_flight in std::mem::take(&mut self.parts.calls_in_flight) {
-            self.parts.observe(runner, in_flight.invocation);
+        let mut idx = 0;
+        while idx < self.parts.calls_in_flight.len() {
+            let invocation = self.parts.calls_in_flight[idx].invocation;
+            self.parts.observe(runner, invocation);
             let caller = &self.parts.caller;
             let answer = self
                 .cell
-                .read(|kernel| in_flight.inner.poll(kernel, caller));
+                .read(|kernel| self.parts.calls_in_flight[idx].inner.poll(kernel, caller));
             match answer {
                 // A kernel that is lent out has not answered: wait for it.
-                Ok(Poll::Pending) | Err(Lent) => waiting.push(in_flight),
+                Ok(Poll::Pending) | Err(Lent) => {
+                    idx += 1;
+                }
                 Ok(Poll::Returned(value)) => {
+                    let in_flight = self.parts.calls_in_flight.remove(idx);
                     results.push((in_flight.invocation, in_flight.ticket, Ok(value)));
                 }
-                Ok(Poll::Cancelled) => results.push((
-                    in_flight.invocation,
-                    in_flight.ticket,
-                    Err(StepError::Uncertain {
-                        detail: "the call was cancelled before it answered".to_string(),
-                    }),
-                )),
+                Ok(Poll::Cancelled) => {
+                    let in_flight = self.parts.calls_in_flight.remove(idx);
+                    results.push((
+                        in_flight.invocation,
+                        in_flight.ticket,
+                        Err(StepError::Uncertain {
+                            detail: "the call was cancelled before it answered".to_string(),
+                        }),
+                    ));
+                }
             }
         }
-        self.parts.calls_in_flight = waiting;
 
         for (invocation, ticket, result) in results {
             let authority = self.cell.clone();
@@ -955,7 +974,7 @@ impl<E: EffectSink, M: ModelStep, R: TargetResolver> StepHost for KernelStepHost
             kernel.call(
                 &parts.caller,
                 to,
-                CallArgs::from(request.args.clone()),
+                CallArgs::from(request.args),
                 parts.now,
                 |from, to| (parts.allow_routes)(from, to),
                 || (parts.admit_rounds)(),
@@ -1020,7 +1039,7 @@ impl<E: EffectSink, M: ModelStep, R: TargetResolver> StepHost for KernelStepHost
             kernel.signal_with(
                 &parts.caller,
                 to,
-                Some(request.payload.clone()),
+                Some(request.payload),
                 parts.now,
                 |from, to| (parts.allow_routes)(from, to),
                 || (parts.admit_rounds)(),
@@ -1050,7 +1069,7 @@ impl<E: EffectSink, M: ModelStep, R: TargetResolver> StepHost for KernelStepHost
         }
     }
 
-    fn model(&mut self, request: ModelRequest) -> Result<Submission, StepError> {
+    fn model(&mut self, mut request: ModelRequest) -> Result<Submission, StepError> {
         self.commit(request.rights, &request.cancellation, "the model round")?;
         let declared = self
             .parts
@@ -1071,12 +1090,7 @@ impl<E: EffectSink, M: ModelStep, R: TargetResolver> StepHost for KernelStepHost
             });
         }
         // The management tool is never part of a macro step's tool set.
-        let tools: Vec<String> = request
-            .tools
-            .iter()
-            .filter(|tool| tool.as_str() != "tg")
-            .cloned()
-            .collect();
+        request.tools.retain(|tool| tool.as_str() != "tg");
         let budget = self.model_budget(request.invocation);
         if budget.is_empty() {
             return Err(StepError::Rejected {
@@ -1094,7 +1108,7 @@ impl<E: EffectSink, M: ModelStep, R: TargetResolver> StepHost for KernelStepHost
             &parts.caller,
             &request.prompt,
             request.effort,
-            &tools,
+            &request.tools,
             &request.inputs,
             &allowed,
             budget,

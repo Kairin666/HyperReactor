@@ -114,16 +114,28 @@ impl SceneState {
 
     /// A copy redacted under the given classes.
     pub fn redacted_with(&self, classes: &Redaction) -> Self {
-        let mut out = self.clone();
-        if let Some(url) = &out.url {
-            out.url = Some(redact_url_with(url, classes).into_owned());
+        Self {
+            url: self
+                .url
+                .as_deref()
+                .map(|url| redact_url_with(url, classes).into_owned()),
+            title: self
+                .title
+                .as_deref()
+                .map(|title| redact_with(title, classes).into_owned()),
+            foreground: self.foreground,
+            visible: self.visible,
+            viewport: self.viewport,
+            epoch: self.epoch,
+            revision: self.revision,
+            navigation: self.navigation,
+            dialog: self.dialog.as_ref().map(|dialog| Dialog {
+                kind: dialog.kind,
+                message: dialog
+                    .message
+                    .as_deref()
+                    .map(|message| redact_with(message, classes).into_owned()),
+            }),
         }
-        if let Some(title) = &out.title {
-            out.title = Some(redact_with(title, classes).into_owned());
-        }
-        if let Some(message) = out.dialog.as_mut().and_then(|dialog| dialog.message.as_mut()) {
-            *message = redact_with(message, classes).into_owned();
-        }
-        out
     }
 }

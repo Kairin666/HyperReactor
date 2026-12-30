@@ -53,33 +53,39 @@ pub fn apply_turn(
     queued: &Queued,
     now: u64,
 ) {
-    let kind = queued.intent.kind.clone();
-    match kind {
-        IntentKind::Manage { tg } => manage(host, round, turn, queued, &tg, now),
+    match &queued.intent.kind {
+        IntentKind::Manage { tg } => manage(host, round, turn, queued, tg, now),
         IntentKind::Reply { value } => {
-            if host.kernel_mut().reply(turn, value) {
+            if host.kernel_mut().reply(turn, value.clone()) {
                 round.tool_result(queued, json!({"replied": true}));
             } else {
                 round.refuse(queued, "this round was not invoked by a call");
             }
         }
         IntentKind::Signal { to, payload } => {
-            signal(host, round, turn, queued, &to, payload, now)
+            signal(host, round, turn, queued, to, payload.clone(), now)
         }
-        IntentKind::Call { to, args } => call(host, round, turn, queued, &to, args, now),
-        IntentKind::Edit(ops) => archive_edit(host, round, turn, queued, &ops),
-        IntentKind::Sql { query, args } => archive_sql(host, round, turn, queued, &query, &args),
-        IntentKind::Trace(raw) => host.trace_intent(round, queued, &raw),
+        IntentKind::Call { to, args } => call(host, round, turn, queued, to, args.clone(), now),
+        IntentKind::Edit(ops) => archive_edit(host, round, turn, queued, ops),
+        IntentKind::Sql { query, args } => archive_sql(host, round, turn, queued, query, args),
+        IntentKind::Trace(raw) => host.trace_intent(round, queued, raw),
         IntentKind::Program {
             program,
             function,
             args,
-        } => run_program(host, round, turn, queued, (program, function, args), now),
+        } => run_program(
+            host,
+            round,
+            turn,
+            queued,
+            (program.clone(), function.clone(), args.clone()),
+            now,
+        ),
         IntentKind::Macro { .. } | IntentKind::Define { .. } | IntentKind::Publish { .. } => {
             macro_intent(host, round, queued, now)
         }
         IntentKind::Effect(effect) if matches!(effect.op, Op::Any | Op::Track) => {
-            tool_effect(host, round, turn, queued, &effect, now)
+            tool_effect(host, round, turn, queued, effect, now)
         }
         _ => {}
     }
@@ -222,7 +228,6 @@ fn archive_sql(
 }
 
 fn dispatch(host: &mut Host, round: &mut ModelRound, queued: Queued, now: u64) {
-    let kind = queued.intent.kind.clone();
     // A formal `macro_selector` round has exactly one offered tool: `run`.
     // Its immutable recipe flag (not the editable model config) is
     // authoritative, matching macro_host::invoke's selector snapshot guard.
@@ -238,10 +243,10 @@ fn dispatch(host: &mut Host, round: &mut ModelRound, queued: Queued, now: u64) {
     // `Completed` also seals the harmless protocol end marker without a tool
     // call id. That lifecycle marker stays acceptable; a forged `end` tool call
     // has a call id and is refused like every other non-run tool.
-    let protocol_end = queued.call_id.is_none() && matches!(&kind, IntentKind::End);
+    let protocol_end = queued.call_id.is_none() && matches!(&queued.intent.kind, IntentKind::End);
     if selector_only
         && !protocol_end
-        && !(matches!(&kind, IntentKind::Macro { .. })
+        && !(matches!(&queued.intent.kind, IntentKind::Macro { .. })
             && queued.call_id.as_deref().is_some_and(|id| round.parser.is_selector_run(id)))
     {
         let tool = llm::intent_name(&queued.intent);
@@ -249,10 +254,10 @@ fn dispatch(host: &mut Host, round: &mut ModelRound, queued: Queued, now: u64) {
         round.refuse(&queued, &format!("tool `{tool}` is not offered in this macro selector round; only `run` may choose an advertised macro"));
         return;
     }
-    match kind {
+    match &queued.intent.kind {
         IntentKind::View(raw) => {
             round.sealed.insert(queued.intent.seq, Sealed::Other);
-            host.view_intent(round, &queued, &raw, now);
+            host.view_intent(round, &queued, raw, now);
         }
         IntentKind::Trace(_) => {
             round.sealed.insert(queued.intent.seq, Sealed::Turn);
@@ -260,13 +265,16 @@ fn dispatch(host: &mut Host, round: &mut ModelRound, queued: Queued, now: u64) {
         }
         IntentKind::Effect(effect) => {
             round.sealed.insert(queued.intent.seq, Sealed::Effect);
-            effect_intent(host, round, &queued, &effect, now)
+            effect_intent(host, round, &queued, effect, now)
         }
-        IntentKind::Text(text) => {
+        IntentKind::Text(_) => {
             round.sealed.insert(queued.intent.seq, Sealed::Other);
             if round.config.as_ref().is_none_or(|c| c.output.free_text) {
-                round.text.push(text.clone());
+                let IntentKind::Text(text) = queued.intent.kind else {
+                    unreachable!("matched Text above");
+                };
                 round.push_text(&text);
+                round.text.push(text);
                 round.control_result(queued.call_id, "accepted");
             } else {
                 round.refuse(&queued, "free text is not allowed in this round");
@@ -299,7 +307,7 @@ fn dispatch(host: &mut Host, round: &mut ModelRound, queued: Queued, now: u64) {
         }
         // A new instance of this round's own Trigger is created from the
         // branch the round commits: it waits for the committing phase.
-        IntentKind::Manage { tg } if creates_self(&tg, round) => {
+        IntentKind::Manage { tg } if creates_self(tg, round) => {
             round.sealed.insert(queued.intent.seq, Sealed::Deferred);
             round.deferred.push(queued);
         }
@@ -509,16 +517,17 @@ fn effect_intent(
         round.refuse(queued, "stale_frame_evidence");
         return;
     }
-    let config = round.config.clone();
-    if let Some(config) = config.as_deref() {
+    if let Some(reason) = round.config.as_deref().and_then(|config| {
         if !allowed_action(&config.output.actions, effect) {
-            round.refuse(queued, "the action is not allowed in this round");
-            return;
+            Some("the action is not allowed in this round")
+        } else if round.actions >= config.output.max_actions {
+            Some("the round reached its action limit")
+        } else {
+            None
         }
-        if round.actions >= config.output.max_actions {
-            round.refuse(queued, "the round reached its action limit");
-            return;
-        }
+    }) {
+        round.refuse(queued, reason);
+        return;
     }
     // A symbol the recipe offers but the host cannot express is refused here,
     // with a receipt; it never aborts the round.

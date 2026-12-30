@@ -37,10 +37,9 @@ pub const LIST_CAPS: &[(&str, usize)] = &[
 
 /// The cap of the list at a path, if it has one.
 pub fn list_cap(path: &FieldPath) -> Option<usize> {
-    let canonical = path.wildcard().to_string();
     LIST_CAPS
         .iter()
-        .find(|(name, _)| *name == canonical)
+        .find(|(name, _)| path.matches_wildcard(name))
         .map(|(_, cap)| *cap)
 }
 
@@ -1453,4 +1452,21 @@ pub fn validate_at(config: &TriggerConfig, now_us: u64) -> Result<(), Vec<Violat
         ));
     }
     if out.is_empty() { Ok(()) } else { Err(out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_cap_matches_concrete_and_wildcard_paths_without_false_positives() {
+        for &(name, cap) in LIST_CAPS {
+            let concrete = name.replace("[*]", "[3]");
+            let parsed = FieldPath::parse(&concrete).unwrap();
+            assert_eq!(list_cap(&parsed), Some(cap), "path {concrete}");
+        }
+        assert_eq!(list_cap(&FieldPath::parse("capture").unwrap()), None);
+        assert_eq!(list_cap(&FieldPath::parse("capture.feeds[0]").unwrap()), None);
+        assert_eq!(list_cap(&FieldPath::parse("capture.feeds[0].formats.extra").unwrap()), None);
+    }
 }

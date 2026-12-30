@@ -600,6 +600,25 @@ pub(crate) enum Decoded {
 }
 
 #[derive(Serialize)]
+struct SortedRect {
+    height: u32,
+    width: u32,
+    x: i32,
+    y: i32,
+}
+
+impl From<Rect> for SortedRect {
+    fn from(r: Rect) -> Self {
+        Self {
+            height: r.height,
+            width: r.width,
+            x: r.x,
+            y: r.y,
+        }
+    }
+}
+
+#[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Wire<'a> {
     Hello {
@@ -608,14 +627,14 @@ enum Wire<'a> {
     },
     Scene {},
     Capture {
-        roi: Option<Rect>,
+        roi: Option<SortedRect>,
         scale: Scale,
         format: &'a str,
         quality: u8,
         caret: Caret,
     },
     Candidates {
-        roi: Option<Rect>,
+        roi: Option<SortedRect>,
     },
     Act {
         op: ActOp,
@@ -651,11 +670,14 @@ enum Wire<'a> {
 }
 
 fn line(wire: Wire<'_>, id: Option<u64>) -> String {
-    let mut value = serde_json::to_value(&wire).expect("wire messages are plain data");
-    if let (Some(id), Some(object)) = (id, value.as_object_mut()) {
-        object.insert("id".to_owned(), Value::from(id));
+    use std::fmt::Write;
+    let mut out = serde_json::to_string(&wire).expect("wire messages are plain data");
+    if let Some(id) = id {
+        debug_assert!(out.ends_with('}'));
+        out.pop();
+        let _ = write!(out, ",\"id\":{id}}}");
     }
-    serde_json::to_string(&value).expect("wire messages are plain data")
+    out
 }
 
 pub(crate) fn encode_hello(id: u64, clock_ns: u64) -> String {
@@ -672,13 +694,15 @@ pub(crate) fn encode_request(id: u64, request: &DeviceRequest) -> String {
     let wire = match request {
         DeviceRequest::Scene => Wire::Scene {},
         DeviceRequest::Capture(capture) => Wire::Capture {
-            roi: capture.roi,
+            roi: capture.roi.map(SortedRect::from),
             scale: capture.scale,
             format: &capture.format,
             quality: capture.quality,
             caret: capture.caret,
         },
-        DeviceRequest::Candidates { roi } => Wire::Candidates { roi: *roi },
+        DeviceRequest::Candidates { roi } => Wire::Candidates {
+            roi: roi.map(SortedRect::from),
+        },
         DeviceRequest::Act(act) => Wire::Act {
             op: act.op,
             at: act.at,
@@ -1252,12 +1276,12 @@ mod tests {
             .with_object(7)
             .with_at(Point { x: 300.0, y: 40.0 });
         assert_eq!(object.from, None);
-        let line = encode_request(4, &DeviceRequest::Act(object));
+        let wire_line = encode_request(4, &DeviceRequest::Act(object));
         assert_eq!(
-            serde_json::from_str::<Value>(&line).unwrap()["from"],
+            serde_json::from_str::<Value>(&wire_line).unwrap()["from"],
             Value::Null
         );
-        assert!(!line.contains("\"from\":{"), "{line}");
+        assert!(!wire_line.contains("\"from\":{"), "{wire_line}");
 
         // Both origins travel together; which one counts is the device's rule.
         let both = ActRequest::new(ActOp::Drag, 5)

@@ -155,41 +155,46 @@ pub(super) struct Reasoning<'a> {
 }
 
 impl Body<'_> {
+    pub(super) fn tools_capacity_hint(&self) -> usize {
+        self.tools.map_or(0, |tools| tools.len().saturating_mul(512))
+    }
+
     /// Safe typed encoder for a Body with shared image slots. Top-level member
     /// order mirrors the struct declaration (and therefore serde's ordinary
     /// output exactly): input, instructions, max_output_tokens, model,
     /// reasoning, stream, tool_choice, tools. Every value except the shared
     /// URL strings is written by serde_json itself; the String is freshly
-    /// owned by this call. No byte array or unchecked UTF-8 conversion exists
-    /// on this path.
+    /// owned by this call. No unchecked UTF-8 conversion exists on this path.
     pub(super) fn encode_shared(&self, capacity: usize) -> Result<String, ()> {
+        use std::fmt::Write;
         let mut out = String::with_capacity(capacity);
+        let mut scratch = Vec::with_capacity(2048);
         out.push('{');
         out.push_str("\"input\":");
-        super::dispatch::append_input_json(&mut out, &self.input)?;
+        super::dispatch::append_input_json(&mut out, &mut scratch, &self.input)?;
         if let Some(value) = self.instructions {
             out.push_str(",\"instructions\":");
-            super::dispatch::append_json(&mut out, value)?;
+            super::dispatch::append_json(&mut out, &mut scratch, value)?;
         }
         if let Some(value) = self.max_output_tokens {
             out.push_str(",\"max_output_tokens\":");
-            super::dispatch::append_json(&mut out, &value)?;
+            let _ = write!(&mut out, "{value}");
         }
         out.push_str(",\"model\":");
-        super::dispatch::append_json(&mut out, self.model)?;
+        super::dispatch::append_json(&mut out, &mut scratch, self.model)?;
         if let Some(value) = self.reasoning.as_ref() {
             out.push_str(",\"reasoning\":");
-            super::dispatch::append_json(&mut out, value)?;
+            super::dispatch::append_json(&mut out, &mut scratch, value)?;
         }
         out.push_str(",\"stream\":");
-        super::dispatch::append_json(&mut out, &self.stream)?;
+        out.push_str(if self.stream { "true" } else { "false" });
         if let Some(value) = self.tool_choice {
             out.push_str(",\"tool_choice\":");
-            super::dispatch::append_json(&mut out, value)?;
+            super::dispatch::append_json(&mut out, &mut scratch, value)?;
         }
         if let Some(value) = self.tools {
             out.push_str(",\"tools\":");
-            super::dispatch::append_json(&mut out, value)?;
+            super::dispatch::append_json(&mut out, &mut scratch, value)?;
         }
         out.push('}');
         Ok(out)

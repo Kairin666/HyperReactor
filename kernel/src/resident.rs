@@ -184,11 +184,18 @@ impl Flight {
         if self.invalid {
             return Err("invalid tool event".into());
         }
-        let mut results = Vec::new();
+        let call_count = items.iter().filter(|v| v["type"] == "function_call").count();
+        let mut results = Vec::with_capacity(call_count);
+        let mut seen =
+            (call_count > 4).then(|| std::collections::HashSet::with_capacity(call_count));
         for item in items.iter().filter(|v| v["type"] == "function_call") {
             self.call(r, item, now)?;
             let id = item["call_id"].as_str().unwrap();
-            if results.iter().any(|v: &Value| v["call_id"] == id) {
+            let duplicate = match seen.as_mut() {
+                Some(set) => !set.insert(id),
+                None => results.iter().any(|v: &Value| v["call_id"] == id),
+            };
+            if duplicate {
                 return Err("duplicate output".into());
             }
             results.push(json!({"type":"function_call_output","call_id":id,"output":self.calls[id].1.to_string()}))
@@ -387,12 +394,11 @@ impl Resident {
                     continue;
                 }
                 let prefix = t.recipe.as_ref().unwrap().point.items().count();
-                let mut suffix = body["input"].as_array().unwrap()[prefix..].to_vec();
                 if t.is_grace() {
                     let phase = json!({"role":"user","content":"Grace: inspect only. Do not repeat prior actions."});
-                    body["input"].as_array_mut().unwrap().push(phase.clone());
-                    suffix.push(phase);
+                    body["input"].as_array_mut().unwrap().push(phase);
                 }
+                let suffix = body["input"].as_array().unwrap()[prefix..].to_vec();
                 let n = t.sequence;
                 let sent = clock();
                 pending.insert(
@@ -664,5 +670,49 @@ mod tests {
         assert!(r.ready(2000, |_| true).unwrap().is_empty());
         let (tx, _rx) = mpsc::sync_channel(2);
         assert!(stream(b"data: [DONE]\n".as_slice(), 1, &tx).is_err());
+    }
+    #[test]
+    fn commit_handles_many_calls_and_rejects_duplicate_call_id() {
+        let (r, h) = fixture();
+        let calls: Vec<Value> = (0..6)
+            .map(|i| {
+                json!({
+                    "type": "function_call",
+                    "call_id": format!("c{i}"),
+                    "name": "tg",
+                    "arguments": json!({"cmd": "+"}).to_string()
+                })
+            })
+            .collect();
+        let (runner, c) = Resident::start(r, 1, move |_, _, _| Ok(calls.clone()));
+        assert!(c.trigger(h));
+        let mut results = Vec::new();
+        runner.run(|e| {
+            results.push(e.result.map(|p| p.items().count()));
+            c.stop();
+        });
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].as_ref().unwrap(), &13);
+
+        let (r2, h2) = fixture();
+        let dup_calls: Vec<Value> = ["a", "b", "c", "d", "e", "a"]
+            .into_iter()
+            .map(|id| {
+                json!({
+                    "type": "function_call",
+                    "call_id": id,
+                    "name": "tg",
+                    "arguments": json!({"cmd": "+"}).to_string()
+                })
+            })
+            .collect();
+        let (runner2, c2) = Resident::start(r2, 1, move |_, _, _| Ok(dup_calls.clone()));
+        assert!(c2.trigger(h2));
+        let mut errs = Vec::new();
+        runner2.run(|e| {
+            errs.push(e.result.err().unwrap_or_default());
+            c2.stop();
+        });
+        assert_eq!(errs, vec!["duplicate output"]);
     }
 }

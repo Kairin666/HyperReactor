@@ -26,7 +26,7 @@ use super::{
 };
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     io::{ErrorKind, Read},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -35,11 +35,12 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 const MAX_DETAIL_CHARS: usize = 200;
+const MAX_RESIDENT_WORKERS: usize = 32;
 
 /// An immutable encoded request body, cheap to clone and shared only within
 /// one transport's bounded encoded-body cache. It deliberately contains no
@@ -682,6 +683,131 @@ pub struct HttpTransport {
     lanes: Arc<Lanes>,
     options: PumpOptions,
     bodies: Arc<EncodedBodyCache>,
+    workers: Arc<TransportWorkerOwner>,
+}
+
+type DispatchJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
+struct WorkerPoolState {
+    queue: VecDeque<DispatchJob>,
+    idle_waiting: usize,
+    pending_wakes: usize,
+    active_jobs: usize,
+    closed: bool,
+}
+
+struct TransportWorkers {
+    state: Mutex<WorkerPoolState>,
+    wake: Condvar,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+struct TransportWorkerOwner {
+    pool: Arc<TransportWorkers>,
+}
+
+impl Drop for TransportWorkerOwner {
+    fn drop(&mut self) {
+        self.pool.shutdown();
+    }
+}
+
+struct JobGuard<'a>(&'a TransportWorkers);
+
+impl Drop for JobGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.active_jobs = state.active_jobs.saturating_sub(1);
+    }
+}
+
+impl TransportWorkers {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WorkerPoolState::default()),
+            wake: Condvar::new(),
+            threads: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn run_worker(pool: &Arc<Self>, mut next: Option<DispatchJob>) {
+        loop {
+            if let Some(job) = next.take() {
+                let _guard = JobGuard(pool);
+                job();
+            }
+            let mut state = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(job) = state.queue.pop_front() {
+                    state.pending_wakes = state.pending_wakes.saturating_sub(1);
+                    next = Some(job);
+                    break;
+                }
+                if state.closed || state.idle_waiting >= MAX_RESIDENT_WORKERS {
+                    return;
+                }
+                state.idle_waiting += 1;
+                state = pool
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.idle_waiting -= 1;
+            }
+        }
+    }
+
+    fn submit(pool: &Arc<Self>, job: DispatchJob) -> Result<(), std::io::Error> {
+        {
+            let mut state = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.closed && state.idle_waiting > state.pending_wakes {
+                state.active_jobs += 1;
+                state.pending_wakes += 1;
+                state.queue.push_back(job);
+                drop(state);
+                pool.wake.notify_one();
+                return Ok(());
+            }
+            state.active_jobs += 1;
+        }
+        let worker_pool = Arc::clone(pool);
+        let spawned = thread::Builder::new()
+            .name("hr-transport".into())
+            .spawn(move || Self::run_worker(&worker_pool, Some(job)));
+        match spawned {
+            Ok(handle) => {
+                let mut threads = pool.threads.lock().unwrap_or_else(PoisonError::into_inner);
+                if threads.len() >= MAX_RESIDENT_WORKERS {
+                    threads.retain(|existing| !existing.is_finished());
+                }
+                threads.push(handle);
+                Ok(())
+            }
+            Err(err) => {
+                let mut state = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.active_jobs = state.active_jobs.saturating_sub(1);
+                Err(err)
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        let should_join = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            self.wake.notify_all();
+            state.active_jobs == 0
+        };
+        if should_join {
+            let handles = {
+                let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
+                std::mem::take(&mut *threads)
+            };
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 impl HttpTransport {
@@ -707,6 +833,9 @@ impl HttpTransport {
             }),
             options: PumpOptions::default(),
             bodies: Arc::new(EncodedBodyCache::new()),
+            workers: Arc::new(TransportWorkerOwner {
+                pool: Arc::new(TransportWorkers::new()),
+            }),
         }
     }
 
@@ -913,17 +1042,15 @@ impl ModelTransport for HttpTransport {
         };
         let acknowledged = cancel.clone();
         let worker_sink = sink.clone();
-        // Admit the worker before the thread exists; the guard returns the
-        // admission on every exit path (including a failed spawn or panic).
+        // Admit the worker before dispatch; the guard returns the admission on
+        // every exit path (including a failed spawn or panic).
         self.lanes.counters.in_flight.fetch_add(1, Ordering::AcqRel);
         let flight = FlightGuard { lanes: self.lanes.clone() };
-        let spawned = std::thread::Builder::new()
-            .name("hr-transport".into())
-            .spawn(move || {
-                let _flight = flight;
-                worker.run(req, cancel, worker_sink);
-            });
-        if let Err(e) = spawned {
+        let job: DispatchJob = Box::new(move || {
+            let _flight = flight;
+            worker.run(req, cancel, worker_sink);
+        });
+        if let Err(e) = TransportWorkers::submit(&self.workers.pool, job) {
             let _ = sink.send(TransportEvent::Failed {
                 error: format!(
                     "transport failure: worker thread unavailable ({:?})",
@@ -1793,5 +1920,101 @@ mod body_cache_tests {
         assert!(http.quiescent());
         let s = http.stats();
         assert_eq!((s.in_flight, s.lanes_busy, s.completed), (0, 0, 1));
+    }
+
+    #[test]
+    fn resident_workers_reuse_threads_across_sequential_dispatches() {
+        let seen_threads = Arc::new(Mutex::new(Vec::<thread::ThreadId>::new()));
+        let seen_in_backend = Arc::clone(&seen_threads);
+        struct ThreadRecordingBackend(Arc<Mutex<Vec<thread::ThreadId>>>);
+        impl HttpBackend for ThreadRecordingBackend {
+            fn open(&self, _: &HttpRequest) -> Result<Box<dyn Read + 'static>, HttpFailure> {
+                self.0.lock().unwrap().push(thread::current().id());
+                Ok(Box::new(std::io::Cursor::new(SSE)))
+            }
+            fn interrupt(&self) {}
+        }
+        let http = HttpTransport::with_backend(
+            test_provider("reuse"),
+            "key-R",
+            Arc::new(move || Box::new(ThreadRecordingBackend(Arc::clone(&seen_in_backend)))),
+        );
+        for _ in 0..8 {
+            let (plain, _) = plain_dispatch("data:image/jpeg;base64,reuse");
+            let (sink, events, _, _) = EventSink::new(|| {});
+            let cancel = CancelToken::new();
+            <HttpTransport as ModelTransport>::stream_dispatch(&http, plain, cancel.clone(), sink);
+            assert!(cancel.wait_acknowledged(WAIT));
+            assert!(matches!(
+                events.recv_timeout(WAIT).unwrap(),
+                TransportEvent::Completed { .. }
+            ));
+            assert!(http.wait_quiescent(WAIT));
+            // Wait briefly if needed until the worker enters idle_waiting.
+            let start = Instant::now();
+            while http.workers.pool.state.lock().unwrap().idle_waiting == 0
+                && start.elapsed() < WAIT
+            {
+                thread::yield_now();
+            }
+        }
+        let ids = seen_threads.lock().unwrap();
+        assert_eq!(ids.len(), 8);
+        assert!(
+            ids.iter().all(|id| *id == ids[0]),
+            "sequential dispatches should reuse the same resident worker thread: {ids:?}"
+        );
+        let pool_threads = http.workers.pool.threads.lock().unwrap().len();
+        assert_eq!(pool_threads, 1);
+    }
+
+    #[test]
+    fn concurrent_dispatches_scale_workers_and_clone_drop_joins_cleanly() {
+        use std::sync::mpsc;
+        let (entered_tx, entered_rx) = mpsc::sync_channel(4);
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let http = HttpTransport::with_backend(
+            test_provider("concurrent-pool"),
+            "key-C",
+            Arc::new(move || {
+                Box::new(GateBackend {
+                    entered: entered_tx.clone(),
+                    release: Arc::clone(&release_rx),
+                })
+            }),
+        );
+        let clone_http = http.clone();
+        let pool_ref = Arc::clone(&http.workers.pool);
+
+        let (d1, _) = plain_dispatch("data:image/jpeg;base64,c1");
+        let (d2, _) = plain_dispatch("data:image/jpeg;base64,c2");
+        let (s1, e1, _, _) = EventSink::new(|| {});
+        let (s2, e2, _, _) = EventSink::new(|| {});
+        let c1 = CancelToken::new();
+        let c2 = CancelToken::new();
+
+        <HttpTransport as ModelTransport>::stream_dispatch(&http, d1, c1.clone(), s1);
+        entered_rx.recv_timeout(WAIT).expect("first worker enters backend");
+        <HttpTransport as ModelTransport>::stream_dispatch(&clone_http, d2, c2.clone(), s2);
+        entered_rx
+            .recv_timeout(WAIT)
+            .expect("second concurrent worker must not queue behind busy first worker");
+
+        assert_eq!(pool_ref.threads.lock().unwrap().len(), 2);
+        release_tx.send(()).unwrap();
+        release_tx.send(()).unwrap();
+        assert!(c1.wait_acknowledged(WAIT) && c2.wait_acknowledged(WAIT));
+        assert!(matches!(e1.recv_timeout(WAIT).unwrap(), TransportEvent::Completed { .. }));
+        assert!(matches!(e2.recv_timeout(WAIT).unwrap(), TransportEvent::Completed { .. }));
+        assert!(http.wait_quiescent(WAIT));
+
+        drop(http);
+        assert!(!pool_ref.state.lock().unwrap().closed, "clone still holds pool open");
+        drop(clone_http);
+        let state = pool_ref.state.lock().unwrap();
+        assert!(state.closed, "dropping last clone closes resident worker pool");
+        assert_eq!(state.active_jobs, 0);
+        assert!(pool_ref.threads.lock().unwrap().is_empty(), "handles joined on last drop");
     }
 }

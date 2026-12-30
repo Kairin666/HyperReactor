@@ -127,13 +127,12 @@ impl ResponseMapper {
                 return MapStatus::Event;
             }
         };
-        let name = data
+        let event_name = data
             .get("type")
             .and_then(Value::as_str)
-            .unwrap_or(frame.event.as_str())
-            .to_owned();
-        self.bump(&name);
-        match name.as_str() {
+            .unwrap_or(frame.event.as_str());
+        self.bump(event_name);
+        match event_name {
             "response.output_text.delta" => match string_field(&data, "delta") {
                 Some(delta) => {
                     out.push(TransportEvent::TextDelta(delta));
@@ -151,44 +150,46 @@ impl ResponseMapper {
             },
             "response.output_item.done" => match data.get("item") {
                 Some(item) => {
-                    let key = self.track(&data, item, true);
                     out.push(TransportEvent::ItemDone(item.clone()));
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        if key.as_deref().is_some_and(|key| self.done_emitted(key)) {
-                            self.suppressed += 1;
-                        } else {
-                            // The host executes only on `FunctionArgsDone`.
-                            // A call this transport cannot report is a
-                            // protocol failure, not a gap to wait on.
-                            match (
-                                non_empty(item, "call_id"),
-                                non_empty(item, "name"),
-                                string_field(item, "arguments"),
-                            ) {
-                                (Some(call_id), Some(name), Some(arguments)) => {
-                                    if let Some(key) = &key {
-                                        self.finish(key);
+                        match self.track(&data, item, true) {
+                            Some(state) if state.done_emitted => {
+                                self.suppressed += 1;
+                            }
+                            state => {
+                                // The host executes only on `FunctionArgsDone`.
+                                // A call this transport cannot report is a
+                                // protocol failure, not a gap to wait on.
+                                match (
+                                    non_empty(item, "call_id"),
+                                    non_empty(item, "name"),
+                                    string_field(item, "arguments"),
+                                ) {
+                                    (Some(call_id), Some(name), Some(arguments)) => {
+                                        if let Some(state) = state {
+                                            state.done_emitted = true;
+                                        }
+                                        out.push(TransportEvent::FunctionArgsDone {
+                                            call_id,
+                                            name,
+                                            arguments,
+                                        });
                                     }
-                                    out.push(TransportEvent::FunctionArgsDone {
-                                        call_id,
-                                        name,
-                                        arguments,
-                                    });
-                                }
-                                (_, _, None) => {
-                                    return MapStatus::Invalid(
-                                        "output_item.done: function_call arguments is not a string",
-                                    );
-                                }
-                                (None, _, _) => {
-                                    return MapStatus::Invalid(
-                                        "output_item.done: function_call item has no call_id",
-                                    );
-                                }
-                                (_, None, _) => {
-                                    return MapStatus::Invalid(
-                                        "output_item.done: function_call item has no name",
-                                    );
+                                    (_, _, None) => {
+                                        return MapStatus::Invalid(
+                                            "output_item.done: function_call arguments is not a string",
+                                        );
+                                    }
+                                    (None, _, _) => {
+                                        return MapStatus::Invalid(
+                                            "output_item.done: function_call item has no call_id",
+                                        );
+                                    }
+                                    (_, None, _) => {
+                                        return MapStatus::Invalid(
+                                            "output_item.done: function_call item has no name",
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -209,40 +210,69 @@ impl ResponseMapper {
                     }
                     None => {
                         self.unresolved += 1;
-                        out.push(TransportEvent::Other { event: name, data });
+                        let event = event_name.to_owned();
+                        out.push(TransportEvent::Other { event, data });
                     }
                 }
                 MapStatus::Event
             }
             "response.function_call_arguments.done" => {
-                let key = self.resolve(&data);
-                let (call_id, call_name, arguments, done) =
-                    match key.as_deref().and_then(|key| self.states.get(key)) {
-                        Some(state) => (
-                            state.call_id.clone(),
-                            state.name.clone(),
-                            string_field(&data, "arguments").or_else(|| state.arguments.clone()),
-                            state.done_emitted,
-                        ),
-                        None => (None, None, None, false),
-                    };
-                match (call_id, call_name, arguments) {
-                    (Some(call_id), Some(call_name), Some(arguments)) if !done => {
-                        if let Some(key) = key {
-                            self.finish(&key);
+                enum ArgsDone {
+                    Emit {
+                        call_id: String,
+                        name: String,
+                        arguments: String,
+                    },
+                    Suppressed,
+                    Incomplete,
+                }
+                let outcome = match self.resolve_state(&data) {
+                    Some(state) => {
+                        let direct_args = data.get("arguments").and_then(Value::as_str);
+                        match (&state.call_id, &state.name) {
+                            (Some(call_id), Some(name))
+                                if direct_args.is_some() || state.arguments.is_some() =>
+                            {
+                                if state.done_emitted {
+                                    ArgsDone::Suppressed
+                                } else if let Some(arguments) = direct_args
+                                    .map(str::to_owned)
+                                    .or_else(|| state.arguments.clone())
+                                {
+                                    state.done_emitted = true;
+                                    ArgsDone::Emit {
+                                        call_id: call_id.clone(),
+                                        name: name.clone(),
+                                        arguments,
+                                    }
+                                } else {
+                                    ArgsDone::Incomplete
+                                }
+                            }
+                            _ => ArgsDone::Incomplete,
                         }
+                    }
+                    None => ArgsDone::Incomplete,
+                };
+                match outcome {
+                    ArgsDone::Emit {
+                        call_id,
+                        name,
+                        arguments,
+                    } => {
                         out.push(TransportEvent::FunctionArgsDone {
                             call_id,
-                            name: call_name,
+                            name,
                             arguments,
                         });
                     }
-                    (Some(_), Some(_), Some(_)) => self.suppressed += 1,
-                    _ => {
+                    ArgsDone::Suppressed => self.suppressed += 1,
+                    ArgsDone::Incomplete => {
                         // Incomplete: the raw event stays visible and
                         // `output_item.done` reports the call later.
                         self.unresolved += 1;
-                        out.push(TransportEvent::Other { event: name, data });
+                        let event = event_name.to_owned();
+                        out.push(TransportEvent::Other { event, data });
                     }
                 }
                 MapStatus::Event
@@ -277,59 +307,79 @@ impl ResponseMapper {
             }
             "response.failed" | "response.incomplete" | "error" => {
                 out.push(TransportEvent::Failed {
-                    error: failure_message(&data, &name),
+                    error: failure_message(&data, event_name),
                 });
                 MapStatus::Terminal
             }
             _ => {
-                out.push(TransportEvent::Other { event: name, data });
+                let event = event_name.to_owned();
+                out.push(TransportEvent::Other { event, data });
                 MapStatus::Event
             }
         }
     }
 
     fn bump(&mut self, name: &str) {
-        *self.counts.entry(name.to_owned()).or_default() += 1;
+        if let Some(count) = self.counts.get_mut(name) {
+            *count += 1;
+        } else {
+            self.counts.insert(name.to_owned(), 1);
+        }
     }
 
-    /// Records a `function_call` item under its `call_id`, falling back to
-    /// its item id or output index when it has none. Returns the call key.
-    fn track(&mut self, data: &Value, item: &Value, complete: bool) -> Option<String> {
-        if item.get("type").and_then(Value::as_str) != Some("function_call") {
-            return None;
-        }
-        let call_id = non_empty(item, "call_id");
-        let item_id = non_empty(item, "id").or_else(|| non_empty(data, "item_id"));
-        let index = data.get("output_index").and_then(Value::as_u64);
-        let key = match (&call_id, &item_id, index) {
-            (Some(call_id), _, _) => format!("call:{call_id}"),
-            (None, Some(item_id), _) => format!("item:{item_id}"),
-            (None, None, Some(index)) => format!("idx:{index}"),
-            (None, None, None) => return None,
-        };
+    fn ensure_state(
+        &mut self,
+        key: String,
+        item_id: Option<&str>,
+        index: Option<u64>,
+    ) -> Option<&mut CallState> {
         if !self.states.contains_key(&key) {
             if self.states.len() >= MAX_TRACKED_CALLS {
                 return None;
             }
             self.states.insert(key.clone(), CallState::default());
         }
-        self.link(&key, item_id.as_deref(), index);
-        let state = self.states.get_mut(&key)?;
-        if call_id.is_some() {
-            state.call_id = call_id;
+        self.link(&key, item_id, index);
+        self.states.get_mut(&key)
+    }
+
+    /// Records a `function_call` item under its `call_id`, falling back to
+    /// its item id or output index when it has none. Returns its mutable state.
+    fn track(&mut self, data: &Value, item: &Value, complete: bool) -> Option<&mut CallState> {
+        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            return None;
         }
-        if let Some(name) = non_empty(item, "name") {
-            state.name = Some(name);
+        let call_id = non_empty_str(item, "call_id");
+        let item_id = non_empty_str(item, "id").or_else(|| non_empty_str(data, "item_id"));
+        let index = data.get("output_index").and_then(Value::as_u64);
+        let key = match (call_id, item_id, index) {
+            (Some(call_id), _, _) => format!("call:{call_id}"),
+            (None, Some(item_id), _) => format!("item:{item_id}"),
+            (None, None, Some(index)) => format!("idx:{index}"),
+            (None, None, None) => return None,
+        };
+        let state = self.ensure_state(key, item_id, index)?;
+        if let Some(call_id) = call_id
+            && state.call_id.as_deref() != Some(call_id)
+        {
+            state.call_id = Some(call_id.to_owned());
+        }
+        if let Some(name) = non_empty_str(item, "name")
+            && state.name.as_deref() != Some(name)
+        {
+            state.name = Some(name.to_owned());
         }
         // An added item carries empty arguments; only a done item is complete.
         if complete && let Some(arguments) = string_field(item, "arguments") {
             state.arguments = Some(arguments);
         }
-        Some(key)
+        Some(state)
     }
 
     fn link(&mut self, key: &str, item_id: Option<&str>, index: Option<u64>) {
-        if let Some(item_id) = item_id {
+        if let Some(item_id) = item_id
+            && self.by_item.get(item_id).map(String::as_str) != Some(key)
+        {
             self.by_item.insert(item_id.to_owned(), key.to_owned());
         }
         if let Some(index) = index {
@@ -342,54 +392,38 @@ impl ResponseMapper {
 
     /// Ties an argument event to a call: by its own `call_id`, else by
     /// `item_id`, else by an `output_index` that names exactly one call.
-    fn resolve(&mut self, data: &Value) -> Option<String> {
-        let item_id = non_empty(data, "item_id");
+    fn resolve_state(&mut self, data: &Value) -> Option<&mut CallState> {
+        let item_id = non_empty_str(data, "item_id");
         let index = data.get("output_index").and_then(Value::as_u64);
-        let direct = non_empty(data, "call_id");
-        let key = if let Some(call_id) = &direct {
+        let direct = non_empty_str(data, "call_id");
+        let state = if let Some(call_id) = direct {
             let key = format!("call:{call_id}");
-            if !self.states.contains_key(&key) {
-                if self.states.len() >= MAX_TRACKED_CALLS {
-                    return None;
-                }
-                self.states.insert(key.clone(), CallState::default());
-            }
-            self.link(&key, item_id.as_deref(), index);
-            key
-        } else if let Some(key) = item_id.as_deref().and_then(|id| self.by_item.get(id)) {
-            key.clone()
+            self.ensure_state(key, item_id, index)?
+        } else if let Some(key) = item_id.and_then(|id| self.by_item.get(id)) {
+            self.states.get_mut(key)?
         } else {
-            match self.by_index.get(&index?) {
-                Some(keys) if keys.len() == 1 => keys[0].clone(),
+            let key = match self.by_index.get(&index?) {
+                Some(keys) if keys.len() == 1 => &keys[0],
                 _ => return None,
-            }
+            };
+            self.states.get_mut(key)?
         };
-        let state = self.states.get_mut(&key)?;
-        if let Some(call_id) = direct {
-            state.call_id = Some(call_id);
+        if let Some(call_id) = direct
+            && state.call_id.as_deref() != Some(call_id)
+        {
+            state.call_id = Some(call_id.to_owned());
         }
         // The item's name wins; an event may only fill a gap.
         if state.name.is_none()
-            && let Some(name) = non_empty(data, "name")
+            && let Some(name) = non_empty_str(data, "name")
         {
-            state.name = Some(name);
+            state.name = Some(name.to_owned());
         }
-        Some(key)
+        Some(state)
     }
 
     fn call_id(&mut self, data: &Value) -> Option<String> {
-        let key = self.resolve(data)?;
-        self.states.get(&key)?.call_id.clone()
-    }
-
-    fn done_emitted(&self, key: &str) -> bool {
-        self.states.get(key).is_some_and(|s| s.done_emitted)
-    }
-
-    fn finish(&mut self, key: &str) {
-        if let Some(state) = self.states.get_mut(key) {
-            state.done_emitted = true;
-        }
+        self.resolve_state(data)?.call_id.clone()
     }
 }
 
@@ -397,8 +431,12 @@ fn string_field(data: &Value, key: &str) -> Option<String> {
     data.get(key)?.as_str().map(str::to_owned)
 }
 
+fn non_empty_str<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
+    data.get(key)?.as_str().filter(|s| !s.is_empty())
+}
+
 fn non_empty(data: &Value, key: &str) -> Option<String> {
-    string_field(data, key).filter(|s| !s.is_empty())
+    non_empty_str(data, key).map(str::to_owned)
 }
 
 /// Best available explanation of a failure event, shortened for transport.

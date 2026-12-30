@@ -78,15 +78,19 @@ impl std::fmt::Debug for DurableAuditJournal {
     }
 }
 
-fn line_hash(v: u8, journal_seq: u64, prev: &str, record: &AuditRecord) -> Result<String, String> {
-    let bytes = serde_json::to_vec(&JournalUnsigned { v, journal_seq, prev, record }).map_err(|e| format!("audit journal canonical encode: {e}"))?;
-    Ok(crate::checkpoint::hex_bytes(&crate::native::sha256(&bytes)))
+// Replace closing '}' with ',"hash":"<64-hex>"}\n' = +75 net bytes.
+const HASH_SUFFIX_NET_BYTES: u64 = 75;
+
+fn line_hash_with(buf: &mut Vec<u8>, v: u8, journal_seq: u64, prev: &str, record: &AuditRecord) -> Result<String, String> {
+    buf.clear();
+    serde_json::to_writer(&mut *buf, &JournalUnsigned { v, journal_seq, prev, record }).map_err(|e| format!("audit journal canonical encode: {e}"))?;
+    Ok(crate::checkpoint::hex_bytes(&crate::native::sha256(buf)))
 }
 
 fn validate_bytes(bytes: &[u8], max_bytes: u64, path: &Path) -> Result<AuditJournalReadback, String> {
     if bytes.len() as u64 > max_bytes { return Err(format!("audit journal {} exceeds configured max_bytes {max_bytes} ({} bytes)", path.display(), bytes.len())); }
-    let mut entries = Vec::new();
-    let mut expected_prev = GENESIS_HASH.to_owned();
+    let mut entries: Vec<AuditJournalLine> = Vec::new();
+    let mut hash_buf = Vec::new();
     let mut expected_seq = 1u64;
     if !bytes.is_empty() {
         if bytes.last() != Some(&b'\n') { return Err(format!("audit journal {} tail is truncated: missing trailing newline", path.display())); }
@@ -96,20 +100,21 @@ fn validate_bytes(bytes: &[u8], max_bytes: u64, path: &Path) -> Result<AuditJour
             let line: AuditJournalLine = serde_json::from_slice(raw).map_err(|e| format!("audit journal {} line {number} corrupt JSON: {e}", path.display()))?;
             if line.v != JOURNAL_VERSION { return Err(format!("audit journal {} line {number} unsupported version {}", path.display(), line.v)); }
             if line.journal_seq != expected_seq { return Err(format!("audit journal {} line {number} journal_seq {} != expected {expected_seq} (gap/rollback/corruption)", path.display(), line.journal_seq)); }
+            let expected_prev = entries.last().map_or(GENESIS_HASH, |l| l.hash.as_str());
             if line.prev != expected_prev { return Err(format!("audit journal {} line {number} prev hash mismatch (broken hash chain)", path.display())); }
-            let computed = line_hash(line.v, line.journal_seq, &line.prev, &line.record)?;
+            let computed = line_hash_with(&mut hash_buf, line.v, line.journal_seq, &line.prev, &line.record)?;
             if line.hash != computed { return Err(format!("audit journal {} line {number} checksum mismatch (tampered record)", path.display())); }
             // A matching checksum proves byte integrity, not trustworthy redaction.
             // Revalidate the existing record.data/keys/types/derived flags against
             // the projection grammar too; an unknown or hand-edited-but-rehashed
             // record is refused fail-closed rather than returned on readback.
             validate_redacted_record(&line.record).map_err(|why| format!("audit journal {} line {number} nonconforming redacted record: {why}", path.display()))?;
-            expected_prev = line.hash.clone();
             expected_seq += 1;
             entries.push(line);
         }
     }
-    Ok(AuditJournalReadback { entries, last_hash: expected_prev, bytes: bytes.len() as u64 })
+    let last_hash = entries.last().map_or_else(|| GENESIS_HASH.to_owned(), |l| l.hash.clone());
+    Ok(AuditJournalReadback { entries, last_hash, bytes: bytes.len() as u64 })
 }
 
 /// Read back and fully validate a journal without creating or modifying files.
@@ -169,28 +174,29 @@ impl DurableAuditJournal {
         let mut state = self.lock();
         if state.io_failed { return; }
         let unsigned = JournalUnsigned { v: JOURNAL_VERSION, journal_seq: state.next_seq, prev: &state.last_hash, record: &record };
-        let unsigned_bytes = match serde_json::to_vec(&unsigned) {
-            Ok(bytes) => bytes,
-            Err(_) => { state.write_errors = state.write_errors.saturating_add(1); state.io_failed = true; return; }
+        let mut bytes = match serde_json::to_vec(&unsigned) {
+            Ok(bytes) if bytes.last() == Some(&b'}') => bytes,
+            Ok(_) | Err(_) => { state.write_errors = state.write_errors.saturating_add(1); state.io_failed = true; return; }
         };
-        let hash = crate::checkpoint::hex_bytes(&crate::native::sha256(&unsigned_bytes));
-        let line = AuditJournalLine { v: unsigned.v, journal_seq: unsigned.journal_seq, prev: unsigned.prev.to_owned(), record: unsigned.record.clone(), hash };
-        let mut bytes = match serde_json::to_vec(&line) {
-            Ok(bytes) => bytes,
-            Err(_) => { state.write_errors = state.write_errors.saturating_add(1); state.io_failed = true; return; }
-        };
-        bytes.push(b'\n');
-        if state.size.saturating_add(bytes.len() as u64) > self.max_bytes {
+        if state.size.saturating_add((bytes.len() as u64).saturating_add(HASH_SUFFIX_NET_BYTES)) > self.max_bytes {
             state.dropped_capacity = state.dropped_capacity.saturating_add(1);
             return;
         }
+        let hash = crate::checkpoint::hex_bytes(&crate::native::sha256(&bytes));
+        // Splice `"hash"` in place before closing '}' rather than cloning `AuditRecord`
+        // and re-serializing the whole line. `bytes` preserves exact `AuditJournalLine` field order.
+        bytes.pop();
+        bytes.reserve(76);
+        bytes.extend_from_slice(br#","hash":""#);
+        bytes.extend_from_slice(hash.as_bytes());
+        bytes.extend_from_slice(b"\"}\n");
         let written = state.file.write_all(&bytes).and_then(|()| if self.fsync_each_record { state.file.sync_data() } else { Ok(()) });
         match written {
             Ok(()) => {
                 state.size += bytes.len() as u64;
                 state.lines += 1;
                 state.next_seq += 1;
-                state.last_hash = line.hash;
+                state.last_hash = hash;
                 state.appended += 1;
             }
             Err(_) => {
@@ -214,4 +220,41 @@ impl super::Host {
     pub fn audit_journal_stats(&self) -> Option<AuditJournalStats> { self.audit_journal.as_ref().map(DurableAuditJournal::stats) }
     /// Optional durable audit journal path; None when disabled.
     pub fn audit_journal_path(&self) -> Option<&Path> { self.audit_journal.as_ref().map(DurableAuditJournal::path) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obs::{EventKind, ObsEvent};
+    use serde_json::json;
+
+    #[test]
+    fn append_matches_canonical_struct_encoding_and_readback() {
+        let dir = std::env::temp_dir().join(format!("hr_audit_journal_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("journal.jsonl");
+        let journal = DurableAuditJournal::open(&path, HARD_MAX_BYTES, false).unwrap();
+        let ev1 = ObsEvent { seq: 1, at_us: 100, kind: EventKind::RoundStarted, trigger: None, round: Some(1), data: json!({"ok": true, "mode": "fast"}) };
+        let ev2 = ObsEvent { seq: 2, at_us: 200, kind: EventKind::RoundFinished, trigger: None, round: Some(1), data: json!({"count": 2}) };
+        journal.append(&ev1);
+        journal.append(&ev2);
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let readback = read_audit_journal(&path).unwrap();
+        assert_eq!(readback.entries.len(), 2);
+        for (raw_line, parsed) in lines.iter().zip(readback.entries.iter()) {
+            assert_eq!(raw_line.as_bytes(), serde_json::to_vec(parsed).unwrap().as_slice());
+        }
+
+        // Exact-capacity drop happens before hashing/writing and leaves prior chain intact.
+        let exact_cap = readback.bytes;
+        let capped = DurableAuditJournal::open(&path, exact_cap, false).unwrap();
+        capped.append(&ev2);
+        assert_eq!(capped.stats().dropped_capacity, 1);
+        assert_eq!(fs::read(&path).unwrap().len() as u64, exact_cap);
+        assert_eq!(read_audit_journal(&path).unwrap().entries.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

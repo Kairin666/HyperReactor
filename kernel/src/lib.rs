@@ -665,12 +665,12 @@ impl Kernel {
         } else {
             State::Running
         };
-        let s = &self.slots[h.slot];
+        let s = self.lookup(h)?;
         // A confirmation instance starts its Grace round from Running.
         let confirmation = grace
             && s.state == State::Running
             && s.config.as_ref().is_some_and(|c| c.lifecycle.grace);
-        if (self.lookup(h)?.state != expected && !confirmation) || s.paused || s.awaiting.is_some() {
+        if (s.state != expected && !confirmation) || s.paused || s.awaiting.is_some() {
             return None;
         }
         let sequence = self.sequence.checked_add(1)?;

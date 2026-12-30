@@ -384,3 +384,61 @@ mod combined_program_rejected_end;
 mod combined_model_uncertain;
 #[path = "recovery_process/combined_program_uncertain_end.rs"]
 mod combined_program_uncertain_end;
+#[path = "recovery_process/combined_macro_uncertain.rs"]
+mod combined_macro_uncertain;
+#[path = "recovery_process/combined_model_possible.rs"]
+mod combined_model_possible;
+#[path = "recovery_process/combined_model_rejected_pending.rs"]
+mod combined_model_rejected_pending;
+#[path = "recovery_process/combined_model_applied_rejected.rs"]
+mod combined_model_applied_rejected;
+#[path = "recovery_process/combined_program_applied_rejected_end.rs"]
+mod combined_program_applied_rejected_end;
+#[path = "recovery_process/combined_program_applied_uncertain_end.rs"]
+mod combined_program_applied_uncertain_end;
+#[path = "recovery_process/combined_macro_applied_uncertain.rs"]
+mod combined_macro_applied_uncertain;
+#[path = "recovery_process/combined_model_applied_uncertain.rs"]
+mod combined_model_applied_uncertain;
+#[path = "recovery_process/combined_macro_applied_rejected.rs"]
+mod combined_macro_applied_rejected;
+#[path = "recovery_process/combined_program_rejected_rejected_end.rs"]
+mod combined_program_rejected_rejected_end;
+#[path = "recovery_process/combined_model_rejected_rejected.rs"]
+mod combined_model_rejected_rejected;
+#[path = "recovery_process/combined_macro_twice_returned.rs"]
+mod combined_macro_twice_returned;
+#[path = "recovery_process/combined_model_applied_applied.rs"]
+mod combined_model_applied_applied;
+#[path = "recovery_process/combined_program_rejected_applied_end.rs"]
+mod combined_program_rejected_applied_end;
+#[path = "recovery_process/combined_model_uncertain_pending.rs"]
+mod combined_model_uncertain_pending;
+#[path = "recovery_process/combined_model_rejected_applied.rs"]
+mod combined_model_rejected_applied;
+#[path = "recovery_process/combined_program_uncertain_applied_end.rs"]
+mod combined_program_uncertain_applied_end;
+#[path = "recovery_process/combined_program_uncertain_pending.rs"]
+mod combined_program_uncertain_pending;
+#[path = "recovery_process/combined_model_uncertain_applied.rs"]
+mod combined_model_uncertain_applied;
+#[path = "recovery_process/combined_model_uncertain_rejected.rs"]
+mod combined_model_uncertain_rejected;
+#[path = "recovery_process/combined_program_uncertain_rejected_end.rs"]
+mod combined_program_uncertain_rejected_end;
+#[path = "recovery_process/combined_program_rejected_uncertain_end.rs"]
+mod combined_program_rejected_uncertain_end;
+#[path = "recovery_process/combined_program_uncertain_uncertain_end.rs"]
+mod combined_program_uncertain_uncertain_end;
+#[path = "recovery_process/combined_program_applied_applied_end.rs"]
+mod combined_program_applied_applied_end;
+#[path = "recovery_process/combined_model_rejected_uncertain.rs"]
+mod combined_model_rejected_uncertain;
+#[path = "recovery_process/combined_model_uncertain_uncertain.rs"]
+mod combined_model_uncertain_uncertain;
+#[path = "recovery_process/combined_macro_twice_first_uncertain.rs"]
+mod combined_macro_twice_first_uncertain;
+#[path = "recovery_process/combined_macro_twice_first_rejected.rs"]
+mod combined_macro_twice_first_rejected;
+#[path = "recovery_process/combined_conflict_commit_applied_applied.rs"]
+mod combined_conflict_commit_applied_applied;

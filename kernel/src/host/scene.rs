@@ -75,8 +75,12 @@ impl SceneState {
             || self.foreground != info.foreground
             || self.visible != info.visible
             || self.viewport != Some(viewport_of(info));
-        self.url = Some(info.url.clone());
-        self.title = Some(info.title.clone());
+        if self.url.as_deref() != Some(info.url.as_str()) {
+            self.url = Some(info.url.clone());
+        }
+        if self.title.as_deref() != Some(info.title.as_str()) {
+            self.title = Some(info.title.clone());
+        }
         self.foreground = info.foreground;
         self.visible = info.visible;
         self.viewport = Some(viewport_of(info));
@@ -121,7 +125,9 @@ impl SceneState {
                     self.url = Some(url.to_owned());
                     identity = true;
                 }
-                if let Some(title) = event.data.get("title").and_then(|v| v.as_str()) {
+                if let Some(title) = event.data.get("title").and_then(|v| v.as_str())
+                    && self.title.as_deref() != Some(title)
+                {
                     self.title = Some(title.to_owned());
                 }
                 if let Some(foreground) = event.data.get("foreground").and_then(|v| v.as_bool())
@@ -302,9 +308,16 @@ fn dialog_of(data: &serde_json::Value) -> security::Dialog {
     }
 }
 
-fn scale(value: u32, dpr: f64) -> Option<u32> {
+pub(crate) fn scale(value: u32, dpr: f64) -> Option<u32> {
     let scaled = (f64::from(value) * dpr).round();
     (scaled.is_finite() && scaled >= 1.0 && scaled <= f64::from(u32::MAX)).then_some(scaled as u32)
+}
+
+/// Convert a CSS-pixel integer offset to physical pixels at `dpr`.
+pub(crate) fn scale_i32(value: i32, dpr: f64) -> Option<i32> {
+    let scaled = (f64::from(value) * dpr).round();
+    (scaled.is_finite() && scaled >= f64::from(i32::MIN) && scaled <= f64::from(i32::MAX))
+        .then_some(scaled as i32)
 }
 
 /// A physical-pixel length as whole CSS pixels.

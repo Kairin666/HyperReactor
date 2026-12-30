@@ -178,17 +178,34 @@ impl AlgorithmRegistry {
     }
 
     pub(crate) fn resolve(&self, name: &str, version: Option<u32>) -> Result<ResolvedAlgorithm, TrackAlgorithmError> {
-        let matching: Vec<&AlgorithmEntry> = self.entries.iter().filter(|entry| entry.id.name == name).collect();
-        if matching.is_empty() { return Err(TrackAlgorithmError::Unknown); }
         let chosen = match version {
-            Some(version) => matching.iter().find(|entry| entry.id.version == version).copied().ok_or(TrackAlgorithmError::Unknown)?,
+            Some(version) => self
+                .entries
+                .iter()
+                .find(|entry| entry.id.name == name && entry.id.version == version)
+                .ok_or(TrackAlgorithmError::Unknown)?,
             None => {
-                let usable: Vec<&AlgorithmEntry> = matching.iter().copied().filter(|entry| entry.enabled && entry.factory.is_some()).collect();
-                match usable.iter().max_by_key(|entry| entry.id.version) {
-                    Some(entry) => *entry,
-                    None if matching.iter().any(|entry| entry.enabled) => return Err(TrackAlgorithmError::Unavailable),
-                    None => return Err(TrackAlgorithmError::Disabled),
+                let mut found_any = false;
+                let mut any_enabled = false;
+                let mut best_usable: Option<&AlgorithmEntry> = None;
+                for entry in self.entries.iter().filter(|entry| entry.id.name == name) {
+                    found_any = true;
+                    any_enabled |= entry.enabled;
+                    if entry.enabled
+                        && entry.factory.is_some()
+                        && best_usable.is_none_or(|best| entry.id.version >= best.id.version)
+                    {
+                        best_usable = Some(entry);
+                    }
                 }
+                if !found_any {
+                    return Err(TrackAlgorithmError::Unknown);
+                }
+                best_usable.ok_or(if any_enabled {
+                    TrackAlgorithmError::Unavailable
+                } else {
+                    TrackAlgorithmError::Disabled
+                })?
             }
         };
         if !chosen.enabled { return Err(TrackAlgorithmError::Disabled); }

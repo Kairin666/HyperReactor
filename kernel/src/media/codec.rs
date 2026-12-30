@@ -134,10 +134,19 @@ pub fn decode_jpeg(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Cod
 
 #[cfg(feature = "browser-host")]
 fn expand(pixels: &[u8], channels: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pixels.len() / channels * 4);
-    for pixel in pixels.chunks_exact(channels) {
-        let rgb = if channels == 1 { [pixel[0]; 3] } else { [pixel[0], pixel[1], pixel[2]] };
-        out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    let mut out = vec![255u8; pixels.len() / channels * 4];
+    if channels == 1 {
+        for (dst, &gray) in out.chunks_exact_mut(4).zip(pixels.iter()) {
+            dst[0] = gray;
+            dst[1] = gray;
+            dst[2] = gray;
+        }
+    } else {
+        for (dst, src) in out.chunks_exact_mut(4).zip(pixels.chunks_exact(channels)) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
     }
     out
 }
@@ -159,7 +168,8 @@ pub fn encode_jpeg(pixels: &[u8], width: u32, height: u32, quality: u8) -> Resul
     let dims = |value: u32| {
         u16::try_from(value).map_err(|_| CodecError::Encode(format!("dimension {value} exceeds 65535")))
     };
-    let mut out = Vec::new();
+    let estimate = (width as usize * height as usize / 8).clamp(4096, 262_144);
+    let mut out = Vec::with_capacity(estimate);
     let mut encoder = Encoder::new(&mut out, quality.clamp(1, 100));
     // The requested quantisation quality is unchanged; use the encoder's own
     // fast 4:2:0 chroma layout for every quality instead of switching to the

@@ -47,13 +47,15 @@ impl Profile {
         // History carries host-only pinned-image identity for archive/compaction.
         // The provider copy is owned; strip it here without touching cache points.
         crate::prompt::strip_host_only_image_fields(&mut input);
-        let mut body = json!({"model":"deepseek-flash","stream":true,"reasoning":{"effort":self.effort}});
-        // json! serializes interpolated Values again, including all history and frames.
-        body["input"] = input;
+        let mut body = serde_json::Map::with_capacity(6);
+        body.insert("model".to_owned(), Value::String("deepseek-flash".to_owned()));
+        body.insert("stream".to_owned(), Value::Bool(true));
+        body.insert("reasoning".to_owned(), json!({"effort": self.effort}));
+        body.insert("input".to_owned(), input);
         if self.protocol == Protocol::Functions || !tools.is_empty() {
-            body["tools"] = Value::Array(tools);
+            body.insert("tools".to_owned(), Value::Array(tools));
             if self.protocol != Protocol::Functions {
-                body["tool_choice"] = json!("none");
+                body.insert("tool_choice".to_owned(), Value::String("none".to_owned()));
             }
         }
         match self.protocol {
@@ -63,20 +65,23 @@ impl Profile {
                 // command labels (Click/Speak/Run/Renew) next to the examples: a
                 // real model copied "Speak S ACK;" from the old wording, while the
                 // Compact parser accepts only the single-letter forms below.
-                let renew = if hint { " R;" } else { "" };
-                body["instructions"] = Value::String(format!(
-                    "Actions first. Commands only. No labels or commentary. Each command ends with ;. Raw grammar: C x y; S text; A id;{renew}"
-                ));
+                let text = if hint {
+                    "Actions first. Commands only. No labels or commentary. Each command ends with ;. Raw grammar: C x y; S text; A id; R;"
+                } else {
+                    "Actions first. Commands only. No labels or commentary. Each command ends with ;. Raw grammar: C x y; S text; A id;"
+                };
+                body.insert("instructions".to_owned(), Value::String(text.to_owned()));
             }
             Protocol::Symbols => {
-                let renew = if hint { " Append + to renew." } else { "" };
-                body["instructions"] = Value::String([
-                    "Output only listed single-character actions, concatenated. Each occurrence executes once. No spaces or commentary.",
-                    renew,
-                ].concat());
+                let text = if hint {
+                    "Output only listed single-character actions, concatenated. Each occurrence executes once. No spaces or commentary. Append + to renew."
+                } else {
+                    "Output only listed single-character actions, concatenated. Each occurrence executes once. No spaces or commentary."
+                };
+                body.insert("instructions".to_owned(), Value::String(text.to_owned()));
             }
         }
-        body
+        Value::Object(body)
     }
 }
 

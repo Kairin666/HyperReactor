@@ -223,18 +223,16 @@ impl Round {
 }
 
 fn check_after(after: &[u64], next_seq: u64) -> Result<(), ParseError> {
-    let mut seen: Vec<u64> = Vec::with_capacity(after.len());
-    for &n in after {
+    for (i, &n) in after.iter().enumerate() {
         if n == 0 {
             return Err(ParseError::DependencyUnknown(n));
         }
         if n >= next_seq {
             return Err(ParseError::DependencyForward(n));
         }
-        if seen.contains(&n) {
+        if after[..i].contains(&n) {
             return Err(ParseError::DependencyDuplicate(n));
         }
-        seen.push(n);
     }
     Ok(())
 }
@@ -1785,10 +1783,7 @@ impl FunctionsParser {
                 call_id,
                 name,
                 arguments,
-            } => {
-                let key = self.key(call_id).to_owned();
-                self.seal_call(&key, name, arguments.as_bytes(), out)
-            }
+            } => self.seal_call(call_id, name, arguments.as_bytes(), out),
             Event::Completed { .. } => self.complete(out),
             Event::Failed { error } => Err(ParseError::Transport(error.clone())),
         }
@@ -1876,8 +1871,8 @@ impl FunctionsParser {
         if self.round.ended {
             return Err(ParseError::Closed);
         }
-        let key = self.key(call_id).to_owned();
-        if let Some(sealed) = self.sealed.get(&key) {
+        let key = self.aliases.get(call_id).map(String::as_str).unwrap_or(call_id);
+        if let Some(sealed) = self.sealed.get(key) {
             // Once the call is sealed only fragments of the sealed arguments
             // may still arrive.
             let consistent =
@@ -1888,7 +1883,7 @@ impl FunctionsParser {
                 Err(ParseError::Conflict)
             };
         }
-        if let Some(p) = self.partial.get_mut(&key) {
+        if let Some(p) = self.partial.get_mut(key) {
             if p.bytes.len() + delta.len() > MAX_INTENT_BYTES {
                 return Err(ParseError::TooLarge);
             }
@@ -1902,7 +1897,7 @@ impl FunctionsParser {
             return Err(ParseError::TooLarge);
         }
         self.partial.insert(
-            key,
+            key.to_owned(),
             Partial {
                 name: None,
                 bytes: delta.to_vec(),
@@ -1913,7 +1908,7 @@ impl FunctionsParser {
 
     fn seal_call(
         &mut self,
-        key: &str,
+        raw_key: &str,
         name: &str,
         arguments: &[u8],
         out: &mut Vec<Intent>,
@@ -1921,16 +1916,15 @@ impl FunctionsParser {
         if self.round.ended {
             return Err(ParseError::Closed);
         }
+        let key = self.aliases.get(raw_key).map(String::as_str).unwrap_or(raw_key);
         if key.trim().is_empty() {
             return Err(ParseError::Malformed);
         }
         let pending = self.partial.remove(key);
-        let known = pending
-            .as_ref()
-            .and_then(|p| p.name.clone())
-            .or_else(|| self.names.get(key).cloned())
-            .unwrap_or_default();
-        let buffer = pending.map(|p| p.bytes).unwrap_or_default();
+        let (pending_name, buffer) = match pending {
+            Some(p) => (p.name, p.bytes),
+            None => (None, Vec::new()),
+        };
         let args: Vec<u8> = if !arguments.is_empty() {
             if !buffer.is_empty() && buffer != arguments {
                 return Err(ParseError::Conflict);
@@ -1945,7 +1939,9 @@ impl FunctionsParser {
             return Err(ParseError::TooLarge);
         }
         let name = if name.is_empty() {
-            known
+            pending_name
+                .or_else(|| self.names.get(key).cloned())
+                .unwrap_or_default()
         } else {
             name.to_owned()
         };
@@ -2079,17 +2075,28 @@ impl TextParser for CompactParser {
     fn pending(&self) -> bool {
         !self.fragment.iter().all(u8::is_ascii_whitespace)
     }
-    fn push(&mut self, bytes: &[u8], out: &mut Vec<Intent>) -> Result<(), ParseError> {
-        for &b in bytes {
-            if b != b';' {
-                if self.fragment.len() >= MAX_INTENT_BYTES {
-                    return Err(ParseError::TooLarge);
-                }
-                self.fragment.push(b);
-                continue;
+    fn push(&mut self, mut bytes: &[u8], out: &mut Vec<Intent>) -> Result<(), ParseError> {
+        while let Some(pos) = bytes.iter().position(|&b| b == b';') {
+            let head = &bytes[..pos];
+            if self.fragment.len() + head.len() > MAX_INTENT_BYTES {
+                return Err(ParseError::TooLarge);
             }
-            let raw = std::mem::take(&mut self.fragment);
-            out.push(self.round.seal(compact_command(&raw)?)?);
+            let kind = if self.fragment.is_empty() {
+                compact_command(head)?
+            } else {
+                self.fragment.extend_from_slice(head);
+                let parsed = compact_command(&self.fragment);
+                self.fragment.clear();
+                parsed?
+            };
+            out.push(self.round.seal(kind)?);
+            bytes = &bytes[pos + 1..];
+        }
+        if !bytes.is_empty() {
+            if self.fragment.len() + bytes.len() > MAX_INTENT_BYTES {
+                return Err(ParseError::TooLarge);
+            }
+            self.fragment.extend_from_slice(bytes);
         }
         Ok(())
     }
@@ -2142,11 +2149,21 @@ fn compact_command(raw: &[u8]) -> Result<IntentKind, ParseError> {
 
 /// Pre-bound ASCII letters and digits, one intent per character, and a final
 /// `+` that renews the source Trigger.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SymbolsParser {
     round: Round,
-    table: HashMap<u8, IntentKind>,
+    table: [Option<IntentKind>; 128],
     renewed: bool,
+}
+
+impl Default for SymbolsParser {
+    fn default() -> Self {
+        Self {
+            round: Round::new(),
+            table: [const { None }; 128],
+            renewed: false,
+        }
+    }
 }
 
 impl SymbolsParser {
@@ -2155,12 +2172,16 @@ impl SymbolsParser {
     pub fn new(
         bindings: impl IntoIterator<Item = (char, IntentKind)>,
     ) -> Result<Self, ParseError> {
-        let mut table = HashMap::new();
+        let mut table = [const { None }; 128];
         for (code, kind) in bindings {
-            if !code.is_ascii_alphanumeric() || table.contains_key(&(code as u8)) {
+            if !code.is_ascii_alphanumeric() {
                 return Err(ParseError::Symbol);
             }
-            table.insert(code as u8, kind);
+            let slot = &mut table[code as usize];
+            if slot.is_some() {
+                return Err(ParseError::Symbol);
+            }
+            *slot = Some(kind);
         }
         Ok(Self {
             round: Round::new(),
@@ -2202,8 +2223,8 @@ impl TextParser for SymbolsParser {
             }
             let kind = self
                 .table
-                .get(&b)
-                .filter(|_| b.is_ascii_alphanumeric())
+                .get(usize::from(b))
+                .and_then(Option::as_ref)
                 .cloned()
                 .ok_or(ParseError::Symbol)?;
             out.push(self.round.seal(kind)?);
@@ -2281,5 +2302,55 @@ impl Parser {
             Self::Compact(p) => CompactParser::finish(p),
             Self::Symbols(p) => SymbolsParser::finish(p),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_parser_handles_split_commands_and_size_limit_boundary() {
+        let mut parser = CompactParser::new();
+        let step1 = parser.delta(1, b"C 12 34;S hel");
+        assert!(step1.is_ok());
+        assert_eq!(step1.intents().len(), 1);
+        let step2 = parser.delta(2, b"lo world;R;");
+        assert!(step2.is_ok());
+        assert_eq!(step2.intents().len(), 2);
+        assert!(parser.feed(3, &Event::Completed { usage: None }).is_ok());
+        assert!(parser.finish().is_ok());
+
+        let mut at_limit = CompactParser::new();
+        let mut exact = b"S ".to_vec();
+        exact.resize(MAX_INTENT_BYTES, b'a');
+        exact.push(b';');
+        assert!(at_limit.delta(1, &exact).is_ok());
+
+        let mut too_big = CompactParser::new();
+        let mut over = b"S ".to_vec();
+        over.resize(MAX_INTENT_BYTES + 1, b'a');
+        assert_eq!(too_big.delta(1, &over).error(), Some(&ParseError::TooLarge));
+    }
+
+    #[test]
+    fn symbols_parser_rejects_invalid_and_duplicate_bindings() {
+        assert_eq!(
+            SymbolsParser::new([('+', IntentKind::Renew)]).unwrap_err(),
+            ParseError::Symbol
+        );
+        assert_eq!(
+            SymbolsParser::new([('a', IntentKind::Renew), ('a', IntentKind::Renew)]).unwrap_err(),
+            ParseError::Symbol
+        );
+        let mut parser = SymbolsParser::new([(
+            'c',
+            IntentKind::Effect(Effect::new(Op::Click, Target::Point { x: 1, y: 2 }, None, None)),
+        )])
+        .unwrap();
+        let step = parser.delta(1, b"c+");
+        assert!(step.is_ok());
+        assert_eq!(step.intents().len(), 2);
+        assert_eq!(parser.delta(2, b"c").error(), Some(&ParseError::Symbol));
     }
 }

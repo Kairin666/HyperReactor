@@ -34,8 +34,9 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque},
-    fmt,
+    fmt::{self, Write as _},
     path::Path,
     sync::{
         Arc, Condvar, Mutex, PoisonError,
@@ -2123,12 +2124,12 @@ impl ArchiveHost {
             if args.len() > 64 {
                 return Err(Error::Rejected("too many SQL bindings (at most 64)".into()));
             }
-            let mut owned = Vec::with_capacity(args.len());
+            let mut owned: Vec<Cow<'_, str>> = Vec::with_capacity(args.len());
             for arg in args {
                 let text = match arg {
-                    Value::String(s) => s.clone(),
-                    Value::Number(n) => n.to_string(),
-                    Value::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
+                    Value::String(s) => Cow::Borrowed(s.as_str()),
+                    Value::Number(n) => Cow::Owned(n.to_string()),
+                    Value::Bool(b) => Cow::Borrowed(if *b { "1" } else { "0" }),
                     _ => {
                         return Err(Error::Rejected(
                             "SQL arguments must be strings, numbers or booleans".into(),
@@ -2137,7 +2138,7 @@ impl ArchiveHost {
                 };
                 owned.push(text);
             }
-            let bindings: Vec<&str> = owned.iter().map(String::as_str).collect();
+            let bindings: Vec<&str> = owned.iter().map(Cow::as_ref).collect();
             let all = archive
                 .authorized(&Principal::host(), Verb::Read)
                 .map_err(history_error)?;
@@ -2562,21 +2563,33 @@ fn sql_text_state(text: &SqlText) -> String {
     }
 }
 
+fn decimal_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
 fn render_rows(rows: &[Vec<Value>], limits: TextLimits) -> (String, bool) {
     let total = rows.len();
-    let longest = format!("[sql] rows: {total} of {total} (truncated)\n");
-    let budget = limits.max_bytes.saturating_sub(longest.len());
+    let longest_len = "[sql] rows:  of  (truncated)\n".len() + decimal_len(total) * 2;
+    let budget = limits.max_bytes.saturating_sub(longest_len);
     let (body, shown, truncated) = render_bounded(rows, limits.max_rows, budget);
-    let header = if truncated {
-        format!("[sql] rows: {shown} of {total} (truncated)\n")
+    let mut out = String::with_capacity(longest_len + body.len());
+    if truncated {
+        let _ = writeln!(out, "[sql] rows: {shown} of {total} (truncated)");
     } else {
-        format!("[sql] rows: {total}\n")
-    };
-    (header + &body, truncated)
+        let _ = writeln!(out, "[sql] rows: {total}");
+    }
+    out.push_str(&body);
+    (out, truncated)
 }
 
 fn render_bounded(rows: &[Vec<Value>], max_rows: usize, budget: usize) -> (String, usize, bool) {
     let mut body = String::new();
+    let mut line_buf = Vec::new();
     let mut shown = 0;
     let mut truncated = false;
     for row in rows {
@@ -2584,7 +2597,11 @@ fn render_bounded(rows: &[Vec<Value>], max_rows: usize, budget: usize) -> (Strin
             truncated = true;
             break;
         }
-        let line = serde_json::to_string(row).unwrap_or_else(|_| "[]".to_owned());
+        line_buf.clear();
+        let line = match serde_json::to_writer(&mut line_buf, row) {
+            Ok(()) => std::str::from_utf8(&line_buf).unwrap_or("[]"),
+            Err(_) => "[]",
+        };
         let Some(room) = budget
             .checked_sub(body.len())
             .and_then(|left| left.checked_sub(1))
@@ -2593,7 +2610,7 @@ fn render_bounded(rows: &[Vec<Value>], max_rows: usize, budget: usize) -> (Strin
             break;
         };
         if line.len() <= room {
-            body.push_str(&line);
+            body.push_str(line);
             body.push('\n');
             shown += 1;
             continue;

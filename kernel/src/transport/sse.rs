@@ -123,29 +123,41 @@ impl SseParser {
     /// through [`next_frame`](Self::next_frame).
     pub fn feed(&mut self, chunk: &[u8]) -> Result<(), SseError> {
         self.stats.bytes += chunk.len() as u64;
-        for &byte in chunk {
-            match byte {
-                b'\n' => {
-                    if self.pending_cr {
-                        self.pending_cr = false;
-                    } else {
-                        self.end_line()?;
+        let mut pos = 0;
+        if self.pending_cr && pos < chunk.len() {
+            self.pending_cr = false;
+            if chunk[pos] == b'\n' {
+                pos += 1;
+            }
+        }
+        while pos < chunk.len() {
+            let rest = &chunk[pos..];
+            match rest.iter().position(|&b| b == b'\n' || b == b'\r') {
+                Some(idx) => {
+                    let delim = rest[idx];
+                    let span = &rest[..idx];
+                    self.complete_span(span)?;
+                    pos += idx + 1;
+                    if delim == b'\r' {
+                        if pos < chunk.len() {
+                            if chunk[pos] == b'\n' {
+                                pos += 1;
+                            }
+                        } else {
+                            // A CR at chunk end may pair with a leading LF next chunk.
+                            self.pending_cr = true;
+                        }
                     }
                 }
-                b'\r' => {
-                    self.pending_cr = false;
-                    self.end_line()?;
-                    // A CR may be the first half of CRLF; the next byte decides.
-                    self.pending_cr = true;
-                }
-                _ => {
-                    self.pending_cr = false;
-                    self.line.push(byte);
-                    if self.line.len() > self.limits.max_line_bytes {
+                None => {
+                    let total = self.line.len().saturating_add(rest.len());
+                    if total > self.limits.max_line_bytes {
                         return Err(SseError::LineTooLong {
                             limit: self.limits.max_line_bytes,
                         });
                     }
+                    self.line.extend_from_slice(rest);
+                    break;
                 }
             }
         }
@@ -171,13 +183,37 @@ impl SseParser {
         self.limits
     }
 
-    fn end_line(&mut self) -> Result<(), SseError> {
-        self.stats.lines += 1;
+    fn complete_span(&mut self, span: &[u8]) -> Result<(), SseError> {
+        if self.line.is_empty() {
+            if span.len() > self.limits.max_line_bytes {
+                return Err(SseError::LineTooLong {
+                    limit: self.limits.max_line_bytes,
+                });
+            }
+            return self.process_line(span);
+        }
+        let total = self.line.len().saturating_add(span.len());
+        if total > self.limits.max_line_bytes {
+            return Err(SseError::LineTooLong {
+                limit: self.limits.max_line_bytes,
+            });
+        }
+        self.line.extend_from_slice(span);
+        // Move `line` out temporarily so `process_line` can mutate `&mut self`
+        // while retaining the scratch capacity across subsequent split lines.
         let mut line = std::mem::take(&mut self.line);
+        let result = self.process_line(&line);
+        line.clear();
+        self.line = line;
+        result
+    }
+
+    fn process_line(&mut self, mut line: &[u8]) -> Result<(), SseError> {
+        self.stats.lines += 1;
         if self.first_line {
             self.first_line = false;
-            if line.starts_with(BOM) {
-                line.drain(..BOM.len());
+            if let Some(stripped) = line.strip_prefix(BOM) {
+                line = stripped;
             }
         }
         if line.is_empty() {
@@ -190,15 +226,15 @@ impl SseParser {
         }
         let (field, value) = match line.iter().position(|&c| c == b':') {
             Some(colon) => (&line[..colon], &line[colon + 1..]),
-            None => (&line[..], &[][..]),
+            None => (line, &[][..]),
         };
-        let value = if value.first() == Some(&b' ') {
-            &value[1..]
-        } else {
-            value
-        };
+        let value = value.strip_prefix(b" ").unwrap_or(value);
         match field {
-            b"event" => self.event = decode(value)?.to_owned(),
+            b"event" => {
+                let text = decode(value)?;
+                self.event.clear();
+                self.event.push_str(text);
+            }
             b"data" => {
                 self.data.push_str(decode(value)?);
                 self.data.push('\n');
@@ -255,4 +291,66 @@ pub fn parse_all(bytes: &[u8]) -> Result<Vec<SseFrame>, SseError> {
         frames.push(frame);
     }
     Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_crlf_and_bom_match_byte_by_byte_framing() {
+        let payload = concat!(
+            "\u{feff}: keepalive\r\n",
+            "id: 7\r",
+            "event: delta\r\n",
+            "data: hello\r\n",
+            "data: world\r\n",
+            "\r\n",
+            "data: 含中文\n\n"
+        )
+        .as_bytes();
+
+        for chunk_size in [1, 2, 3, 5, 13, payload.len()] {
+            let mut parser = SseParser::new();
+            for chunk in payload.chunks(chunk_size) {
+                parser.feed(chunk).unwrap();
+            }
+            let mut frames = Vec::new();
+            while let Some(frame) = parser.next_frame() {
+                frames.push(frame);
+            }
+            assert_eq!(
+                frames,
+                vec![
+                    SseFrame {
+                        event: "delta".to_owned(),
+                        data: "hello\nworld".to_owned(),
+                        id: Some("7".to_owned()),
+                    },
+                    SseFrame {
+                        event: "message".to_owned(),
+                        data: "含中文".to_owned(),
+                        id: Some("7".to_owned()),
+                    },
+                ],
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(parser.stats().comments, 1);
+            assert_eq!(parser.stats().frames, 2);
+            assert!(!parser.has_pending());
+        }
+    }
+
+    #[test]
+    fn line_too_long_fails_without_buffering_past_limit() {
+        let mut parser = SseParser::with_limits(SseLimits {
+            max_line_bytes: 8,
+            max_data_bytes: 64,
+        });
+        parser.feed(b"data:").unwrap();
+        assert!(matches!(
+            parser.feed(b"0123456789\n"),
+            Err(SseError::LineTooLong { limit: 8 })
+        ));
+    }
 }

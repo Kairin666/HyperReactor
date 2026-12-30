@@ -278,6 +278,7 @@ impl Kernel {
         mut cancelled: impl FnMut(u64),
     ) -> Option<Invocation> {
         let mut idx = 0;
+        let mut checked_running = false;
         loop {
             let p = self.programs.get_mut(&id)?;
             let t = &p.pending.get(idx)?.turn;
@@ -302,16 +303,19 @@ impl Kernel {
                 cancelled(stale.event);
                 continue;
             }
-            if p.running.len() >= p.limits.concurrency.get() {
-                return None;
-            }
-            // A waiting writer or an exclusive lane is a barrier. Later calls
-            // cannot overtake it, and a running exclusive lane blocks every
-            // other lane, including lanes that would otherwise run in parallel.
-            if p.running.iter().any(|&(_, _, target, policy)| {
-                p.access(target) == Access::Exclusive || policy == Policy::Exclusive
-            }) {
-                return None;
+            if !checked_running {
+                if p.running.len() >= p.limits.concurrency.get() {
+                    return None;
+                }
+                // A waiting writer or an exclusive lane is a barrier. Later calls
+                // cannot overtake it, and a running exclusive lane blocks every
+                // other lane, including lanes that would otherwise run in parallel.
+                if p.running.iter().any(|&(_, _, target, policy)| {
+                    p.access(target) == Access::Exclusive || policy == Policy::Exclusive
+                }) {
+                    return None;
+                }
+                checked_running = true;
             }
             match p.access(t.target) {
                 Access::Exclusive if idx != 0 || !p.running.is_empty() => return None,

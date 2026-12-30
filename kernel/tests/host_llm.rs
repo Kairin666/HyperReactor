@@ -3320,6 +3320,8 @@ fn a_pending_external_request_is_visible_and_spends_nothing_until_refund() {
     // The real refund wakes and starts the one retained opportunity once.
     fixture.now = start + 60_000_000;
     let refund = fixture.now;
+    assert_eq!(fixture.host.kernel().pending_event_deadline_us(second), Some(refund));
+    assert_eq!(fixture.host.next_wake_us(), Some(refund));
     fixture.host.step(refund);
     assert_eq!(transport.streams(), 2, "the refund starts the pending request");
     assert_eq!(
@@ -3356,6 +3358,59 @@ fn a_pending_external_request_is_visible_and_spends_nothing_until_refund() {
         llm::cancel_round(&mut fixture.host, id, "done", fixture.now);
     }
     fixture.settle();
+}
+
+#[test]
+fn pending_external_requests_wake_once_after_each_inclusive_deadline() {
+    let transport = ManualTransport::default();
+    let mut config = HostConfig::default();
+    config.tools.enabled = false;
+    config.concurrency.admission = Some(AdmissionConfig {
+        base_rpm: 60, hard_rpm: 60, voice_rpm: 0, concurrency: 1, voice_slots: 0,
+    });
+    let clock = Arc::new(ManualClock::new(NOW));
+    let mut f = Fixture::manual_with_config(transport.clone(), clock.clone(), config);
+    let mut register = |slot, channel: &str| {
+        let mut trigger = model(Protocol::Functions);
+        trigger.source.external = Some(ExternalSpec { channel: channel.into() });
+        f.register(slot, Ring::Reactor, trigger)
+    };
+    register(0, "busy");
+    let b = register(1, "b");
+    let c = register(2, "c");
+    // Keep the only slot occupied while two requests arrive one microsecond apart.
+    let start = f.now + 123;
+    for (at, channel, started) in [(start, "busy", 1), (start + 1, "b", 0), (start + 2, "c", 0)] {
+        f.now = at;
+        clock.set(at);
+        assert_eq!(f.host.deliver(Event::ExternalChannel { channel: channel.into() }, at), started);
+        f.host.step(at);
+    }
+    let deadline = f.host.kernel().pending_event_deadline_us(b).unwrap();
+    assert_eq!(f.host.kernel().pending_event_deadline_us(c), Some(deadline + 1));
+    assert_eq!(f.host.next_wake_us(), Some(deadline));
+    let receipts = EventKind::Other("trigger.event".into());
+    for at in [deadline, deadline, deadline + 1, deadline + 2] {
+        f.now = at;
+        clock.set(at);
+        f.host.step(at);
+        assert_eq!(f.events(&receipts).len() as u64, at - deadline);
+        if at < deadline + 2 {
+            assert_eq!(f.host.next_wake_us(), Some(at + 1));
+        }
+    }
+    for (i, receipt) in f.events(&receipts).iter().enumerate() {
+        let handle = [b, c][i];
+        assert_eq!(receipt.trigger, Some(handle));
+        assert_eq!(receipt.at_us, deadline + 1 + i as u64);
+        assert_eq!(receipt.data["reason"], "pending_expired");
+        let ledger = f.host.kernel().event_ledger(handle).unwrap();
+        assert_eq!((ledger.pending, ledger.dropped, ledger.admitted), (0, 1, 0));
+    }
+    assert!(f.host.next_wake_us().is_none_or(|at| at > deadline + 3));
+    assert_eq!(f.host.kernel().admission_charges(), (1, 2));
+    assert_eq!(transport.streams(), 1);
+    cancel_all_manual_rounds(&mut f);
 }
 
 /// Two Periodic model Triggers due at the same `first_ms` instant.
@@ -5057,6 +5112,85 @@ fn local_program_config() -> TriggerConfig {
     config.limits.budget.rpm_class = RpmClass::Shared;
     config.lifecycle.renew_mode = RenewMode::Auto;
     config
+}
+
+#[test]
+fn an_older_device_receipt_cannot_hide_the_timeout_of_a_model_signalled_program() {
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let worker = Body::Thread(Arc::new(move |ctx: &mut ProgramCtx| {
+        if ctx.sender().is_none() {
+            // Return without waiting for the device. The pool ticket retires
+            // but the invocation still owns the in-flight effect.
+            ctx.submit(Action::Move { x: 3, y: 4, restore: false }).unwrap();
+        } else {
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+        Ok(())
+    }));
+    let mut config = HostConfig::default();
+    config.tools.enabled = false;
+    config.programs.call_timeout_ms = 5_000;
+    let clock = Arc::new(ManualClock::new(NOW));
+    let transport = ManualTransport::default();
+    let programs = local_program_registry(worker);
+    let mut f = manual_with_programs(transport.clone(), clock.clone(), config, programs);
+    let mut model = model(Protocol::Functions);
+    model.source.external = Some(ExternalSpec { channel: "local".into() });
+    model.input.tools.core = false;
+    model.input.tools.tail = vec!["signal".into()];
+    let sender = f.register(0, Ring::Supervisor, model);
+    let first = f.register(1, Ring::Reactor, local_program_config());
+    let mut child = local_program_config();
+    child.source.kind = SourceKind::Signal;
+    child.source.external = None;
+    child.source.signal = Some(SignalSpec { name: "second".into() });
+    let second = f.register(2, Ring::Reactor, child);
+    f.host.harness_mut().allow(sender, second, "signal").unwrap();
+    let entry = f.host.kernel().resolve(LOCAL_PROGRAM, "noop").unwrap();
+    assert!(f.host.kernel_mut().set_call_grant(sender, entry, true));
+    f.device.hold_acts(true);
+    let start = f.now;
+    clock.set(start);
+    assert_eq!(f.host.deliver(Event::ExternalChannel { channel: "local".into() }, start), 2);
+    let drive_at = |f: &mut Fixture, at, done: fn(&Fixture) -> bool| {
+        let limit = Instant::now() + Duration::from_secs(5);
+        f.now = at;
+        clock.set(at);
+        loop {
+            f.host.step(at);
+            if done(f) { break; }
+            assert!(Instant::now() < limit);
+            std::thread::yield_now();
+        }
+    };
+    drive_at(&mut f, start, |f| {
+        !f.device.held_tickets().is_empty() && f.host.program_pool_metrics().unwrap().finished == 1
+    });
+    let ticket = f.device.held_tickets()[0];
+    assert!(f.device.start_held(ticket));
+    assert!(transport.sink(0).send(TransportEvent::FunctionArgsDone {
+        call_id: "send".into(), name: "signal".into(),
+        arguments: json!({"to":"second","payload":{}}).to_string(),
+    }));
+    let first_due = start + 5_000_000;
+    let second_due = first_due + 200_000;
+    drive_at(&mut f, start + 200_000, |f| f.host.program_pool_metrics().unwrap().started == 2);
+    assert_eq!(f.host.next_wake_us(), Some(first_due));
+    drive_at(&mut f, first_due, |_| true);
+    assert_eq!(f.events(&EventKind::ProgramCancelled)[0].trigger, Some(first));
+    // Even after the first worker's grace, its effect still awaits a real reply.
+    drive_at(&mut f, first_due + 100_000, |_| true);
+    assert_eq!(f.host.next_wake_us(), Some(second_due));
+    drive_at(&mut f, second_due, |_| true);
+    assert_eq!(f.events(&EventKind::ProgramCancelled)[1].trigger, Some(second));
+    // The second worker is still running and does need its cancellation grace.
+    assert_eq!(f.host.next_wake_us(), Some(second_due + 100_000));
+    release.send(()).unwrap();
+    assert!(f.device.answer_held(ticket, ActScript::uncertain("late")));
+    cancel_all_manual_rounds(&mut f);
+    assert_eq!(f.events(&EventKind::EffectUncertain).len(), 1);
+    assert_eq!(f.events(&EventKind::ProgramFinished).len(), 2);
 }
 
 #[test]

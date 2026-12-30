@@ -189,6 +189,9 @@ try {
   usage(String(error.message ?? error));
 }
 if (!options.url) usage("--url is required");
+for (const name of ["channel", "user-data-dir"]) {
+  if (options[name] !== undefined && /^\p{White_Space}*$/u.test(options[name])) usage(`--${name} must not be blank`);
+}
 const headless = options.headless ?? false;
 const channel = options.channel ?? "chrome";
 // Playwright requires deviceScaleFactor to be unset for a native viewport
@@ -557,13 +560,6 @@ function syncScene() {
   const run = sceneSyncTail.then(syncSceneOnce);
   sceneSyncTail = run.catch(() => {});
   return run;
-}
-
-// The scene generation the caller approved must still be the current one.
-// A drag reads the scene again before each of its steps.
-async function sameScene(epoch) {
-  await syncScene();
-  if (scene.epoch !== epoch) refuse("epoch_mismatch", `the scene epoch is ${scene.epoch}`);
 }
 
 // Coalesced refresh for signals that arrive in bursts.
@@ -1027,7 +1023,7 @@ async function movePointer(x, y, options) {
   position.y = y;
 }
 
-// Optional evidence must not hold the device queue or outlive an emergency stop.
+// Missing evidence must not hold the device queue or delay emergency stop.
 async function optionalRead(promise, timeoutMs) {
   const signal = stopController.signal;
   const result = promise.catch(() => null);
@@ -1048,9 +1044,17 @@ async function optionalRead(promise, timeoutMs) {
   }
 }
 
-function verifyRestore() {
-  checkpoint();
+function verifySceneStep() {
+  if (stopped) return null;
   return optionalRead(syncScene().then(() => true), SCENE_READ_MS);
+}
+
+// Stop can release the button while the scene read is pending. Check again
+// synchronously before the next movement or the drag's final release.
+function checkDragStep(epoch, verified) {
+  checkpoint();
+  if (!verified) throw new Error("the drag scene could not be verified");
+  if (scene.epoch !== epoch) refuse("epoch_mismatch", `the scene epoch is ${scene.epoch}`);
 }
 
 // Everything held goes up at once. Callers enter through releaseAll below,
@@ -1397,7 +1401,7 @@ async function execute(plan, began) {
         }
         // The requested move succeeded. Confirm its optional return point
         // against a fresh viewport before another device step.
-        const verified = position === pointer && await verifyRestore();
+        const verified = position === pointer && await verifySceneStep();
         checkpoint();
         if (position !== pointer || inputContext !== isolatedContext || inputLayout < observedLayout) {
           notes.push("pointer moved; restore skipped: viewport changed or navigation observed");
@@ -1423,8 +1427,7 @@ async function execute(plan, began) {
       let done = 0;
       try {
         for (; done < steps; done += 1) {
-          checkpoint();
-          await sameScene(epoch);
+          checkDragStep(epoch, await verifySceneStep());
           // The last step lands on the destination itself.
           const last = done + 1 === steps;
           await movePointer(
@@ -1433,8 +1436,7 @@ async function execute(plan, began) {
           );
         }
         await sleep(hold);
-        checkpoint();
-        await sameScene(epoch);
+        checkDragStep(epoch, await verifySceneStep());
       } catch (error) {
         const released = await buttonUp(button).then(
           () => true,
@@ -1500,6 +1502,26 @@ async function execute(plan, began) {
   }
 }
 
+// Both checks can be waiting behind an older read. A late scene update
+// cannot resume this act once either check rejects it.
+function rejectBeforeAct(id, msg, verified) {
+  let refusal;
+  if (stopped) {
+    refusal = ["estop", `the device is stopped: ${stopReason}`];
+  } else if (!verified) {
+    refusal = ["internal", "the action scene could not be verified"];
+  } else if (msg.epoch !== scene.epoch) {
+    refusal = ["epoch_mismatch", `the scene epoch is ${scene.epoch}`];
+  } else if (msg.revision !== undefined && msg.revision !== null && msg.revision !== scene.revision) {
+    refusal = ["revision_mismatch", `the scene revision is ${scene.revision}`];
+  } else {
+    return false;
+  }
+  const at = nowNs();
+  writeAct(id, "rejected", ...refusal, at, at);
+  return true;
+}
+
 async function runAct(job) {
   const { id, msg } = job;
   if (job.state !== "queued") return;
@@ -1523,15 +1545,7 @@ async function runAct(job) {
       const waited = Math.round((started - job.received) / 1e6);
       return writeAct(id, "rejected", "expired", `the request waited ${waited} ms for ${ttl} ms`, started, started);
     }
-    await syncScene();
-    if (msg.epoch !== scene.epoch) {
-      started = nowNs();
-      return writeAct(id, "rejected", "epoch_mismatch", `the scene epoch is ${scene.epoch}`, started, started);
-    }
-    if (msg.revision !== undefined && msg.revision !== null && msg.revision !== scene.revision) {
-      started = nowNs();
-      return writeAct(id, "rejected", "revision_mismatch", `the scene revision is ${scene.revision}`, started, started);
-    }
+    if (rejectBeforeAct(id, msg, await verifySceneStep())) return;
     if (!scene.mapped && (USES_TARGET.includes(msg.op) || msg.op === "hold_button")) {
       refuse("out_of_viewport", "no usable viewport mapping");
     }
@@ -1546,19 +1560,7 @@ async function runAct(job) {
     if (plan.op === "fill" && plan.text === "") clearWatch = await watchClear(plan.element);
     // Resolving the target took a round trip. The scene is read again, so
     // that a change up to here is caught before the first device step.
-    await syncScene();
-    if (msg.epoch !== scene.epoch) {
-      started = nowNs();
-      return writeAct(id, "rejected", "epoch_mismatch", `the scene epoch is ${scene.epoch}`, started, started);
-    }
-    if (msg.revision !== undefined && msg.revision !== null && msg.revision !== scene.revision) {
-      started = nowNs();
-      return writeAct(id, "rejected", "revision_mismatch", `the scene revision is ${scene.revision}`, started, started);
-    }
-    if (stopped) {
-      started = nowNs();
-      return writeAct(id, "rejected", "estop", `the device is stopped: ${stopReason}`, started, started);
-    }
+    if (rejectBeforeAct(id, msg, await verifySceneStep())) return;
     started = nowNs();
     if (clearWatch) clearing = { context: isolatedContext, epoch: scene.epoch };
     await execute(plan, began);

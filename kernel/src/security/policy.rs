@@ -275,13 +275,17 @@ impl HostPattern {
     }
 
     pub fn matches(&self, host: &str) -> bool {
-        let host = normalize_host(host);
+        let host = host.trim_end_matches('.');
         match self.kind {
             HostPatternKind::Any => true,
-            HostPatternKind::Exact => host == self.host,
-            HostPatternKind::Subdomains => host
-                .strip_suffix(self.host.as_str())
-                .is_some_and(|prefix| prefix.ends_with('.')),
+            HostPatternKind::Exact => host.eq_ignore_ascii_case(&self.host),
+            HostPatternKind::Subdomains => {
+                let hb = host.as_bytes();
+                let sb = self.host.as_bytes();
+                hb.len() > sb.len()
+                    && hb[hb.len() - sb.len() - 1] == b'.'
+                    && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+            }
         }
     }
 }
@@ -313,7 +317,7 @@ impl std::fmt::Display for HostPattern {
 
 impl Serialize for HostPattern {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+        serializer.collect_str(self)
     }
 }
 

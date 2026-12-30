@@ -703,27 +703,33 @@ fn not_wired(reason: impl Into<String>) -> SqlText {
 /// Check the node scope of a Program against what the caller may read. The
 /// query runs only when every node it is about is readable by the caller.
 fn authorize(program: &Program, who: &Principal, archive: &Archive) -> Result<(), SqlText> {
-    let all: HashSet<i64> = archive
+    let all = archive
         .authorized(&Principal::host(), Verb::Read)
-        .map_err(|e| SqlText::Failed(failure(&e)))?
-        .into_iter()
-        .collect();
+        .map_err(|e| SqlText::Failed(failure(&e)))?;
     if all.is_empty() {
         // Nothing is archived yet, so no node can be unauthorized.
         return Ok(());
     }
-    let readable: HashSet<i64> = if who.is_host() {
+    let readable = if who.is_host() {
         all
     } else {
+        drop(all);
         archive
             .authorized(who, Verb::Read)
             .map_err(|e| SqlText::Failed(failure(&e)))?
-            .into_iter()
-            .collect()
     };
     let denied = match &program.scope {
         NodeScope::Visible => readable.is_empty(),
-        NodeScope::Nodes(nodes) => nodes.iter().any(|node| !readable.contains(node)),
+        NodeScope::Nodes(nodes) => {
+            if readable.is_empty() {
+                true
+            } else if nodes.len() <= 8 || readable.len() <= 32 {
+                nodes.iter().any(|node| !readable.contains(node))
+            } else {
+                let set: HashSet<i64> = readable.into_iter().collect();
+                nodes.iter().any(|node| !set.contains(node))
+            }
+        }
     };
     if denied {
         return Err(SqlText::Failed(NOT_AUTHORIZED.to_owned()));
@@ -786,17 +792,30 @@ fn denied(message: &str) -> bool {
 /// The whole text stays within `limits.max_bytes`: rows beyond `max_rows` are
 /// dropped, and the line that would cross the byte limit is cut at a character
 /// boundary.
+fn decimal_len(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 fn render(rows: &[Vec<Value>], limits: TextLimits) -> (String, bool) {
+    use std::fmt::Write;
+
     let total = rows.len();
-    let longest = format!("[sql] rows: {total} of {total} (truncated)\n");
-    let budget = limits.max_bytes.saturating_sub(longest.len());
+    let longest_len = "[sql] rows:  of  (truncated)\n".len() + 2 * decimal_len(total);
+    let budget = limits.max_bytes.saturating_sub(longest_len);
     let (body, shown, truncated) = render_bounded(rows, limits.max_rows, budget);
-    let header = if truncated {
-        format!("[sql] rows: {shown} of {total} (truncated)\n")
+    let mut out = String::with_capacity(longest_len + body.len());
+    if truncated {
+        let _ = writeln!(out, "[sql] rows: {shown} of {total} (truncated)");
     } else {
-        format!("[sql] rows: {total}\n")
-    };
-    (header + &body, truncated)
+        let _ = writeln!(out, "[sql] rows: {total}");
+    }
+    out.push_str(&body);
+    (out, truncated)
 }
 
 /// The rows as JSON lines, at most `max_rows` of them, within `budget` bytes
@@ -994,11 +1013,21 @@ impl ChangeDetector {
         archive: &Archive,
         now: u64,
     ) -> Vec<Change> {
+        if subscriptions.is_empty() {
+            return Vec::new();
+        }
         let mut changes = Vec::new();
-        let mut polled = HashSet::new();
-        for sub in subscriptions {
+        let mut polled = (subscriptions.len() > 16).then(|| HashSet::with_capacity(subscriptions.len()));
+        for (idx, sub) in subscriptions.iter().enumerate() {
             let key = (sub.subscriber, sub.position);
-            if !polled.insert(key) {
+            if let Some(seen) = polled.as_mut() {
+                if !seen.insert(key) {
+                    continue;
+                }
+            } else if subscriptions[..idx]
+                .iter()
+                .any(|prev| (prev.subscriber, prev.position) == key)
+            {
                 continue;
             }
             if !self.tracks.contains_key(&key) && self.tracks.len() >= self.max_tracks {

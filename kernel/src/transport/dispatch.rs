@@ -191,33 +191,34 @@ impl Serialize for Input<'_> {
     }
 }
 
-/// Append one ordinary serde_json value to a preallocated UTF-8 String.
-/// Every non-URL field and non-slot part uses serde_json's own writer so the
-/// escaping, number formatting and member order stay exactly those of the
-/// ordinary (no shared slots) encoder.
+/// Append one ordinary serde_json value to a preallocated UTF-8 String using a
+/// caller-owned scratch buffer. Every non-URL field and non-slot part uses
+/// serde_json's own writer so escaping, number formatting and member order stay
+/// identical to `serde_json::to_string`, without per-field heap allocations.
 pub(super) fn append_json<T: Serialize + ?Sized>(
     out: &mut String,
+    scratch: &mut Vec<u8>,
     value: &T,
 ) -> Result<(), ()> {
-    out.push_str(&serde_json::to_string(value).map_err(|_| ())?);
+    scratch.clear();
+    serde_json::to_writer(&mut *scratch, value).map_err(|_| ())?;
+    let text = std::str::from_utf8(scratch).map_err(|_| ())?;
+    out.push_str(text);
     Ok(())
 }
 
-/// Safe typed URL writer for the shared-slot path: a plain ASCII URL may be
-/// quoted without escaping; every other valid UTF-8 URL goes through
-/// serde_json::to_string, which owns its output and cannot produce invalid
-/// UTF-8 or mis-escape a control/quote/backslash/non-ASCII character.
-fn append_image_url_json(out: &mut String, url: &str) -> Result<(), ()> {
-    let bytes = url.as_bytes();
-    let plain = plain_ascii(bytes);
-    if plain {
+/// Safe typed string writer for the shared-slot path: plain ASCII strings without
+/// quotes, backslashes, or control chars are written directly; every other valid
+/// UTF-8 string goes through `serde_json::to_writer` into `scratch`.
+fn append_str_json(out: &mut String, scratch: &mut Vec<u8>, text: &str) -> Result<(), ()> {
+    if plain_ascii(text.as_bytes()) {
         out.push('"');
-        out.push_str(url);
+        out.push_str(text);
         out.push('"');
+        Ok(())
     } else {
-        out.push_str(&serde_json::to_string(url).map_err(|_| ())?);
+        append_json(out, scratch, text)
     }
-    Ok(())
 }
 
 fn plain_ascii(bytes: &[u8]) -> bool {
@@ -228,12 +229,13 @@ fn plain_ascii(bytes: &[u8]) -> bool {
 
 fn append_replace_field<F>(
     out: &mut String,
+    scratch: &mut Vec<u8>,
     value: &Value,
     field: &str,
     mut replacement: F,
 ) -> Result<(), ()>
 where
-    F: FnMut(&mut String) -> Result<(), ()>,
+    F: FnMut(&mut String, &mut Vec<u8>) -> Result<(), ()>,
 {
     let Some(object) = value.as_object().filter(|map| map.contains_key(field)) else {
         return Err(());
@@ -245,19 +247,26 @@ where
             out.push(',');
         }
         first = false;
-        append_json(out, key)?;
+        append_str_json(out, scratch, key)?;
         out.push(':');
         if key == field {
-            replacement(out)?;
+            replacement(out, scratch)?;
+        } else if let Some(s) = member.as_str() {
+            append_str_json(out, scratch, s)?;
         } else {
-            append_json(out, member)?;
+            append_json(out, scratch, member)?;
         }
     }
     out.push('}');
     Ok(())
 }
 
-fn append_content(out: &mut String, content: &Value, images: &ImageSlots) -> Result<(), ()> {
+fn append_content(
+    out: &mut String,
+    scratch: &mut Vec<u8>,
+    content: &Value,
+    images: &ImageSlots,
+) -> Result<(), ()> {
     let parts = content.as_array().ok_or(())?;
     let mut urls = images.urls.iter().peekable();
     out.push('[');
@@ -271,11 +280,11 @@ fn append_content(out: &mut String, content: &Value, images: &ImageSlots) -> Res
             {
                 return Err(());
             }
-            append_replace_field(out, part, "image_url", |out| {
-                append_image_url_json(out, slot.url.as_ref().as_ref())
+            append_replace_field(out, scratch, part, "image_url", |out, scratch| {
+                append_str_json(out, scratch, slot.url.as_ref().as_ref())
             })?;
         } else {
-            append_json(out, part)?;
+            append_json(out, scratch, part)?;
         }
     }
     if urls.next().is_some() {
@@ -289,9 +298,13 @@ fn append_content(out: &mut String, content: &Value, images: &ImageSlots) -> Res
 /// for the only byte-carrying fields: slots replace exactly the same
 /// image_url strings, in slots order, with ordinary serde_json used for
 /// every other field. Malformed slot coordinates still return Err(()).
-pub(super) fn append_input_json(out: &mut String, input: &Input<'_>) -> Result<(), ()> {
+pub(super) fn append_input_json(
+    out: &mut String,
+    scratch: &mut Vec<u8>,
+    input: &Input<'_>,
+) -> Result<(), ()> {
     let Some(images) = input.images.filter(|slots| !slots.is_empty()) else {
-        return append_json(out, &input.items);
+        return append_json(out, scratch, &input.items);
     };
     let Some(message) = input
         .items
@@ -306,31 +319,38 @@ pub(super) fn append_input_json(out: &mut String, input: &Input<'_>) -> Result<(
         if index > 0 {
             out.push(',');
         }
-        append_json(out, item)?;
+        append_json(out, scratch, item)?;
     }
     if images.message > 0 {
         out.push(',');
     }
-    append_replace_field(out, message, "content", |out| {
-        append_content(out, &message["content"], images)
+    append_replace_field(out, scratch, message, "content", |out, scratch| {
+        append_content(out, scratch, &message["content"], images)
     })?;
     for item in &rest[1..] {
         out.push(',');
-        append_json(out, item)?;
+        append_json(out, scratch, item)?;
     }
     out.push(']');
     Ok(())
 }
 
 /// This is the only encoder of a Body containing shared slots. Reserve space
-/// for the surviving URLs plus a small envelope. The hint is capped, never a
-/// limit on the request or a reason to skip a budget check. The output is an
-/// owned String built only with safe String/serde_json APIs.
+/// for the surviving URLs plus envelope/tools/input estimates. The hint is
+/// capped, never a limit on the request or a reason to skip a budget check. The
+/// output is an owned String built only with safe String/serde_json APIs.
 fn encode_responses_body(body: &super::request::Body<'_>) -> Result<String, ()> {
     let Some(images) = body.input.images.filter(|slots| !slots.is_empty()) else {
         return serde_json::to_string(body).map_err(|_| ());
     };
-    let capacity = images.bytes.saturating_add(8192).min(16 * 1024 * 1024);
+    let tools_est = body.tools_capacity_hint();
+    let input_est = body.input.items.len().saturating_mul(256);
+    let capacity = images
+        .bytes
+        .saturating_add(tools_est)
+        .saturating_add(input_est)
+        .saturating_add(8192)
+        .min(16 * 1024 * 1024);
     body.encode_shared(capacity)
 }
 
@@ -589,7 +609,8 @@ mod tests {
     fn typed_url_writer_is_identical_to_serde_json_including_every_ascii_byte() {
         fn check(url: &str) {
             let mut encoded = String::new();
-            append_image_url_json(&mut encoded, url).unwrap();
+            let mut scratch = Vec::new();
+            append_str_json(&mut encoded, &mut scratch, url).unwrap();
             assert_eq!(encoded, serde_json::to_string(url).unwrap());
         }
         check("");

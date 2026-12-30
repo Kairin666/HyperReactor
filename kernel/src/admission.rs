@@ -320,11 +320,19 @@ impl Admission {
         exclude: Option<usize>,
     ) -> bool {
         let history = &self.normal.starts;
+        let mut loads = Vec::new();
+        loads.extend(periodic(slots).filter(|l| Some(l.slot) != exclude));
+        if let Some(load) = new {
+            loads.push(load);
+        }
+        if loads.is_empty() {
+            return history.len() + add <= self.base();
+        }
         let fits = |end, live: usize| {
             let budget = self.base().saturating_sub(live + add);
-            periodic(slots)
-                .filter(|l| Some(l.slot) != exclude)
-                .chain(new)
+            loads
+                .iter()
+                .copied()
                 .try_fold(budget as u64, |left, p| {
                     left.checked_sub(ticks(p, self.now, end))
                 })
@@ -781,5 +789,39 @@ impl Kernel {
         }
         a.boost = (extra > 0).then_some((h, extra, until_us));
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_handles_no_periodic_loads_and_matches_base_capacity() {
+        let mut adm = Admission {
+            limits: Limits {
+                base_rpm: 3,
+                hard_rpm: 5,
+                voice_rpm: 0,
+                concurrency: 2,
+                voice_slots: 0,
+            },
+            now: 100,
+            normal: Pool::default(),
+            voice: Pool::default(),
+            extra: Pool::default(),
+            voice_source: None,
+            boost: None,
+            leases: Vec::new(),
+            next_lease: 0,
+            charged: 0,
+            releases: 0,
+            refused: 0,
+            refusals: VecDeque::new(),
+        };
+        adm.normal.starts.push_back(10);
+        adm.normal.starts.push_back(20);
+        assert!(adm.project(&[], 1, None, None));
+        assert!(!adm.project(&[], 2, None, None));
     }
 }

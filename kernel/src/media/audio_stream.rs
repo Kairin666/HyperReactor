@@ -115,6 +115,7 @@ pub struct AudioFileStream {
     next_frame: u64,
     chunk_index: usize,
     bytes_read: u64,
+    chunk_buf: Vec<u8>,
 }
 impl AudioFileStream {
     /// Open a real file, bound-check it, and locate/validate `fmt ` and `data`.
@@ -224,8 +225,11 @@ impl AudioFileStream {
         } else {
             declared_align
         };
-        let probe_raw = vec![0u8; probe_raw_len];
-        let probe = decode_wav(&wrap_wave_chunk(&fmt_payload, &probe_raw))?;
+        let mut chunk_buf = Vec::new();
+        write_wave_header(&mut chunk_buf, &fmt_payload, probe_raw_len);
+        chunk_buf.resize(chunk_buf.len() + probe_raw_len + (probe_raw_len & 1), 0);
+        let probe = decode_wav(&chunk_buf)?;
+        chunk_buf.clear();
         let channels = probe.channels();
         let sample_rate = probe.sample_rate();
         if channels == 0 || channels > MAX_AUDIO_CHANNELS {
@@ -277,6 +281,7 @@ impl AudioFileStream {
             next_frame: 0,
             chunk_index: 0,
             bytes_read,
+            chunk_buf,
         })
     }
     pub fn sample_rate(&self) -> u32 {
@@ -326,9 +331,19 @@ impl AudioFileStream {
             .checked_mul(self.block_align)
             .ok_or(AudioInputError::ChunkOverflow)?;
         let offset = self.data_offset + self.next_frame * self.block_align as u64;
-        let mut raw = vec![0u8; expected_bytes];
-        let actual = fill_at(&mut self.file, offset, &mut raw, &mut self.bytes_read)
-            .map_err(AudioStreamError::Input)?;
+        self.chunk_buf.clear();
+        write_wave_header(&mut self.chunk_buf, &self.fmt_payload, expected_bytes);
+        let header_len = self.chunk_buf.len();
+        let data_pad = expected_bytes & 1;
+        self.chunk_buf
+            .resize(header_len + expected_bytes + data_pad, 0);
+        let actual = fill_at(
+            &mut self.file,
+            offset,
+            &mut self.chunk_buf[header_len..header_len + expected_bytes],
+            &mut self.bytes_read,
+        )
+        .map_err(AudioStreamError::Input)?;
         if actual != expected_bytes {
             return Err(AudioStreamError::TruncatedStreamData {
                 chunk_index: self.chunk_index,
@@ -336,12 +351,12 @@ impl AudioFileStream {
                 actual,
             });
         }
-        let wrapped = wrap_wave_chunk(&self.fmt_payload, &raw);
         let base_sample_index = self.next_frame as usize * self.channels as usize;
-        let decoded = decode_wav(&wrapped).map_err(|error| AudioStreamError::ChunkDecode {
-            chunk_index: self.chunk_index,
-            error: offset_sample_error(error, base_sample_index),
-        })?;
+        let decoded =
+            decode_wav(&self.chunk_buf).map_err(|error| AudioStreamError::ChunkDecode {
+                chunk_index: self.chunk_index,
+                error: offset_sample_error(error, base_sample_index),
+            })?;
         if decoded.frames() != frames
             || decoded.sample_rate() != self.sample_rate
             || decoded.channels() != self.channels
@@ -409,35 +424,31 @@ fn fill_at(
     }
     Ok(filled)
 }
-/// Wrap raw bytes with the original fmt chunk in a small valid RIFF container for
-/// reuse of `decode_wav`. Odd fmt/data sizes include their RIFF pad byte.
-fn wrap_wave_chunk(fmt_payload: &[u8], raw: &[u8]) -> Vec<u8> {
+/// Write the RIFF/WAVE/`fmt ` header and `data` chunk header for `data_len`
+/// bytes into `out` so callers can fill PCM bytes in place without a second
+/// container copy.
+fn write_wave_header(out: &mut Vec<u8>, fmt_payload: &[u8], data_len: usize) {
     let fmt_pad = fmt_payload.len() & 1;
-    let data_pad = raw.len() & 1;
+    let data_pad = data_len & 1;
     let size_after_riff = 4u64
         + 8
         + fmt_payload.len() as u64
         + fmt_pad as u64
         + 8
-        + raw.len() as u64
+        + data_len as u64
         + data_pad as u64;
-    let mut v = Vec::with_capacity(8 + size_after_riff as usize);
-    v.extend_from_slice(b"RIFF");
-    v.extend_from_slice(&(size_after_riff as u32).to_le_bytes());
-    v.extend_from_slice(b"WAVE");
-    v.extend_from_slice(b"fmt ");
-    v.extend_from_slice(&(fmt_payload.len() as u32).to_le_bytes());
-    v.extend_from_slice(fmt_payload);
+    out.reserve(8 + size_after_riff as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(size_after_riff as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&(fmt_payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(fmt_payload);
     if fmt_pad == 1 {
-        v.push(0);
+        out.push(0);
     }
-    v.extend_from_slice(b"data");
-    v.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    v.extend_from_slice(raw);
-    if data_pad == 1 {
-        v.push(0);
-    }
-    v
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
 }
 
 #[cfg(test)]

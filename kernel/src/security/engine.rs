@@ -257,12 +257,12 @@ fn url_findings(url: &str, policy: &Policy, what: &str, out: &mut Vec<Finding>) 
             return;
         }
     };
-    let scheme = parsed.scheme.to_ascii_lowercase();
     let scheme_allowed = policy
         .allowed_schemes
         .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(&scheme));
+        .any(|allowed| allowed.eq_ignore_ascii_case(parsed.scheme));
     if !scheme_allowed {
+        let scheme = parsed.scheme.to_ascii_lowercase();
         out.push(Finding::new(
             Rule::UrlScheme,
             format!("{what} URL scheme '{}' is not allowed", short(&scheme)),
@@ -606,29 +606,60 @@ fn title_matches(pattern: &str, title: &str) -> bool {
         .any(|alternative| glob_match(alternative.trim(), title))
 }
 
+fn next_char_at(s: &str, offset: usize) -> Option<(char, usize)> {
+    let ch = s[offset..].chars().next()?;
+    Some((ch, offset + ch.len_utf8()))
+}
+
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let (mut p, mut t) = (0, 0);
-    let mut star: Option<usize> = None;
-    let mut resume = 0;
+    if pattern.is_ascii() && text.is_ascii() {
+        let p_bytes = pattern.as_bytes();
+        let t_bytes = text.as_bytes();
+        let (mut p, mut t) = (0, 0);
+        let mut star: Option<usize> = None;
+        let mut resume = 0;
+        while t < t_bytes.len() {
+            if p < p_bytes.len() && (p_bytes[p] == b'?' || p_bytes[p] == t_bytes[t]) {
+                p += 1;
+                t += 1;
+            } else if p < p_bytes.len() && p_bytes[p] == b'*' {
+                star = Some(p);
+                resume = t;
+                p += 1;
+            } else if let Some(at) = star {
+                p = at + 1;
+                resume += 1;
+                t = resume;
+            } else {
+                return false;
+            }
+        }
+        return p_bytes[p..].iter().all(|b| *b == b'*');
+    }
+
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
     while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
-            star = Some(p);
-            resume = t;
-            p += 1;
-        } else if let Some(at) = star {
-            p = at + 1;
-            resume += 1;
-            t = resume;
+        let p_next = next_char_at(pattern, p);
+        let (tc, t_after) = next_char_at(text, t).expect("t is within text");
+        if let Some((pc, p_after)) = p_next
+            && (pc == '?' || pc == tc)
+        {
+            p = p_after;
+            t = t_after;
+        } else if let Some(('*', p_after)) = p_next {
+            star = Some((p, t));
+            p = p_after;
+        } else if let Some((star_p, star_t)) = star {
+            let (_, next_t) = next_char_at(text, star_t).expect("star_t is within text");
+            star = Some((star_p, next_t));
+            p = star_p + 1;
+            t = next_t;
         } else {
             return false;
         }
     }
-    pattern[p..].iter().all(|c| *c == '*')
+    pattern.as_bytes()[p..].iter().all(|b| *b == b'*')
 }
 
 #[cfg(test)]
@@ -643,5 +674,7 @@ mod tests {
         assert!(!title_matches("Level ?", "Level 12"));
         assert!(!title_matches("Level *", "Levels"));
         assert!(title_matches("*", "anything"));
+        assert!(title_matches("文档 ? * 页面", "文档 中 文 页面"));
+        assert!(!title_matches("文档 ? 页面", "文档 中文 页面"));
     }
 }
