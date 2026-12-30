@@ -568,9 +568,6 @@ impl LatencyReport {
     /// Analyze one snapshot. The result does not depend on the order of
     /// `events`: they are read by host time, then by bus sequence.
     pub fn from_events(events: &[ObsEvent]) -> Self {
-        let mut order: Vec<usize> = (0..events.len()).collect();
-        order.sort_by_key(|&index| (events[index].at_us, events[index].seq));
-
         let mut rounds: HashMap<u64, RoundBuilder> = HashMap::new();
         let mut round_order: Vec<u64> = Vec::new();
         let mut unassigned_effects: Vec<EffectReport> = Vec::new();
@@ -586,8 +583,7 @@ impl LatencyReport {
         let mut first_at_us: Option<u64> = None;
         let mut last_at_us: Option<u64> = None;
 
-        for &index in &order {
-            let event = &events[index];
+        let mut observe_event = |event: &ObsEvent| {
             first_at_us = Some(first_at_us.map_or(event.at_us, |first| first.min(event.at_us)));
             last_at_us = Some(last_at_us.map_or(event.at_us, |last| last.max(event.at_us)));
             drops.observe(event);
@@ -643,7 +639,7 @@ impl LatencyReport {
                         .1
                         .saturating_add(waited_us(&event.data).unwrap_or(0));
                 }
-                continue;
+                return;
             };
 
             let builder = rounds.entry(id).or_insert_with(|| {
@@ -651,6 +647,21 @@ impl LatencyReport {
                 RoundBuilder::new(event.at_us, event.seq)
             });
             builder.observe(event);
+        };
+
+        let already_sorted = events
+            .windows(2)
+            .all(|w| (w[0].at_us, w[0].seq) <= (w[1].at_us, w[1].seq));
+        if already_sorted {
+            for event in events {
+                observe_event(event);
+            }
+        } else {
+            let mut order: Vec<usize> = (0..events.len()).collect();
+            order.sort_by_key(|&index| (events[index].at_us, events[index].seq));
+            for index in order {
+                observe_event(&events[index]);
+            }
         }
 
         // Derived macro effects belong to the direct parent round as a separate

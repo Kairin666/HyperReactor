@@ -549,13 +549,17 @@ impl VoiceState {
     /// input order; duplicate ids are removed once. Known ids stay known so a
     /// late partial cannot start them again.
     pub fn supersede_pending(&mut self, ids: &[u64]) -> Vec<u64> {
-        let mut seen = HashSet::new();
+        if self.pending.is_empty() || ids.is_empty() {
+            return Vec::new();
+        }
         let mut removed = Vec::new();
-        for id in ids {
-            if !seen.insert(*id) { continue; }
-            if let Some(index) = self.pending.iter().position(|p| p.utterance_id == *id) {
+        for (i, &id) in ids.iter().enumerate() {
+            if ids[..i].contains(&id) {
+                continue;
+            }
+            if let Some(index) = self.pending.iter().position(|p| p.utterance_id == id) {
                 self.pending.remove(index);
-                removed.push(*id);
+                removed.push(id);
             }
         }
         removed
