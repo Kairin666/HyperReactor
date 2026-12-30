@@ -14,6 +14,8 @@
 
 **2026-12-30 第五次更新。** `origin/main` 前进到 `664c5622`（#337 浏览器 channel 选择等 12 个提交），本分支合并为 `0fe6730e`，唯一冲突 `kernel/src/host/testing.rs` 手工解决（保留 main 的 `browser_channel`/`browser_note`/启动验证与分支的 `crate::adapter::local_file_url`；其余 26 个 main 改动文件均自动合并），随后 `2274fb6c` 只更新脚本预期数。Node24 下全套 verify `SCRIPT_EXIT=0`，45 行 **1423 passed / 0 failed / 1 ignored**，npm **1384**、desktop **12/12**、launch **2/2**、adapterlinux **60/60**、host-process **7/7**；release resident **13 passed /15 ignored**、acceptance_wave2 **7**、`test:browser` **15 passed**。详见 §13。
 
+**2026-12-30 第六次更新。** `origin/main` 前进到 `b2f00383`（新增 av_decision 示例/研究资料等），本分支合并为 `0f6745b5`；唯一冲突 `docs/TESTING.md` 已保留 main 新 `av_decision` infra 描述 + 分支精确 resident 行（11 process scenarios + 2 offline checks = 13 active）。随后 `2825802a` 只更新验证脚本 npm 预期（34行/1384 → 35行/1469，逐 suite 核对 +85 全部来自 main 新测试/新 example；共46条结果行1508 passed/1 ignored）。Node24 下 verify `SCRIPT_EXIT=0`；release resident 13/15 ignored、wave2 7、browser 15 全过。详见 §14。
+
 ## 结论
 
 - **没有找到这五条分支的 PR 或 CI 证据。** `gh api repos/s772Au/HyperReactor/pulls?state=all&head=s772Au:<branch>` 五条均返回 `[]`；每个 head 的 `commits/<sha>/check-runs` 与 `actions/runs?head_sha=<sha>` 的 `total_count` 均为 0，`gh run list --branch <branch>` 也为空。当时的 `Core checks` 只由 push `main`、`pull_request` 和 `workflow_dispatch` 触发；只推分支不会产生运行。`main` `3ec81e0d` 自己的 push 运行成功（[run 52538518379](https://github.com/s772Au/HyperReactor/actions/runs/52538518379)），但它当时只有 `windows-latest`。
@@ -340,3 +342,15 @@ acceptance_strict 的 13 active + 15 ignored（`test:browser` 独立跑完 15 ig
 **Windows 回归抽查（lead）。** 在 `2c42c257`（与 `19a16e35` 代码同一树）上以默认 Windows 工具链执行五组离线门禁：10 条 test result 合计 **103 passed / 0 failed / 0 ignored**，5 组全部 exit0（日志 `r3-linux-windows-gates.log`）。这覆盖 change_watch、trigger_wiring、actions/ring/w7、active_vision/docs/http_image/media 与 audio formal CLI；**未跑** Windows 侧完整浏览器/验收重型套件。
 
 **边界不变**：这是 WSL2 Ubuntu 22.04.5 + 官方 CfT159 + 临时 Node24，不是 Debian 真机/GHA；Edge/默认 Google Chrome 通道、完整 Windows 浏览器/验收套件、真实 CI/GitHub Actions 仍未测；open PR 持续前进时合并性以 GitHub 为准。
+
+## 14 · 合入 main b2f00383 后的计数刷新与最终复验
+
+**合并。** 2026-12-30 约 17:55–18:02 +08，GitHub 再次显示 #248 `CONFLICTING`。`git fetch origin main` 得 `b2f0038359d9ba8...`（相对上次 `664c5622` 的 23 个提交；含 #405 Host summary、#407 audio deadlines、av_decision 示例/research 等）。`merge-tree HEAD origin/main` 唯一冲突 `docs/TESTING.md`；手工解决：采用 main 的 `av_decision` infra 新行（scope 扩为 composable_harness/evaluate_program_routes/compare_context_policies + av_decision；期望含 expired/interrupted audiovisual decisions），并保留分支写实的 resident 行“11 process scenarios plus 2 offline checks (13 active cases). Cases that launch a browser are marked ignored”。其它 `kernel/src/{bin/hr-host.rs,lib.rs,managed.rs}`、`host_process.rs`、`package.json` 等自动合并；提交 `0f6745b5`。
+
+**验证计数。** Node24 (`v24.24.0`/npm11.21.3) + CfT159，首跑原样 verify 在 step8 被脚本按预期停止：预期 npm 34 行 1384，实测 **35 行 1469 passed / 0 failed / 1 ignored**（非测试失败）。逐 suite 对比旧 pass 日志，+85 = `src/lib.rs` 297→330（+33）、`host_llm` 151→152（+1）、`recovery_process` 111→157（+46）、`w5_input` 21→23（+2）、`composable_harness` 8→9（+1）、新 example `av_decision/main.rs` 2 tests；总 result 行 45→46（新 example target）。只将脚本 `npm-test` 预期改为 **35/1469**（提交 `2825802a`；不改断言/timeout/tests）。
+
+二跑 **`SCRIPT_EXIT=0`**，无 SKIPPED/FAIL：46 条 libtest 结果合计 **1508 passed / 0 failed / 1 ignored**；npm-test 35 行 **1469 passed / 1 ignored**；desktop **12/12**、adapter-launch **2/2**、adapter:linux **60/60**、host-process:linux **7 passed**（host_process 6 + recovery_operator_contract 1）。日志 `r4-linux-b2f-verify-pass.log`。
+
+**release 套件（同 archive/Node24/CfT159/target）：** `npm run test:resident` exit0 **13 passed /0 failed/15 ignored**（77.64s）；`acceptance_wave2` release exit0 **7 passed**（25.65s）；`HRT_TEST_CHANNEL=system-chromium npm run test:browser` exit0 **15 passed /0 failed/13 filtered out**（159.68s）。计数与本轮之前相同；main 新 av_decision 未改 resident/wave2/browser 数量。
+
+**边界。** 最终 HEAD `2825802a` 只有文档/脚本注释/一行脚本预期与上轮代码差异；reviewer final-delta PASS 的 `55d7eb4d` 之后新增 main 自动合并与文档解决由 lead 直跑复验（没有另一个 reviewer 复核这次 b2f 合并）；WSL2 Ubuntu 22.04.5 + CfT159 + 临时 Node24 非 Debian/GHA；Edge/Google Chrome 普通通道、完整 Windows 浏览器套件、真实 Actions 仍未测；Windows 五组离线门禁在前一代码树 103 passed。
