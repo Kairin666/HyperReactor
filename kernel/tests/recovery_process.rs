@@ -444,3 +444,5 @@ mod combined_macro_twice_first_rejected;
 mod combined_conflict_commit_applied_applied;
 #[path = "recovery_process/combined_macro_twice_first_pending.rs"]
 mod combined_macro_twice_first_pending;
+#[path = "recovery_process/combined_macro_twice_first_possible.rs"]
+mod combined_macro_twice_first_possible;
