@@ -468,13 +468,22 @@ impl DynamicState {
                 .any(|(_, r)| r.task == task && Some(r.scene) == scene && r.member == id)
     }
     fn sound(&self, obs: &Observation) -> bool {
-        let mut keys = HashSet::new();
-        obs.members.len() <= MEMBER_LIMIT
-            && obs.members.iter().all(|m| {
+        if obs.members.len() > MEMBER_LIMIT {
+            return false;
+        }
+        if obs.members.len() <= 24 {
+            return obs.members.iter().enumerate().all(|(i, m)| {
                 m.id.namespace == obs.scene.namespace
                     && self.region.contains(m.bounds)
-                    && keys.insert(m.id)
-            })
+                    && !obs.members[..i].iter().any(|prev| prev.id == m.id)
+            });
+        }
+        let mut keys = HashSet::with_capacity(obs.members.len());
+        obs.members.iter().all(|m| {
+            m.id.namespace == obs.scene.namespace
+                && self.region.contains(m.bounds)
+                && keys.insert(m.id)
+        })
     }
 
     /// Re-evaluate the source. `None` keeps the last snapshot and serves nothing.
@@ -517,16 +526,19 @@ impl DynamicState {
         // An object number that comes back after a gap without a new generation
         // is a different member: it inherits no consumed state. Quarantined and
         // in-flight identities keep blocking until the host decides.
-        let previous: HashSet<Identity> = self.snapshot.iter().map(|m| m.id).collect();
-        let appeared: Vec<Identity> = obs
-            .members
-            .iter()
-            .map(|m| m.id)
-            .filter(|id| !previous.contains(id))
-            .collect();
-        for ledger in self.tasks.values_mut() {
-            for id in &appeared {
-                ledger.forget(id);
+        if !self.tasks.is_empty() && !obs.members.is_empty() {
+            let previous_set = (self.snapshot.len() > 24 && obs.members.len() > 8)
+                .then(|| self.snapshot.iter().map(|m| m.id).collect::<HashSet<Identity>>());
+            for m in &obs.members {
+                let appeared = match &previous_set {
+                    Some(prev) => !prev.contains(&m.id),
+                    None => !self.snapshot.iter().any(|old| old.id == m.id),
+                };
+                if appeared {
+                    for ledger in self.tasks.values_mut() {
+                        ledger.forget(&m.id);
+                    }
+                }
             }
         }
         self.version = obs.version;
@@ -1117,11 +1129,17 @@ impl TargetSet {
         if self.dynamic.is_some() {
             return false;
         }
-        let mut keys = HashSet::new();
-        let valid = items.len() <= 256
-            && items
-                .iter()
-                .all(|c| self.region.contains(c.bounds) && keys.insert(c.id));
+        let valid = items.len() <= MEMBER_LIMIT
+            && if items.len() <= 24 {
+                items.iter().enumerate().all(|(i, c)| {
+                    self.region.contains(c.bounds) && !items[..i].iter().any(|prev| prev.id == c.id)
+                })
+            } else {
+                let mut keys = HashSet::with_capacity(items.len());
+                items
+                    .iter()
+                    .all(|c| self.region.contains(c.bounds) && keys.insert(c.id))
+            };
         let mut s = self.state.lock().unwrap();
         if version <= s.version {
             return false;
@@ -2799,5 +2817,32 @@ mod recovery_fence_tests {
             assert_eq!(ledger.order.front().copied(), Some(identity(2)));
         }
         assert_eq!(gated.ledger_stats(task(0)).consumed, limits.consumed_limit);
+    }
+
+    #[test]
+    fn sound_and_publish_reject_duplicates_across_small_and_large_batches() {
+        let region = unrestricted_region();
+        let target_set = TargetSet::new(region, 10_000);
+        let a = Candidate {
+            id: identity(1),
+            bounds: region,
+        };
+        assert!(target_set.publish(1, 10, vec![a]));
+        assert!(!target_set.publish(2, 11, vec![a, a]));
+        let many: Vec<Candidate> = (1..=30)
+            .map(|n| Candidate {
+                id: identity(n),
+                bounds: region,
+            })
+            .collect();
+        assert!(target_set.publish(3, 12, many));
+        let mut dup_many: Vec<Candidate> = (1..=30)
+            .map(|n| Candidate {
+                id: identity(n),
+                bounds: region,
+            })
+            .collect();
+        dup_many.push(a);
+        assert!(!target_set.publish(4, 13, dup_many));
     }
 }
