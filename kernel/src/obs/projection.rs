@@ -657,31 +657,22 @@ impl Projection {
         view.next_due_us = None;
     }
 
-    fn ensure_round(&mut self, id: u64) {
-        if self.rounds.contains_key(&id) {
-            return;
-        }
-        while self.rounds.len() >= self.config.max_rounds {
-            let Some(old) = self.round_order.pop_front() else {
-                break;
-            };
-            self.rounds.remove(&old);
-        }
-        self.round_order.push_back(id);
-        self.rounds.insert(
-            id,
-            RoundView {
-                round: id,
-                ..RoundView::default()
-            },
-        );
-    }
-
-    /// Ensure the round view exists and return its id.
-    fn round_event(&mut self, event: &ObsEvent) -> Option<u64> {
+    /// Ensure the round view exists and return its mutable view.
+    fn round_event(&mut self, event: &ObsEvent) -> Option<&mut RoundView> {
         let id = event.round?;
-        self.ensure_round(id);
-        Some(id)
+        if !self.rounds.contains_key(&id) {
+            while self.rounds.len() >= self.config.max_rounds {
+                let Some(old) = self.round_order.pop_front() else {
+                    break;
+                };
+                self.rounds.remove(&old);
+            }
+            self.round_order.push_back(id);
+        }
+        Some(self.rounds.entry(id).or_insert_with(|| RoundView {
+            round: id,
+            ..RoundView::default()
+        }))
     }
 
     fn close_round(&mut self, id: u64) {
@@ -693,7 +684,7 @@ impl Projection {
     }
 
     fn round_started(&mut self, event: &ObsEvent) {
-        let Some(id) = self.round_event(event) else {
+        let Some(id) = event.round else {
             return;
         };
         self.counts.rounds += 1;
@@ -713,7 +704,7 @@ impl Projection {
             view.rounds += 1;
             view.updated_at_us = event.at_us;
         }
-        if let Some(view) = self.rounds.get_mut(&id) {
+        if let Some(view) = self.round_event(event) {
             view.started_us = Some(event.at_us);
             view.trigger = reference.map(|reference| reference.label());
             view.target = text(&event.data, "target");
@@ -727,23 +718,17 @@ impl Projection {
     }
 
     fn round_assembled(&mut self, event: &ObsEvent) {
-        let Some(id) = self.round_event(event) else {
-            return;
-        };
-        if let Some(view) = self.rounds.get_mut(&id) {
+        if let Some(view) = self.round_event(event) {
             view.assembled_us = Some(event.at_us);
         }
     }
 
     fn round_first_token(&mut self, event: &ObsEvent) {
-        let Some(id) = self.round_event(event) else {
+        let Some(view) = self.round_event(event) else {
             return;
         };
-        let started = self.rounds.get(&id).and_then(|view| view.started_us);
-        if let Some(view) = self.rounds.get_mut(&id) {
-            view.first_token_us = Some(event.at_us);
-        }
-        if let Some(started) = started {
+        view.first_token_us = Some(event.at_us);
+        if let Some(started) = view.started_us {
             push_sample(
                 &mut self.first_token_samples,
                 event.at_us.saturating_sub(started),
@@ -753,14 +738,11 @@ impl Projection {
     }
 
     fn round_first_action(&mut self, event: &ObsEvent) {
-        let Some(id) = self.round_event(event) else {
+        let Some(view) = self.round_event(event) else {
             return;
         };
-        let started = self.rounds.get(&id).and_then(|view| view.started_us);
-        if let Some(view) = self.rounds.get_mut(&id) {
-            view.first_action_us = Some(event.at_us);
-        }
-        if let Some(started) = started {
+        view.first_action_us = Some(event.at_us);
+        if let Some(started) = view.started_us {
             push_sample(
                 &mut self.first_action_samples,
                 event.at_us.saturating_sub(started),
@@ -770,10 +752,7 @@ impl Projection {
     }
 
     fn round_committed(&mut self, event: &ObsEvent) {
-        let Some(id) = self.round_event(event) else {
-            return;
-        };
-        if let Some(view) = self.rounds.get_mut(&id) {
+        if let Some(view) = self.round_event(event) {
             view.committed_us = Some(event.at_us);
             if let Some(branch) = text(&event.data, "branch") {
                 view.branch = Some(branch);
@@ -782,23 +761,23 @@ impl Projection {
     }
 
     fn round_finished(&mut self, event: &ObsEvent) {
-        let Some(id) = self.round_event(event) else {
+        let Some(id) = event.round else {
             return;
         };
         self.close_round(id);
-        if let Some(view) = self.rounds.get_mut(&id) {
+        if let Some(view) = self.round_event(event) {
             view.finished_us = Some(event.at_us);
             view.outcome = text(&event.data, "outcome");
         }
     }
 
     fn round_aborted(&mut self, event: &ObsEvent) {
-        let Some(id) = self.round_event(event) else {
+        let Some(id) = event.round else {
             return;
         };
         self.close_round(id);
         let reason = text(&event.data, "reason");
-        if let Some(view) = self.rounds.get_mut(&id) {
+        if let Some(view) = self.round_event(event) {
             view.aborted_us = Some(event.at_us);
             view.abort_reason = reason.clone();
         }
