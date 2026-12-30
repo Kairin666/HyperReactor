@@ -17,7 +17,7 @@
 # is absent those checks are reported as skipped, never as passing.
 #
 # Every test command is guarded by its result counts: libtest summary lines and
-# passed figures must equal the expected values, and Node TAP suites must report
+# passed figures must equal the expected values, and Node test summaries (TAP or spec) must report
 # their expected tests/pass counts with zero failed or skipped. A filter that
 # matches zero tests is a failure, not a pass. If a suite intentionally changes
 # size, review it and update the expected count; never widen a timeout or weaken
@@ -96,8 +96,9 @@ run_cargo_tests() {
   check_cargo_result "$label" "$expected_lines" "$expected_passed" "$log"
 }
 
-# Node's test runner prints a TAP summary. Require every counted test to pass
-# and none to be skipped; an empty Node suite must not become a green step.
+# Node's test runner prints either TAP ("# tests N", Node 22 / non-TTY) or the
+# spec reporter ("ℹ tests N", Node 24 default). Require every counted test to
+# pass and none to be skipped; an empty Node suite must not become a green step.
 check_node_result() {
   local label=$1
   local expected_tests=$2
@@ -105,17 +106,17 @@ check_node_result() {
   local log=$4
   local counts tests passed failed cancelled skipped todo
   counts=$(awk '
-    /^# tests [0-9]+$/ { tests = $3 }
-    /^# pass [0-9]+$/ { passed = $3 }
-    /^# fail [0-9]+$/ { failed = $3 }
-    /^# cancelled [0-9]+$/ { cancelled = $3 }
-    /^# skipped [0-9]+$/ { skipped = $3 }
-    /^# todo [0-9]+$/ { todo = $3 }
+    ($1 == "#" || $1 == "ℹ") && $2 == "tests" && $3 ~ /^[0-9]+$/ { tests = $3 }
+    ($1 == "#" || $1 == "ℹ") && $2 == "pass" && $3 ~ /^[0-9]+$/ { passed = $3 }
+    ($1 == "#" || $1 == "ℹ") && $2 == "fail" && $3 ~ /^[0-9]+$/ { failed = $3 }
+    ($1 == "#" || $1 == "ℹ") && $2 == "cancelled" && $3 ~ /^[0-9]+$/ { cancelled = $3 }
+    ($1 == "#" || $1 == "ℹ") && $2 == "skipped" && $3 ~ /^[0-9]+$/ { skipped = $3 }
+    ($1 == "#" || $1 == "ℹ") && $2 == "todo" && $3 ~ /^[0-9]+$/ { todo = $3 }
     END { printf "%d %d %d %d %d %d", tests + 0, passed + 0, failed + 0, cancelled + 0, skipped + 0, todo + 0 }
   ' "$log")
   read -r tests passed failed cancelled skipped todo <<<"$counts"
   if (( tests != expected_tests || passed != expected_passed || failed != 0 || cancelled != 0 || skipped != 0 || todo != 0 )); then
-    echo "FAIL: [$label] expected TAP tests=$expected_tests pass=$expected_passed with 0 failed/cancelled/skipped/todo; saw tests=$tests pass=$passed fail=$failed cancelled=$cancelled skipped=$skipped todo=$todo." >&2
+    echo "FAIL: [$label] expected tests=$expected_tests pass=$expected_passed with 0 failed/cancelled/skipped/todo; saw tests=$tests pass=$passed fail=$failed cancelled=$cancelled skipped=$skipped todo=$todo." >&2
     exit 1
   fi
   echo "COUNT: [$label] $passed/$tests passed, 0 failed, 0 skipped."
@@ -199,7 +200,7 @@ run_cargo_tests w0_process 1 8 --test w0_process -- --test-threads=1
 say "step 8: locked JavaScript dependencies and the default npm test suite"
 npm ci --ignore-scripts --no-audit --no-fund
 run_logged "npm-test" "$LOG_DIR/npm-test.log" npm test
-check_cargo_result "npm-test" 34 1344 "$LOG_DIR/npm-test.log"
+check_cargo_result "npm-test" 34 1364 "$LOG_DIR/npm-test.log"
 check_node_result "desktop-adapter" 11 11 "$LOG_DIR/npm-test.log"
 
 if [[ -x /usr/bin/chromium ]]; then

@@ -10,6 +10,8 @@
 
 **2026-12-30 第三次更新。** `origin/main` 又前进到 `40976cf2`（11 个提交），lead 已把其合入本分支为 merge commit `a640ebac`。唯一冲突在 `docs/TESTING.md`：保留 main 的新浏览器说明，再接上分支的 Linux 三段并移除旧 Google Chrome 句。已在 `a640ebac` 的 `git archive` 上重跑完整 WSL2 验证，并按 main 新增的 16 个测试更新 `npm test` 预期计数；结果见 §11。
 
+**2026-12-30 第四次更新。** `origin/main` 再前进到 `31a81472`（10 个提交），本分支干净合入为 merge commit `66ecebfa`。WSL2 临时安装官方 Node v24.24.0，修复脚本的 Node24 spec-reporter 摘要解析并把 `npm test` 预期数改为 1364；Node24 下 verify `SCRIPT_EXIT=0`。此前未跑的 release `acceptance_strict`（`npm run test:resident`，12 passed / 15 ignored）、`acceptance_wave2`（7 passed）与 `HRT_TEST_CHANNEL=system-chromium npm run test:browser`（15 passed）全部实跑通过；详见 §12（§10/§11 的旧边界以 §12 为准）。
+
 ## 结论
 
 - **没有找到这五条分支的 PR 或 CI 证据。** `gh api repos/s772Au/HyperReactor/pulls?state=all&head=s772Au:<branch>` 五条均返回 `[]`；每个 head 的 `commits/<sha>/check-runs` 与 `actions/runs?head_sha=<sha>` 的 `total_count` 均为 0，`gh run list --branch <branch>` 也为空。当时的 `Core checks` 只由 push `main`、`pull_request` 和 `workflow_dispatch` 触发；只推分支不会产生运行。`main` `3ec81e0d` 自己的 push 运行成功（[run 52538518379](https://github.com/s772Au/HyperReactor/actions/runs/52538518379)），但它当时只有 `windows-latest`。
@@ -275,3 +277,31 @@ bash scripts/verify-linux-portability.sh
 - **负向校验复跑**：在 a640ebac 快照复制脚本、仅把第一条 change_watch 的 `--exact` 名替换为不存在的名字；cargo 报 `0 passed; 0 failed; 66 filtered out` 退出 0，但脚本在 step 5 报 `FAIL: [change_watch-saturated] expected ... 1 passed ... saw ... 0 passed` 并 **退出 1**。副本随后删除。
 
 **仍有边界（同 §10）：** 无浏览器 SKIPPED；1 个既存 ignored（`phase12_microbench_materialize_owned_vs_shared`）仍 non-pass；`acceptance_strict` / `acceptance_wave2`、release resident、`npm run test:browser`、Windows 回归、CI、Debian 真机仍未验证；WSL2 Node 22.23.1；浏览器为 Chrome for Testing 159，非发行版 chromium。
+
+## 12 · 2026-12-30 第四轮：Node24、剩余 acceptance/resident/browser 套件与最新 main 31a81472
+
+**轮前 GitHub 核对。** 查询时 GitHub 有 59 个 open PR。与我们的脚本、报告及本轮测试目标相比：只有 PR #248 自身触及 `scripts/verify-linux-portability.sh`、`scripts/linux-ci-draft.patch`、本报告和 `acceptance_strict`；开放 PR #337 改 `browser/adapter.mjs`、`docs/TESTING.md`、`kernel/src/host/testing.rs` 等（本轮未碰这些文件），开放 PR #372 改 recovery_process 测试与 `docs/RECOVERY.md`。没有发现必须让路的交叉。轮前 #248 状态为 `OPEN / MERGEABLE / CLEAN`，head `ec097335`，base `40976cf2`，`Core checks / core` 为 SUCCESS——该 CI 结果只对应 `ec097335`，本轮新提交尚未 push，不能算它们的 CI。
+
+**最新 main 合并。** fetch 后 `origin/main` = `31a8147295f5eebde73c69ecf27c0a2badbe7ff4`，相对 `40976cf2` 为 10 个提交（12 files，+3656/−1；除 `docs/RECOVERY.md` 外都是新增/更新的 recovery_process 测试）。先 `git merge-tree --write-tree --messages HEAD origin/main` **exit 0、无冲突**；再 `git merge --no-ff --no-edit origin/main` 成功：**merge commit `66ecebfaec93faccf6436db784457e8236f925f6`**，第一父 `ec09733529d2e4b3042955a355e272ac3c6892c9`，第二父 `31a81472`，tree `6cf55ff8c94db0c80e50c34307e0ceb040dbc7bb`（等于 merge-tree 结果）。随后完整测试固定在以该 HEAD 的 `git archive` 解出的干净 WSL2 副本。
+
+**Node 24 测试环境。** 从 nodejs.org 官方 index 取最新 v24 行，下载 `node-v24.24.0-linux-x64.tar.xz` 并解压到 `/opt/node24`（仅测试 shell 用 `PATH=/opt/node24/bin:$PATH` 前置；`/usr/bin/node` 的系统默认仍是 v22.23.1，未替换）。确认 `node -v` = **v24.24.0**、`npm -v` = **11.21.3**；`/usr/bin/chromium --version` 仍为 **Chrome for Testing 159.0.8154.112**。所有本轮命令都使用该 Node24 PATH 和合并后 archive；release 与 debug 共用一个 WSL2 临时 `CARGO_TARGET_DIR`。
+
+**Node24 verify 首跑与两处真实的脚本兼容修复（未改产品代码、断言、超时或 tests）。**
+- Node24 PATH 下原样运行 `scripts/verify-linux-portability.sh`：step 0–7 通过；step 8 `npm test` 本身 34 个 libtest 行 / **1364 passed / 0 failed / 1 ignored**，但脚本 `npm-test` 预期仍为 1344，按要求打印 `FAIL: [npm-test] expected 34 … 1344 … saw … 1364 passed, 0 failed, 1 ignored.` → **exit 1**。逐 suite 对比只有 `recovery_process` 73→93（+20；来自 main 的 10 个新 `combined_*` 模块），其余不变。故把预期 passed 数 **1344→1364**（行数仍 34）。
+- 重跑：`npm-test` 计数守卫通过，但 `check_node_result` 对 `desktop-adapter` 报 `saw tests=0 pass=0…` → **exit 1**。查日志，实际 Node24 测试已 11/11 通过，只是 Node24 默认 **spec reporter** 输出 `ℹ tests 11 / ℹ pass 11 / ℹ fail 0…`，而 Node22 是 TAP `# tests 11…`。这是我们的验证脚本对 Node24 的兼容 bug（不是产品失败）。修 `check_node_result` 的 awk，使六个摘要字段同时接受 `#`（Node22 TAP）与 `ℹ`（Node24 spec），并同步注释；未放宽计数要求。
+- **最终 Node24 verify：`SCRIPT_EXIT=0`，无 `SKIPPED`、无 `FAIL`。** 45 个 libtest 结果行：**1403 passed / 0 failed / 1 ignored**（对比 a640 的 1383：+20 新 main 测试）。细分：npm-test 34 行 / 1364 passed / 0 failed / 1 ignored；定向步骤 9 行 / 32 passed；host-process:linux 2 行 / 7 passed。Node24 spec 摘要：desktop-adapter **11/11**、adapter-launch **2/2**、adapter:linux **60/60**，fail/cancelled/skipped/todo 全 0；日志 step0 明示 node v24.24.0、npm 11.21.3、chromium 159。
+- **负向校验（Node24 快照）通过：** 复制脚本、仅把第一条 change_watch 的 `--exact` 名称改成不存在的名字；cargo 报 `0 passed; 0 failed; 66 filtered out` 退出 0，脚本 step5 报 `FAIL: [change_watch-saturated] expected 1 libtest result line(s) with 1 passed … saw 1 line(s): 0 passed …` 并 **exit 1**。副本已删除。
+
+**本轮补齐的 release suites（同一 Node24 PATH、同一 archive、CfT159 `/usr/bin/chromium`）。**
+
+| 命令（在 archive 根） | 退出 | 实测结果 | 耗时 / UTC wall |
+| --- | --- | --- | --- |
+| `npm run test:resident`（= `cargo test --release --locked --all-features --test acceptance_strict -- --test-threads=1`） | **0** | **12 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out** | suite 77.62s；02:55:49Z→02:58:33Z（含 release compile） |
+| `cargo test --release --locked --manifest-path kernel/Cargo.toml --all-features --test acceptance_wave2 -- --test-threads=1` | **0** | **7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out** | 25.71s；03:00:14Z→03:00:43Z |
+| `HRT_TEST_CHANNEL=system-chromium npm run test:browser` | **0** | **15 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out** | 159.64s；03:02:56Z→03:05:37Z |
+
+- `test:resident` 的 15 ignored 正是浏览器用例；`test:browser` 随后把这 15 个 ignored 用例全部跑过，因此 `acceptance_strict` 的 **27 个用例（12 active + 15 ignored）到此全覆盖通过**。`test:browser` 必须用 `HRT_TEST_CHANNEL=system-chromium` 明确选择 `device.channel` 才会在 Linux 上用 CfT 的 `/usr/bin/chromium`；否则默认 `chrome` 会尝试本机未安装的 Google Chrome channel。测试仍由同一 `npm run test:browser` 命令执行。`ring2_first_symbol_precedes_stream_end` 是这 15 个之一（随 `test:browser` 实跑通过，没有另外单独跑 `test:ring2`）。
+- **未发现 Linux 产品 bug。** 实际失败仅是本轮我们自己的 Node24 spec-reporter 解析兼容性（已修并由此日志回归验证）和上游新增测试造成的预期数漂移（已审核后更新）。未改产品代码/断言/超时/tests。
+- **仍成立的小差异：** `docs/TESTING.md` 表仍写 `test:resident | … 11 active cases. Browser cases are marked ignored`，而本树 cargo 实测是 12 active + 15 ignored（以实测为准）。本轮不修改 `docs/TESTING.md`（开放 PR #337 正在改该文件），仅记录。
+
+**剩余边界（不再包括 Node24 / acceptance_strict / acceptance_wave2 / resident / test:browser）：** 仍只有 WSL2 Ubuntu 22.04.5 用户态证据，不是 Debian 真机；Windows 回归未跑；未验证 Edge channel 或 Google Chrome channel（仅实测 system-chromium CfT159）；CI 只对轮前 `ec097335` 成功，本轮新 HEAD 未 push/无 Actions 结果；`npm test` 里 1 个既存 ignored `phase12_microbench_materialize_owned_vs_shared` 仍 non-pass；未纳入的非默认 ignored（如 Windows 受管 host_process 用例）未跑。
