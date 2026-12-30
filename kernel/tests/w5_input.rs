@@ -1136,7 +1136,10 @@ fn provider_rule(
 }
 
 fn bare_host(model: Arc<dyn ModelTransport + Send + Sync>) -> (Host, u64) {
-    let mut config = HostConfig::default();
+    bare_host_with_config(model, HostConfig::default())
+}
+
+fn bare_host_with_config(model: Arc<dyn ModelTransport + Send + Sync>, mut config: HostConfig) -> (Host, u64) {
     config.security.policy = test_policy();
     let mut host = Host::new(
         config,
@@ -1870,6 +1873,123 @@ fn w5_nonframe_max_age_receipts_use_kernel_at_us_and_omit_stale_entries() {
     assert_eq!(count, 2, "static text keeps the stale-receipt round observable: {aborted:?}");
     assert!(!prompt.contains("reported="), "stale receipt lines are never sent: {prompt:?}");
     assert!(prompt.contains("no action receipt within max_age_ms"), "explicit missing diagnostic for all-stale receipts: {prompt:?}");
+}
+
+#[test]
+fn audio_deadline_follows_the_request_sent_to_the_model() {
+    use hyperreactor_kernel::{media::audio::CapturedAudio, triggers::Event};
+
+    for accepts_audio in [true, false] {
+        let transport = ManualTransport::default();
+        let capabilities = if accepts_audio {
+            ModelCapabilities::all()
+        } else {
+            ModelCapabilities::text_only()
+        };
+        let router = ModelRouter::new(vec![ModelRoute::new(
+            provider_rule("local", "decision", &["high"], None),
+            capabilities,
+            Arc::new(transport.clone()),
+        )]);
+        let (mut host, now) = bare_host(Arc::new(router));
+        let mut config = external_route("decide", "local", "decision", Protocol::Functions);
+        config.input.blocks.push(BlockSpec {
+            kind: BlockKind::Audio,
+            source: Some("program:17.filter".into()),
+            max_age_ms: Some(20),
+            ..Default::default()
+        });
+        let owner = host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), now).unwrap();
+        let pcm = CapturedAudio::from_pcm16(16_000, 1, vec![1, -1, 2, -2]).unwrap();
+        assert!(host.stage_captured_audio(&pcm, 1, now) > 0);
+        assert_eq!(host.deliver(Event::ExternalChannel { channel: "decide".into() }, now), 1);
+        let sink = transport.sink(0);
+        let request = &transport.requests()[0];
+        let content = content_of(&serde_json::to_value(&request.input).unwrap());
+        assert_eq!(content.iter().any(|part| part["type"] == "input_audio"), accepts_audio);
+        let round = host.rounds().iter().find(|round| round.source == owner).unwrap();
+        let bounds = (round.evidence_us, round.evidence_deadline_us);
+
+        // A late answer based on the clip expires. A text-only answer was
+        // independent of that clip and the omission notice carries no audio.
+        assert!(sink.send(TransportEvent::FunctionArgsDone {
+            call_id: "decision".into(),
+            name: "click".into(),
+            arguments: r#"{"x":10,"y":20}"#.into(),
+        }));
+        assert!(sink.send(TransportEvent::Completed { usage: None }));
+        settle_bare(&mut host, now + 20_001);
+        assert_eq!(
+            host.bridge().stats().applied, u64::from(!accepts_audio),
+            "audio={accepts_audio}, bounds={bounds:?}",
+        );
+        let expired = host.bus().snapshot(0).iter().filter(|event| {
+            event.kind == EventKind::EffectRejected
+                && event.data["reason"].as_str().is_some_and(|s| s.starts_with("stale before dispatch"))
+        }).count();
+        assert_eq!(expired, usize::from(accepts_audio));
+        assert_eq!(bounds, (accepts_audio.then_some(now), accepts_audio.then_some(now + 20_000)));
+        host.shutdown();
+    }
+}
+
+#[test]
+fn audio_deadline_tracks_the_surviving_clip_after_budget_trimming() {
+    use hyperreactor_kernel::{
+        budget::ModelLimits,
+        host::assembly::{PreparedBlock, PreparedSample},
+        media::audio::CapturedAudio,
+        triggers::Event,
+    };
+
+    let transport = ManualTransport::default();
+    let router = ModelRouter::new(vec![ModelRoute::new(
+        provider_rule("local", "decision", &["high"], None),
+        ModelCapabilities::all(),
+        Arc::new(transport.clone()),
+    )]);
+    let mut options = HostConfig::default();
+    options.budget.model = Some(ModelLimits {
+        context: 8_192,
+        max_output: 128,
+        default_output: 128,
+        ..ModelLimits::deepseek()
+    });
+    let (mut host, now) = bare_host_with_config(Arc::new(router), options);
+    let mut config = external_route("decide", "local", "decision", Protocol::Functions);
+    config.input.tools.core = false;
+    config.input.tools.tail.clear();
+    for ms in [20, 100] {
+        config.input.blocks.push(BlockSpec {
+            kind: BlockKind::Audio,
+            source: Some("program:17.filter".into()),
+            max_age_ms: Some(ms),
+            ..Default::default()
+        });
+    }
+    let owner = host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), now).unwrap();
+    // The first and last clips have identical bytes but different capture times.
+    // Fitting the window requires removing both clips of the first feed.
+    let small = CapturedAudio::from_pcm16(16_000, 1, vec![1, -1]).unwrap();
+    let large = CapturedAudio::from_pcm16(16_000, 1, vec![2; 64_000]).unwrap();
+    let generation = host.scene().generation;
+    host.staged_for_mut(owner).unwrap().install(PreparedBlock {
+        feed: 1, generation, prepared_us: now - 5_000,
+        sample: PreparedSample::Audio(vec![small.data_url(), large.data_url()]),
+    });
+    host.staged_for_mut(owner).unwrap().install(small.prepared_block(2, generation, now));
+    assert_eq!(host.deliver(Event::ExternalChannel { channel: "decide".into() }, now), 1);
+    let sink = transport.sink(0);
+    let content = content_of(&serde_json::to_value(&transport.requests()[0].input).unwrap());
+    let clips: Vec<_> = content.iter().filter_map(|part| part["audio_url"].as_str()).collect();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0], small.data_url());
+    let round = host.rounds().iter().find(|round| round.source == owner).unwrap();
+    assert_eq!(round.evidence_us, Some(now));
+    assert_eq!(round.evidence_deadline_us, Some(now + 100_000));
+    assert!(sink.send(TransportEvent::Completed { usage: None }));
+    settle_bare(&mut host, now + 1);
+    host.shutdown();
 }
 
 #[test]
