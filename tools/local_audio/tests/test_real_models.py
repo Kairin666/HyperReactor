@@ -17,6 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from local_audio import (
@@ -330,3 +331,93 @@ def test_real_gpu_serve_jsonl_two_transcribes_reuse_resident_model():
     assert second_vram["delta_load_mib"] == first_vram["delta_load_mib"]
     assert second_vram["delta_peak_observed_mib"] is not None
     assert second_vram["delta_peak_observed_mib"] <= 3072
+
+
+@pytest.mark.skipif(not CACHE, reason="HR_LOCAL_AUDIO_CACHE not set")
+def test_real_sherpa_cpu_run_microphone_fake_sounddevice_synthetic_tts_to_final(
+    monkeypatch, tmp_path, capsys
+):
+    """Real Silero VAD + real sherpa CPU backend, fed by a fake sounddevice module.
+
+    The injected float PCM is the synthetic SAPI TTS sample (same hash as the
+    manifest), not a physical microphone; provenance says so explicitly. The
+    full CLI path run-microphone -> microphone_chunks -> LocalAudioWorker -> VAD/ASR
+    /gate -> summary/JSONL/stats files is exercised without opening real hardware.
+    """
+    cache = _require_cache()
+    model_dir = cache / "models" / "sherpa" / SHERPA_DIR
+    silero = cache / "models" / "silero" / "silero_vad.onnx"
+    if not (model_dir / "tokens.txt").is_file() or not silero.is_file():
+        pytest.skip("real models not present in external cache")
+    from fake_microphone import fake_sounddevice
+    from local_audio import cli
+
+    wav = read_wav_pcm16(_sapi_en_sample(cache))
+    audio = np.asarray(wav.samples, dtype=np.float32)
+    fake = fake_sounddevice(pcm=audio)
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+    monkeypatch.chdir(tmp_path)
+    seconds = len(audio) / SR
+    assert seconds == 3.535 and len(audio) == 56560
+    jsonl_path = tmp_path / "events.jsonl"
+    stats_path = tmp_path / "stats.json"
+    summary_path = tmp_path / "summary.json"
+    provenance = "synthetic SAPI TTS float PCM injected via fake sounddevice InputStream (not a physical microphone)"
+    rc = cli.main([
+        "run-microphone", "--asr", "sherpa", "--device", "cpu", "--cache-dir", str(cache),
+        "--language", "en", "--admission", "closed", "--partial-interval-ms", "300",
+        "--partial-min-audio-ms", "300", "--seconds", str(seconds), "--chunk-ms", "100",
+        "--jsonl-out", str(jsonl_path), "--stats-out", str(stats_path),
+        "--summary-out", str(summary_path), "--provenance", provenance,
+    ])
+    captured = capsys.readouterr()
+    assert rc == 0, (captured.out[-1500:], captured.err[-1500:])
+    summary = json.loads(captured.out)
+    source = summary["source"]
+    assert source["kind"] == "microphone_chunks" and source["id"] == "microphone:default"
+    assert source["device"] is None and source["raw_audio_saved"] is False
+    assert "sha256" not in source and "bytes" not in source
+    assert source["source_frames"] == source["processed_samples"] == len(audio)
+    assert source["source_rate_hz"] == source["processed_rate_hz"] == SR
+    assert source["source_channels"] == 1
+    assert source["duration_us"] == 3_535_000
+    assert source["chunks"] == (len(audio) + 1599) // 1600 == 36
+    assert source["requested_seconds"] == pytest.approx(seconds)
+    assert source["capture_seconds"] == pytest.approx(seconds, abs=1e-4)
+    assert source["provenance"] == provenance
+    run = summary["run"]
+    assert run["asr"] == "sherpa" and run["device"] == "cpu"
+    assert run["seconds"] == pytest.approx(seconds) and run["pace"] is False
+    assert run["input"] == "sounddevice.InputStream microphone_chunks"
+    assert summary["event_counts"]["final"] == 1 and summary["event_counts"]["partial"] >= 4
+    assert len(summary["finals"]) == 1
+    assert _norm(summary["finals"][0]["text"]) == "please open the settings and check the network status"
+    assert summary["results"][0]["ack_kind"] == "Queued"
+    assert summary["results"][-1]["ack_kind"] == "Finalized"
+    assert summary["admission_after_run"] == [{"outcome": "started", "round": 1, "reason": None}]
+    assert len(summary["dispatched"]) == 1
+    assert summary["dispatched"][0]["text"] == summary["finals"][0]["text"]
+    stats = summary["stats"]
+    assert stats["asr"] == "sherpa-onnx" and stats["device"] == "cpu"
+    assert stats["vram"]["applicable"] is False and stats["vram"]["reason"] == "explicit_cpu"
+    assert stats["pipeline"]["samples_ingested"] == len(audio)
+    assert stats["pipeline"]["final_events"] == 1 and stats["pipeline"]["partial_events"] == summary["event_counts"]["partial"]
+    assert stats["queue"]["max_len_observed"] == 1 and stats["queue"]["current_len"] == 0
+    assert stats["host"]["expired_pending"] == 0
+    assert stats["source"]["kind"] == "microphone_chunks"
+    assert stats["process"]["rss_mib"] > 0
+    # Only requested event/stats/summary files exist; no raw sample file.
+    assert {p.name for p in tmp_path.iterdir()} == {"events.jsonl", "stats.json", "summary.json"}
+    assert json.loads(summary_path.read_text(encoding="utf-8")) == summary
+    assert json.loads(stats_path.read_text(encoding="utf-8")) == stats
+    records = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert records and {r["record"] for r in records} <= {"transcript", "bridge"}
+    transcripts = [r for r in records if r["record"] == "transcript"]
+    assert len(transcripts) == len(summary["partials"]) + len(summary["finals"])
+    assert all(r["source"]["kind"] == "microphone_chunks" for r in transcripts)
+    assert all(r["source"]["paced"] is False and r["source"]["id"] == "microphone:default" for r in transcripts)
+    assert all("samples" not in r and "pcm" not in r for r in transcripts)
+    assert fake.cursor == len(audio) and fake.exited == 1 and fake.streams[0].closed is True
+    assert sum(fake.read_requests) == len(audio) and len(fake.read_requests) == 36
+    assert fake.read_requests[-1] == 560
+    assert fake.input_calls[0] == {"device": None, "samplerate": 16000, "channels": 1, "dtype": "float32", "blocksize": 1600}

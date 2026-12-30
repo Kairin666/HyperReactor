@@ -40,7 +40,7 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
   (TTL/revision/final guards, strictly increasing seq) -> `VoiceGateMirror`
   -> `VoiceHostMirror` subset with acks. VAD speech onset while a voice round
   or pending utterance is outstanding emits Redirect (default) or Stop.
-- `python -m local_audio run-wav | serve-jsonl | probe-microphone | ...`;
+- `python -m local_audio run-wav | run-microphone | serve-jsonl | probe-microphone | ...`;
   `stats()` exposes VRAM deltas, latency partial/final percentiles, RSS/CPU,
   queue/bridge/host counts for later OCR co-residency runs. `serve-jsonl`
   reuses one resident ASR backend across repeated `transcribe` requests, with
@@ -50,6 +50,17 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
   pipeline and failed the second request with `PipelineClosedError`; fixed in
   the follow-up commit without changing model/device policy or event/gate
   semantics. `run-wav` remains one-shot.
+- `python -m local_audio run-microphone` (timed, default 5 s, max 60 s) now
+  wires the existing `audio.microphone_chunks` real `sounddevice.InputStream`
+  into the same `LocalAudioWorker`: per-chunk `submit_chunk`, `finish`, shared
+  summary/ack/stats/JSONL writers with `run-wav`. Options include
+  `--input-device`, `--seconds`, `--chunk-ms` and all explicit backend/admission/
+  gate options; `--device` stays the compute device (`cuda|cpu`), input index is
+  `--input-device`. Source is honestly `kind="microphone_chunks"`,
+  `raw_audio_saved=false`, no sha256/bytes; raw samples are never printed,
+  logged or saved, and no WAV/synthetic fallback exists. Invalid args or device
+  open/read/empty failures raise typed `MicrophoneError`, printed as JSON error
+  with exit code 5 and no summary output files.
 - `kernel/examples/local_audio_voice_probe.rs`: independent JSONL driver of
   the real Rust `VoiceGate`/`VoiceState` used for field-for-field
   conformance; `tools/local_audio/rust_conformance.py` sends 125 synthetic
@@ -57,16 +68,18 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
 
 ## Verified evidence (details and caveats in README)
 
-- Unit tests: 69 passed (events, gate/state/host mirrors, WAV decode/chunking/
+- Unit tests: 74 passed (events, gate/state/host mirrors, WAV decode/chunking/
   pacing/energy VAD, partial revisions, TTL before gate + at pending admission,
   queue bound/actual peak, barge-in, revocation, serve-jsonl reuse, control
-  TTL expiry/boundary/replay, worker final TTL before admission, and fake-
-  sounddevice probe tests covering stats-only/no-file/no-raw-sample paths).
-- Real-model tests: 7 passed (GPU tiny en/zh, CPU sherpa, budget refusal,
-  explicit device, real CPU and real GPU serve-jsonl two-request reuse);
-  full suite including the Rust probe: 77 passed (69 unit + 7 real + 1 probe).
-  Optional real tests skip when the external cache/CUDA libs/probe env are
-  absent; default pytest never opens a real microphone.
+  TTL expiry/boundary/replay, worker final TTL before admission, fake-device
+  probe/run-microphone full-chain tests covering stats-only/no-file/no-raw-
+  sample paths and typed device failures).
+- Real-model tests: 8 passed (GPU tiny en/zh, CPU sherpa, budget refusal,
+  explicit device, real CPU and real GPU serve-jsonl two-request reuse, and
+  real CPU sherpa + Silero `run-microphone` fed by fake sounddevice synthetic
+  TTS PCM); full suite including the Rust probe: 83 passed (74 unit + 8 real +
+  1 probe). Optional real tests skip when the external cache/CUDA libs/probe
+  env are absent; default pytest never opens a real microphone.
 - GPU: RTX 4060 Laptop 8 GB, driver 610.62, faster-whisper 1.2.1 /
   CTranslate2 4.9.5, tiny float16, budget 3072 MiB. Regenerated post-review
   evidence: synthetic en 3.535 s WAV got 7 partial revisions + final exact in
@@ -81,6 +94,12 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
   CPU-only explicitly; single en sentence exact (uppercase), wall 172 ms for
   3.535 s audio, RSS 145.7 MiB; quality on short second segment/zh probes is
   weaker and reported.
+- Real-backend microphone path: optional cache test injects the synthetic SAPI
+  TTS float PCM through a fake `sounddevice` module into `run-microphone` with
+  real Silero VAD + real sherpa CPU + gate -> final sentence exact, 56,560
+  frames / 36 chunks, source kind `microphone_chunks`, raw_audio_saved=false,
+  only events.jsonl/stats.json/summary.json written. This is a fake-device test,
+  not a physical microphone recording.
 - Budget: `check_gpu_budget("tiny", 64)` / constructor raises
   `GpuBudgetExceeded(budget_below_required, required_min_mib=512)` before load,
   zero CPU fallback; `SherpaOnlineBackend(device="cuda")` raises
@@ -90,9 +109,11 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
   **statistics only** (RMS −60.63 dBFS, peak 0.01328); nothing saved, returned
   or used as ASR evidence. Candidate WDM-KS loopback device failed with
   "Blocking API not supported yet". Default pytest injects a fake sounddevice
-  module (`test_microphone.py`, 5 tests) and never touches real hardware;
-  `probe_microphone` reports `raw_audio_saved: false` on success and failure
-  paths, returning JSON stats only with no frames/samples on any error.
+  module (`test_microphone.py`, 10 tests: 5 probe + 5 run-microphone) and never
+  touches real hardware; `probe_microphone` reports `raw_audio_saved: false` on
+  success and failure paths, returning JSON stats only with no frames/samples
+  on any error. `run-microphone` typed exit-5 failures (query/open/read/empty,
+  invalid seconds/chunk/rate) write no output files and never call WAV fallback.
 - Existing Rust `voice_control` suite on merged worktree `de82c09c`: **27
   passed; 0 failed** (1.68 s), including
   `voice_final_new_rejected_by_queue_full_or_no_fire_never_marks_closure` and
@@ -113,11 +134,13 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
 - Python `VoiceHostMirror` is a pinned subset, not the Host: no real model
   round, slots/RPM, transport, archive or device. The Rust probe checks pure
   `VoiceGate`/`VoiceState`; Host authority remains the Rust tests.
-- Not yet verified: live microphone speech -> VAD -> ASR accuracy, working
-  loopback, full Rust Host integration, joint co-residency with the OCR worker
-  (stats/refusal interfaces exist; run once both workers are independently
-  reviewed), long-running thermal/CPU behaviour, echo-aware barge-in, adaptive
-  endpoint/speaker diarization.
+- Verified with fake sounddevice only: the real physical microphone -> VAD ->
+  ASR speech path is now wired through `run-microphone`/`microphone_chunks` but
+  has not been run with recorded physical speech in this pass. Still unverified:
+  live mic acoustic accuracy, real speech/noise sensitivity, working loopback,
+  full Rust Host integration, joint co-residency with the OCR worker
+  (stats/refusal interfaces exist), long-running thermal/CPU behaviour,
+  echo-aware barge-in, adaptive endpoint/speaker diarization.
 - tiny loses context on short VAD-segmented multi-sentence public speech
   (exploratory JFK run); current positive evidence is synthetic TTS and short
   turns. Confidence from exp(avg_logprob) is uncalibrated; sherpa confidence
@@ -144,8 +167,9 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
 
 ## Reproduce / handoff
 
-See README "Reproduce" for the per-file test matrix (69 unit + 7 optional real
-+ 1 optional Rust probe = 77), commands and the three runtime/test variables
+See README "Reproduce" for the per-file test matrix (74 unit + 8 optional real
++ 1 optional Rust probe = 83) and the `run-microphone` documentation/section,
+commands and the three runtime/test variables
 `HR_LOCAL_AUDIO_CACHE`, `HR_AUDIO_CUDA_LIBS_DIR` (CUDA 12 cuBLAS/cuDNN DLLs for
 CTranslate2; we used an existing PyTorch cu126 `torch/lib`, torch is not a
 project dependency) and `HR_AUDIO_GATE_PROBE` (built Rust JSONL probe

@@ -21,7 +21,7 @@ from .asr import (
     check_gpu_budget,
     query_gpu_memory_mib,
 )
-from .audio import TARGET_RATE, WavAudio, paced_chunks, probe_microphone, read_wav_pcm16
+from .audio import TARGET_RATE, MicrophoneError, WavAudio, microphone_chunks, paced_chunks, probe_microphone, read_wav_pcm16
 from .bridge import BridgeResult
 from .events import SourceInfo, TranscriptEvent
 from .vad import EnergyVad, SileroVad
@@ -65,7 +65,6 @@ def _add_worker_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--beam-size", type=int, default=5)
     p.add_argument("--partial-beam-size", type=int, default=1)
     p.add_argument("--local-files-only", action="store_true")
-    p.add_argument("--pace", action="store_true", help="pace real WAV chunks on a monotonic schedule")
     p.add_argument("--energy-threshold", type=float, default=0.02)
 
 
@@ -120,7 +119,7 @@ def _build_worker(args: argparse.Namespace, *, backend: Any = None) -> LocalAudi
         sample_rate_hz=TARGET_RATE,
         channels=1,
         clock="monotonic_us",
-        paced=bool(args.pace),
+        paced=bool(getattr(args, "pace", False)),
     )
     return LocalAudioWorker(
         backend,
@@ -148,17 +147,7 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def _summarize(
-    wav: WavAudio,
-    wav_path: str,
-    args: argparse.Namespace,
-    events: list[TranscriptEvent],
-    results: list[BridgeResult],
-    stats: dict[str, Any],
-    wall_ms: float,
-) -> dict[str, Any]:
-    partials = [e for e in events if e.kind == "partial"]
-    finals = [e for e in events if e.kind == "final"]
+def _result_brief(results: list[BridgeResult]) -> list[dict[str, Any]]:
     result_brief = []
     for r in results:
         d = r.to_dict()
@@ -183,43 +172,25 @@ def _summarize(
                 "reason": d["reason"],
             }
         )
+    return result_brief
+
+
+def _summarize(
+    source: dict[str, Any],
+    run: dict[str, Any],
+    events: list[TranscriptEvent],
+    results: list[BridgeResult],
+    stats: dict[str, Any],
+    wall_ms: float,
+) -> dict[str, Any]:
+    """Shared transcript/event/ack/stats summary for run-wav and run-microphone."""
+    partials = [e for e in events if e.kind == "partial"]
+    finals = [e for e in events if e.kind == "final"]
     return {
         "schema": "hyperreactor.local_audio.run_summary/1",
         "ok": True,
-        "source": {
-            "id": wav.source_id,
-            "sha256": _sha256_file(wav_path),
-            "bytes": wav.source_bytes,
-            "source_rate_hz": wav.source_rate_hz,
-            "source_channels": wav.source_channels,
-            "source_frames": wav.source_frames,
-            "processed_rate_hz": TARGET_RATE,
-            "processed_samples": int(len(wav.samples)),
-            "duration_us": wav.duration_us,
-            "kind": "wav_file_chunks",
-            "paced": bool(args.pace),
-            # Caller assertion only. Never infer provenance from the path or
-            # claim synthetic/public-domain/microphone status for arbitrary WAVs.
-            "provenance": getattr(args, "provenance", None)
-            or "caller-supplied WAV; provenance unverified (pass --provenance to assert a label)",
-        },
-        "run": {
-            "asr": args.asr,
-            "model": args.model if args.asr == "faster-whisper" else SHERPA_DIR + "/int8",
-            "device": args.device,
-            "language": args.language,
-            "chunk_ms": args.chunk_ms,
-            "pace": bool(args.pace),
-            "partial_interval_ms": args.partial_interval_ms,
-            "partial_min_audio_ms": args.partial_min_audio_ms,
-            "ttl_partial_ms": args.ttl_partial_ms,
-            "ttl_final_ms": args.ttl_final_ms,
-            "max_queue": args.max_queue,
-            "max_pending": args.max_pending,
-            "admission": args.admission,
-            "barge_in_mode": args.barge_in,
-            "vad": args.vad,
-        },
+        "source": source,
+        "run": run,
         "wall_ms": round(wall_ms, 3),
         "event_counts": {"partial": len(partials), "final": len(finals)},
         "result_counts": {
@@ -256,16 +227,90 @@ def _summarize(
             }
             for e in finals
         ],
-        "results": result_brief,
+        "results": _result_brief(results),
         "stats": stats,
     }
 
 
-def run_wav(worker: LocalAudioWorker, wav: WavAudio, chunk_ms: int, pace: bool) -> tuple[list[TranscriptEvent], list[BridgeResult], float]:
+def _wav_source_info(wav: WavAudio, wav_path: str, args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "id": wav.source_id,
+        "sha256": _sha256_file(wav_path),
+        "bytes": wav.source_bytes,
+        "source_rate_hz": wav.source_rate_hz,
+        "source_channels": wav.source_channels,
+        "source_frames": wav.source_frames,
+        "processed_rate_hz": TARGET_RATE,
+        "processed_samples": int(len(wav.samples)),
+        "duration_us": wav.duration_us,
+        "kind": "wav_file_chunks",
+        "paced": bool(args.pace),
+        # Caller assertion only. Never infer provenance from the path or
+        # claim synthetic/public-domain/microphone status for arbitrary WAVs.
+        "provenance": getattr(args, "provenance", None)
+        or "caller-supplied WAV; provenance unverified (pass --provenance to assert a label)",
+    }
+
+
+def _run_info(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "asr": args.asr,
+        "model": args.model if args.asr == "faster-whisper" else SHERPA_DIR + "/int8",
+        "device": args.device,
+        "language": args.language,
+        "chunk_ms": args.chunk_ms,
+        "pace": bool(getattr(args, "pace", False)),
+        "partial_interval_ms": args.partial_interval_ms,
+        "partial_min_audio_ms": args.partial_min_audio_ms,
+        "ttl_partial_ms": args.ttl_partial_ms,
+        "ttl_final_ms": args.ttl_final_ms,
+        "max_queue": args.max_queue,
+        "max_pending": args.max_pending,
+        "admission": args.admission,
+        "barge_in_mode": args.barge_in,
+        "vad": args.vad,
+    }
+
+
+def _microphone_source_id(input_device: Optional[int]) -> str:
+    return "microphone:default" if input_device is None else f"microphone:input-device={input_device}"
+
+
+def _microphone_source_info(args: argparse.Namespace, capture: dict[str, Any], source_id: str) -> dict[str, Any]:
+    frames = int(capture["frames"])
+    return {
+        "id": source_id,
+        "kind": "microphone_chunks",
+        "device": getattr(args, "input_device", None),
+        "source_rate_hz": TARGET_RATE,
+        "source_channels": 1,
+        "source_frames": frames,
+        "processed_rate_hz": TARGET_RATE,
+        "processed_samples": frames,
+        "duration_us": int(round(frames * 1_000_000 / TARGET_RATE)),
+        "chunks": int(capture["chunks"]),
+        "requested_seconds": float(capture["requested_seconds"]),
+        "capture_seconds": round(frames / TARGET_RATE, 4),
+        "raw_audio_saved": False,
+        "provenance": getattr(args, "provenance", None)
+        or "sounddevice InputStream microphone_chunks; raw samples processed in memory only and never saved or printed; acoustic provenance not independently verified",
+    }
+
+
+def _stream_worker_chunks(
+    worker: LocalAudioWorker,
+    chunks: Iterable[Any],
+    *,
+    started: Optional[float] = None,
+) -> tuple[list[TranscriptEvent], list[BridgeResult], float, int, int]:
     events: list[TranscriptEvent] = []
     results: list[BridgeResult] = []
-    started = time.perf_counter()
-    for chunk in paced_chunks(wav.samples, sample_rate_hz=TARGET_RATE, chunk_ms=chunk_ms, pace=pace):
+    frames = 0
+    chunk_count = 0
+    started = time.perf_counter() if started is None else started
+    for chunk in chunks:
+        chunk_count += 1
+        frames += int(len(chunk))
         chunk_results = worker.submit_chunk(chunk)
         results.extend(chunk_results)
         events.extend(worker.pipeline.last_events)
@@ -273,30 +318,63 @@ def run_wav(worker: LocalAudioWorker, wav: WavAudio, chunk_ms: int, pace: bool) 
     results.extend(end_results)
     events.extend(worker.pipeline.last_events)
     wall_ms = (time.perf_counter() - started) * 1000.0
+    return events, results, wall_ms, frames, chunk_count
+
+
+def run_wav(worker: LocalAudioWorker, wav: WavAudio, chunk_ms: int, pace: bool) -> tuple[list[TranscriptEvent], list[BridgeResult], float]:
+    started = time.perf_counter()
+    events, results, wall_ms, _, _ = _stream_worker_chunks(
+        worker,
+        paced_chunks(wav.samples, sample_rate_hz=TARGET_RATE, chunk_ms=chunk_ms, pace=pace),
+        started=started,
+    )
     return events, results, wall_ms
 
 
-def _cmd_run_wav(args: argparse.Namespace) -> int:
-    worker = _build_worker(args)
-    wav_path = args.wav
-    wav = read_wav_pcm16(wav_path)
-    worker.source = SourceInfo(  # update labels before any event; pipeline holds original
-        kind="wav_file_chunks",
-        id=wav.source_id,
-        sample_rate_hz=TARGET_RATE,
-        channels=1,
-        clock="monotonic_us",
-        paced=bool(args.pace),
-    )
-    # Pipeline copied the earlier SourceInfo placeholder id; replace both refs.
-    worker.pipeline.source = worker.source
-    worker.bridge.source = worker.source
-    events, results, wall_ms = run_wav(worker, wav, args.chunk_ms, args.pace)
+def run_microphone(
+    worker: LocalAudioWorker,
+    *,
+    device: Optional[int] = None,
+    seconds: float = 5.0,
+    chunk_ms: int = 100,
+    chunk_source: Optional[Iterable[Any]] = None,
+) -> tuple[list[TranscriptEvent], list[BridgeResult], float, dict[str, Any]]:
+    """Timed microphone / injected chunk source -> existing worker pipeline.
+
+    With chunk_source=None this calls audio.microphone_chunks (real sounddevice
+    InputStream, no WAV/synthetic fallback). Tests may pass an explicit
+    chunk_source or inject a fake sounddevice module; raw samples are never
+    saved or included in the returned capture metadata.
+    """
+    started = time.perf_counter()
+    if chunk_source is None:
+        chunks: Iterable[Any] = microphone_chunks(
+            device=device, sample_rate_hz=TARGET_RATE, chunk_ms=chunk_ms, seconds=seconds
+        )
+    else:
+        chunks = chunk_source
+    events, results, wall_ms, frames, chunk_count = _stream_worker_chunks(worker, chunks, started=started)
+    capture = {
+        "frames": frames,
+        "chunks": chunk_count,
+        "requested_seconds": float(seconds),
+        "capture_seconds": round(frames / TARGET_RATE, 4),
+    }
+    return events, results, wall_ms, capture
+
+
+def _finish_run(
+    args: argparse.Namespace,
+    worker: LocalAudioWorker,
+    source: dict[str, Any],
+    run: dict[str, Any],
+    events: list[TranscriptEvent],
+    results: list[BridgeResult],
+    wall_ms: float,
+) -> None:
     admission_after_run = None
     if args.admission == "closed":
-        # Simulate voice capacity freeing after the utterance finished: all
-        # pending merged text is admitted at the next host step.  This is the
-        # deterministic demonstration of partial updates merging before a turn.
+        # Simulated voice capacity freeing after the utterance finished.
         worker.host.set_admission(True)
         attempts = worker.host.try_admit_all(int(worker.clock_us()))
         admission_after_run = [
@@ -304,7 +382,7 @@ def _cmd_run_wav(args: argparse.Namespace) -> int:
             for k, v in attempts
         ]
     stats = worker.stats()
-    summary = _summarize(wav, wav_path, args, events, results, stats, wall_ms)
+    summary = _summarize(source, run, events, results, stats, wall_ms)
     summary["admission_after_run"] = admission_after_run
     summary["dispatched"] = [
         {
@@ -326,8 +404,8 @@ def _cmd_run_wav(args: argparse.Namespace) -> int:
                 record = {"record": "transcript", **event.to_dict()}
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
             for result in results:
-                # Bridge log: no transcript text beyond the indication fields
-                # needed to correlate; ok for local evidence, never sent to model.
+                # Bridge log: no raw samples; transcript indication text only as
+                # needed to correlate local ack/evidence, never sent to a model.
                 record = {"record": "bridge", **result.to_dict()}
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
     if args.stats_out:
@@ -335,6 +413,43 @@ def _cmd_run_wav(args: argparse.Namespace) -> int:
     if args.summary_out:
         Path(args.summary_out).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False))
+
+
+def _cmd_run_wav(args: argparse.Namespace) -> int:
+    worker = _build_worker(args)
+    wav_path = args.wav
+    wav = read_wav_pcm16(wav_path)
+    source = SourceInfo(
+        kind="wav_file_chunks",
+        id=wav.source_id,
+        sample_rate_hz=TARGET_RATE,
+        channels=1,
+        clock="monotonic_us",
+        paced=bool(args.pace),
+    )
+    worker.source = source
+    worker.pipeline.source = source
+    worker.bridge.source = source
+    events, results, wall_ms = run_wav(worker, wav, args.chunk_ms, args.pace)
+    _finish_run(args, worker, _wav_source_info(wav, wav_path, args), _run_info(args), events, results, wall_ms)
+    return 0
+
+
+def _cmd_run_microphone(args: argparse.Namespace) -> int:
+    worker = _build_worker(args)
+    source_id = _microphone_source_id(args.input_device)
+    source = SourceInfo("microphone_chunks", source_id, TARGET_RATE, 1, "monotonic_us", False)
+    worker.source = source
+    worker.pipeline.source = source
+    worker.bridge.source = source
+    events, results, wall_ms, capture = run_microphone(
+        worker, device=args.input_device, seconds=args.seconds, chunk_ms=args.chunk_ms
+    )
+    run_info = _run_info(args)
+    run_info["seconds"] = float(args.seconds)
+    run_info["input"] = "sounddevice.InputStream microphone_chunks"
+    run_info["pace"] = False
+    _finish_run(args, worker, _microphone_source_info(args, capture, source_id), run_info, events, results, wall_ms)
     return 0
 
 
@@ -430,7 +545,7 @@ def _cmd_serve_jsonl(args: argparse.Namespace) -> int:
     def emit(obj: dict[str, Any]) -> None:
         print(json.dumps(obj, ensure_ascii=False), flush=True)
 
-    return serve_jsonl(make_session, sys.stdin, emit, chunk_ms=args.chunk_ms, pace=args.pace)
+    return serve_jsonl(make_session, sys.stdin, emit, chunk_ms=args.chunk_ms, pace=bool(getattr(args, "pace", False)))
 
 
 def _cmd_probe_microphone(args: argparse.Namespace) -> int:
@@ -491,6 +606,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run-wav", help="stream a real WAV in chunks through VAD + ASR + VoiceGate mapping")
     p_run.add_argument("wav")
     _add_worker_args(p_run)
+    p_run.add_argument("--pace", action="store_true", help="pace real WAV chunks on a monotonic schedule")
     p_run.add_argument("--jsonl-out", default=None)
     p_run.add_argument("--stats-out", default=None)
     p_run.add_argument("--summary-out", default=None)
@@ -498,8 +614,25 @@ def build_parser() -> argparse.ArgumentParser:
                        help="caller-asserted provenance label for the summary; not validated against the WAV")
     p_run.set_defaults(func=_cmd_run_wav)
 
+    p_mic_run = sub.add_parser(
+        "run-microphone",
+        help="timed sounddevice microphone capture -> bounded VAD/ASR/VoiceGate run; raw audio is never saved or printed",
+    )
+    _add_worker_args(p_mic_run)
+    p_mic_run.add_argument("--input-device", type=int, default=None,
+                           help="sounddevice input device index; default None uses the OS default input")
+    p_mic_run.add_argument("--seconds", type=float, default=5.0,
+                           help="capture duration in seconds; must be > 0 and <= 60")
+    p_mic_run.add_argument("--jsonl-out", default=None)
+    p_mic_run.add_argument("--stats-out", default=None)
+    p_mic_run.add_argument("--summary-out", default=None)
+    p_mic_run.add_argument("--provenance", default=None,
+                           help="optional caller-asserted source label recorded in the summary; not validated")
+    p_mic_run.set_defaults(func=_cmd_run_microphone)
+
     p_serve = sub.add_parser("serve-jsonl", help="resident JSONL worker: stats/transcribe/shutdown commands on stdin/stdout")
     _add_worker_args(p_serve)
+    p_serve.add_argument("--pace", action="store_true", help="default pacing for transcribe requests")
     p_serve.set_defaults(func=_cmd_serve_jsonl)
 
     p_mic = sub.add_parser("probe-microphone", help="open a real input device briefly and report stats only")
@@ -524,6 +657,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     except AsrError as error:
         print(json.dumps({"event": "error", **error.to_dict()}, ensure_ascii=False))
         return 4
+    except MicrophoneError as error:
+        print(json.dumps(error.to_dict(), ensure_ascii=False))
+        return 5
     except Exception as error:
         print(json.dumps({"event": "error", "error": "cli_error", "code": type(error).__name__, "message": str(error)[:240]}), ensure_ascii=False)
         return 4
