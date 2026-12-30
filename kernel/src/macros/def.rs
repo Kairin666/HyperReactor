@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt::Write as _;
 
 use crate::Rights;
 use crate::contract::config::Ring;
@@ -330,7 +331,8 @@ impl ValueTemplate {
     /// Every placeholder this template contains, in document order.
     pub fn references(&self, path: &str) -> Result<Vec<TemplateRef>, TemplateError> {
         let mut out = Vec::new();
-        walk(&self.0, path, &mut out)?;
+        let mut path_buf = path.to_owned();
+        walk(&self.0, &mut path_buf, &mut out)?;
         Ok(out)
     }
 
@@ -426,19 +428,22 @@ pub const FIXED_ID_KEYS: &[&str] = &[
     "$obs",
 ];
 
-fn walk(value: &Value, path: &str, out: &mut Vec<TemplateRef>) -> Result<(), TemplateError> {
+fn walk(value: &Value, path: &mut String, out: &mut Vec<TemplateRef>) -> Result<(), TemplateError> {
     match value {
         Value::Object(map) => {
-            let placeholders: Vec<&String> = map.keys().filter(|key| key.starts_with('$')).collect();
-            if placeholders.is_empty() {
+            if !map.keys().any(|key| key.starts_with('$')) {
+                let saved = path.len();
                 for (key, value) in map {
-                    walk(value, &format!("{path}.{key}"), out)?;
+                    path.push('.');
+                    path.push_str(key);
+                    walk(value, path, out)?;
+                    path.truncate(saved);
                 }
                 return Ok(());
             }
             if map.len() != 1 {
                 return Err(TemplateError::BadPlaceholder {
-                    path: path.to_string(),
+                    path: path.clone(),
                     detail: format!("a placeholder object holds exactly one key, found {}", map.len()),
                 });
             }
@@ -452,28 +457,34 @@ fn walk(value: &Value, path: &str, out: &mut Vec<TemplateRef>) -> Result<(), Tem
                 "$set" => RefKind::Set,
                 other => {
                     return Err(TemplateError::BadPlaceholder {
-                        path: path.to_string(),
+                        path: path.clone(),
                         detail: format!("unknown placeholder key `{other}`"),
                     });
                 }
             };
             if kind == RefKind::Set {
-                out.push(TemplateRef { kind, name: String::new(), path: path.to_string() });
-                walk(inner, &format!("{path}.$set"), out)?;
+                out.push(TemplateRef { kind, name: String::new(), path: path.clone() });
+                let saved = path.len();
+                path.push_str(".$set");
+                walk(inner, path, out)?;
+                path.truncate(saved);
                 return Ok(());
             }
             let Some(name) = inner.as_str().filter(|name| !name.is_empty()) else {
                 return Err(TemplateError::BadPlaceholder {
-                    path: path.to_string(),
+                    path: path.clone(),
                     detail: format!("`{key}` takes a non-empty step or parameter id"),
                 });
             };
-            out.push(TemplateRef { kind, name: name.to_string(), path: path.to_string() });
+            out.push(TemplateRef { kind, name: name.to_string(), path: path.clone() });
             Ok(())
         }
         Value::Array(items) => {
+            let saved = path.len();
             for (index, item) in items.iter().enumerate() {
-                walk(item, &format!("{path}[{index}]"), out)?;
+                let _ = write!(path, "[{index}]");
+                walk(item, path, out)?;
+                path.truncate(saved);
             }
             Ok(())
         }

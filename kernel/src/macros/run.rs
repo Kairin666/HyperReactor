@@ -479,13 +479,14 @@ impl Invocation {
             return;
         }
         let index = self.plan.returns;
-        let step = self.plan.steps[index].id.clone();
         match &self.statuses[index] {
             StepStatus::Failed(reason) => {
+                let step = self.plan.steps[index].id.clone();
                 let reason = reason.clone();
                 self.terminate(Outcome::Failed(Failure::Step { step, reason }), now);
             }
             StepStatus::Skipped(reason) => {
+                let step = self.plan.steps[index].id.clone();
                 let because = match reason {
                     SkipReason::DependencyFailed { step } => format!("step `{step}` did not succeed"),
                     SkipReason::BranchNotTaken { branch } => {
@@ -594,8 +595,8 @@ impl Invocation {
         now: u64,
         progress: &mut Progress,
     ) -> bool {
-        let step = self.def.steps[index].clone();
-        let step_id = step.id.clone();
+        let def = Arc::clone(&self.def);
+        let step = &def.steps[index];
         let ticket = StepTicket(self.next_ticket);
         self.next_ticket += 1;
         self.counters.steps += 1;
@@ -606,32 +607,32 @@ impl Invocation {
                 match self.evaluate(&branch.predicate) {
                     Ok(taken) => {
                         self.statuses[index] = StepStatus::Done(Value::Bool(taken));
-                        progress.finished.push(step_id);
+                        progress.finished.push(step.id.clone());
                     }
                     Err(detail) => self.fail_step(index, StepFailure::BadPredicate { detail }, progress),
                 }
                 true
             }
-            StepBody::Return(step) => {
-                let value = match self.resolve(&step.value, false) {
+            StepBody::Return(ret_step) => {
+                let value = match self.resolve(&ret_step.value, false) {
                     Ok(value) => value,
                     Err(detail) => {
                         self.fail_step(index, StepFailure::Unresolved { detail }, progress);
                         return true;
                     }
                 };
-                if !self.def.returns.accepts(&value) {
+                if !def.returns.accepts(&value) {
                     self.fail_step(
                         index,
                         StepFailure::BadReturn {
-                            declared: self.def.returns,
+                            declared: def.returns,
                         },
                         progress,
                     );
                     return true;
                 }
                 self.statuses[index] = StepStatus::Done(value.clone());
-                progress.finished.push(step_id);
+                progress.finished.push(step.id.clone());
                 self.terminate(Outcome::Returned(value), now);
                 true
             }
@@ -656,18 +657,18 @@ impl Invocation {
                         let request = TargetRequest {
                             invocation: self.id,
                             ticket,
-                            step: step_id.clone(),
+                            step: step.id.clone(),
                             op: effect.op.clone(),
                             query,
                             rights,
-                            data_scope: self.def.data_scope.clone(),
+                            data_scope: def.data_scope.clone(),
                             cancellation: self.token.clone(),
                         };
                         match host.resolve_target(request) {
                             Ok(Some(target)) => Some(target),
                             Ok(None) => {
                                 self.statuses[index] = StepStatus::Skipped(SkipReason::NoTarget);
-                                progress.finished.push(step_id);
+                                progress.finished.push(step.id.clone());
                                 return true;
                             }
                             Err(error) => {
@@ -697,14 +698,14 @@ impl Invocation {
                 let request = EffectRequest {
                     invocation: self.id,
                     ticket,
-                    step: step_id,
+                    step: step.id.clone(),
                     op: effect.op.clone(),
                     target,
                     args,
                     resources: effect.resources.clone(),
                     high_risk: effect.high_risk,
                     rights,
-                    data_scope: self.def.data_scope.clone(),
+                    data_scope: def.data_scope.clone(),
                     cancellation: self.token.clone(),
                 };
                 let result = host.effect(request);
@@ -723,13 +724,13 @@ impl Invocation {
                 let request = ProgramRequest {
                     invocation: self.id,
                     ticket,
-                    step: step_id,
+                    step: step.id.clone(),
                     program: program.program.clone(),
                     function: program.function.clone(),
                     args,
                     output: step.output.as_ref().map(|output| output.name.clone()),
                     rights,
-                    data_scope: self.def.data_scope.clone(),
+                    data_scope: def.data_scope.clone(),
                     cancellation: self.token.clone(),
                 };
                 let result = host.program(request);
@@ -754,7 +755,7 @@ impl Invocation {
                 let request = SignalRequest {
                     invocation: self.id,
                     ticket,
-                    step: step_id,
+                    step: step.id.clone(),
                     route,
                     payload,
                     rights,
@@ -786,13 +787,13 @@ impl Invocation {
                 let request = ModelRequest {
                     invocation: self.id,
                     ticket,
-                    step: step_id,
+                    step: step.id.clone(),
                     prompt,
                     effort: model.effort,
                     tools: model.tools.clone(),
                     inputs,
                     rights,
-                    data_scope: self.def.data_scope.clone(),
+                    data_scope: def.data_scope.clone(),
                     cancellation: self.token.clone(),
                 };
                 let result = host.model(request);
@@ -852,6 +853,7 @@ impl Invocation {
         now: u64,
     ) -> Progress {
         let mut progress = Progress::default();
+        let mut ready = Vec::new();
         loop {
             if self.outcome.is_some() {
                 break;
@@ -869,14 +871,17 @@ impl Invocation {
             if self.outcome.is_some() {
                 break;
             }
-            let ready: Vec<usize> = (0..self.statuses.len())
-                .filter(|&index| self.is_ready(index))
-                .collect();
+            ready.clear();
+            for index in 0..self.statuses.len() {
+                if self.is_ready(index) {
+                    ready.push(index);
+                }
+            }
             if ready.is_empty() {
                 break;
             }
             let mut progressed = false;
-            for index in ready {
+            for &index in &ready {
                 // A successful return does not cut the wave short: every step
                 // that was ready together with the return step is still handed
                 // to the host. Only a failure, a cancellation or a budget stop
