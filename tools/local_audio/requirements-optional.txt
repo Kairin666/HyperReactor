@@ -1,0 +1,3 @@
+# Optional Windows WASAPI loopback capture used only by run-microphone --input-source loopback / probe-loopback.
+# Not required by the default microphone path or any default/fake unit test.
+soundcard==0.4.6

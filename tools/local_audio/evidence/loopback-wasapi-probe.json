@@ -1,0 +1,13 @@
+{
+  "input_source": "wasapi_loopback",
+  "opened": true,
+  "requested_seconds": 4.5,
+  "chunk_ms": 100,
+  "raw_audio_saved": false,
+  "error": null,
+  "capture_seconds": 4.5,
+  "frames": 72000,
+  "rms_dbfs": -12.44,
+  "peak": 0.99255,
+  "note": "stats only; raw loopback audio is never saved or returned"
+}
