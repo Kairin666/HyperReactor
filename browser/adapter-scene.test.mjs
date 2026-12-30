@@ -3,10 +3,40 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { parseArgs } from "node:util";
 import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("./adapter.mjs", import.meta.url), "utf8").replace(/^import .*$/gm, "");
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test("direct launches distinguish missing browser options from blank arguments", () => {
+  function launch(...args) {
+    let selected, diagnostic;
+    // Stop at the Playwright boundary. No profile is opened or created.
+    const record = (profile, options) => {
+      selected = [profile, options.channel];
+      return new Promise(() => {});
+    };
+    runInNewContext(source, {
+      AbortController,
+      chromium: { launch: options => record(null, options), launchPersistentContext: record },
+      parseArgs: spec => parseArgs({ ...spec, args: ["--url", "about:blank", ...args] }),
+      process: {
+        stderr: { write: message => { diagnostic = message; } },
+        exit: code => { throw new Error(`${code}: ${diagnostic}`); },
+      },
+    });
+    return selected;
+  }
+  assert.deepEqual(launch(), [null, "chrome"]);
+  assert.deepEqual(launch("--channel", "msedge"), [null, "msedge"]);
+  assert.deepEqual(launch("--channel", "msedge-beta", "--user-data-dir", " site A "), [" site A ", "msedge-beta"]);
+  for (const flag of ["--channel", "--user-data-dir"]) {
+    for (const value of ["", " \t", "\u0085"]) {
+      assert.throws(() => launch(flag, value), new RegExp(`2: adapter: ${flag} must not be blank`));
+    }
+  }
+});
 
 async function fixture(t) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
