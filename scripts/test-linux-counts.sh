@@ -21,7 +21,7 @@ echo 'require("node:test")("one", () => {});' >"$work/one.test.cjs"
 for reporter in tap spec; do
   log="$work/$reporter.log"
   echo "> node --test" >"$log"
-  node --test --test-reporter="$reporter" "$work/one.test.cjs" >>"$log"
+  FORCE_COLOR=0 node --test --test-reporter="$reporter" "$work/one.test.cjs" >>"$log"
   check_node_result "$reporter" 1 1 "$log"
   expect_rejection "wrong $reporter total" check_node_result "$reporter" 2 2 "$log"
   expect_rejection "duplicate $reporter summary" check_node_result "$reporter" 1 1 <(cat "$log" "$log")
@@ -30,6 +30,11 @@ for reporter in tap spec; do
     expect_rejection "$reporter $field" check_node_result "$reporter" 1 1 <(sed "s/ $field 0$/ $field 1/" "$log")
   done
 done
+FORCE_COLOR=1 node --test --test-reporter=spec "$work/one.test.cjs" >"$work/color.log"
+check_node_result color 1 1 "$work/color.log"
+echo 'require("node:test").skip("deferred", () => {});' >>"$work/one.test.cjs"
+FORCE_COLOR=1 node --test --test-reporter=spec "$work/one.test.cjs" >"$work/skip.log"
+expect_rejection "colored summary with a skipped test" check_node_result skip 1 1 "$work/skip.log"
 expect_rejection "mixed reporters" check_node_result mixed 1 1 <(sed 's/^# pass /ℹ pass /' "$work/tap.log")
 expect_rejection "invalid count" check_node_result invalid 1 1 <(sed 's/ todo 0$/ todo ?/' "$work/tap.log")
 expect_rejection "missing summary" check_node_result empty 1 1 /dev/null

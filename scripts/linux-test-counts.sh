@@ -9,6 +9,8 @@ check_node_result() {
   local log=$4
   local counts tests passed failed cancelled skipped todo
   if ! counts=$(awk '
+    # FORCE_COLOR keeps the spec reporter colors even through tee.
+    /\033/ { gsub(/\033\[[0-9;]*m/, "") }
     ($1 == "#" || $1 == "ℹ") && $2 ~ /^(tests|pass|fail|cancelled|skipped|todo)$/ {
       if (NF != 3 || $3 !~ /^[0-9]+$/ || ($2 in count) || (fields && prefix != $1)) bad = 1
       prefix = $1
