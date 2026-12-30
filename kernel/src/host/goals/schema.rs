@@ -1,7 +1,7 @@
 //! Frozen Goals R2 G1 operator-only record types and semantic validation.
 //! Schema structures mirror GOALS-SICSA-SCHEMA-R119-R2.json for G1 paths;
 //! G2 auto/preauthorized/evaluator receipt/execution paths are explicitly RECUSE.
-use super::canonical::{hash_without_hash_field, hash_value, canonicalize_value};
+use super::canonical::{hash_without_hash_field, canonicalize_value};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -31,8 +31,9 @@ pub(crate) fn token_ok(s:&str,max:usize)->bool{!s.is_empty()&&s.len()<=max&&!s.c
 fn origin_ref(v:&Option<String>)->Option<String>{v.clone()}
 impl Origin{ pub fn reference(&self)->Option<String>{origin_ref(&self.ref_)} }
 
-pub fn evaluation_plan_hash(plan:&EvaluationPlan)->Result<String,String>{let mut v=serde_json::to_value(plan).map_err(|e|e.to_string())?;if let Some(o)=v.as_object_mut(){o.remove("plan_hash");}hash_value(GOAL_EVALUATION_PLAN,&v)}
-pub fn goal_definition_hash(def:&GoalDefinition)->Result<String,String>{let mut v=serde_json::to_value(def).map_err(|e|e.to_string())?;if let Some(o)=v.as_object_mut(){o.remove("definition_hash");}hash_value(GOAL_DEFINITION,&v)}
+fn hash_struct_without(domain:&str,v:&impl Serialize,hash_field:&str)->Result<String,String>{let val=serde_json::to_value(v).map_err(|e|e.to_string())?;hash_without_hash_field(domain,&val,hash_field)}
+pub fn evaluation_plan_hash(plan:&EvaluationPlan)->Result<String,String>{hash_struct_without(GOAL_EVALUATION_PLAN,plan,"plan_hash")}
+pub fn goal_definition_hash(def:&GoalDefinition)->Result<String,String>{hash_struct_without(GOAL_DEFINITION,def,"definition_hash")}
 pub fn seal_plan(mut plan:EvaluationPlan)->Result<EvaluationPlan,String>{plan.plan_hash=evaluation_plan_hash(&plan)?;validate_plan(&plan)?;Ok(plan)}
 pub fn seal_definition(mut def:GoalDefinition)->Result<GoalDefinition,String>{def.definition_hash=goal_definition_hash(&def)?;validate_definition(&def)?;Ok(def)}
 
@@ -86,19 +87,19 @@ pub fn validate_definition(def:&GoalDefinition)->Result<(),String>{
 }
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)] #[serde(deny_unknown_fields)] pub struct EvidenceRecord{pub record_type:String,pub evidence_id:String,pub record_hash:String,pub subject_hash:String,pub kind:String,pub trust:String,pub captured_by:String,pub produced_at_us:u64,pub resolved_at_us:u64,pub resolver_version:String,pub locator:ResourceRef,#[serde(default,skip_serializing_if="Option::is_none")]pub attestation_ref:Option<String>}
-impl EvidenceRecord{pub fn hash(&self)->Result<String,String>{let mut v=serde_json::to_value(self).map_err(|e|e.to_string())?;if let Some(o)=v.as_object_mut(){o.remove("record_hash");}hash_value(GOAL_EVIDENCE_RECORD,&v)}}
+impl EvidenceRecord{pub fn hash(&self)->Result<String,String>{hash_struct_without(GOAL_EVIDENCE_RECORD,self,"record_hash")}}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)] #[serde(deny_unknown_fields)] pub struct EvidenceRef{pub evidence_id:String,pub record_hash:String}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)] #[serde(deny_unknown_fields)] pub struct EvidenceManifest{pub record_type:String,pub manifest_id:String,pub goal_id:String,pub goal_version:u64,pub plan_hash:String,pub iteration_id:u64,pub items:Vec<EvidenceRef>,pub manifest_hash:String}
-impl EvidenceManifest{pub fn hash(&self)->Result<String,String>{let mut v=serde_json::to_value(self).map_err(|e|e.to_string())?;if let Some(o)=v.as_object_mut(){o.remove("manifest_hash");}hash_value(GOAL_EVIDENCE_MANIFEST,&v)}}
+impl EvidenceManifest{pub fn hash(&self)->Result<String,String>{hash_struct_without(GOAL_EVIDENCE_MANIFEST,self,"manifest_hash")}}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)] #[serde(deny_unknown_fields)] pub struct EvaluationResult{pub criterion_id:String,pub outcome:String,#[serde(default,skip_serializing_if="Option::is_none")]pub observed_int:Option<i64>,#[serde(default,skip_serializing_if="Option::is_none")]pub metric:Option<String>,pub proof_refs:Vec<String>,#[serde(default,skip_serializing_if="Option::is_none")]pub reason:Option<String>}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)] #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)] pub enum ReportAuthority{OperatorAttested{operator_command_id:String,operator_event_id:String},HostEvaluationExecution{execution_id:String,receipt_hash:String}}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)] #[serde(deny_unknown_fields)] pub struct EvaluationReport{pub record_type:String,pub report_id:String,pub goal_id:String,pub goal_version:u64,pub plan_hash:String,pub manifest_hash:String,pub authority:ReportAuthority,pub results:Vec<EvaluationResult>,pub overall:String,#[serde(default,skip_serializing_if="Option::is_none")]pub metrics:Option<Value>,pub report_hash:String}
-impl EvaluationReport{pub fn hash(&self)->Result<String,String>{let mut v=serde_json::to_value(self).map_err(|e|e.to_string())?;if let Some(o)=v.as_object_mut(){o.remove("report_hash");}hash_value(GOAL_EVALUATION_REPORT,&v)}}
+impl EvaluationReport{pub fn hash(&self)->Result<String,String>{hash_struct_without(GOAL_EVALUATION_REPORT,self,"report_hash")}}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)] #[serde(deny_unknown_fields)] pub struct DecisionAuthority{pub kind:String,pub actor:String}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)] #[serde(deny_unknown_fields)] pub struct AcceptanceDecision{pub record_type:String,pub acceptance_id:String,pub goal_id:String,pub goal_version:u64,pub plan_hash:String,pub report_id:String,pub report_hash:String,pub evidence_manifest_hash:String,pub decision:String,pub authority:DecisionAuthority,pub decided_at_us:u64,pub actor_authority_seq:u64,pub state_revision_before:u64,pub state_revision_after:u64,pub decision_hash:String}
-impl AcceptanceDecision{pub fn hash(&self)->Result<String,String>{let mut v=serde_json::to_value(self).map_err(|e|e.to_string())?;if let Some(o)=v.as_object_mut(){o.remove("decision_hash");}hash_value(GOAL_ACCEPTANCE_DECISION,&v)}}
+impl AcceptanceDecision{pub fn hash(&self)->Result<String,String>{hash_struct_without(GOAL_ACCEPTANCE_DECISION,self,"decision_hash")}}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)] #[serde(deny_unknown_fields)] pub struct AcceptanceInvalidation{pub record_type:String,pub invalidation_id:String,pub goal_id:String,pub goal_version:u64,pub acceptance_id:String,pub acceptance_hash:String,pub invalidated_at_us:u64,pub invalidator_kind:String,pub invalidator_actor:String,pub reason:String,pub state_revision_before:u64,pub state_revision_after:u64,pub invalidation_hash:String}
-impl AcceptanceInvalidation{pub fn hash(&self)->Result<String,String>{let mut v=serde_json::to_value(self).map_err(|e|e.to_string())?;if let Some(o)=v.as_object_mut(){o.remove("invalidation_hash");}hash_value(GOAL_ACCEPTANCE_INVALIDATION,&v)}}
+impl AcceptanceInvalidation{pub fn hash(&self)->Result<String,String>{hash_struct_without(GOAL_ACCEPTANCE_INVALIDATION,self,"invalidation_hash")}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)] #[serde(rename_all="snake_case")] pub enum GoalStatus{Proposed,Active,Paused,Achieved,Abandoned,Superseded}
 impl GoalStatus{pub fn as_str(&self)->&'static str{match self{Self::Proposed=>"proposed",Self::Active=>"active",Self::Paused=>"paused",Self::Achieved=>"achieved",Self::Abandoned=>"abandoned",Self::Superseded=>"superseded"}}}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)] #[serde(deny_unknown_fields)] pub struct GoalStateRecord{pub record_type:String,pub goal_id:String,pub version:u64,pub status:GoalStatus,pub revision:u64,pub epoch:u64,pub standing:bool,pub updated_at_us:u64,#[serde(default,skip_serializing_if="Option::is_none")]pub status_reason:Option<String>,#[serde(default,skip_serializing_if="Option::is_none")]pub accepted_acceptance_id:Option<String>}
@@ -106,3 +107,44 @@ impl GoalStatus{pub fn as_str(&self)->&'static str{match self{Self::Proposed=>"p
 pub fn canonical_record(v:&impl Serialize)->Result<String,String>{let x=serde_json::to_value(v).map_err(|e|e.to_string())?;canonicalize_value(&x)}
 pub fn state_to_json(st:&GoalStateRecord)->Value{serde_json::to_value(st).unwrap_or(json!({}))}
 pub fn valid_hex(s:&str)->bool{sha256_hex(s)}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_plan_uses_hash_without_hash_field_and_preserves_contract_digest() {
+        let plan = EvaluationPlan {
+            plan_id: "plan-1".into(),
+            plan_version: 1,
+            evaluator: EvaluatorRef::Operator,
+            criteria: vec![Criterion {
+                id: "c1".into(),
+                statement: "operator checks output".into(),
+                required: true,
+                rule: Rule::OperatorAttest,
+                evidence_requirements: EvidenceRequirements {
+                    min_refs: 1,
+                    allowed_kinds: vec!["operator_attestation".into()],
+                    allowed_trust: vec!["operator_attested".into()],
+                    max_age_us: None,
+                    independent_of_candidate: false,
+                },
+            }],
+            acceptance_policy: AcceptancePolicy {
+                mode: "operator_only".into(),
+                auto_accept: false,
+                authorized_acceptors: vec!["op".into()],
+                require_all_required: true,
+                require_single_report: true,
+                max_report_age_us: None,
+            },
+            protected_refs: None,
+            plan_hash: "stale".into(),
+        };
+        let expected = evaluation_plan_hash(&plan).unwrap();
+        let sealed = seal_plan(plan).unwrap();
+        assert_eq!(sealed.plan_hash, expected);
+        assert!(valid_hex(&sealed.plan_hash));
+    }
+}

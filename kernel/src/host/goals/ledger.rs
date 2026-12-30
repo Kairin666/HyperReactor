@@ -2,7 +2,7 @@
 //! immutable append-only records, hash-chained audit, CAS revisions/epochs and
 //! command_id idempotence. No Host/Trigger/Program/Macro binding, iterations,
 //! dispatch/effects, model tools, auto_accept or evaluator receipts are wired.
-use super::canonical::{hash_value};
+use super::canonical::{hash_value, hash_without_hash_field};
 use super::schema::*;
 use rusqlite::{params,Connection,OpenFlags,OptionalExtension,Transaction,TransactionBehavior};
 use serde::{Deserialize,Serialize};
@@ -18,7 +18,7 @@ fn short_id(cmd:&str)->String{crate::checkpoint::hex_bytes(&crate::native::sha25
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalAuditEvent{pub seq:u64,pub event_id:String,pub command_id:String,pub action:String,pub actor:String,pub goal_id:Option<String>,pub goal_version:Option<u64>,pub payload_hash:String,pub state_digest:Option<String>,pub recorded_at_us:u64,pub prev_hash:String,pub record_hash:String}
-impl GoalAuditEvent{pub fn compute_hash(&self)->Result<String,String>{let mut v=serde_json::to_value(self).map_err(db)?;if let Some(o)=v.as_object_mut(){o.remove("record_hash");}hash_value(GOAL_AUDIT_EVENT,&v)}}
+impl GoalAuditEvent{pub fn compute_hash(&self)->Result<String,String>{let v=serde_json::to_value(self).map_err(db)?;hash_without_hash_field(GOAL_AUDIT_EVENT,&v,"record_hash")}}
 #[derive(Clone,Debug,PartialEq,Eq)] pub struct GoalBatchError{pub failed_index:usize,pub message:String}
 impl std::fmt::Display for GoalBatchError{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"atomic goal batch failed at index {}: {}",self.failed_index,self.message)}}
 
@@ -206,19 +206,33 @@ impl GoalLedger{
   if !good_len_evid(&p.report_id){return Err("invalid report_id".into())}
   if tx.query_row("SELECT 1 FROM goal_reports WHERE report_id=?1",[&p.report_id],|_|Ok(())).optional().map_err(db)?.is_some(){return Err("report_id already exists (immutable; invalidated reports cannot be reaccepted)".into())}
   if p.evidence_ids.is_empty()||p.evidence_ids.len()>4096{return Err("evidence_ids must be 1..=4096".into())}
-  let mut seen=std::collections::BTreeSet::new();for id in &p.evidence_ids{if !seen.insert(id.clone()){return Err("duplicate evidence_ids entry".into())}}
-  let mut evidence=Vec::new();for id in &p.evidence_ids{let ev:Option<(String,i64,i64)>=tx.query_row("SELECT record_json,goal_version,goal_version FROM goal_evidence WHERE evidence_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db)?;let Some((js,_,_)) =ev else{return Err(format!("missing evidence_id {id}"))};let rec:EvidenceRecord=serde_json::from_str(&js).map_err(db)?;if rec.kind!="operator_attestation"||rec.trust!="operator_attested"||rec.captured_by!=operator{return Err(format!("evidence {id} is not operator-attested by configured operator"))}if rec.record_hash!=rec.hash()?{return Err(format!("evidence {id} record hash mismatch"))}let gv:Option<i64>=tx.query_row("SELECT goal_version FROM goal_evidence WHERE evidence_id=?1",[id],|r|r.get(0)).optional().map_err(db)?;if gv.is_none(){return Err("evidence missing".into())}let bound_goal:String=tx.query_row("SELECT goal_id FROM goal_evidence WHERE evidence_id=?1",[id],|r|r.get(0)).map_err(db)?;if bound_goal!=p.goal_id||gv!=Some(p.version as i64){return Err(format!("evidence {id} belongs to another goal/version"))}if rec.produced_at_us>now||rec.resolved_at_us>now{return Err(format!("evidence {id} has future host-attested time"))}evidence.push(rec);}
-  let mut results_seen=std::collections::BTreeSet::new();let mut used_refs=std::collections::BTreeSet::new();let mut normalized=Vec::new();
-  for crit in &plan.criteria{let matches:Vec<&EvaluationResult>=p.results.iter().filter(|r|r.criterion_id==crit.id).collect();if matches.len()!=1{return Err(format!("criterion {} must have exactly one result",crit.id))}let r=matches[0];if !results_seen.insert(crit.id.clone()){return Err("duplicate criterion result".into())}if !matches!(r.outcome.as_str(),"pass"|"fail"|"inconclusive"){return Err("invalid result outcome".into())}if r.reason.as_ref().is_some_and(|s|s.len()>2048){return Err("result reason too long".into())}if r.outcome!="pass"{return Err(format!("Accept /1 requires ALL criteria pass; {} outcome {}",crit.id,r.outcome))}
+  let mut seen=std::collections::HashSet::with_capacity(p.evidence_ids.len());for id in &p.evidence_ids{if !seen.insert(id.as_str()){return Err("duplicate evidence_ids entry".into())}}
+  let mut evidence=Vec::with_capacity(p.evidence_ids.len());
+  {
+   let mut ev_stmt=tx.prepare("SELECT record_json,goal_id,goal_version FROM goal_evidence WHERE evidence_id=?1").map_err(db)?;
+   for id in &p.evidence_ids{
+    let ev:Option<(String,String,i64)>=ev_stmt.query_row([id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db)?;
+    let Some((js,bound_goal,gv))=ev else{return Err(format!("missing evidence_id {id}"))};
+    let rec:EvidenceRecord=serde_json::from_str(&js).map_err(db)?;
+    if rec.kind!="operator_attestation"||rec.trust!="operator_attested"||rec.captured_by!=operator{return Err(format!("evidence {id} is not operator-attested by configured operator"))}
+    if rec.record_hash!=rec.hash()?{return Err(format!("evidence {id} record hash mismatch"))}
+    if bound_goal!=p.goal_id||gv!=p.version as i64{return Err(format!("evidence {id} belongs to another goal/version"))}
+    if rec.produced_at_us>now||rec.resolved_at_us>now{return Err(format!("evidence {id} has future host-attested time"))}
+    evidence.push(rec);
+   }
+  }
+  let ev_by_id:std::collections::HashMap<&str,&EvidenceRecord>=evidence.iter().map(|e|(e.evidence_id.as_str(),e)).collect();
+  let mut results_seen=std::collections::HashSet::with_capacity(plan.criteria.len());let mut used_refs=std::collections::HashSet::with_capacity(p.evidence_ids.len());let mut normalized=Vec::with_capacity(plan.criteria.len());
+  for crit in &plan.criteria{let matches:Vec<&EvaluationResult>=p.results.iter().filter(|r|r.criterion_id==crit.id).collect();if matches.len()!=1{return Err(format!("criterion {} must have exactly one result",crit.id))}let r=matches[0];if !results_seen.insert(crit.id.as_str()){return Err("duplicate criterion result".into())}if !matches!(r.outcome.as_str(),"pass"|"fail"|"inconclusive"){return Err("invalid result outcome".into())}if r.reason.as_ref().is_some_and(|s|s.len()>2048){return Err("result reason too long".into())}if r.outcome!="pass"{return Err(format!("Accept /1 requires ALL criteria pass; {} outcome {}",crit.id,r.outcome))}
    let q=&crit.evidence_requirements;let kind_ok=q.allowed_kinds.iter().any(|k|k=="operator_attestation");let trust_ok=q.allowed_trust.iter().any(|t|t=="operator_attested");if !kind_ok||!trust_ok{return Err(format!("criterion {} evidence_requirements do not allow operator attestation",crit.id))}
-   if r.proof_refs.is_empty(){return Err(format!("criterion {} missing proof_refs",crit.id))}let mut unique=std::collections::BTreeSet::new();for proof in &r.proof_refs{let Some(ev)=evidence.iter().find(|e|&e.evidence_id==proof)else{return Err(format!("criterion {} proof_ref {} not in evidence_ids",crit.id,proof))};if !q.allowed_kinds.iter().any(|k|k==&ev.kind)||!q.allowed_trust.iter().any(|t|t==&ev.trust){return Err(format!("criterion {} proof {} kind/trust not allowed",crit.id,proof))}if let Some(max_age)=q.max_age_us{if now.saturating_sub(ev.produced_at_us)>max_age{return Err(format!("criterion {} proof {} older than max_age_us",crit.id,proof))}}unique.insert(proof.clone());used_refs.insert(proof.clone());}
+   if r.proof_refs.is_empty(){return Err(format!("criterion {} missing proof_refs",crit.id))}let mut unique=std::collections::HashSet::with_capacity(r.proof_refs.len());for proof in &r.proof_refs{let Some(&ev)=ev_by_id.get(proof.as_str()) else{return Err(format!("criterion {} proof_ref {} not in evidence_ids",crit.id,proof))};if !q.allowed_kinds.iter().any(|k|k==&ev.kind)||!q.allowed_trust.iter().any(|t|t==&ev.trust){return Err(format!("criterion {} proof {} kind/trust not allowed",crit.id,proof))}if let Some(max_age)=q.max_age_us{if now.saturating_sub(ev.produced_at_us)>max_age{return Err(format!("criterion {} proof {} older than max_age_us",crit.id,proof))}}unique.insert(proof.as_str());used_refs.insert(proof.as_str());}
    if (unique.len() as u64) < q.min_refs{return Err(format!("criterion {} needs {} unique proof_refs, got {}",crit.id,q.min_refs,unique.len()))}
    match &crit.rule{Rule::OperatorAttest=>{},Rule::Exact{expected}=>{if !expected{return Err(format!("criterion {} exact expected=false cannot satisfy /1 all-pass",crit.id))}},Rule::Threshold{metric,op,value}=>{let Some(observed)=r.observed_int else{return Err(format!("criterion {} threshold missing observed_int",crit.id))};if r.metric.as_deref()!=Some(metric.as_str()){return Err(format!("criterion {} threshold metric mismatch",crit.id))}let ok=match op.as_str(){">="=>observed>=*value,"<="=>observed<=*value,"=="=>observed==*value,_=>false};if !ok{return Err(format!("criterion {} threshold not satisfied",crit.id))}},Rule::AllOf{..}=>return Err("all_of not implemented G1".into())}
    normalized.push(r.clone());
   }
   if results_seen.len()!=p.results.len(){return Err("extra result not matching any criterion".into())}if used_refs.len()!=p.evidence_ids.len(){return Err("evidence_ids contains evidence not referenced by any proof_refs".into())}
   let audit_seq=next_audit_seq(tx)?;let entry_id=event_id_for(audit_seq,&cmd.command_id);let manifest_id=format!("manifest:{}",short_id(&cmd.command_id));if tx.query_row("SELECT 1 FROM goal_manifests WHERE manifest_id=?1",[&manifest_id],|_|Ok(())).optional().map_err(db)?.is_some(){return Err("manifest_id collision; use new command_id".into())}
-  let items:Vec<EvidenceRef>=p.evidence_ids.iter().map(|id|EvidenceRef{evidence_id:id.clone(),record_hash:evidence.iter().find(|e|&e.evidence_id==id).unwrap().record_hash.clone()}).collect();
+  let items:Vec<EvidenceRef>=p.evidence_ids.iter().map(|id|EvidenceRef{evidence_id:id.clone(),record_hash:ev_by_id[id.as_str()].record_hash.clone()}).collect();
   let mut manifest=EvidenceManifest{record_type:GOAL_EVIDENCE_MANIFEST.into(),manifest_id:manifest_id.clone(),goal_id:p.goal_id.clone(),goal_version:p.version,plan_hash:plan.plan_hash.clone(),iteration_id:0,items,manifest_hash:String::new()};manifest.manifest_hash=manifest.hash()?;
   let mut report=EvaluationReport{record_type:GOAL_EVALUATION_REPORT.into(),report_id:p.report_id.clone(),goal_id:p.goal_id.clone(),goal_version:p.version,plan_hash:plan.plan_hash.clone(),manifest_hash:manifest.manifest_hash.clone(),authority:ReportAuthority::OperatorAttested{operator_command_id:cmd.command_id.clone(),operator_event_id:entry_id.clone()},results:normalized,overall:"pass".into(),metrics:None,report_hash:String::new()};report.report_hash=report.hash()?;
   let acceptance_id=format!("accept:{}",short_id(&cmd.command_id));if tx.query_row("SELECT 1 FROM goal_acceptances WHERE acceptance_id=?1",[&acceptance_id],|_|Ok(())).optional().map_err(db)?.is_some(){return Err("acceptance_id collision; use new command_id".into())}
@@ -254,8 +268,8 @@ fn verify_connection(conn:&Connection,operator:&str)->Result<(),String>{
   {let mut st=conn.prepare("SELECT report_json,report_hash FROM goal_reports").map_err(db)?;let rows=st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(db)?;for row in rows{let (js,stored)=row.map_err(db)?;let rec:EvaluationReport=serde_json::from_str(&js).map_err(|e|format!("goal ledger failclosed: corrupt report: {e}"))?;if rec.report_hash!=stored||rec.hash()?!=rec.report_hash{return Err("goal ledger failclosed: tampered evaluation report embedded/column/computed hash mismatch".into())}}}
   {let mut st=conn.prepare("SELECT decision_json,decision_hash FROM goal_acceptances").map_err(db)?;let rows=st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(db)?;for row in rows{let (js,stored)=row.map_err(db)?;let rec:AcceptanceDecision=serde_json::from_str(&js).map_err(|e|format!("goal ledger failclosed: corrupt acceptance decision: {e}"))?;if rec.decision_hash!=stored||rec.hash()?!=rec.decision_hash{return Err("goal ledger failclosed: tampered acceptance decision embedded/column/computed hash mismatch".into())}}}
   {let mut st=conn.prepare("SELECT invalidation_json,invalidation_hash FROM goal_invalidations").map_err(db)?;let rows=st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(db)?;for row in rows{let (js,stored)=row.map_err(db)?;let rec:AcceptanceInvalidation=serde_json::from_str(&js).map_err(|e|format!("goal ledger failclosed: corrupt invalidation: {e}"))?;if rec.invalidation_hash!=stored||rec.hash()?!=rec.invalidation_hash{return Err("goal ledger failclosed: tampered acceptance invalidation embedded/column/computed hash mismatch".into())}}}
-  let mut stmt=conn.prepare("SELECT event_json FROM goal_audit ORDER BY seq").map_err(db)?;let rows=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(db)?;let mut expected_seq=1u64;let mut prev=GENESIS.to_owned();let mut events:Vec<GoalAuditEvent>=Vec::new();
-  for row in rows{let text=row.map_err(db)?;let ev:GoalAuditEvent=serde_json::from_str(&text).map_err(|e|format!("goal ledger failclosed: corrupt audit event: {e}"))?;if ev.seq!=expected_seq{return Err(format!("goal ledger failclosed: audit seq {} != expected {expected_seq}",ev.seq))}if ev.prev_hash!=prev{return Err(format!("goal ledger failclosed: audit prev hash mismatch at seq {}",ev.seq))}if ev.record_hash!=ev.compute_hash()?{return Err(format!("goal ledger failclosed: audit record hash mismatch at seq {}",ev.seq))}prev=ev.record_hash.clone();expected_seq+=1;events.push(ev);}
+  let mut stmt=conn.prepare("SELECT event_json FROM goal_audit ORDER BY seq").map_err(db)?;let rows=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(db)?;let mut expected_seq=1u64;let mut events:Vec<GoalAuditEvent>=Vec::new();
+  for row in rows{let text=row.map_err(db)?;let ev:GoalAuditEvent=serde_json::from_str(&text).map_err(|e|format!("goal ledger failclosed: corrupt audit event: {e}"))?;if ev.seq!=expected_seq{return Err(format!("goal ledger failclosed: audit seq {} != expected {expected_seq}",ev.seq))}let prev=events.last().map_or(GENESIS,|e|e.record_hash.as_str());if ev.prev_hash!=prev{return Err(format!("goal ledger failclosed: audit prev hash mismatch at seq {}",ev.seq))}if ev.record_hash!=ev.compute_hash()?{return Err(format!("goal ledger failclosed: audit record hash mismatch at seq {}",ev.seq))}expected_seq+=1;events.push(ev);}
   if events.len()>0{let stored:i64=conn.query_row("SELECT COUNT(*) FROM goal_audit",[],|r|r.get(0)).map_err(db)?;if stored as usize!=events.len(){return Err("goal ledger failclosed: audit count mismatch".into())}}
   verify_states_commands(&conn,&events,operator)?;
   Ok(())
@@ -291,8 +305,15 @@ pub fn read_goal_states_read_only(path:&Path,operator:&str)->Result<(GoalLedgerI
 }
 
 fn verify_states_commands(conn:&Connection,events:&[GoalAuditEvent],operator:&str)->Result<(),String>{
+ let mut ev_by_cmd:std::collections::HashMap<&str,Option<&GoalAuditEvent>>=std::collections::HashMap::with_capacity(events.len());
+ for ev in events{
+  match ev_by_cmd.entry(ev.command_id.as_str()){
+   std::collections::hash_map::Entry::Vacant(slot)=>{slot.insert(Some(ev));}
+   std::collections::hash_map::Entry::Occupied(mut slot)=>{slot.insert(None);}
+  }
+ }
  let mut stmt=conn.prepare("SELECT command_id,request_hash,result_json,actor,action,request_json FROM goal_commands ORDER BY command_id").map_err(db)?;let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).map_err(db)?;
- let mut commands:std::collections::BTreeMap<String,(String,String)> = std::collections::BTreeMap::new();
+ let mut commands:std::collections::HashMap<String,(String,String)> = std::collections::HashMap::new();
  for row in rows{let (id,req_hash,result_json,actor,action,request_json)=row.map_err(db)?;
   if id.is_empty()||id.len()>128||!id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b':'|b'-')){return Err("goal ledger failclosed: invalid stored command_id".into())}
   if actor!=operator{return Err("goal ledger failclosed: stored command actor differs from configured ledger operator".into())}
@@ -301,28 +322,38 @@ fn verify_states_commands(conn:&Connection,events:&[GoalAuditEvent],operator:&st
   if hash_value("goal.command_request.v1",&serde_json::to_value(&cmd).map_err(db)?)?!=req_hash{return Err("goal ledger failclosed: stored command request_hash mismatch".into())}
   if !matches!(action.as_str(),"CreateProposal"|"Activate"|"Pause"|"Resume"|"Abandon"|"InvalidateAcceptance"|"Accept"|"RecordOperatorEvidence"){return Err("goal ledger failclosed: stored command action not in implemented G1 set".into())}
   let result:Value=serde_json::from_str(&result_json).map_err(|e|format!("goal ledger failclosed: corrupt stored command result: {e}"))?;if !result.get("result").is_some(){return Err("goal ledger failclosed: stored command result missing result field".into())}
-  let evs:Vec<&GoalAuditEvent>=events.iter().filter(|e|e.command_id==id).collect();if evs.len()!=1{return Err(format!("goal ledger failclosed: command {id} does not map to exactly one audit event"))}let ev=evs[0];if ev.action!=action||ev.actor!=actor{return Err(format!("goal ledger failclosed: command/audit action/actor mismatch for {id}"))}
+  let Some(Some(ev))=ev_by_cmd.get(id.as_str()).copied() else{return Err(format!("goal ledger failclosed: command {id} does not map to exactly one audit event"))};if ev.action!=action||ev.actor!=actor{return Err(format!("goal ledger failclosed: command/audit action/actor mismatch for {id}"))}
   let (target_id,target_ver)=match action.as_str(){"CreateProposal"=>{let d:GoalDefinition=serde_json::from_value(cmd.payload.clone()).map_err(db)?;(Some(d.goal_id),Some(d.version))},"Activate"|"Pause"|"Resume"|"Abandon"|"InvalidateAcceptance"|"Accept"|"RecordOperatorEvidence"=>{let gid=cmd.payload.get("goal_id").and_then(Value::as_str).map(str::to_owned);let ver=cmd.payload.get("version").and_then(Value::as_u64);(gid,ver)},_=>unreachable!()};
   if ev.goal_id!=target_id||ev.goal_version!=target_ver{return Err(format!("goal ledger failclosed: command/audit target mismatch for {id}"))}
   commands.insert(id,(actor,action));
  }
  for ev in events{if ev.action=="RestartPause"{if ev.goal_id.is_none()||ev.goal_version.is_none(){return Err("goal ledger failclosed: RestartPause audit missing goal target".into())}continue}let Some((actor,action))=commands.get(&ev.command_id)else{return Err(format!("goal ledger failclosed: audit seq {} has no stored command",ev.seq))};if actor!=&ev.actor||action!=&ev.action{return Err(format!("goal ledger failclosed: audit seq {} command attributes mismatch",ev.seq))}}
 
+ let mut def_versions:Vec<(String,i64)>=Vec::new();
+ let mut def_set:std::collections::HashSet<(String,i64)>=std::collections::HashSet::new();
+ {
+  let mut dst=conn.prepare("SELECT goal_id,version FROM goal_definitions ORDER BY goal_id,version").map_err(db)?;
+  let drows=dst.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).map_err(db)?;
+  for row in drows{let pair=row.map_err(db)?;def_set.insert(pair.clone());def_versions.push(pair);}
+ }
  let mut stmt=conn.prepare("SELECT audit_seq,goal_id,version,revision,epoch,status,status_reason,accepted_acceptance_id,standing,updated_at_us,record_json FROM goal_states ORDER BY goal_id,version,revision").map_err(db)?;let rows=stmt.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,i64>(8)?,r.get::<_,i64>(9)?,r.get::<_,String>(10)?))).map_err(db)?;
- let mut groups:std::collections::BTreeMap<(String,i64),Vec<GoalStateRecord>> = std::collections::BTreeMap::new();let mut by_seq:std::collections::BTreeMap<i64,Vec<GoalStateRecord>> = std::collections::BTreeMap::new();let mut epochs_seen:std::collections::BTreeSet<(String,u64)> = std::collections::BTreeSet::new();let mut epochs_by_goal:std::collections::BTreeMap<String,Vec<u64>> = std::collections::BTreeMap::new();
+ let mut groups:std::collections::BTreeMap<(String,i64),Vec<GoalStateRecord>> = std::collections::BTreeMap::new();let mut by_seq:std::collections::BTreeMap<i64,Vec<GoalStateRecord>> = std::collections::BTreeMap::new();let mut epochs_seen:std::collections::HashSet<(String,u64)> = std::collections::HashSet::new();let mut epochs_by_goal:std::collections::HashMap<String,Vec<u64>> = std::collections::HashMap::new();
+ let mut acc_stmt=conn.prepare("SELECT goal_id,goal_version,decision_json FROM goal_acceptances WHERE acceptance_id=?1").map_err(db)?;
  for row in rows{let (audit_seq,gid,version,revision,epoch,status,reason,accepted,standing,updated,js)=row.map_err(db)?;
   let rec:GoalStateRecord=serde_json::from_str(&js).map_err(|e|format!("goal ledger failclosed: corrupt goal state record: {e}"))?;
   if rec.record_type!=GOAL_STATE||rec.goal_id!=gid||rec.version as i64!=version||rec.revision as i64!=revision||rec.epoch as i64!=epoch||rec.status.as_str()!=status||rec.status_reason!=reason||rec.accepted_acceptance_id!=accepted||rec.standing!=(standing!=0)||rec.updated_at_us as i64!=updated{return Err(format!("goal ledger failclosed: goal state columns differ from embedded record {gid} v{version} r{revision}"));}
   if !epochs_seen.insert((rec.goal_id.clone(),rec.epoch)){return Err(format!("goal ledger failclosed: duplicate/reused epoch {} for {}",rec.epoch,rec.goal_id));}epochs_by_goal.entry(rec.goal_id.clone()).or_default().push(rec.epoch);
   let has_acc=rec.accepted_acceptance_id.is_some();if rec.status==GoalStatus::Achieved{if !has_acc||!rec.standing{return Err("goal ledger failclosed: achieved state must be accepted and standing snapshotted".into())}}else if has_acc||rec.standing{return Err("goal ledger failclosed: non-achieved state must not carry accepted acceptance/standing".into())}
-  let exists:i64=conn.query_row("SELECT COUNT(*) FROM goal_definitions WHERE goal_id=?1 AND version=?2",params![gid,version],|r|r.get(0)).map_err(db)?;if exists!=1{return Err("goal ledger failclosed: goal state has no matching definition".into())}
-  if let Some(aid)=&rec.accepted_acceptance_id{let acc:Option<(String,i64,String)>=conn.query_row("SELECT goal_id,goal_version,decision_json FROM goal_acceptances WHERE acceptance_id=?1",[aid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db)?;let Some((ag,av,ajs))=acc else{return Err("goal ledger failclosed: achieved state references missing acceptance".into())};if ag!=gid||av!=version{return Err("goal ledger failclosed: achieved state references acceptance of another goal/version".into())}let dec:AcceptanceDecision=serde_json::from_str(&ajs).map_err(db)?;if dec.decision!="accept"{return Err("goal ledger failclosed: achieved state acceptance is not accept".into())}}
+  if !def_set.contains(&(gid.clone(),version)){return Err("goal ledger failclosed: goal state has no matching definition".into())}
+  if let Some(aid)=&rec.accepted_acceptance_id{let acc:Option<(String,i64,String)>=acc_stmt.query_row([aid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db)?;let Some((ag,av,ajs))=acc else{return Err("goal ledger failclosed: achieved state references missing acceptance".into())};if ag!=gid||av!=version{return Err("goal ledger failclosed: achieved state references acceptance of another goal/version".into())}let dec:AcceptanceDecision=serde_json::from_str(&ajs).map_err(db)?;if dec.decision!="accept"{return Err("goal ledger failclosed: achieved state acceptance is not accept".into())}}
   if audit_seq<1||audit_seq as usize>events.len(){return Err(format!("goal ledger failclosed: goal state {gid} v{version} r{revision} has invalid audit_seq {audit_seq}"))}
-  groups.entry((gid,version)).or_default().push(rec.clone());by_seq.entry(audit_seq).or_default().push(rec);
+  let key=(gid,version);
+  by_seq.entry(audit_seq).or_default().push(rec.clone());
+  groups.entry(key).or_default().push(rec);
  }
  for (gid, mut es) in epochs_by_goal{es.sort_unstable();for (expected,actual) in es.iter().enumerate(){if *actual!=expected as u64{return Err(format!("goal ledger failclosed: non-contiguous goal epoch allocation for {gid}: expected {} got {}",expected,actual));}}}
  for v in groups.values(){let mut expected=1u64;for st in v{if st.revision!=expected{return Err(format!("goal ledger failclosed: non-contiguous state revisions for {} v{} expected {expected} got {}",st.goal_id,st.version,st.revision))}expected+=1;}let latest=v.last().unwrap();if latest.status==GoalStatus::Achieved{let aid=latest.accepted_acceptance_id.as_ref().unwrap();let invalid:i64=conn.query_row("SELECT COUNT(*) FROM goal_invalidations WHERE acceptance_id=?1",[aid],|r|r.get(0)).map_err(db)?;if invalid!=0{return Err("goal ledger failclosed: current achieved state has invalidated acceptance".into())}}}
- let mut dst=conn.prepare("SELECT goal_id,version FROM goal_definitions ORDER BY goal_id,version").map_err(db)?;let drows=dst.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).map_err(db)?;for row in drows{let (gid,v)=row.map_err(db)?;if !groups.contains_key(&(gid.clone(),v)){return Err(format!("goal ledger failclosed: definition {gid} v{v} has no state history"))}}
+ for (gid,v) in def_versions{if !groups.contains_key(&(gid.clone(),v)){return Err(format!("goal ledger failclosed: definition {gid} v{v} has no state history"))}}
  for ev in events{let digest=match by_seq.get(&(ev.seq as i64)){Some(list)=>Some(hash_value("goal.audit_state_bundle.v1",&serde_json::to_value(list).map_err(db)?)?),None=>None};if digest!=ev.state_digest{return Err(format!("goal ledger failclosed: audit state bundle mismatch at seq {}",ev.seq))}}
  Ok(())
 }
