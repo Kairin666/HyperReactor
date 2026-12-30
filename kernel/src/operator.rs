@@ -20,10 +20,12 @@ use crate::host::any_lifecycle::{AnyTaskDecision, AnyTaskOperator, AnyTaskRefusa
 use crate::obs::EventKind;
 use crate::targets::{QuarantineReason, Resolution, TaskKey};
 use crate::tracking::Identity;
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -259,13 +261,7 @@ impl OperatorRuntime {
         if request.target != OPERATOR_PATH {
             return self.refuse(host, now, "unknown", "NotFound", false, None, 404);
         }
-        let host_headers: Vec<&str> = request
-            .headers
-            .iter()
-            .filter(|(name, _)| name == "host")
-            .map(|(_, value)| value.as_str())
-            .collect();
-        let Some(host_header) = single_value(&host_headers) else {
+        let Some(host_header) = single_header(&request.headers, "host") else {
             return self.refuse(host, now, "unknown", "InvalidHost", false, None, 400);
         };
         if !operator_host_allowed(host_header, self.local_addr().port()) {
@@ -277,22 +273,11 @@ impl OperatorRuntime {
         if request.headers.iter().any(|(name, _)| name == "origin") {
             return self.refuse(host, now, "unknown", "OriginNotAllowed", false, None, 403);
         }
-        let operator_headers: Vec<&str> = request
-            .headers
-            .iter()
-            .filter(|(name, _)| name == "x-hrt-operator")
-            .map(|(_, value)| value.as_str())
-            .collect();
-        if single_value(&operator_headers) != Some("1") {
+        if single_header(&request.headers, "x-hrt-operator") != Some("1") {
             return self.refuse(host, now, "unknown", "ForbiddenOperatorHeader", false, None, 403);
         }
-        let auth_headers: Vec<&str> = request
-            .headers
-            .iter()
-            .filter(|(name, _)| name == "authorization")
-            .map(|(_, value)| value.as_str())
-            .collect();
-        let supplied = single_value(&auth_headers).and_then(|value| value.strip_prefix("Bearer "));
+        let supplied =
+            single_header(&request.headers, "authorization").and_then(|value| value.strip_prefix("Bearer "));
         let authorized = supplied.is_some_and(|value| constant_time_token_eq(&self.token, value.as_bytes()));
         if !authorized {
             return self.refuse(host, now, "unknown", "Unauthorized", false, None, 401);
@@ -490,14 +475,13 @@ fn constant_time_token_eq(expected: &[u8], supplied: &[u8]) -> bool {
     different == 0
 }
 
-fn single_value<'a>(values: &[&'a str]) -> Option<&'a str> {
-    let mut values = values.iter().copied();
+fn single_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let mut values = headers
+        .iter()
+        .filter(|(header_name, _)| header_name == name)
+        .map(|(_, value)| value.as_str());
     let first = values.next()?;
-    if values.next().is_some() {
-        None
-    } else {
-        Some(first)
-    }
+    values.next().is_none().then_some(first)
 }
 
 fn operator_host_allowed(host: &str, port: u16) -> bool {
@@ -565,60 +549,94 @@ enum OperatorCommand {
     Resolve { task: TaskKey, member: Identity, resolution: Resolution },
 }
 
-fn exact_fields(object: &Map<String, Value>, names: &[&'static str]) -> bool {
-    object.len() == names.len() && names.iter().all(|name| object.contains_key(*name))
+fn present_str<'de, D>(deserializer: D) -> Result<Option<Option<Cow<'de, str>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<Cow<'de, str>>::deserialize(deserializer)?))
 }
 
-fn field_u64(object: &Map<String, Value>, name: &'static str) -> Option<u64> {
-    object.get(name)?.as_u64()
+fn present_u64<'de, D>(deserializer: D) -> Result<Option<Option<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<u64>::deserialize(deserializer)?))
 }
 
-fn task_from(object: &Map<String, Value>) -> Option<TaskKey> {
-    Some(TaskKey {
-        scope: field_u64(object, "task_scope")?,
-        id: field_u64(object, "task_id")?,
-    })
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawOperatorCommand<'a> {
+    #[serde(borrow, deserialize_with = "present_str")]
+    op: Option<Option<Cow<'a, str>>>,
+    #[serde(deserialize_with = "present_u64")]
+    task_scope: Option<Option<u64>>,
+    #[serde(deserialize_with = "present_u64")]
+    task_id: Option<Option<u64>>,
+    #[serde(deserialize_with = "present_u64")]
+    member_namespace: Option<Option<u64>>,
+    #[serde(deserialize_with = "present_u64")]
+    member_object: Option<Option<u64>>,
+    #[serde(deserialize_with = "present_u64")]
+    member_generation: Option<Option<u64>>,
+    #[serde(borrow, deserialize_with = "present_str")]
+    resolution: Option<Option<Cow<'a, str>>>,
 }
 
 fn parse_operator_command(body: &[u8]) -> Option<OperatorCommand> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let object = value.as_object()?;
-    let operation = object.get("op")?.as_str()?;
-    match operation {
+    let raw: RawOperatorCommand<'_> = serde_json::from_slice(body).ok()?;
+    let operation = raw.op.flatten()?;
+    match operation.as_ref() {
         "list" => {
-            exact_fields(object, &["op"]).then_some(OperatorCommand::List)
-        }
-        "stats" => {
-            exact_fields(object, &["op", "task_scope", "task_id"])
-                .then(|| task_from(object).map(|task| OperatorCommand::Stats { task }))
-                .flatten()
-        }
-        "confirm" => {
-            exact_fields(object, &["op", "task_scope", "task_id"])
-                .then(|| task_from(object).map(|task| OperatorCommand::Confirm { task }))
-                .flatten()
-        }
-        "release" => {
-            exact_fields(object, &["op", "task_scope", "task_id"])
-                .then(|| task_from(object).map(|task| OperatorCommand::Release { task }))
-                .flatten()
-        }
-        "resolve" => {
-            if !exact_fields(object, &["op", "task_scope", "task_id", "member_namespace", "member_object", "member_generation", "resolution"]) {
+            if raw.task_scope.is_some()
+                || raw.task_id.is_some()
+                || raw.member_namespace.is_some()
+                || raw.member_object.is_some()
+                || raw.member_generation.is_some()
+                || raw.resolution.is_some()
+            {
                 return None;
             }
-            let task = task_from(object)?;
-            let member = Identity {
-                namespace: field_u64(object, "member_namespace")?,
-                object: field_u64(object, "member_object")?,
-                generation: field_u64(object, "member_generation")?,
+            Some(OperatorCommand::List)
+        }
+        "stats" | "confirm" | "release" => {
+            if raw.member_namespace.is_some()
+                || raw.member_object.is_some()
+                || raw.member_generation.is_some()
+                || raw.resolution.is_some()
+            {
+                return None;
+            }
+            let task = TaskKey {
+                scope: raw.task_scope.flatten()?,
+                id: raw.task_id.flatten()?,
             };
-            let resolution = match object.get("resolution")?.as_str()? {
+            match operation.as_ref() {
+                "stats" => Some(OperatorCommand::Stats { task }),
+                "confirm" => Some(OperatorCommand::Confirm { task }),
+                "release" => Some(OperatorCommand::Release { task }),
+                _ => unreachable!(),
+            }
+        }
+        "resolve" => {
+            let task = TaskKey {
+                scope: raw.task_scope.flatten()?,
+                id: raw.task_id.flatten()?,
+            };
+            let member = Identity {
+                namespace: raw.member_namespace.flatten()?,
+                object: raw.member_object.flatten()?,
+                generation: raw.member_generation.flatten()?,
+            };
+            let resolution = match raw.resolution.flatten()?.as_ref() {
                 "released" => Resolution::Released,
                 "consumed" => Resolution::Consumed,
                 _ => return None,
             };
-            Some(OperatorCommand::Resolve { task, member, resolution })
+            Some(OperatorCommand::Resolve {
+                task,
+                member,
+                resolution,
+            })
         }
         _ => None,
     }
@@ -1185,13 +1203,17 @@ fn write_operator_response(stream: &mut TcpStream, response: &OperatorResponse) 
         500 => "Internal Server Error",
         _ => "Status",
     };
-    let head = format!(
+    let mut head = [0u8; 256];
+    let mut cursor = Cursor::new(&mut head[..]);
+    write!(
+        &mut cursor,
         "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
         response.status,
         reason,
         response.body.len(),
-    );
-    stream.write_all(head.as_bytes())?;
+    )?;
+    let head_len = cursor.position() as usize;
+    stream.write_all(&head[..head_len])?;
     stream.write_all(&response.body)?;
     stream.flush()?;
     let _ = stream.shutdown(Shutdown::Write);
