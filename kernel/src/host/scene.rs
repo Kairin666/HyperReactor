@@ -308,9 +308,16 @@ fn dialog_of(data: &serde_json::Value) -> security::Dialog {
     }
 }
 
-fn scale(value: u32, dpr: f64) -> Option<u32> {
+pub(crate) fn scale(value: u32, dpr: f64) -> Option<u32> {
     let scaled = (f64::from(value) * dpr).round();
     (scaled.is_finite() && scaled >= 1.0 && scaled <= f64::from(u32::MAX)).then_some(scaled as u32)
+}
+
+/// Convert a CSS-pixel integer offset to physical pixels at `dpr`.
+pub(crate) fn scale_i32(value: i32, dpr: f64) -> Option<i32> {
+    let scaled = (f64::from(value) * dpr).round();
+    (scaled.is_finite() && scaled >= f64::from(i32::MIN) && scaled <= f64::from(i32::MAX))
+        .then_some(scaled as i32)
 }
 
 /// A physical-pixel length as whole CSS pixels.
