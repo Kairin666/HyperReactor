@@ -121,10 +121,11 @@ impl WindowsSid {
     }
 
     fn normalized(&self) -> String {
-        let mut out = format!("S-{}-{}", self.revision, self.authority);
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(32);
+        let _ = write!(out, "S-{}-{}", self.revision, self.authority);
         for sub in &self.subauthorities {
-            out.push('-');
-            out.push_str(&sub.to_string());
+            let _ = write!(out, "-{sub}");
         }
         out
     }
@@ -565,7 +566,8 @@ impl CandidateProvenance {
     /// Canonical digest over every provenance field, for equality binding only
     /// (no secret, no signature).
     pub fn digest(&self) -> String {
-        let mut text = String::from("hr-d6-0a-candidate-v1\n");
+        let mut text = String::with_capacity(512);
+        text.push_str("hr-d6-0a-candidate-v1\n");
         push_field(&mut text, "candidate_id", &self.candidate_id);
         push_field(
             &mut text,
@@ -576,13 +578,13 @@ impl CandidateProvenance {
             },
         );
         push_field(&mut text, "source_sha256", &self.source_sha256);
-        push_field(&mut text, "source_bytes", &self.source_bytes.to_string());
+        push_u64_field(&mut text, "source_bytes", self.source_bytes as u64);
         push_field(&mut text, "language", &self.language);
         push_field(&mut text, "compiler_id", &self.compiler_id);
         push_field(&mut text, "toolchain_digest", &self.toolchain_digest);
         push_field(&mut text, "artifact_sha256", &self.artifact_sha256);
         push_field(&mut text, "policy_digest", &self.policy_digest);
-        push_field(&mut text, "created_us", &self.created_us.to_string());
+        push_u64_field(&mut text, "created_us", self.created_us);
         match &self.evaluation_report_digest {
             Some(digest) => push_field(&mut text, "evaluation_report_digest", digest),
             None => push_field(&mut text, "evaluation_report_digest", "none"),
@@ -592,12 +594,18 @@ impl CandidateProvenance {
 }
 
 fn push_field(out: &mut String, name: &str, value: &str) {
-    out.push_str(name);
-    out.push('=');
-    out.push_str(&value.len().to_string());
-    out.push(':');
-    out.push_str(value);
-    out.push('\n');
+    use std::fmt::Write as _;
+    let _ = write!(out, "{name}={}:{value}\n", value.len());
+}
+
+fn push_u64_field(out: &mut String, name: &str, value: u64) {
+    use std::fmt::Write as _;
+    let len = if value == 0 {
+        1
+    } else {
+        value.ilog10() as usize + 1
+    };
+    let _ = write!(out, "{name}={len}:{value}\n");
 }
 
 fn valid_hash(value: &str) -> bool {
@@ -689,8 +697,10 @@ impl UntrustedLimits {
             && self.max_concurrent > 0
     }
 
-    fn digest_part(&self) -> String {
-        format!(
+    fn write_digest_part(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
             "{},{},{},{},{},{},{},{}",
             self.max_source_bytes,
             self.wall_us,
@@ -700,7 +710,7 @@ impl UntrustedLimits {
             self.total_output_bytes,
             self.max_concurrent,
             self.max_restarts
-        )
+        );
     }
 }
 
@@ -925,12 +935,19 @@ impl SandboxPolicy {
     /// Stable digest of this exact policy configuration. Changing limits,
     /// slots or freshness windows invalidates prior proofs.
     pub fn digest(&self) -> String {
-        let limits = self.untrusted.as_ref().map_or_else(
-            || "none".to_owned(),
-            |l| format!("some:{}", l.digest_part()),
-        );
-        let text = format!(
-            "hr-d6-0a-sandbox-policy-v1\nuntrusted={limits}\nmax_untrusted_slots={}\nattestation_max_age_us={}\napproval_max_age_us={}\n",
+        use std::fmt::Write as _;
+        let mut text = String::with_capacity(192);
+        text.push_str("hr-d6-0a-sandbox-policy-v1\nuntrusted=");
+        match &self.untrusted {
+            Some(limits) => {
+                text.push_str("some:");
+                limits.write_digest_part(&mut text);
+            }
+            None => text.push_str("none"),
+        }
+        let _ = write!(
+            text,
+            "\nmax_untrusted_slots={}\nattestation_max_age_us={}\napproval_max_age_us={}\n",
             self.max_untrusted_slots, self.attestation_max_age_us, self.approval_max_age_us
         );
         hex(&sha256(text.as_bytes()))

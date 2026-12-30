@@ -1196,7 +1196,13 @@ pub fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
 }
 
 pub fn hex(digest: &[u8; 32]) -> String {
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// A worker sends a single ready line before accepting messages. Host I/O must
