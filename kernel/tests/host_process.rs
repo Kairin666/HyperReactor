@@ -11,6 +11,8 @@
 //! * `a_pure_program_configuration_runs_and_stops_gracefully` — `model: null`,
 //!   zero model rounds by the kernel's own admission counters, a Kernel
 //!   Program round that reaches the device, a flushed JSONL file, exit code 0.
+//! * `linux_system_chromium_identity` — opt-in browser identity check with
+//!   an empty Trigger list and the default security policy.
 //! * `the_panel_serves_the_default_view_and_stops_the_host` — panel reachable,
 //!   no raw data by default, `POST /estop` without the header refused, with
 //!   the header an emergency stop and exit code 3.
@@ -1261,6 +1263,50 @@ fn a_model_key_is_not_in_the_adapter_environment() {
     assert!(!env.contains_key("HRT_HOST_TEST_KEY"), "the adapter inherited the key variable");
     assert!(!text.contains(secret), "the key value is in the adapter environment");
     assert_no_leftovers(&dir);
+}
+
+// A session with no Triggers can check the real host/adapter handshake even
+// when local test pages are unavailable. Leave the page action tests intact.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires /usr/bin/chromium and locked npm dependencies"]
+fn linux_system_chromium_identity() {
+    let dir = TempDir::new("chromium-identity");
+    let config = json!({
+        "device": {
+            "adapter": text(&repo().join("browser/adapter.mjs")),
+            "channel": "system-chromium",
+            "url": "about:blank",
+            "headless": true,
+            "user_data_dir": text(&dir.path().join("profile"))
+        },
+        "obs": {"dir": text(&dir.path().join("obs"))},
+        "panel": {"port": 0},
+        "triggers": []
+    });
+    let path = config_path(&dir, &config);
+    let finished = Running::start(&path, &["--self-test"], &[("HRT_SELF_TEST_SECONDS", "1")]).wait();
+    assert_eq!(finished.code, EXIT_OK, "{}", finished.stderr);
+    assert_no_leftovers(&dir);
+    let summary = finished.summary();
+    assert_eq!(summary["outcome"], "stopped");
+    assert_eq!(summary["drained"], true);
+    assert_eq!(summary["triggers"], 0);
+    assert_eq!(summary["model_requests"], 0);
+    assert_eq!(summary["effects"]["applied"], 0);
+
+    let engine = &summary["device"]["engine"];
+    assert_eq!(engine["channel"], config["device"]["channel"]);
+    let product = engine["product"].as_str().expect("CDP browser product");
+    let version = engine["version"].as_str().expect("browser version");
+    let (name, reported) = product.split_once('/').expect("product/version");
+    assert!(!name.trim().is_empty());
+    assert_eq!(reported, version);
+    let installed = Command::new("/usr/bin/chromium").arg("--version").output().unwrap();
+    assert!(installed.status.success());
+    let banner = String::from_utf8(installed.stdout).unwrap();
+    assert!(banner.split_whitespace().any(|word| word == version), "{product} vs {banner}");
+    println!("BROWSER {}", json!({"channel": engine["channel"], "product": product, "version": version}));
 }
 
 #[test]

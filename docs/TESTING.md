@@ -16,6 +16,14 @@ Install the browser you want to test. Chrome is the default. Both Chrome and Mic
 
 On Linux, `node --test browser/adapter-launch.test.mjs` checks startup and shutdown with `--channel system-chromium` for both temporary and persistent profiles. These checks skip when `/usr/bin/chromium` is absent. The host accepts the same channel in `device.channel`.
 
+To verify the installed browser through the Linux host with the default policy, run
+
+```sh
+cargo test --locked --manifest-path kernel/Cargo.toml --all-features --test host_process -- --ignored --exact --nocapture linux_system_chromium_identity
+```
+
+Expect one passing test and a `BROWSER` line with the channel, product and version. The host opens a headless `about:blank` session with no Triggers. This checks startup, version agreement with `/usr/bin/chromium --version` and shutdown. The Ring 2 and browser suites still require access to their local fixture pages.
+
 Run `npm run test:adapter:linux` for the headless adapter suite with `/usr/bin/chromium`. It serves three fixed HTML fixtures on an ephemeral IPv4 loopback port so it also works where file navigation is restricted. The default `node --test browser/adapter.test.mjs` still uses Chrome and local files. The loopback option applies only to adapter tests. The separate host tests exercise action policy on their original file pages.
 
 Run `npm run test:host-process:linux` for seven real `hr-host` process checks with the same Chromium installation. These cases use `about:blank` for a real browser session and viewport, including a device capture. They check startup, configuration errors, model routing, shutdown, panel control and self-test records. The command sets `HRT_TEST_SYSTEM_CHROMIUM=1` only for this run. Host checks that need document content, navigation or clicks keep their original Chrome fixtures.

@@ -13,8 +13,8 @@
 # to the Cargo and npm registries.
 #
 # Optional browser leg: if /usr/bin/chromium is executable, the script also
-# runs the system-Chromium adapter suite and seven host-process checks. If it
-# is absent those checks are reported as skipped, never as passing.
+# checks browser identity, the adapter suite and seven host-process cases.
+# If Chromium is absent those checks are reported as skipped, never as passing.
 #
 # Check libtest harness, pass and ignore counts. Node suites must report
 # the expected test and pass counts with no failed or skipped tests.
@@ -154,13 +154,14 @@ check_node_result "desktop-adapter" 11 11 "$LOG_DIR/npm-test.log"
 
 if [[ -x /usr/bin/chromium ]]; then
   say "step 9: system Chromium browser fixtures"
+  run_cargo_tests browser-identity 1 1 --test host_process -- --ignored --exact --nocapture linux_system_chromium_identity
   run_node_tests adapter-launch 2 2 env HRT_TEST_SYSTEM_CHROMIUM=1 node --test browser/adapter-launch.test.mjs
   run_node_tests adapter-linux 60 60 npm run test:adapter:linux
   run_logged "host-process-linux" "$LOG_DIR/cargo-host-process-linux.log" npm run test:host-process:linux
   check_cargo_result "host-process-linux" 2 7 0 "$LOG_DIR/cargo-host-process-linux.log"
 else
   say "SKIPPED: /usr/bin/chromium is not executable"
-  echo "The browser adapter and the seven Chromium host-process checks did not run."
+  echo "Browser identity, adapter and the seven Chromium host-process checks did not run."
   echo "Install system Chromium at /usr/bin/chromium and rerun to verify them."
 fi
 
