@@ -408,3 +408,5 @@ mod combined_program_rejected_rejected_end;
 mod combined_model_rejected_rejected;
 #[path = "recovery_process/combined_macro_twice_returned.rs"]
 mod combined_macro_twice_returned;
+#[path = "recovery_process/combined_model_applied_applied.rs"]
+mod combined_model_applied_applied;
