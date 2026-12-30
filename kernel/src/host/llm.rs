@@ -2018,6 +2018,10 @@ fn finish_commit(
         let _ = moved;
     }
     let cached_tokens = cache_hit_tokens(round.usage.as_ref());
+    let reported_tokens = |field: &str, alias: &str| {
+        let usage = round.usage.as_ref()?;
+        usage.get(field).or_else(|| usage.get(alias))?.as_u64()
+    };
     // The commit reports effects that actually reached the bridge (or host
     // output), never calls that were queued but skipped before dispatch.
     // Delegated clicks have their own child ledger. The fallback counts
@@ -2033,8 +2037,8 @@ fn finish_commit(
         "branch": branch.is_some(),
         "effects": submitted_effects,
         "renew": round.renew || turn.renew_requested,
-        "input_tokens": round.usage.as_ref().and_then(|u| u["input_tokens"].as_u64()),
-        "output_tokens": round.usage.as_ref().and_then(|u| u["output_tokens"].as_u64()),
+        "input_tokens": reported_tokens("input_tokens", "prompt_tokens"),
+        "output_tokens": reported_tokens("output_tokens", "completion_tokens"),
         "cache_hit_tokens": cached_tokens,
         "cache_receipt": cached_tokens.is_some(),
     });
