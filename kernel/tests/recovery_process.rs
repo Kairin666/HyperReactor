@@ -442,3 +442,15 @@ mod combined_macro_twice_first_uncertain;
 mod combined_macro_twice_first_rejected;
 #[path = "recovery_process/combined_conflict_commit_applied_applied.rs"]
 mod combined_conflict_commit_applied_applied;
+#[path = "recovery_process/combined_macro_twice_first_pending.rs"]
+mod combined_macro_twice_first_pending;
+#[path = "recovery_process/combined_macro_twice_first_possible.rs"]
+mod combined_macro_twice_first_possible;
+#[path = "recovery_process/combined_macro_twice_applied_possible.rs"]
+mod combined_macro_twice_applied_possible;
+#[path = "recovery_process/combined_model_applied_possible.rs"]
+mod combined_model_applied_possible;
+#[path = "recovery_process/combined_program_applied_possible.rs"]
+mod combined_program_applied_possible;
+#[path = "recovery_process/combined_program_rejected_possible.rs"]
+mod combined_program_rejected_possible;
