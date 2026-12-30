@@ -13,6 +13,8 @@ use super::bus::EventBus;
 use super::event::ObsEvent;
 use super::projection::{Projection, Summary};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -185,7 +187,7 @@ struct Context {
 /// One line read from the request, bounded before it is buffered.
 enum Line {
     Eof,
-    Bytes(Vec<u8>),
+    Ready,
     TooLong,
 }
 
@@ -528,7 +530,8 @@ fn route(
     };
 
     stream.set_read_timeout(Some(budget(deadline)))?;
-    let request_line = match read_line_bounded(reader, MAX_REQUEST_LINE) {
+    let mut line_buf = Vec::new();
+    match read_line_bounded(reader, MAX_REQUEST_LINE, &mut line_buf) {
         Ok(Line::Eof) => return Ok(()),
         Ok(Line::TooLong) => {
             return respond(
@@ -539,7 +542,7 @@ fn route(
                 &[],
             );
         }
-        Ok(Line::Bytes(bytes)) => bytes,
+        Ok(Line::Ready) => {}
         Err(_) => {
             return respond(
                 stream,
@@ -550,16 +553,18 @@ fn route(
             );
         }
     };
-    let Ok(request_line) = String::from_utf8(request_line) else {
+    let Ok(request_line) = std::str::from_utf8(&line_buf) else {
         return respond(stream, 400, "text/plain; charset=utf-8", b"bad request", &[]);
     };
     let mut parts = request_line.trim_end_matches(['\r', '\n']).split(' ');
-    let method = parts.next().unwrap_or_default().to_string();
-    let target = parts.next().unwrap_or_default().to_string();
-    let version = parts.next().unwrap_or_default().to_string();
-    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/") {
+    let method_part = parts.next().unwrap_or_default();
+    let target_part = parts.next().unwrap_or_default();
+    let version_part = parts.next().unwrap_or_default();
+    if method_part.is_empty() || target_part.is_empty() || !version_part.starts_with("HTTP/") {
         return respond(stream, 400, "text/plain; charset=utf-8", b"bad request", &[]);
     }
+    let method = method_part.to_owned();
+    let target = target_part.to_owned();
 
     // The accept loop charged a pool by peeking; the request line decides
     // which pool the connection really belongs to, so an emergency stop never
@@ -583,11 +588,15 @@ fn route(
         *charged = wanted.clone();
     }
 
-    let mut headers: Vec<(String, String)> = Vec::new();
-    let mut header_bytes = request_line.len();
+    let mut host: Option<String> = None;
+    let mut content_length_header: Option<String> = None;
+    let mut expect_header: Option<bool> = None;
+    let mut has_estop = false;
+    let mut header_count = 0usize;
+    let mut header_bytes = line_buf.len();
     loop {
         stream.set_read_timeout(Some(budget(deadline)))?;
-        match read_line_bounded(reader, MAX_REQUEST_LINE) {
+        match read_line_bounded(reader, MAX_REQUEST_LINE, &mut line_buf) {
             Ok(Line::Eof) => break,
             Ok(Line::TooLong) => {
                 return respond(
@@ -598,8 +607,8 @@ fn route(
                     &[],
                 );
             }
-            Ok(Line::Bytes(bytes)) => {
-                header_bytes += bytes.len();
+            Ok(Line::Ready) => {
+                header_bytes += line_buf.len();
                 if header_bytes > MAX_HEADER_BYTES {
                     return respond(
                         stream,
@@ -609,7 +618,7 @@ fn route(
                         &[],
                     );
                 }
-                let Ok(line) = String::from_utf8(bytes) else {
+                let Ok(line) = std::str::from_utf8(&line_buf) else {
                     return respond(
                         stream,
                         400,
@@ -622,7 +631,7 @@ fn route(
                 if line.is_empty() {
                     break;
                 }
-                if headers.len() >= MAX_HEADERS {
+                if header_count >= MAX_HEADERS {
                     return respond(
                         stream,
                         400,
@@ -631,8 +640,21 @@ fn route(
                         &[],
                     );
                 }
+                header_count += 1;
                 if let Some((name, value)) = line.split_once(':') {
-                    headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+                    let name = name.trim();
+                    let value = value.trim();
+                    if host.is_none() && name.eq_ignore_ascii_case("host") {
+                        host = Some(value.to_owned());
+                    } else if content_length_header.is_none()
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length_header = Some(value.to_owned());
+                    } else if expect_header.is_none() && name.eq_ignore_ascii_case("expect") {
+                        expect_header = Some(value.eq_ignore_ascii_case("100-continue"));
+                    } else if name.eq_ignore_ascii_case("x-hrt-estop") {
+                        has_estop = true;
+                    }
                 }
             }
             Err(_) => {
@@ -648,7 +670,7 @@ fn route(
     }
 
     // DNS rebinding guard: only the loopback names of this server are served.
-    let Some(host) = header(&headers, "host") else {
+    let Some(host) = host.as_deref() else {
         return respond(stream, 400, "text/plain; charset=utf-8", b"missing host", &[]);
     };
     if !host_allowed(host, context.port) {
@@ -667,7 +689,8 @@ fn route(
         return respond(stream, 404, "text/plain; charset=utf-8", b"not found", &[]);
     }
 
-    let content_length = header(&headers, "content-length")
+    let content_length = content_length_header
+        .as_deref()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
     if content_length > MAX_BODY_BYTES {
@@ -675,7 +698,7 @@ fn route(
     }
     // Read the body before answering anything, so no response is lost to a
     // reset on unread input.
-    if header(&headers, "expect").is_some_and(|value| value.eq_ignore_ascii_case("100-continue")) {
+    if expect_header == Some(true) {
         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         stream.flush()?;
     }
@@ -776,7 +799,7 @@ fn route(
                 // A custom header makes the request non-simple, so a page on
                 // another origin cannot fire the stop without a preflight
                 // this server never answers.
-                if header(&headers, "x-hrt-estop").is_none() {
+                if !has_estop {
                     return respond(
                         stream,
                         403,
@@ -821,19 +844,15 @@ fn respond(
     extra: &[(&str, &str)],
 ) -> std::io::Result<()> {
     let mut head = String::with_capacity(512);
-    head.push_str("HTTP/1.1 ");
-    head.push_str(&status.to_string());
-    head.push(' ');
-    head.push_str(reason(status));
-    head.push_str("\r\nContent-Type: ");
-    head.push_str(content_type);
-    head.push_str("\r\nContent-Length: ");
-    head.push_str(&body.len().to_string());
-    head.push_str(
-        "\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+    let _ = write!(
+        head,
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+         Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; \
          style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; \
          form-action 'none'; frame-ancestors 'none'\r\n",
+        reason(status),
+        body.len()
     );
     for (name, value) in extra {
         head.push_str(name);
@@ -864,19 +883,20 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Read one line, refusing to buffer more than `max` bytes.
+/// Read one line into `line`, refusing to buffer more than `max` bytes.
 fn read_line_bounded(
     reader: &mut BufReader<TcpStream>,
     max: usize,
+    line: &mut Vec<u8>,
 ) -> std::io::Result<Line> {
-    let mut line: Vec<u8> = Vec::new();
+    line.clear();
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
             return Ok(if line.is_empty() {
                 Line::Eof
             } else {
-                Line::Bytes(line)
+                Line::Ready
             });
         }
         let take = available
@@ -890,7 +910,7 @@ fn read_line_bounded(
         let complete = available[take - 1] == b'\n';
         reader.consume(take);
         if complete {
-            return Ok(Line::Bytes(line));
+            return Ok(Line::Ready);
         }
     }
 }
@@ -930,14 +950,7 @@ fn drain(stream: &mut TcpStream, deadline: Instant) -> std::io::Result<()> {
     Ok(())
 }
 
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.as_str())
-}
-
-fn query_value(query: &str, name: &str) -> Option<String> {
+fn query_value<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
     query
         .split('&')
         .filter(|pair| !pair.is_empty())
@@ -952,8 +965,11 @@ fn query_flag(query: &str, name: &str) -> bool {
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
-fn percent_decode(input: &str) -> String {
+fn percent_decode(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Cow::Borrowed(input);
+    }
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
@@ -974,7 +990,7 @@ fn percent_decode(input: &str) -> String {
             index += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn has_traversal(path: &str) -> bool {
@@ -1036,7 +1052,9 @@ fn sanitize_data(data: &Value) -> Value {
 }
 
 fn sanitize_changes(value: &Value) -> Value {
-    let items = value.as_array().cloned().unwrap_or_default();
+    let Some(items) = value.as_array() else {
+        return Value::Array(Vec::new());
+    };
     Value::Array(
         items
             .iter()

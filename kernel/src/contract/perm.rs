@@ -262,15 +262,21 @@ impl Right {
         }
     }
 
-    /// Whether a grant of this right authorizes `other`: the same verb, and a
-    /// prefix that covers the other path.
-    pub fn covers(&self, other: &Self) -> bool {
-        self.verb == other.verb
-            && match (&self.path, &other.path) {
+    /// Whether a grant of this right authorizes `verb` + `path`: the same
+    /// verb, and a prefix that covers the other path.
+    pub fn covers_parts(&self, verb: Verb, path: Option<&FieldPath>) -> bool {
+        self.verb == verb
+            && match (&self.path, path) {
                 (None, _) => true,
                 (Some(prefix), Some(path)) => prefix.covers(path),
                 (Some(_), None) => false,
             }
+    }
+
+    /// Whether a grant of this right authorizes `other`: the same verb, and a
+    /// prefix that covers the other path.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.covers_parts(other.verb, other.path.as_ref())
     }
 }
 
@@ -646,9 +652,10 @@ impl PermStore {
                 return Err(Denied::AboveCeiling { ceiling });
             }
         }
-        if self.live(&holder, &target).iter().any(|grant| {
-            grant.right == right && grant.level == level
-        }) {
+        if self
+            .live(&holder, &target)
+            .any(|grant| grant.right == right && grant.level == level)
+        {
             return Err(Denied::Duplicate);
         }
 
@@ -787,7 +794,6 @@ impl PermStore {
     /// right. Managing a right does not exercise it.
     pub fn check(&self, holder: &Principal, target: &str, right: &Right) -> Option<GrantId> {
         self.live(holder, target)
-            .iter()
             .find(|grant| grant.level == Level::Use && grant.right.covers(right))
             .map(|grant| grant.id)
     }
@@ -813,7 +819,6 @@ impl PermStore {
         level: Level,
     ) -> Option<GrantId> {
         self.live(holder, target)
-            .iter()
             .find(|grant| grant.level == level && grant.right.covers(right))
             .map(|grant| grant.id)
     }
@@ -827,7 +832,6 @@ impl PermStore {
         right: &Right,
     ) -> Option<(Level, GrantId)> {
         self.live(holder, target)
-            .iter()
             .filter(|grant| grant.right.covers(right))
             .max_by_key(|grant| grant.level)
             .map(|grant| (grant.level, grant.id))
@@ -835,7 +839,7 @@ impl PermStore {
 
     /// Live grants of the holder on the target, in issue order.
     pub fn list(&self, holder: &Principal, target: &str) -> Vec<GrantView> {
-        self.live(holder, target).iter().map(|g| self.view_of(g)).collect()
+        self.live(holder, target).map(|g| self.view_of(g)).collect()
     }
 
     /// Live grants of the holder on every target, in issue order.
@@ -891,7 +895,11 @@ impl PermStore {
     ) -> Vec<FieldPath> {
         all_paths
             .iter()
-            .filter(|path| self.check(holder, target, &Right::read((*path).clone())).is_some())
+            .filter(|path| {
+                self.live(holder, target).any(|grant| {
+                    grant.level == Level::Use && grant.right.covers_parts(Verb::Read, Some(*path))
+                })
+            })
             .cloned()
             .collect()
     }
@@ -956,11 +964,14 @@ impl PermStore {
             .map(|c| c.level)
     }
 
-    fn live(&self, holder: &Principal, target: &str) -> Vec<&Grant> {
+    fn live<'a>(
+        &'a self,
+        holder: &'a Principal,
+        target: &'a str,
+    ) -> impl Iterator<Item = &'a Grant> {
         self.grants
             .iter()
-            .filter(|grant| grant.is_live() && &grant.holder == holder && grant.target == target)
-            .collect()
+            .filter(move |grant| grant.is_live() && &grant.holder == holder && grant.target == target)
     }
 
     fn view_of(&self, grant: &Grant) -> GrantView {
