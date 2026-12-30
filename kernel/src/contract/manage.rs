@@ -642,19 +642,18 @@ fn named_leaves_under(
     };
     for (key, child) in map {
         let path = prefix.join_name(key);
-        let text = path.to_string();
         if !is_field_name(key) {
-            return Err(err(ErrorCode::UnknownField, format!("unknown field `{text}`")));
+            return Err(err(ErrorCode::UnknownField, format!("unknown field `{path}`")));
         }
         match classify(&path) {
             NodeKind::Unknown => {
-                return Err(err(ErrorCode::UnknownField, format!("unknown field `{text}`")));
+                return Err(err(ErrorCode::UnknownField, format!("unknown field `{path}`")));
             }
             NodeKind::Struct => match child {
                 Value::Object(_) => named_leaves_under(original, &path, child, out)?,
                 Value::Null if is_optional_node(&path) => out.extend(registry_leaves(&path)),
-                Value::Null => return Err(invalid(format!("`{text}` is not optional"))),
-                _ => return Err(invalid(format!("`{text}` needs an object"))),
+                Value::Null => return Err(invalid(format!("`{path}` is not optional"))),
+                _ => return Err(invalid(format!("`{path}` needs an object"))),
             },
             NodeKind::StructList => match child {
                 Value::Array(items) => {
@@ -677,12 +676,12 @@ fn named_leaves_under(
                         out.extend(registry_leaves(&path.join_index(index)));
                     }
                 }
-                Value::Null => return Err(invalid(format!("`{text}` is not optional"))),
-                _ => return Err(invalid(format!("`{text}` needs an array"))),
+                Value::Null => return Err(invalid(format!("`{path}` is not optional"))),
+                _ => return Err(invalid(format!("`{path}` needs an array"))),
             },
             NodeKind::Leaf(spec) => match child {
                 Value::Null if !spec.optional() => {
-                    return Err(invalid(format!("`{text}` is not optional")));
+                    return Err(invalid(format!("`{path}` is not optional")));
                 }
                 Value::Object(map) if is_list(spec.ty) && map.contains_key("$remove") => {
                     remove_indices(&path, map)?;

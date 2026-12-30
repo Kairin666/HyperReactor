@@ -68,6 +68,16 @@ impl Icon {
         {
             return false;
         }
+        let last_row = self.height as usize - 1;
+        let last_col = stride - 4;
+        let pat_last = self.pixels.len() - 4;
+        let bottom_right = &rows[last_row][x + last_col..x + last_col + 3];
+        if !close(bottom_right[0], self.pixels[pat_last])
+            || !close(bottom_right[1], self.pixels[pat_last + 1])
+            || !close(bottom_right[2], self.pixels[pat_last + 2])
+        {
+            return false;
+        }
         for (row, pattern) in rows.iter().zip(self.pixels.chunks_exact(stride)) {
             if !self.row_matches(&row[x..x + stride], pattern) {
                 return false;
@@ -143,6 +153,14 @@ impl Icon {
         Some(hit.center())
     }
     fn row_matches(&self, row: &[u8], pattern: &[u8]) -> bool {
+        if self.tolerance == 0 {
+            return row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(pattern.as_chunks::<4>().0.iter())
+                .all(|(a, b)| a[0] == b[0] && a[1] == b[1] && a[2] == b[2]);
+        }
         row.as_chunks::<4>()
             .0
             .iter()

@@ -98,8 +98,14 @@ pub struct TgError {
 impl TgError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         let mut message = message.into();
-        if message.chars().count() > MAX_MESSAGE_LEN {
-            message = message.chars().take(MAX_MESSAGE_LEN - 3).collect::<String>() + "...";
+        if message.len() > MAX_MESSAGE_LEN {
+            let mut indices = message.char_indices();
+            if let Some((cutoff, _)) = indices.nth(MAX_MESSAGE_LEN - 3)
+                && indices.nth(2).is_some()
+            {
+                message.truncate(cutoff);
+                message.push_str("...");
+            }
         }
         Self { code, message }
     }
@@ -426,8 +432,8 @@ impl Exposure {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Token {
-    Word(String),
+enum Token<'a> {
+    Word(&'a str),
     Json(Value),
 }
 
@@ -476,9 +482,9 @@ fn json_end(line: &str, start: usize) -> Result<usize, TgError> {
 
 /// Split a command line into whitespace separated tokens. The last token may
 /// be a JSON object; nothing but whitespace may follow it.
-fn lex(line: &str) -> Result<Vec<Token>, TgError> {
+fn lex(line: &str) -> Result<Vec<Token<'_>>, TgError> {
     let bytes = line.as_bytes();
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(MAX_TOKENS);
     let mut i = 0;
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -507,7 +513,7 @@ fn lex(line: &str) -> Result<Vec<Token>, TgError> {
                 }
                 i += 1;
             }
-            tokens.push(Token::Word(line[start..i].to_string()));
+            tokens.push(Token::Word(&line[start..i]));
         }
         if tokens.len() > MAX_TOKENS {
             return Err(syntax("too many tokens"));
@@ -529,10 +535,9 @@ pub fn trigger_id(text: &str) -> Result<String, TgError> {
     };
     let canonical = |digits: &str| {
         !digits.is_empty()
+            && !digits.starts_with('0')
             && digits.bytes().all(|b| b.is_ascii_digit())
-            && digits
-                .parse::<u64>()
-                .is_ok_and(|value| value > 0 && value.to_string() == digits)
+            && digits.parse::<u64>().is_ok_and(|value| value > 0)
     };
     if !canonical(number) || generation.is_some_and(|g| !canonical(g)) {
         return Err(bad());
@@ -560,7 +565,7 @@ fn right(text: &str) -> Result<Right, TgError> {
 
 /// The JSON patch of a command: an object that changes at least one field.
 /// `"v"` is the optimistic concurrency condition and does not count.
-fn patch(value: &Value, versioned: bool) -> Result<Value, TgError> {
+fn validate_patch(value: Value, versioned: bool) -> Result<Value, TgError> {
     let Some(map) = value.as_object() else {
         return Err(syntax("the patch must be a JSON object"));
     };
@@ -570,25 +575,45 @@ fn patch(value: &Value, versioned: bool) -> Result<Value, TgError> {
     if versioned && map.len() == 1 && map.contains_key("v") {
         return Err(TgError::new(ErrorCode::Invalid, "the patch only carries \"v\""));
     }
-    Ok(value.clone())
+    Ok(value)
+}
+
+struct WordArgs<'a> {
+    items: [&'a str; MAX_TOKENS],
+    len: usize,
+}
+
+impl<'a> std::ops::Deref for WordArgs<'a> {
+    type Target = [&'a str];
+
+    fn deref(&self) -> &Self::Target {
+        &self.items[..self.len]
+    }
 }
 
 /// The words of a command line: every token must be a word.
-fn words<'a>(tokens: &'a [Token], usage: &str) -> Result<Vec<&'a str>, TgError> {
-    tokens
-        .iter()
-        .map(|token| match token {
-            Token::Word(word) => Ok(word.as_str()),
-            Token::Json(_) => Err(usage_error(usage)),
-        })
-        .collect()
+fn words<'a>(tokens: &[Token<'a>], usage: &str) -> Result<WordArgs<'a>, TgError> {
+    let mut items = [""; MAX_TOKENS];
+    if tokens.len() > MAX_TOKENS {
+        return Err(usage_error(usage));
+    }
+    for (idx, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Word(word) => items[idx] = *word,
+            Token::Json(_) => return Err(usage_error(usage)),
+        }
+    }
+    Ok(WordArgs {
+        items,
+        len: tokens.len(),
+    })
 }
 
 fn usage_error(usage: &str) -> TgError {
     TgError::new(ErrorCode::Syntax, format!("usage: {usage}"))
 }
 
-fn exact<'a>(tokens: &'a [Token], count: usize, usage: &str) -> Result<Vec<&'a str>, TgError> {
+fn exact<'a>(tokens: &[Token<'a>], count: usize, usage: &str) -> Result<WordArgs<'a>, TgError> {
     let args = words(tokens, usage)?;
     if args.len() != count {
         return Err(usage_error(usage));
@@ -596,7 +621,7 @@ fn exact<'a>(tokens: &'a [Token], count: usize, usage: &str) -> Result<Vec<&'a s
     Ok(args)
 }
 
-fn up_to<'a>(tokens: &'a [Token], most: usize, usage: &str) -> Result<Vec<&'a str>, TgError> {
+fn up_to<'a>(tokens: &[Token<'a>], most: usize, usage: &str) -> Result<WordArgs<'a>, TgError> {
     let args = words(tokens, usage)?;
     if args.len() > most {
         return Err(usage_error(usage));
@@ -605,11 +630,11 @@ fn up_to<'a>(tokens: &'a [Token], most: usize, usage: &str) -> Result<Vec<&'a st
 }
 
 fn between<'a>(
-    tokens: &'a [Token],
+    tokens: &[Token<'a>],
     least: usize,
     most: usize,
     usage: &str,
-) -> Result<Vec<&'a str>, TgError> {
+) -> Result<WordArgs<'a>, TgError> {
     let args = words(tokens, usage)?;
     if args.len() < least || args.len() > most {
         return Err(usage_error(usage));
@@ -617,16 +642,19 @@ fn between<'a>(
     Ok(args)
 }
 
-fn json<'a>(tokens: &'a [Token], usage: &str) -> Result<Option<&'a Value>, TgError> {
+fn has_json(tokens: &[Token<'_>], usage: &str) -> Result<bool, TgError> {
     match tokens.last() {
-        Some(Token::Json(value)) => Ok(Some(value)),
-        Some(Token::Word(_)) => Ok(None),
+        Some(Token::Json(_)) => Ok(true),
+        Some(Token::Word(_)) => Ok(false),
         None => Err(usage_error(usage)),
     }
 }
 
-fn required<'a>(tokens: &'a [Token], usage: &str) -> Result<&'a Value, TgError> {
-    json(tokens, usage)?.ok_or_else(|| usage_error(usage))
+fn pop_patch(tokens: &mut Vec<Token<'_>>, versioned: bool, usage: &str) -> Result<Value, TgError> {
+    match tokens.pop() {
+        Some(Token::Json(value)) => validate_patch(value, versioned),
+        _ => Err(usage_error(usage)),
+    }
 }
 
 fn lifecycle_target(text: &str) -> Result<String, TgError> {
@@ -721,7 +749,7 @@ pub fn parse(line: &str, exposure: Exposure) -> Result<TgCommand, TgError> {
         }
     }
 
-    let tokens = lex(line)?;
+    let mut tokens = lex(line)?;
     let Some((first, rest)) = tokens.split_first() else {
         return Err(syntax("empty command"));
     };
@@ -769,29 +797,41 @@ pub fn parse(line: &str, exposure: Exposure) -> Result<TgCommand, TgError> {
         }
         Op::New => {
             let usage = "new <base|self|Tn|C<id>> {json}";
-            let value = required(&tokens, usage)?;
+            if !has_json(&tokens, usage)? {
+                return Err(usage_error(usage));
+            }
             let args = exact(&rest[..rest.len() - 1], 1, usage)?;
             let anchor = match Anchor::parse(args[0]) {
                 Some(anchor @ (Anchor::Base | Anchor::SelfAnchor | Anchor::Trigger(_) | Anchor::Checkpoint(_))) => anchor,
                 _ => return Err(syntax("the anchor is base, self, Tn or C<id>")),
             };
-            let patch = patch(value, false)?;
+            let patch = pop_patch(&mut tokens, false, usage)?;
             Ok(TgCommand::New { anchor, patch })
         }
         Op::Copy => {
             let usage = "copy Tn [{json}]";
-            let json = json(&tokens, usage)?;
-            let head = &rest[..rest.len() - usize::from(json.is_some())];
-            let args = exact(head, 1, usage)?;
-            let patch = json.map(|value| patch(value, false)).transpose()?;
-            Ok(TgCommand::Copy { target: target(args[0])?, patch })
+            let with_json = has_json(&tokens, usage)?;
+            let head = &rest[..rest.len() - usize::from(with_json)];
+            let target_id = {
+                let args = exact(head, 1, usage)?;
+                target(args[0])?
+            };
+            let patch = with_json
+                .then(|| pop_patch(&mut tokens, false, usage))
+                .transpose()?;
+            Ok(TgCommand::Copy { target: target_id, patch })
         }
         Op::Set => {
             let usage = "set Tn {json}";
-            let value = required(&tokens, usage)?;
-            let args = exact(&rest[..rest.len() - 1], 1, usage)?;
-            let patch = patch(value, true)?;
-            Ok(TgCommand::Set { target: target(args[0])?, patch })
+            if !has_json(&tokens, usage)? {
+                return Err(usage_error(usage));
+            }
+            let target_id = {
+                let args = exact(&rest[..rest.len() - 1], 1, usage)?;
+                target(args[0])?
+            };
+            let patch = pop_patch(&mut tokens, true, usage)?;
+            Ok(TgCommand::Set { target: target_id, patch })
         }
         Op::Pause => {
             let args = exact(rest, 1, "pause Tn")?;
@@ -816,11 +856,15 @@ pub fn parse(line: &str, exposure: Exposure) -> Result<TgCommand, TgError> {
         }
         Op::Sleep => {
             let usage = "sleep <delay_ms> [json]";
-            let optional = json(&tokens, usage)?;
-            let words_end = rest.len() - usize::from(optional.is_some());
-            let args = exact(&rest[..words_end], 1, usage)?;
-            let delay_ms = sleep_delay_ms(args[0])?;
-            let patch = optional.map(|value| patch(value, false)).transpose()?;
+            let with_json = has_json(&tokens, usage)?;
+            let words_end = rest.len() - usize::from(with_json);
+            let delay_ms = {
+                let args = exact(&rest[..words_end], 1, usage)?;
+                sleep_delay_ms(args[0])?
+            };
+            let patch = with_json
+                .then(|| pop_patch(&mut tokens, false, usage))
+                .transpose()?;
             Ok(TgCommand::Sleep { delay_ms, patch })
         }
         Op::Renew => {
@@ -829,18 +873,28 @@ pub fn parse(line: &str, exposure: Exposure) -> Result<TgCommand, TgError> {
         }
         Op::Extend => {
             let usage = "extend Tn {json}";
-            let value = required(&tokens, usage)?;
-            let args = exact(&rest[..rest.len() - 1], 1, usage)?;
-            let patch = patch(value, true)?;
-            Ok(TgCommand::Extend { target: target(args[0])?, patch })
+            if !has_json(&tokens, usage)? {
+                return Err(usage_error(usage));
+            }
+            let target_id = {
+                let args = exact(&rest[..rest.len() - 1], 1, usage)?;
+                target(args[0])?
+            };
+            let patch = pop_patch(&mut tokens, true, usage)?;
+            Ok(TgCommand::Extend { target: target_id, patch })
         }
         // Same shape as `set`: one target and one JSON object, `"v"` allowed.
         Op::Reincarnate => {
             let usage = "reincarnate Tn {json}";
-            let value = required(&tokens, usage)?;
-            let args = exact(&rest[..rest.len() - 1], 1, usage)?;
-            let patch = patch(value, true)?;
-            Ok(TgCommand::Reincarnate { target: target(args[0])?, patch })
+            if !has_json(&tokens, usage)? {
+                return Err(usage_error(usage));
+            }
+            let target_id = {
+                let args = exact(&rest[..rest.len() - 1], 1, usage)?;
+                target(args[0])?
+            };
+            let patch = pop_patch(&mut tokens, true, usage)?;
+            Ok(TgCommand::Reincarnate { target: target_id, patch })
         }
         Op::Grant => {
             let usage = "grant <who> <Tn> <verb[:path]> [@|@@]";

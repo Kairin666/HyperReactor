@@ -594,7 +594,8 @@ impl Invocation {
         now: u64,
         progress: &mut Progress,
     ) -> bool {
-        let step = self.def.steps[index].clone();
+        let def = Arc::clone(&self.def);
+        let step = &def.steps[index];
         let step_id = step.id.clone();
         let ticket = StepTicket(self.next_ticket);
         self.next_ticket += 1;
@@ -612,19 +613,19 @@ impl Invocation {
                 }
                 true
             }
-            StepBody::Return(step) => {
-                let value = match self.resolve(&step.value, false) {
+            StepBody::Return(ret) => {
+                let value = match self.resolve(&ret.value, false) {
                     Ok(value) => value,
                     Err(detail) => {
                         self.fail_step(index, StepFailure::Unresolved { detail }, progress);
                         return true;
                     }
                 };
-                if !self.def.returns.accepts(&value) {
+                if !def.returns.accepts(&value) {
                     self.fail_step(
                         index,
                         StepFailure::BadReturn {
-                            declared: self.def.returns,
+                            declared: def.returns,
                         },
                         progress,
                     );
@@ -660,7 +661,7 @@ impl Invocation {
                             op: effect.op.clone(),
                             query,
                             rights,
-                            data_scope: self.def.data_scope.clone(),
+                            data_scope: def.data_scope.clone(),
                             cancellation: self.token.clone(),
                         };
                         match host.resolve_target(request) {
@@ -704,7 +705,7 @@ impl Invocation {
                     resources: effect.resources.clone(),
                     high_risk: effect.high_risk,
                     rights,
-                    data_scope: self.def.data_scope.clone(),
+                    data_scope: def.data_scope.clone(),
                     cancellation: self.token.clone(),
                 };
                 let result = host.effect(request);
@@ -729,7 +730,7 @@ impl Invocation {
                     args,
                     output: step.output.as_ref().map(|output| output.name.clone()),
                     rights,
-                    data_scope: self.def.data_scope.clone(),
+                    data_scope: def.data_scope.clone(),
                     cancellation: self.token.clone(),
                 };
                 let result = host.program(request);
@@ -792,7 +793,7 @@ impl Invocation {
                     tools: model.tools.clone(),
                     inputs,
                     rights,
-                    data_scope: self.def.data_scope.clone(),
+                    data_scope: def.data_scope.clone(),
                     cancellation: self.token.clone(),
                 };
                 let result = host.model(request);
@@ -813,7 +814,7 @@ impl Invocation {
         let id = self.plan.steps[index].id.clone();
         progress.started.push(id.clone());
         match result {
-            Ok(Submission::Done(value)) => self.record_done(index, value, progress),
+            Ok(Submission::Done(value)) => self.record_done(index, id, value, progress),
             Ok(Submission::Accepted) => {
                 self.tickets.insert(ticket, index);
                 self.statuses[index] = StepStatus::Running;
@@ -826,8 +827,7 @@ impl Invocation {
     }
 
     /// Record a step result, checking it against the declared output type.
-    fn record_done(&mut self, index: usize, value: Value, progress: &mut Progress) {
-        let id = self.plan.steps[index].id.clone();
+    fn record_done(&mut self, index: usize, id: String, value: Value, progress: &mut Progress) {
         let declared = self.def.steps[index].output.as_ref().map(|output| output.ty);
         match declared {
             Some(expected) if !expected.accepts(&value) => {
@@ -852,6 +852,7 @@ impl Invocation {
         now: u64,
     ) -> Progress {
         let mut progress = Progress::default();
+        let mut ready = Vec::new();
         loop {
             if self.outcome.is_some() {
                 break;
@@ -869,14 +870,13 @@ impl Invocation {
             if self.outcome.is_some() {
                 break;
             }
-            let ready: Vec<usize> = (0..self.statuses.len())
-                .filter(|&index| self.is_ready(index))
-                .collect();
+            ready.clear();
+            ready.extend((0..self.statuses.len()).filter(|&index| self.is_ready(index)));
             if ready.is_empty() {
                 break;
             }
             let mut progressed = false;
-            for index in ready {
+            for &index in &ready {
                 // A successful return does not cut the wave short: every step
                 // that was ready together with the return step is still handed
                 // to the host. Only a failure, a cancellation or a budget stop
@@ -956,6 +956,9 @@ fn resolve_value(
 ) -> Result<Value, String> {
     match value {
         Value::Object(map) => {
+            if map.is_empty() {
+                return Ok(Value::Object(Map::new()));
+            }
             let Some((key, inner)) = map.iter().find(|(key, _)| key.starts_with('$')) else {
                 let mut out = Map::new();
                 for (key, value) in map {
@@ -999,6 +1002,9 @@ fn resolve_value(
             }
         }
         Value::Array(items) => {
+            if items.is_empty() {
+                return Ok(Value::Array(Vec::new()));
+            }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 out.push(resolve_value(item, params, statuses, plan, keep_set)?);
@@ -1040,33 +1046,51 @@ fn compare(op: CmpOp, left: &Value, right: &Value) -> Result<bool, String> {
 
 /// Bind the caller's arguments to the declared parameters.
 fn bind_args(def: &MacroDef, args: Value) -> Result<Map<String, Value>, ArgError> {
-    let given = match args {
+    let mut given = match args {
         Value::Object(map) => map,
         Value::Null => Map::new(),
         _ => return Err(ArgError::NotAnObject),
     };
-    let mut out = Map::new();
-    let mut given = given;
+    if def.params.is_empty() {
+        return match given.keys().next() {
+            Some(unknown) => Err(ArgError::UnknownParam(unknown.clone())),
+            None => Ok(given),
+        };
+    }
+    let mut matched = 0usize;
     for param in &def.params {
-        let value = match given.remove(&param.name) {
+        match given.get(&param.name) {
             Some(value) => {
-                if !param.ty.accepts(&value) {
+                if !param.ty.accepts(value) {
                     return Err(ArgError::Type {
                         param: param.name.clone(),
                         declared: param.ty,
                     });
                 }
-                value
+                matched += 1;
             }
             None if param.required => return Err(ArgError::Missing(param.name.clone())),
-            None => param.default.clone().unwrap_or(Value::Null),
-        };
-        out.insert(param.name.clone(), value);
+            None => {}
+        }
     }
-    match given.keys().next() {
-        Some(unknown) => Err(ArgError::UnknownParam(unknown.clone())),
-        None => Ok(out),
+    if matched != given.len() {
+        let unknown = given
+            .keys()
+            .find(|k| !def.params.iter().any(|param| &param.name == *k))
+            .expect("matched < given.len() implies at least one unknown key");
+        return Err(ArgError::UnknownParam(unknown.clone()));
     }
+    if matched < def.params.len() {
+        for param in &def.params {
+            if !given.contains_key(&param.name) {
+                given.insert(
+                    param.name.clone(),
+                    param.default.clone().unwrap_or(Value::Null),
+                );
+            }
+        }
+    }
+    Ok(given)
 }
 
 /// The registry, the grants and the invocations of one kernel.
@@ -1325,7 +1349,12 @@ impl MacroRunner {
         }
         let mut recorded = Progress::default();
         match result {
-            Ok(value) => invocation.record_done(index, value, &mut recorded),
+            Ok(value) => invocation.record_done(
+                index,
+                invocation.plan.steps[index].id.clone(),
+                value,
+                &mut recorded,
+            ),
             Err(error) => {
                 invocation.statuses[index] = StepStatus::Failed(StepFailure::Host(error));
                 recorded.finished.push(invocation.plan.steps[index].id.clone());
@@ -1445,5 +1474,75 @@ impl MacroRunner {
         let mut ids: Vec<InvocationId> = self.invocations.keys().copied().collect();
         ids.sort();
         ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::config::Ring;
+    use crate::macros::def::{
+        DataScope, EffectScope, MacroBudget, MacroLifetime, ParamSpec, ReturnStep, RightsSpec, Step,
+        ValueTemplate, ValueType,
+    };
+
+    #[test]
+    fn bind_args_preserves_error_precedence_and_defaults_in_place() {
+        let def = MacroDef {
+            id: "m".to_owned(),
+            version: 1,
+            name: "m".to_owned(),
+            description: String::new(),
+            owner: "host".to_owned(),
+            ring: Ring::Supervisor,
+            params: vec![
+                ParamSpec {
+                    name: "req".to_owned(),
+                    ty: ValueType::Int,
+                    required: true,
+                    default: None,
+                    description: String::new(),
+                },
+                ParamSpec {
+                    name: "opt".to_owned(),
+                    ty: ValueType::Text,
+                    required: false,
+                    default: Some(Value::String("fallback".to_owned())),
+                    description: String::new(),
+                },
+            ],
+            returns: ValueType::Text,
+            required_rights: RightsSpec::default(),
+            steps: vec![Step {
+                id: "s".to_owned(),
+                after: Vec::new(),
+                output: None,
+                rights: RightsSpec::default(),
+                body: StepBody::Return(ReturnStep {
+                    value: ValueTemplate::new(serde_json::json!("ok")),
+                }),
+            }],
+            effects: EffectScope::default(),
+            data_scope: DataScope::default(),
+            lifetime: MacroLifetime::default(),
+            budget: MacroBudget {
+                max_steps: 4,
+                ..MacroBudget::default()
+            },
+        };
+        assert_eq!(
+            bind_args(&def, serde_json::json!({"req": "bad", "extra": 1})),
+            Err(ArgError::Type {
+                param: "req".to_owned(),
+                declared: ValueType::Int,
+            })
+        );
+        assert_eq!(
+            bind_args(&def, serde_json::json!({"req": 7, "extra": 1})),
+            Err(ArgError::UnknownParam("extra".to_owned()))
+        );
+        let bound = bind_args(&def, serde_json::json!({"req": 7})).unwrap();
+        assert_eq!(bound.get("req"), Some(&serde_json::json!(7)));
+        assert_eq!(bound.get("opt"), Some(&serde_json::json!("fallback")));
     }
 }

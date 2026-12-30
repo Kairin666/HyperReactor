@@ -30,7 +30,7 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -1163,16 +1163,125 @@ pub(super) fn refresh_selector(host: &mut Host, handle: Handle) -> bool {
     }
 }
 
-pub(super) fn refresh_all(host: &mut Host, now: u64) {
-    let handles: Vec<Handle> = host.macro_bindings.keys().copied().collect();
-    for handle in handles {
-        let _ = refresh_symbols(host, handle, now);
-    }
-    let selectors: Vec<Handle> = host
-        .live_handles()
+fn trigger_has_usable_macro_local(
+    host: &Host,
+    handle: Handle,
+    config: &crate::contract::TriggerConfig,
+) -> bool {
+    let holder = Principal::Trigger(handle);
+    let allowlist = &config.output.macros;
+    host.macro_runner()
+        .grants()
+        .list_all(holder)
         .into_iter()
-        .filter(|handle| host.kernel().macro_selector(*handle))
-        .collect();
+        .filter(|grant| grant.level == Level::Use)
+        .any(|grant| {
+            let allowed =
+                allowlist.is_empty() || allowlist.iter().any(|name| name == &grant.macro_id);
+            allowed
+                && host
+                    .macro_runner()
+                    .get(&grant.macro_id, grant.version)
+                    .is_some_and(|entry| !entry.is_retired() && !entry.is_approval_revoked())
+        })
+}
+
+fn core_allowed_matches(
+    host: &Host,
+    handle: Handle,
+    ring: crate::Ring,
+    config: &crate::contract::TriggerConfig,
+    existing: &BTreeSet<String>,
+) -> bool {
+    let base = crate::host::assembly::BASE_CORE_TOOLS;
+    let enabled = host.enabled_core_tools();
+    let has_view = host.kernel().permits(handle, Rights::VIEW) && config.view.enabled;
+    let has_macro = enabled.contains("macro") && trigger_has_usable_macro_local(host, handle, config);
+    let has_any = host.tool_handle("any").is_some();
+    let has_track = host.tool_handle("track").is_some();
+    let has_program = !host.programs().is_empty();
+    let is_reactor = ring == crate::Ring::Reactor;
+
+    for &name in base {
+        if name == "view" && !has_view {
+            continue;
+        }
+        if !existing.contains(name) {
+            return false;
+        }
+    }
+    for name in enabled {
+        let s = name.as_str();
+        if (is_reactor && (s == "define" || s == "trace")) || (s == "macro" && !has_macro) {
+            continue;
+        }
+        if !existing.contains(s) {
+            return false;
+        }
+    }
+    if has_any && !existing.contains("any") {
+        return false;
+    }
+    if has_track && !existing.contains("track") {
+        return false;
+    }
+    if has_program && !existing.contains("program") {
+        return false;
+    }
+    for name in existing {
+        let s = name.as_str();
+        if is_reactor && (s == "define" || s == "trace") {
+            return false;
+        }
+        if s == "view" {
+            if !has_view {
+                return false;
+            }
+            continue;
+        }
+        if s == "macro" {
+            if !has_macro {
+                return false;
+            }
+            continue;
+        }
+        let known = base.contains(&s)
+            || enabled.contains(s)
+            || (has_any && s == "any")
+            || (has_track && s == "track")
+            || (has_program && s == "program");
+        if !known {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn refresh_all(host: &mut Host, now: u64) {
+    if !host.macro_bindings.is_empty() {
+        let handles: Vec<Handle> = host.macro_bindings.keys().copied().collect();
+        for handle in handles {
+            let _ = refresh_symbols(host, handle, now);
+        }
+    }
+    let selectors: Vec<Handle> = {
+        let kernel = host.kernel();
+        kernel
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                (slot.state != crate::State::Vacant && slot.config.is_some()).then(|| {
+                    let handle = Handle {
+                        kernel: kernel.id,
+                        slot: index,
+                        generation: slot.generation,
+                    };
+                    kernel.macro_selector(handle).then_some(handle)
+                })?
+            })
+            .collect()
+    };
     for handle in selectors {
         let _ = refresh_selector(host, handle);
     }
@@ -1185,18 +1294,38 @@ pub(super) fn refresh_all(host: &mut Host, now: u64) {
 /// is assembled (the same call points as the symbol menu refresh) so a grant,
 /// its revocation or a retired version changes the very next menu.
 fn refresh_core_menus(host: &mut Host) {
-    let handles = host.live_handles();
-    for handle in handles {
-        let Some(ring) = host.kernel().ring(handle) else {
-            continue;
-        };
-        let Some(config) = host.kernel().config(handle).cloned() else {
-            continue;
-        };
-        if !crate::host::assembly::is_model(&config) {
-            continue;
+    let dirty: Vec<(Handle, crate::Ring, crate::inference::Protocol)> = {
+        let kernel = host.kernel();
+        let mut updates = Vec::new();
+        for (index, slot) in kernel.slots.iter().enumerate() {
+            if slot.state == crate::State::Vacant {
+                continue;
+            }
+            let Some(config) = slot.config.as_deref() else {
+                continue;
+            };
+            if !crate::host::assembly::is_model(config) {
+                continue;
+            }
+            let handle = Handle {
+                kernel: kernel.id,
+                slot: index,
+                generation: slot.generation,
+            };
+            let protocol = crate::host::assembly::protocol_of(config);
+            let existing = slot.recipe.as_ref().and_then(|r| r.core_allowed.as_deref());
+            let unchanged = match existing {
+                Some(set) if protocol != crate::inference::Protocol::Functions => set.is_empty(),
+                Some(set) => core_allowed_matches(host, handle, slot.ring, config, set),
+                None => false,
+            };
+            if !unchanged {
+                updates.push((handle, slot.ring, protocol));
+            }
         }
-        let protocol = crate::host::assembly::protocol_of(&config);
+        updates
+    };
+    for (handle, ring, protocol) in dirty {
         let allowed = crate::host::assembly::allowed_core_names(host, handle, ring, protocol);
         let _ = host
             .kernel_mut()

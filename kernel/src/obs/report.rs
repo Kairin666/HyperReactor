@@ -18,7 +18,8 @@ use crate::{
     security::Rule,
     timing::{BucketKey, ImageLoad, ImageTier, LatencyConfig},
 };
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
+use serde::de::value::{Error as DeValueError, StrDeserializer};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -568,9 +569,6 @@ impl LatencyReport {
     /// Analyze one snapshot. The result does not depend on the order of
     /// `events`: they are read by host time, then by bus sequence.
     pub fn from_events(events: &[ObsEvent]) -> Self {
-        let mut order: Vec<usize> = (0..events.len()).collect();
-        order.sort_by_key(|&index| (events[index].at_us, events[index].seq));
-
         let mut rounds: HashMap<u64, RoundBuilder> = HashMap::new();
         let mut round_order: Vec<u64> = Vec::new();
         let mut unassigned_effects: Vec<EffectReport> = Vec::new();
@@ -586,8 +584,7 @@ impl LatencyReport {
         let mut first_at_us: Option<u64> = None;
         let mut last_at_us: Option<u64> = None;
 
-        for &index in &order {
-            let event = &events[index];
+        let mut observe_event = |event: &ObsEvent| {
             first_at_us = Some(first_at_us.map_or(event.at_us, |first| first.min(event.at_us)));
             last_at_us = Some(last_at_us.map_or(event.at_us, |last| last.max(event.at_us)));
             drops.observe(event);
@@ -643,7 +640,7 @@ impl LatencyReport {
                         .1
                         .saturating_add(waited_us(&event.data).unwrap_or(0));
                 }
-                continue;
+                return;
             };
 
             let builder = rounds.entry(id).or_insert_with(|| {
@@ -651,6 +648,21 @@ impl LatencyReport {
                 RoundBuilder::new(event.at_us, event.seq)
             });
             builder.observe(event);
+        };
+
+        let already_sorted = events
+            .windows(2)
+            .all(|w| (w[0].at_us, w[0].seq) <= (w[1].at_us, w[1].seq));
+        if already_sorted {
+            for event in events {
+                observe_event(event);
+            }
+        } else {
+            let mut order: Vec<usize> = (0..events.len()).collect();
+            order.sort_by_key(|&index| (events[index].at_us, events[index].seq));
+            for index in order {
+                observe_event(&events[index]);
+            }
         }
 
         // Derived macro effects belong to the direct parent round as a separate
@@ -987,12 +999,14 @@ impl RoundBuilder {
             self.provider = text(data, "provider");
         }
         if self.effort.is_none() {
-            self.effort = text(data, "effort")
-                .and_then(|name| serde_json::from_value::<Effort>(Value::String(name)).ok());
+            self.effort = data.get("effort").and_then(Value::as_str).and_then(|name| {
+                Effort::deserialize(StrDeserializer::<DeValueError>::new(name)).ok()
+            });
         }
         if self.protocol.is_none() {
-            self.protocol = text(data, "protocol")
-                .and_then(|name| serde_json::from_value::<Protocol>(Value::String(name)).ok());
+            self.protocol = data.get("protocol").and_then(Value::as_str).and_then(|name| {
+                Protocol::deserialize(StrDeserializer::<DeValueError>::new(name)).ok()
+            });
         }
         if self.image_load.is_none() {
             self.image_load = match (number(data, "images"), number(data, "pixels")) {
@@ -1442,9 +1456,12 @@ fn frame_drop_class(reason: Option<&str>) -> DropClass {
 /// A guard rule is read by name, so the class follows the rule and not the
 /// spelling of its id. Without a rule only the reason text is left.
 fn effect_reject_class(data: &Value) -> DropClass {
-    let rule = text(data, "rule_name").or_else(|| text(data, "rule"));
+    let rule = data
+        .get("rule_name")
+        .or_else(|| data.get("rule"))
+        .and_then(Value::as_str);
     if let Some(rule) = rule {
-        let stale = serde_json::from_value::<Rule>(Value::String(rule.clone()))
+        let stale = Rule::deserialize(StrDeserializer::<DeValueError>::new(rule))
             .ok()
             .is_some_and(|rule| rule == Rule::StaleScene)
             || rule == Rule::StaleScene.id();
@@ -1454,7 +1471,9 @@ fn effect_reject_class(data: &Value) -> DropClass {
             DropClass::GuardVeto
         };
     }
-    let reason = text(data, "reason")
+    let reason = data
+        .get("reason")
+        .and_then(Value::as_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
     if mentions_age(&reason) {

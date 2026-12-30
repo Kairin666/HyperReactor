@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
 
-use super::field::FieldPath;
+use super::field::{FieldPath, Segment};
 
 /// Program id of the in-process Kernel Program (same value as `entries::KERNEL_ID`).
 pub const KERNEL_PROGRAM_ID: u64 = crate::entries::KERNEL_ID;
@@ -261,7 +261,7 @@ impl TriggerConfig {
 
     /// Rebuild the tree from JSON. Unknown fields are rejected.
     pub fn from_value(value: &Value) -> Result<Self, serde_json::Error> {
-        serde_json::from_value(value.clone())
+        Self::deserialize(value)
     }
 
     /// Value of one leaf addressed by a concrete path.
@@ -289,10 +289,13 @@ impl TriggerConfig {
     /// The element a delta appends to a list of objects, as JSON. Optional
     /// objects inside it stay absent.
     pub fn default_list_element(path: &FieldPath) -> Option<Value> {
-        let element = match path.to_string().as_str() {
-            "input.blocks" => serde_json::to_value(BlockSpec::default()),
-            "capture.feeds" => serde_json::to_value(FeedSpec::default()),
-            "validity.guards" => serde_json::to_value(GuardSpec::default()),
+        let element = match path.segments() {
+            [Segment::Name(root), Segment::Name(leaf)] => match (root.as_str(), leaf.as_str()) {
+                ("input", "blocks") => serde_json::to_value(BlockSpec::default()),
+                ("capture", "feeds") => serde_json::to_value(FeedSpec::default()),
+                ("validity", "guards") => serde_json::to_value(GuardSpec::default()),
+                _ => return None,
+            },
             _ => return None,
         };
         element.ok()

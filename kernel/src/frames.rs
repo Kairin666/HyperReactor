@@ -67,7 +67,6 @@ impl Frame {
             // A reader that already resolved a wider ROI can pass an
             // attenuated sub-ROI on (W7.5). Only shrinking is possible: rows
             // checks the new rectangle against this frame's bounds.
-            let rows = self.rows(region).ok_or(io::ErrorKind::InvalidInput)?;
             let (w, h) = region.dimensions();
             let stride = w as usize * 4;
             let len = stride * h as usize;

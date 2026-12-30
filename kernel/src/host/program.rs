@@ -113,10 +113,93 @@ pub enum ProgramRequest {
 }
 
 // Keep the public ProgramRequest enum compatible with exhaustive matches.
-// A change sample is available only on this in-process channel.
+// A change sample and vision candidate publications are available only on this in-process channel.
 enum WorkerRequest {
     Program(ProgramRequest),
     ChangeFrame { call: u64 },
+    PublishCandidates { call: u64, observation: VisionObservation },
+}
+
+/// Coordinate space carried by [`VisionCandidate`] detections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VisionSpace {
+    /// Viewport CSS pixels (matching [`crate::adapter::Candidate`]).
+    #[default]
+    Css,
+    /// Frame / desktop physical pixels, converted via the host's live DPR.
+    Physical,
+}
+
+/// One detected target reported by a trusted vision/OCR program from a frame
+/// it inspected. The host overwrites `generation`, `namespace`, `origin`, and
+/// `issuer` from its own live scene and calling Trigger.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisionCandidate {
+    pub object_id: u64,
+    pub kind: String,
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub selected: bool,
+}
+
+impl VisionCandidate {
+    /// Construct one detection from an axis-aligned rectangle.
+    pub fn from_roi(
+        object_id: u64,
+        kind: impl Into<String>,
+        label: impl Into<String>,
+        bounds: Roi,
+        selected: bool,
+    ) -> Option<Self> {
+        let (x, y) = bounds.desktop(0, 0)?;
+        let (w, h) = bounds.dimensions();
+        Some(Self {
+            object_id,
+            kind: kind.into(),
+            label: label.into(),
+            x,
+            y,
+            w,
+            h,
+            selected,
+        })
+    }
+}
+
+/// One batch of object detections produced by a trusted in-process vision or
+/// OCR program against a granted [`StoredFrame`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisionObservation {
+    /// `StoredFrame::captured_us` of the frame inspected by the program.
+    pub captured_us: u64,
+    /// `StoredFrame::scene` (host scene epoch) of that frame.
+    pub scene: u64,
+    /// Optional analyzed physical region; must stay inside the Trigger's
+    /// declared capture feeds and current viewport.
+    pub roi: Option<Roi>,
+    /// Coordinate space of `items`.
+    pub space: VisionSpace,
+    pub items: Vec<VisionCandidate>,
+}
+
+impl VisionObservation {
+    /// Stamp capture metadata directly from the [`StoredFrame`] inspected.
+    pub fn for_frame(
+        frame: &StoredFrame,
+        space: VisionSpace,
+        items: Vec<VisionCandidate>,
+    ) -> Self {
+        Self {
+            captured_us: frame.captured_us,
+            scene: frame.scene,
+            roi: Some(frame.geometry),
+            space,
+            items,
+        }
+    }
 }
 
 /// What the host sends back to a program thread.
@@ -137,6 +220,8 @@ pub enum ProgramResponse {
     /// The latest frame, if the host has one.
     Frame { call: u64, frame: Option<Arc<StoredFrame>>, generation: Option<u64> },
     Tiles { call: u64, tiles: Option<Vec<Arc<StoredFrame>>> },
+    /// Candidate publishing succeeded (`Ok(version)`) or was refused (`Err`).
+    PublishCandidates { call: u64, result: Result<u64, String> },
     /// The round was cancelled; a blocked program must return.
     Cancelled,
 }
@@ -559,6 +644,26 @@ impl ProgramCtx {
         }).ok().flatten()
     }
 
+    /// Publish candidate detections computed from a granted frame into the
+    /// host's live candidate snapshot as `CandidateOrigin::VisionProgram`.
+    /// Requires live `VIEW`, a matching live scene epoch, fresh capture time
+    /// within the configured/declared age bound, and spatial containment
+    /// inside the Trigger's declared capture region.
+    pub fn publish_candidates(
+        &mut self,
+        observation: VisionObservation,
+    ) -> Result<u64, ProgramError> {
+        let call = self.next_ticket();
+        self.send_worker(WorkerRequest::PublishCandidates { call, observation })?;
+        match self.wait_for(call, |response| match response {
+            ProgramResponse::PublishCandidates { call: id, result } if id == call => Some(result),
+            _ => None,
+        })? {
+            Ok(version) => Ok(version),
+            Err(reason) => Err(ProgramError::Refused(reason)),
+        }
+    }
+
     /// Submit one effect and return its ticket. The round stays in flight,
     /// sharing its configured output limit across all accepted effects.
     pub fn submit(&mut self, action: Action) -> Result<Ticket, ProgramError> {
@@ -743,7 +848,8 @@ fn response_matches(response: &ProgramResponse, call: u64) -> bool {
         | ProgramResponse::CallReturned { call: id, .. }
         | ProgramResponse::CallFailed { call: id, .. }
         | ProgramResponse::Tiles { call: id, .. }
-        | ProgramResponse::Frame { call: id, .. } => *id == call,
+        | ProgramResponse::Frame { call: id, .. }
+        | ProgramResponse::PublishCandidates { call: id, .. } => *id == call,
         ProgramResponse::Cancelled => false,
     }
 }
@@ -1193,7 +1299,7 @@ impl Host {
                 .is_none_or(|generation| generation == self.scene.generation)
     }
 
-    fn program_evidence_live(&self, id: super::RoundId, turn: &crate::Turn, now: u64) -> bool {
+    pub(crate) fn program_evidence_live(&self, id: super::RoundId, turn: &crate::Turn, now: u64) -> bool {
         self.turn_frame_evidence_live(turn, now) && !self.change_sample_moved(id)
     }
 }
@@ -1207,7 +1313,7 @@ const STALE_FRAME_EVIDENCE: &str = "stale_frame_evidence";
 /// windows and the Trigger validity can only tighten the contract default:
 /// an undeclared age is the contract's default latest window (1000 ms), never
 /// "unbounded". The same bound feeds the evidence deadline.
-fn latest_frame_max_age_ms(config: Option<&crate::contract::TriggerConfig>) -> u64 {
+pub(crate) fn latest_frame_max_age_ms(config: Option<&crate::contract::TriggerConfig>) -> u64 {
     let mut declared: Option<u64> = None;
     if let Some(config) = config {
         for feed in &config.capture.feeds {
@@ -1550,17 +1656,18 @@ impl InProcRunner {
 
     /// Settle the host built-ins whose kernel stream reached a terminal state.
     fn settle_host(&mut self, host: &mut Host, now: u64) {
-        let pending = std::mem::take(&mut self.host_running);
-        for running in pending {
-            let status = host.kernel().status(running.stream, 1);
+        let mut idx = 0;
+        while idx < self.host_running.len() {
+            let status = host.kernel().status(self.host_running[idx].stream, 1);
             let terminal = matches!(
                 status,
                 Some(status) if !matches!(status, Status::Waiting | Status::Running)
             );
             if !terminal {
-                self.host_running.push(running);
+                idx += 1;
                 continue;
             }
+            let running = self.host_running.remove(idx);
             let status = status.expect("checked above");
             host.settle_tool_stream(running.stream, status, now);
             // A guard can refuse an any/track or builtin call before
@@ -1831,7 +1938,7 @@ impl InProcRunner {
             // when a panic or queued cancellation prevented this message.
             let _ = ctx.tx.send(WorkerRequest::Program(ProgramRequest::Finish {
                 renew: ctx.renew,
-                reply: ctx.reply.clone(),
+                reply: ctx.reply.take(),
                 error,
             }));
         };
@@ -1924,6 +2031,27 @@ impl InProcRunner {
                     .and_then(|turn| host.program_change_frame(running.round, turn, now));
                 let generation = running.turn.as_ref().and_then(|turn| turn.evidence_generation());
                 let _ = running.tx.send(ProgramResponse::Frame { call, frame, generation });
+                return;
+            }
+            WorkerRequest::PublishCandidates { call, observation } => {
+                let result = if !accepting {
+                    Err("the program round is cancelled".to_owned())
+                } else {
+                    match running.turn.as_ref() {
+                        Some(turn) if host.kernel().can_execute(turn) => host
+                            .publish_program_candidates(
+                                running.source,
+                                running.round,
+                                turn,
+                                observation,
+                                now,
+                            ),
+                        _ => Err("the round cannot execute".to_owned()),
+                    }
+                };
+                let _ = running
+                    .tx
+                    .send(ProgramResponse::PublishCandidates { call, result });
                 return;
             }
         };

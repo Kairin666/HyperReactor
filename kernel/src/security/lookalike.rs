@@ -125,7 +125,12 @@ fn is_deceptive_prefix(word: &str) -> bool {
 
 fn registrable_index(labels: &[&str]) -> usize {
     let n = labels.len();
-    if n >= 3 && SECOND_LEVEL_SUFFIXES.contains(&labels[n - 2..].join(".").as_str()) {
+    if n >= 3
+        && SECOND_LEVEL_SUFFIXES
+            .iter()
+            .filter_map(|suffix| suffix.split_once('.'))
+            .any(|(a, b)| labels[n - 2] == a && labels[n - 1] == b)
+    {
         n - 3
     } else {
         n.saturating_sub(2)
@@ -168,23 +173,21 @@ fn canonical(token: &str) -> String {
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<u8> = a.bytes().collect();
-    let b: Vec<u8> = b.bytes().collect();
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, &x) in a.iter().enumerate() {
-        let mut current = Vec::with_capacity(b.len() + 1);
-        current.push(i + 1);
+        let mut diag = row[0];
+        row[0] = i + 1;
         for (j, &y) in b.iter().enumerate() {
-            let substitution = previous[j] + usize::from(x != y);
-            current.push(
-                (previous[j + 1] + 1)
-                    .min(current[j] + 1)
-                    .min(substitution),
-            );
+            let above = row[j + 1];
+            let substitution = diag + usize::from(x != y);
+            let next = (above + 1).min(row[j] + 1).min(substitution);
+            diag = above;
+            row[j + 1] = next;
         }
-        previous = current;
     }
-    previous[b.len()]
+    row[b.len()]
 }
 
 /// Returns the imitation `host` performs, if any. A host that is the protected
@@ -198,6 +201,9 @@ pub fn lookalike(host: &str, protected: &[String]) -> Option<Lookalike> {
             kind: LookalikeKind::Punycode,
             brand: "xn--".to_owned(),
         });
+    }
+    if protected.is_empty() {
+        return None;
     }
     let registrable = registrable_index(&labels);
     // Fold every hyphen token once, not once per protected domain.
@@ -235,7 +241,7 @@ pub fn lookalike(host: &str, protected: &[String]) -> Option<Lookalike> {
             {
                 return Some(Lookalike {
                     kind: LookalikeKind::ConcatenatedWord,
-                    brand: domain.clone(),
+                    brand: domain,
                 });
             }
         }
@@ -244,7 +250,7 @@ pub fn lookalike(host: &str, protected: &[String]) -> Option<Lookalike> {
                 if *index != registrable {
                     return Some(Lookalike {
                         kind: LookalikeKind::BrandLabel,
-                        brand: domain.clone(),
+                        brand: domain,
                     });
                 }
                 let deceptive = labels[*index]
@@ -253,7 +259,7 @@ pub fn lookalike(host: &str, protected: &[String]) -> Option<Lookalike> {
                 if deceptive {
                     return Some(Lookalike {
                         kind: LookalikeKind::DeceptiveToken,
-                        brand: domain.clone(),
+                        brand: domain,
                     });
                 }
             } else {
@@ -264,7 +270,7 @@ pub fn lookalike(host: &str, protected: &[String]) -> Option<Lookalike> {
                 if close {
                     return Some(Lookalike {
                         kind: LookalikeKind::Confusable,
-                        brand: domain.clone(),
+                        brand: domain,
                     });
                 }
             }
@@ -279,6 +285,9 @@ pub fn lookalike(host: &str, protected: &[String]) -> Option<Lookalike> {
 /// human instead of denying outright.
 #[must_use]
 pub fn brand_concat(host: &str, protected: &[String]) -> Option<Lookalike> {
+    if protected.is_empty() {
+        return None;
+    }
     let host = normalize_host(host);
     for domain in protected {
         let domain = normalize_host(domain);
@@ -298,7 +307,7 @@ pub fn brand_concat(host: &str, protected: &[String]) -> Option<Lookalike> {
             {
                 return Some(Lookalike {
                     kind: LookalikeKind::BrandSuffix,
-                    brand: domain.clone(),
+                    brand: domain,
                 });
             }
         }
@@ -371,5 +380,22 @@ mod tests {
         assert_eq!(canonical("rnicrosoft"), canonical("microsoft"));
         assert_eq!(canonical("app1e"), canonical("apple"));
         assert_ne!(canonical("phase"), canonical("chase"));
+    }
+
+    #[test]
+    fn empty_protected_and_second_level_suffixes_behave_as_expected() {
+        assert!(lookalike("example.com", &[]).is_none());
+        assert_eq!(lookalike("xn--p1ai", &[]).map(|l| l.kind), Some(LookalikeKind::Punycode));
+        assert!(brand_concat("paypalsecurity.com", &[]).is_none());
+
+        let uk_protected = vec!["paypal.co.uk".to_owned()];
+        assert!(lookalike("www.paypal.co.uk", &uk_protected).is_none());
+        assert_eq!(
+            lookalike("paypal.evil.co.uk", &uk_protected).map(|l| l.kind),
+            Some(LookalikeKind::BrandLabel)
+        );
+        assert_eq!(edit_distance("micorsoft", "microsoft"), 2);
+        assert_eq!(edit_distance("microsft", "microsoft"), 1);
+        assert_eq!(edit_distance("microsoft", "microsoft"), 0);
     }
 }

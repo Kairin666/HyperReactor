@@ -621,10 +621,12 @@ impl Runtime {
         let mut policy = LanePatch::default();
         let mut patch_target = None;
         let mut copy_from = None;
-        let mut native = cmd.trim().to_owned();
-        if let Some((head, body)) = cmd.split_once('{') {
-            let words: Vec<_> = head.split_whitespace().collect();
-            if words.len() != 2 || !matches!(words[0], "new" | "set" | "copy") {
+        let native = if let Some((head, body)) = cmd.split_once('{') {
+            let mut words = head.split_whitespace();
+            let (Some(verb), Some(arg), None) = (words.next(), words.next(), words.next()) else {
+                return None;
+            };
+            if !matches!(verb, "new" | "set" | "copy") {
                 return None;
             }
             let mut fields = serde_json::from_str::<Value>(&format!("{{{body}")).ok()?;
@@ -643,26 +645,30 @@ impl Runtime {
                 if !policy.valid() {
                     return None;
                 }
-                if words[0] == "set" {
+                if verb == "set" {
                     self.hr.prune();
-                    let target = self.hr.resolve(words[1]).ok()?;
+                    let target = self.hr.resolve(arg).ok()?;
                     if !self.hr.has(who, target, "policy") {
                         return None;
                     }
                     patch_target = Some(target);
                 }
             }
-            if words[0] == "copy" {
-                copy_from = Some(self.hr.resolve(words[1]).ok()?)
+            if verb == "copy" {
+                copy_from = Some(self.hr.resolve(arg).ok()?)
             }
-            native = if patch_target.is_some() && obj.is_empty() {
+            if patch_target.is_some() && obj.is_empty() {
                 "list".to_owned()
             } else {
-                format!("{} {} {fields}", words[0], words[1])
-            };
-        } else if let Some(key) = native.strip_prefix("copy ") {
-            copy_from = Some(self.hr.resolve(key.trim()).ok()?)
-        }
+                format!("{verb} {arg} {fields}")
+            }
+        } else {
+            let trimmed = cmd.trim();
+            if let Some(key) = trimmed.strip_prefix("copy ") {
+                copy_from = Some(self.hr.resolve(key.trim()).ok()?)
+            }
+            trimmed.to_owned()
+        };
         let mut value = self.hr.tg(&mut f.turn, &native, now).ok()?;
         if let Some(n) = native.trim().strip_prefix("get ")
             && let Some(l) = self.lanes.iter().find(|l| name(l.source) == n.trim())
@@ -950,8 +956,12 @@ impl Runtime {
         self.points.push(cp.clone());
         // Out-of-order replies may branch but never rewind the tip.
         let rewind = lane.spec.rewind_after.is_some_and(|n| lane.depth + 1 >= n);
-        let next = if rewind { lane.anchor.clone()? } else { cp };
-        let advanced = lane.spec.follow && id > lane.head && k.retarget_prompt(h, next);
+        let advanced = if lane.spec.follow && id > lane.head {
+            let next = if rewind { lane.anchor.clone()? } else { cp };
+            k.retarget_prompt(h, next)
+        } else {
+            false
+        };
         if advanced {
             lane.head = id;
             lane.depth = if rewind { 0 } else { lane.depth + 1 };
@@ -973,11 +983,20 @@ fn send(value: Value) {
 pub fn serve() {
     let start = Instant::now();
     let clock = || start.elapsed().as_micros() as u64;
-    let mut lines = io::stdin().lock().lines();
+    let mut stdin = io::stdin().lock();
+    let mut line = String::new();
     let mut runtime: Option<Runtime> = None;
-    'wire: while let Some(Ok(line)) = lines.next() {
-        let Ok(Packet { seq, id, command }) = serde_json::from_str(&line) else {
-            let Ok(raw) = serde_json::from_str::<Value>(&line) else {
+    'wire: loop {
+        line.clear();
+        let Ok(read) = stdin.read_line(&mut line) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        let line_str = line.trim_end_matches(['\r', '\n']);
+        let Ok(Packet { seq, id, command }) = serde_json::from_str(line_str) else {
+            let Ok(raw) = serde_json::from_str::<Value>(line_str) else {
                 break;
             };
             let Some(seq) = raw["seq"].as_u64() else {
@@ -1207,8 +1226,15 @@ pub fn serve() {
                 };
                 send(json!({"seq":seq,"click":pos,"text":text,"us":clock()-now}));
                 if state == Status::Running {
-                    let Some(Ok(line)) = lines.next() else { break };
-                    let Ok(ack) = serde_json::from_str::<Ack>(&line) else {
+                    line.clear();
+                    let Ok(read) = stdin.read_line(&mut line) else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    let Ok(ack) = serde_json::from_str::<Ack>(line.trim_end_matches(['\r', '\n']))
+                    else {
                         break;
                     };
                     if ack.seq != seq {

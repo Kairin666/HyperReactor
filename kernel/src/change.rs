@@ -187,8 +187,11 @@ impl ChangeDetector {
         let refreshed = match self.pending.as_ref() {
             None => true,
             Some(p) => {
-                let moved = diff_summary(&p.last_observed, frame, th, cursor);
-                moved.significant
+                if p.last_observed.pixels == frame.pixels {
+                    false
+                } else {
+                    diff_summary(&p.last_observed, frame, th, cursor).significant
+                }
             }
         };
         match self.pending.as_mut() {
@@ -239,44 +242,87 @@ impl ChangeDetector {
 struct DiffSummary { raw_changed: u32, significant: bool, boxes: Vec<ChangeBox> }
 
 fn diff_summary(a: &ChangeFrame, b: &ChangeFrame, th: NoiseThresholds, ignore: Option<ChangeBox>) -> DiffSummary {
-    let width = a.width as usize; let height = a.height as usize;
-    let across = (a.width + TILE_PX - 1) / TILE_PX;
-    let down = (a.height + TILE_PX - 1) / TILE_PX;
+    if a.pixels == b.pixels {
+        return DiffSummary { raw_changed: 0, significant: false, boxes: Vec::new() };
+    }
+    let width = a.width as usize;
+    let height = a.height as usize;
+    let across = a.width.div_ceil(TILE_PX);
+    let down = a.height.div_ceil(TILE_PX);
     let tiles = across as usize * down as usize;
-    let mut counts = vec![0u32; tiles];
-    let mut minmax: Vec<Option<(u32, u32, u32, u32)>> = vec![None; tiles];
-    let mut changed = 0u32; let mut raw = 0u32;
+    let mut counts: Vec<u32> = Vec::new();
+    let mut minmax: Vec<Option<(u32, u32, u32, u32)>> = Vec::new();
+    let mut changed = 0u32;
+    let mut raw = 0u32;
+    let row_bytes = width * 4;
+    let (rows_a, _) = a.pixels.as_chunks::<4>();
+    let (rows_b, _) = b.pixels.as_chunks::<4>();
+    let _ = row_bytes;
+
     for y in 0..height {
-        for x in 0..width {
-            if ignore.is_some_and(|m| m.contains(x as u32, y as u32)) { continue; }
-            let i = (y * width + x) * 4;
-            let dr = a.pixels[i].abs_diff(b.pixels[i]);
-            let dg = a.pixels[i + 1].abs_diff(b.pixels[i + 1]);
-            let db = a.pixels[i + 2].abs_diff(b.pixels[i + 2]);
-            let d = dr.max(dg).max(db);
-            if d == 0 { continue; }
-            raw += 1;
-            if d <= th.pixel_threshold { continue; }
-            changed += 1;
-            let tx = (x as u32) / TILE_PX; let ty = (y as u32) / TILE_PX;
-            let slot = (ty * across + tx) as usize;
-            counts[slot] = counts[slot].saturating_add(1);
-            let (ux, uy) = (x as u32, y as u32);
-            minmax[slot] = Some(match minmax[slot] {
-                None => (ux, uy, ux, uy),
-                Some((x0, y0, x1, y1)) => (x0.min(ux), y0.min(uy), x1.max(ux), y1.max(uy)),
-            });
+        let row_start = y * width;
+        let row_a = &rows_a[row_start..row_start + width];
+        let row_b = &rows_b[row_start..row_start + width];
+        if row_a == row_b {
+            continue;
+        }
+        let uy = y as u32;
+        let row_tile_base = ((uy / TILE_PX) * across) as usize;
+        let mut scan_span = |x_start: usize, x_end: usize| {
+            for (rel_x, (pa, pb)) in row_a[x_start..x_end].iter().zip(&row_b[x_start..x_end]).enumerate() {
+                if pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2] {
+                    continue;
+                }
+                let dr = pa[0].abs_diff(pb[0]);
+                let dg = pa[1].abs_diff(pb[1]);
+                let db = pa[2].abs_diff(pb[2]);
+                let d = dr.max(dg).max(db);
+                if d == 0 {
+                    continue;
+                }
+                raw += 1;
+                if d <= th.pixel_threshold {
+                    continue;
+                }
+                if counts.is_empty() {
+                    counts.resize(tiles, 0);
+                    minmax.resize(tiles, None);
+                }
+                changed += 1;
+                let ux = (x_start + rel_x) as u32;
+                let slot = row_tile_base + (ux / TILE_PX) as usize;
+                counts[slot] = counts[slot].saturating_add(1);
+                minmax[slot] = Some(match minmax[slot] {
+                    None => (ux, uy, ux, uy),
+                    Some((x0, y0, x1, y1)) => (x0.min(ux), y0.min(uy), x1.max(ux), y1.max(uy)),
+                });
+            }
+        };
+        if let Some(ig) = ignore.filter(|m| uy >= m.y && uy < m.bottom()) {
+            let x0 = ig.x.min(a.width) as usize;
+            let x1 = ig.right().min(a.width) as usize;
+            if x0 > 0 {
+                scan_span(0, x0);
+            }
+            if x1 < width {
+                scan_span(x1, width);
+            }
+        } else {
+            scan_span(0, width);
         }
     }
-    let dirty: Vec<bool> = counts.iter().map(|count| *count >= th.tile_min_pixels).collect();
-    if changed < th.min_changed_pixels || !dirty.iter().any(|d| *d) {
+
+    if counts.is_empty()
+        || changed < th.min_changed_pixels
+        || !counts.iter().any(|&c| c >= th.tile_min_pixels)
+    {
         return DiffSummary { raw_changed: raw, significant: false, boxes: Vec::new() };
     }
     // Connected dirty tiles (8-neighbour) -> one bounding box per hot component.
     let mut seen = vec![false; tiles];
     let mut boxes = Vec::new();
     for start in 0..tiles {
-        if !dirty[start] || seen[start] { continue; }
+        if counts[start] < th.tile_min_pixels || seen[start] { continue; }
         let mut stack = vec![start]; seen[start] = true; let mut merged: Option<ChangeBox> = None;
         while let Some(index) = stack.pop() {
             if let Some((x0, y0, x1, y1)) = minmax[index] {
@@ -289,7 +335,7 @@ fn diff_summary(a: &ChangeFrame, b: &ChangeFrame, th: NoiseThresholds, ignore: O
                 let nx = tx as i32 + dx; let ny = ty as i32 + dy;
                 if nx < 0 || ny < 0 || nx >= across as i32 || ny >= down as i32 { continue; }
                 let next = (ny as u32 * across + nx as u32) as usize;
-                if dirty[next] && !seen[next] { seen[next] = true; stack.push(next); }
+                if counts[next] >= th.tile_min_pixels && !seen[next] { seen[next] = true; stack.push(next); }
             }}
         }
         if let Some(merged) = merged { boxes.push(merged); }
@@ -521,5 +567,29 @@ mod tests {
         let st = thresholds(NoiseFilter::Standard); let sx = thresholds(NoiseFilter::Strict); let off = thresholds(NoiseFilter::Off);
         assert!(off.pixel_threshold < st.pixel_threshold && st.pixel_threshold < sx.pixel_threshold);
         assert!(off.min_changed_pixels < st.min_changed_pixels && st.min_changed_pixels < sx.min_changed_pixels);
+    }
+
+    #[test]
+    fn diff_summary_handles_identical_subthreshold_and_cursor_clipped_spans() {
+        let base = solid(48, 40, [30, 40, 50, 255], 1, 0, 1);
+        let th = thresholds(NoiseFilter::Standard);
+        let identical = diff_summary(&base, &base, th, None);
+        assert!(!identical.significant);
+        assert_eq!(identical.raw_changed, 0);
+        assert!(identical.boxes.is_empty());
+
+        // Sub-threshold noise only increments raw_changed without significance.
+        let noisy = paint(base.clone(), 4, 4, 8, 8, [35, 45, 55, 255]);
+        let sub = diff_summary(&base, &noisy, th, None);
+        assert!(!sub.significant);
+        assert_eq!(sub.raw_changed, 64);
+        assert!(sub.boxes.is_empty());
+
+        // Paint across the right edge of a cursor mask: left half masked, right half triggers.
+        let masked_area = ChangeBox::new(10, 10, 12, 12);
+        let split = paint(base.clone(), 16, 12, 12, 8, [220, 40, 50, 255]);
+        let got = diff_summary(&base, &split, th, Some(masked_area));
+        assert!(got.significant);
+        assert_eq!(got.boxes, vec![ChangeBox::new(22, 12, 6, 8)]);
     }
 }

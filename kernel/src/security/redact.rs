@@ -256,27 +256,54 @@ fn looks_random(text: &str) -> bool {
     }
     let bytes = text.as_bytes();
     let uuid = len == 36
-        && [8, 13, 18, 23].iter().all(|i| bytes[*i] == b'-')
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(i, b)| [8, 13, 18, 23].contains(&i) || b.is_ascii_hexdigit());
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes.iter().enumerate().all(|(i, b)| {
+            matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit()
+        });
     (upper && lower && digit)
         || (hex && len >= 32)
         || uuid
         || (!separator && digit && (upper || lower) && len >= 24 && distinct >= 10)
 }
 
+fn compact_key<'a>(input: &str, buf: &'a mut [u8; 24], strip_dot: bool) -> Option<&'a str> {
+    let mut len = 0usize;
+    for ch in input.chars() {
+        if matches!(ch, '_' | '-' | ' ') || (strip_dot && ch == '.') {
+            continue;
+        }
+        if ch.is_ascii() {
+            if len >= buf.len() {
+                return None;
+            }
+            buf[len] = (ch as u8).to_ascii_lowercase();
+            len += 1;
+        } else {
+            for lc in ch.to_lowercase() {
+                let need = lc.len_utf8();
+                if len + need > buf.len() {
+                    return None;
+                }
+                lc.encode_utf8(&mut buf[len..]);
+                len += need;
+            }
+        }
+    }
+    std::str::from_utf8(&buf[..len]).ok()
+}
+
 /// Query and fragment parameter names that carry a credential.
 fn is_credential_param(name: &str) -> bool {
     let decoded = percent_decode(name);
-    let name = decoded.to_ascii_lowercase();
-    let compact: String = name
-        .chars()
-        .filter(|c| !matches!(c, '_' | '-' | '.' | ' '))
-        .collect();
+    let mut buf = [0u8; 24];
+    let Some(compact) = compact_key(&decoded, &mut buf, true) else {
+        return false;
+    };
     matches!(
-        compact.as_str(),
+        compact,
         "key"
             | "apikey"
             | "token"
@@ -326,8 +353,11 @@ fn is_credential_param(name: &str) -> bool {
 }
 
 /// Decode `%XX` escapes, so that `access%5Ftoken` is read as `access_token`.
-fn percent_decode(text: &str) -> String {
+fn percent_decode(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Cow::Borrowed(text);
+    }
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
@@ -345,7 +375,7 @@ fn percent_decode(text: &str) -> String {
             at += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Redact every string, number and sensitive key in a JSON value, recursively.
@@ -397,18 +427,17 @@ pub fn redact_value_with(value: &mut Value, classes: &Redaction) {
 }
 
 fn is_password_marker(marker: &str) -> bool {
-    let marker = marker.to_ascii_lowercase();
-    matches!(
-        marker.as_str(),
-        "password" | "password_input" | "passwordinput" | "passwd"
-    )
+    marker.eq_ignore_ascii_case("password")
+        || marker.eq_ignore_ascii_case("password_input")
+        || marker.eq_ignore_ascii_case("passwordinput")
+        || marker.eq_ignore_ascii_case("passwd")
 }
 
 /// The placeholder for a JSON key that names a secret, whatever its value is.
 fn sensitive_key(key: &str) -> Option<&'static str> {
-    let key = key.trim().to_ascii_lowercase();
-    let compact: String = key.chars().filter(|c| !matches!(c, '_' | '-' | ' ')).collect();
-    let placeholder = match compact.as_str() {
+    let mut buf = [0u8; 24];
+    let compact = compact_key(key.trim(), &mut buf, false)?;
+    let placeholder = match compact {
         "password" | "passwd" | "pwd" | "密码" | "口令" | "登录密码" => PASSWORD,
         "secret" | "clientsecret" | "appsecret" | "credential" | "credentials" => SECRET,
         "token" | "accesstoken" | "refreshtoken" | "idtoken" | "authtoken" | "sessiontoken"
@@ -427,15 +456,28 @@ fn sensitive_key(key: &str) -> Option<&'static str> {
 }
 
 fn redact_number(number: &serde_json::Number, classes: &Redaction) -> Option<&'static str> {
-    let text = number.to_string();
-    if !text.bytes().all(|b| b.is_ascii_digit()) {
+    if !classes.id_cards && !classes.cards {
         return None;
     }
-    let digits: Vec<u8> = text.bytes().map(|b| b - b'0').collect();
-    if classes.id_cards && id_card_valid(&digits) {
+    let Some(mut n) = number.as_u64() else {
+        return None;
+    };
+    // Both 18-digit id cards and 13..=19-digit payment cards are at least 10^12.
+    if n < 1_000_000_000_000 {
+        return None;
+    }
+    let mut buf = [0u8; 20];
+    let mut start = buf.len();
+    while n > 0 {
+        start -= 1;
+        buf[start] = (n % 10) as u8;
+        n /= 10;
+    }
+    let digits = &buf[start..];
+    if classes.id_cards && id_card_valid(digits) {
         return Some(ID_CARD);
     }
-    if classes.cards && (13..=19).contains(&digits.len()) && luhn(&digits) {
+    if classes.cards && (13..=19).contains(&digits.len()) && luhn(digits) {
         return Some(CARD);
     }
     None
@@ -941,9 +983,11 @@ fn match_id_card(rest: &str, prev: Option<char>) -> Option<Found> {
     {
         return None;
     }
-    let digits: Vec<u8> = bytes[..17].iter().map(|b| b - b'0').collect();
-    let mut all = digits;
-    all.push(check);
+    let mut all = [0u8; 18];
+    for (dst, &byte) in all[..17].iter_mut().zip(&bytes[..17]) {
+        *dst = byte - b'0';
+    }
+    all[17] = check;
     if !id_card_valid(&all) {
         return None;
     }
@@ -974,20 +1018,22 @@ fn match_card(rest: &str, prev: Option<char>) -> Option<Found> {
         return None;
     }
     let bytes = rest.as_bytes();
-    let mut digits: Vec<u8> = Vec::with_capacity(19);
+    let mut digits = [0u8; 19];
+    let mut len = 0usize;
     let mut at = 0;
     let mut end = 0;
     while at < bytes.len() {
         let byte = bytes[at];
         if byte.is_ascii_digit() {
-            if digits.len() == 19 {
+            if len == 19 {
                 return None;
             }
-            digits.push(byte - b'0');
+            digits[len] = byte - b'0';
+            len += 1;
             at += 1;
             end = at;
         } else if (byte == b' ' || byte == b'-')
-            && !digits.is_empty()
+            && len > 0
             && bytes.get(at + 1).is_some_and(u8::is_ascii_digit)
         {
             at += 1;
@@ -995,7 +1041,7 @@ fn match_card(rest: &str, prev: Option<char>) -> Option<Found> {
             break;
         }
     }
-    if digits.len() < 13 {
+    if len < 13 {
         return None;
     }
     if rest[end..]
@@ -1005,7 +1051,7 @@ fn match_card(rest: &str, prev: Option<char>) -> Option<Found> {
     {
         return None;
     }
-    if !luhn(&digits) {
+    if !luhn(&digits[..len]) {
         return None;
     }
     Some(Found {

@@ -1001,6 +1001,9 @@ pub struct Host {
     /// Opt-in shadow validation of request_cache inside production assembly:
     /// a candidate is compared with the authoritative request and never sent.
     request_cache_shadow: assembly_cache::RequestCacheShadow,
+    /// Bounded host-local memoization of immutable CachePoint and tool-catalog
+    /// token/overhead scores for budget estimation.
+    budget_cache: assembly::BudgetEstimateCache,
     /// Trusted embedding staging bound to one Trigger incarnation and its
     /// current configuration version. Key = (kernel, slot, generation, version).
     staged: HashMap<(Handle, u64), assembly::PreparedInputs>,
@@ -1400,6 +1403,7 @@ impl Host {
             prepared: assembly::PreparedInputs::new(),
             suffix_cache: assembly::CommitSuffixCache::default(),
             request_cache_shadow: assembly_cache::RequestCacheShadow::default(),
+            budget_cache: assembly::BudgetEstimateCache::default(),
             staged: HashMap::new(),
             image_evidence: HashMap::new(),
             program_output: HashMap::new(),
@@ -5075,11 +5079,22 @@ impl Host {
             // consumes it: a round that starts in this pass was emitted for
             // that deadline, and pre-roll prepared its blocks for it.
             self.due.clear();
-            for handle in self.live_handles() {
-                if let Some(due) = self.harness.kernel().next_due_us(handle)
-                    .or_else(|| self.harness.kernel().pending_event_opportunity_us(handle))
-                {
-                    self.due.insert(handle, due);
+            {
+                let kernel = self.harness.kernel();
+                for (index, slot) in kernel.slots.iter().enumerate() {
+                    if slot.state != crate::State::Vacant && slot.config.is_some() {
+                        let handle = Handle {
+                            kernel: kernel.id,
+                            slot: index,
+                            generation: slot.generation,
+                        };
+                        if let Some(due) = kernel
+                            .next_due_us(handle)
+                            .or_else(|| kernel.pending_event_opportunity_us(handle))
+                        {
+                            self.due.insert(handle, due);
+                        }
+                    }
                 }
             }
             let model = self.model_configured();
@@ -5089,20 +5104,17 @@ impl Host {
             // refuse it once more, and a due instant it keeps offering is a
             // due instant it keeps refusing.
             let mut sources = Vec::new();
-            let waiting: Vec<Handle> = self
-                .deferred
-                .iter()
-                .filter(|wait| wait.at.is_none_or(|at| at > now))
-                .map(|wait| wait.handle)
-                .collect();
-            if let Ok(turns) = self
-                .harness
-                .ready_skipping(
-                    now,
-                    |handle| waiting.contains(&handle) || cold_handles.contains(&handle),
-                    |_handle| model,
-                )
-            {
+            let deferred = &self.deferred;
+            if let Ok(turns) = self.harness.ready_skipping(
+                now,
+                |handle| {
+                    deferred
+                        .iter()
+                        .any(|wait| wait.handle == handle && wait.at.is_none_or(|at| at > now))
+                        || cold_handles.contains(&handle)
+                },
+                |_handle| model,
+            ) {
                 self.drain_tick_events();
                 self.drain_event_notices();
                 for turn in turns {
@@ -5600,7 +5612,33 @@ impl Host {
     }
 
     fn has_startable_due_item_skipping(&self, now: u64, skipped: &[Handle]) -> bool {
-        !self.startable_due_handles(now, skipped).is_empty()
+        if self.estopped.is_some() {
+            return false;
+        }
+        let kernel = self.harness.kernel();
+        if now < kernel.clock {
+            return false;
+        }
+        let release_epoch = kernel.admission_release_epoch();
+        for (index, slot) in kernel.slots.iter().enumerate() {
+            let handle = Handle {
+                kernel: kernel.id,
+                slot: index,
+                generation: slot.generation,
+            };
+            if skipped.contains(&handle) {
+                continue;
+            }
+            if self.startable_now(slot, handle, now)
+                && !self
+                    .deferred
+                    .iter()
+                    .any(|wait| wait.handle == handle && self.wait_holds(wait, now, release_epoch))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Everything a step does after the scheduler produced its turns.
@@ -6365,15 +6403,60 @@ impl Host {
     /// enforces the bounded wait for an outstanding request.
     fn pump_candidates(&mut self, now: u64) {
         let cfg = self.config.tools.candidates;
+        let connected = !self.is_estopped() && !self.bridge.is_closed();
+        // Even when adapter DOM candidate polling is disabled (`!cfg.enabled`),
+        // a VisionProgram-published snapshot must still be withdrawn when tools
+        // disable, estop/disconnect happens, or its issuer loses `VIEW`.
         if !(cfg.enabled && self.config.tools.enabled) {
+            if let Some(snapshot) = self.tools.candidates()
+                && snapshot.origin == tools::CandidateOrigin::VisionProgram
+            {
+                let authorized = snapshot.issuer.is_some_and(|handle| {
+                    self.harness.kernel().permits(handle, snapshot.required)
+                });
+                if !self.config.tools.enabled
+                    || !connected
+                    || !authorized
+                    || !self.scene.observed
+                    || self.scene.viewport.is_none()
+                    || snapshot.scene.epoch != self.scene.epoch
+                {
+                    let reason = if !self.config.tools.enabled {
+                        "tools disabled"
+                    } else if !connected {
+                        "device disconnected"
+                    } else if !authorized {
+                        "vision candidate issuer lost view"
+                    } else {
+                        "scene unavailable"
+                    };
+                    self.withdraw_candidates(now, reason);
+                }
+            }
             return;
         }
         let interval_us = cfg.refresh_ms.saturating_mul(1_000);
         let timeout_us = cfg.timeout_ms.saturating_mul(1_000);
+        if let Some(snapshot) = self.tools.candidates()
+            && snapshot.origin == tools::CandidateOrigin::VisionProgram
+        {
+            let vision_ok = snapshot.issuer.is_some_and(|handle| {
+                self.harness.kernel().permits(handle, snapshot.required)
+            });
+            if !connected || !vision_ok {
+                self.withdraw_candidates(
+                    now,
+                    if connected {
+                        "vision candidate issuer lost view"
+                    } else {
+                        "device disconnected"
+                    },
+                );
+            }
+        }
         // The candidate feed is scoped to the any tool Trigger: it is the
         // producer whose VIEW/HID authorizes the listing. If those rights are
         // gone, or the device is gone/estopped, no snapshot may be reused.
-        let connected = !self.is_estopped() && !self.bridge.is_closed();
         let Some(access) = self.tool_feed_access(tools::ANY_SIGNAL, now).filter(|_| connected) else {
             let reason = if connected {
                 "candidate issuer lost view or hid"
@@ -6710,6 +6793,287 @@ impl Host {
         }
     }
 
+    /// Validate and atomically publish a candidate observation submitted by an
+    /// in-process trusted vision/OCR Program (`CandidateOrigin::VisionProgram`).
+    /// Host stamps `namespace`, `origin`, `issuer`, `epoch`, `revision`, `dpr`,
+    /// `viewport`, `generation`, and monotonic `request` so a Program can never
+    /// forge scene metadata or widen its Trigger's declared capture scope.
+    pub(crate) fn publish_program_candidates(
+        &mut self,
+        source: Handle,
+        round: RoundId,
+        turn: &crate::Turn,
+        observation: program::VisionObservation,
+        now: u64,
+    ) -> Result<u64, String> {
+        let fail = |host: &mut Self, code: &'static str, detail: String| -> Result<u64, String> {
+            host.reject_candidate(now, adapter::Ticket::new(0), code, detail.clone());
+            Err(detail)
+        };
+        if !self.config.tools.enabled {
+            return fail(self, "tools_disabled", "tools are disabled on this host".to_owned());
+        }
+        if turn.source() != source || !self.harness.kernel().permits(source, crate::Rights::VIEW) {
+            return fail(self, "unauthorized", "the vision program Trigger lacks view".to_owned());
+        }
+        if self.is_estopped() || self.bridge.is_closed() {
+            return fail(
+                self,
+                "device_unavailable",
+                "device is stopped or disconnected".to_owned(),
+            );
+        }
+        if turn.has_frame_evidence() && !self.program_evidence_live(round, turn, now) {
+            return fail(
+                self,
+                "stale_frame_evidence",
+                "the program's frame evidence expired or its scene moved".to_owned(),
+            );
+        }
+        if !self.scene.observed {
+            return fail(self, "scene_unobserved", "the scene has not been observed yet".to_owned());
+        }
+        let Some(viewport) = self.scene.viewport else {
+            return fail(self, "viewport_missing", "the current scene has no viewport".to_owned());
+        };
+        if !viewport.dpr.is_finite() || viewport.dpr < 1.0 {
+            return fail(
+                self,
+                "bad_geometry",
+                format!("scene dpr {} is not a finite number >= 1.0", viewport.dpr),
+            );
+        }
+        if observation.scene != self.scene.epoch {
+            return fail(
+                self,
+                "bad_epoch",
+                format!(
+                    "vision observation epoch {} does not match live scene epoch {}",
+                    observation.scene, self.scene.epoch
+                ),
+            );
+        }
+        if observation.captured_us == 0 {
+            return fail(
+                self,
+                "malformed",
+                "vision observation requires a non-zero captured_us".to_owned(),
+            );
+        }
+        let Some(age) = now.checked_sub(observation.captured_us) else {
+            return fail(
+                self,
+                "capture_in_future",
+                format!(
+                    "vision capture time {} is later than host now {now}",
+                    observation.captured_us
+                ),
+            );
+        };
+        let config = self
+            .rounds()
+            .get(round)
+            .and_then(|state| state.config.clone());
+        let trigger_limit_us = program::latest_frame_max_age_ms(config.as_deref()).saturating_mul(1_000);
+        let feed_limit_us = self.candidate_max_age_us();
+        if age > feed_limit_us || age >= trigger_limit_us {
+            return fail(
+                self,
+                "capture_expired",
+                format!(
+                    "vision candidate capture is {age} us old (feed limit {feed_limit_us} us, trigger limit {trigger_limit_us} us)"
+                ),
+            );
+        }
+        let feeds = config
+            .as_deref()
+            .map(|c| c.capture.feeds.as_slice())
+            .unwrap_or(&[]);
+        let has_unbounded = feeds.is_empty()
+            || feeds.iter().any(|feed| preroll::feed_geometry(feed).is_none());
+        let bounded_regions: Vec<crate::roi::Roi> = if has_unbounded {
+            Vec::new()
+        } else {
+            feeds.iter().filter_map(preroll::feed_geometry).collect()
+        };
+        let effective_phys_roi = match observation.roi {
+            Some(phys_roi) => {
+                if !has_unbounded && !bounded_regions.iter().any(|region| region.contains(phys_roi)) {
+                    return fail(
+                        self,
+                        "roi_outside_capture",
+                        "vision observation roi lies outside the Trigger's declared capture feeds"
+                            .to_owned(),
+                    );
+                }
+                Some(phys_roi)
+            }
+            None if !has_unbounded && bounded_regions.len() == 1 => Some(bounded_regions[0]),
+            None => None,
+        };
+        let css_roi = match effective_phys_roi {
+            Some(phys_roi) => match self.scene.css_rect(phys_roi) {
+                Some(rect) => Some(rect),
+                None => {
+                    return fail(
+                        self,
+                        "bad_geometry",
+                        "vision observation roi does not map to a valid CSS rectangle".to_owned(),
+                    );
+                }
+            },
+            None => None,
+        };
+        let adapter_viewport = adapter::Viewport {
+            w: viewport.w,
+            h: viewport.h,
+            dpr: viewport.dpr,
+        };
+        let mut items = Vec::with_capacity(observation.items.len());
+        for candidate in &observation.items {
+            let (phys_box, css_item) = match translate_vision_candidate(
+                candidate,
+                observation.space,
+                viewport.dpr,
+                self.scene.epoch,
+            ) {
+                Ok(pair) => pair,
+                Err(reason) => return fail(self, "bad_geometry", reason),
+            };
+            if !has_unbounded && !bounded_regions.iter().any(|region| region.contains(phys_box)) {
+                return fail(
+                    self,
+                    "roi_outside_capture",
+                    format!(
+                        "candidate {} lies outside the Trigger's declared capture feeds",
+                        candidate.object_id
+                    ),
+                );
+            }
+            items.push(css_item);
+        }
+        self.candidate_feed.request_seq = self.candidate_feed.request_seq.saturating_add(1);
+        let request = self.candidate_feed.request_seq;
+        let count = items.len();
+        let candidate_obs = tools::CandidateObservation {
+            items,
+            namespace: ADAPTER_CANDIDATE_NAMESPACE,
+            epoch: self.scene.epoch,
+            revision: self.scene.revision,
+            captured_us: observation.captured_us,
+            dpr: viewport.dpr,
+            viewport: adapter_viewport,
+            roi: css_roi,
+            request,
+            generation: self.scene.generation,
+            issuer: Some(source),
+            required: crate::Rights::VIEW,
+            origin: tools::CandidateOrigin::VisionProgram,
+        };
+        match self.tools.publish_candidates(&candidate_obs) {
+            Ok(version) => {
+                self.candidate_feed.stats.published += 1;
+                self.candidate_feed.stats.last_version = Some(version);
+                self.candidate_feed.stats.last_publish_us = Some(now);
+                self.candidate_feed.stats.last_captured_us = Some(observation.captured_us);
+                self.candidate_feed.stats.last_age_us = Some(age);
+                self.candidate_feed.stats.last_count = count;
+                self.candidate_feed.stats.last_epoch = Some(self.scene.epoch);
+                self.candidate_feed.stats.last_revision = Some(self.scene.revision);
+                self.candidate_feed.stats.last_dpr = Some(viewport.dpr);
+                self.candidate_feed.stats.last_roi = css_roi;
+                self.candidate_feed.stats.last_request = Some(request);
+                self.bus.emit(
+                    now,
+                    EventKind::Other("candidate.published".to_owned()),
+                    Some(source),
+                    Some(round.get()),
+                    json!({
+                        "request": request,
+                        "version": version,
+                        "count": count,
+                        "epoch": self.scene.epoch,
+                        "revision": self.scene.revision,
+                        "dpr": viewport.dpr,
+                        "captured_us": observation.captured_us,
+                        "age_us": age,
+                        "roi": css_roi.map(|r| json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height})),
+                        "origin": candidate_obs.origin.name(),
+                        "namespace": ADAPTER_CANDIDATE_NAMESPACE,
+                    }),
+                );
+                self.advance_any_lifecycle(now);
+                Ok(version)
+            }
+            Err(error) => {
+                let detail = error.detail();
+                self.reject_candidate(now, adapter::Ticket::new(0), error.code(), detail.clone());
+                Err(detail)
+            }
+        }
+    }
+}
+
+fn translate_vision_candidate(
+    candidate: &program::VisionCandidate,
+    space: program::VisionSpace,
+    dpr: f64,
+    epoch: u64,
+) -> Result<(crate::roi::Roi, adapter::Candidate), String> {
+    let (phys, css_x, css_y, css_w, css_h) = match space {
+        program::VisionSpace::Css => {
+            let (Some(px), Some(py), Some(pw), Some(ph)) = (
+                scene::scale_i32(candidate.x, dpr),
+                scene::scale_i32(candidate.y, dpr),
+                scene::scale(candidate.w, dpr),
+                scene::scale(candidate.h, dpr),
+            ) else {
+                return Err(format!(
+                    "candidate {} box does not scale to physical pixels",
+                    candidate.object_id
+                ));
+            };
+            let Some(phys) = crate::roi::Roi::new(px, py, pw, ph) else {
+                return Err(format!(
+                    "candidate {} has an invalid bounding box",
+                    candidate.object_id
+                ));
+            };
+            (phys, candidate.x, candidate.y, candidate.w, candidate.h)
+        }
+        program::VisionSpace::Physical => {
+            let Some(phys) = crate::roi::Roi::new(candidate.x, candidate.y, candidate.w, candidate.h) else {
+                return Err(format!(
+                    "candidate {} physical box has a zero dimension",
+                    candidate.object_id
+                ));
+            };
+            let Some(rect) = scene::css_rect_of(phys, dpr) else {
+                return Err(format!(
+                    "candidate {} physical box does not map to non-empty CSS pixels",
+                    candidate.object_id
+                ));
+            };
+            (phys, rect.x, rect.y, rect.width, rect.height)
+        }
+    };
+    Ok((
+        phys,
+        adapter::Candidate {
+            object_id: candidate.object_id,
+            kind: candidate.kind.clone(),
+            label: candidate.label.clone(),
+            x: css_x,
+            y: css_y,
+            w: css_w,
+            h: css_h,
+            selected: candidate.selected,
+            generation: epoch,
+        },
+    ))
+}
+
+impl Host {
     /// Hand a model round the capture blocks pre-roll prepared for it.
     ///
     /// Pre-roll keys a block by trigger, configuration version, deadline and

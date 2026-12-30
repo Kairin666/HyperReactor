@@ -175,21 +175,34 @@ impl Element {
 
     /// Lowercased text the dangerous-element keywords are searched in.
     pub fn searchable(&self) -> String {
-        let mut text = String::new();
+        let extra = if self.kind == ElementKind::Button {
+            self.value.as_deref().map_or(0, str::len)
+        } else {
+            0
+        };
+        let cap = self.label.as_deref().map_or(0, |s| s.len() + 5)
+            + self.name.as_deref().map_or(0, |s| s.len() + 5)
+            + self.role.as_deref().map_or(0, |s| s.len() + 5)
+            + extra;
+        let mut text = String::with_capacity(cap);
         for part in [self.label.as_deref(), self.name.as_deref(), self.role.as_deref()]
             .into_iter()
             .flatten()
         {
-            text.push_str(&split_camel_case(part));
+            push_camel_lower(&mut text, part);
             text.push(' ');
         }
         // For buttons the value is the caption; for inputs it is user content.
         if self.kind == ElementKind::Button
             && let Some(value) = &self.value
         {
-            text.push_str(value);
+            for c in value.chars() {
+                for lc in c.to_lowercase() {
+                    text.push(lc);
+                }
+            }
         }
-        text.to_lowercase()
+        text
     }
 
     /// A copy that is safe to log, archive or send to a model.
@@ -199,26 +212,41 @@ impl Element {
 
     /// A copy redacted under the given classes.
     pub fn redacted_with(&self, classes: &Redaction) -> Self {
-        let mut out = self.clone();
-        if out.is_password() && out.value.is_some() {
-            out.value = Some(PASSWORD.to_owned());
-        } else if let Some(value) = &out.value {
-            out.value = Some(redact_with(value, classes).into_owned());
+        let value = if self.is_password() && self.value.is_some() {
+            Some(PASSWORD.to_owned())
+        } else {
+            self.value
+                .as_deref()
+                .map(|value| redact_with(value, classes).into_owned())
+        };
+        Self {
+            object_id: self.object_id,
+            kind: self.kind,
+            label: self
+                .label
+                .as_deref()
+                .map(|label| redact_with(label, classes).into_owned()),
+            name: self
+                .name
+                .as_deref()
+                .map(|name| redact_with(name, classes).into_owned()),
+            role: self
+                .role
+                .as_deref()
+                .map(|role| redact_with(role, classes).into_owned()),
+            // A URL can carry credentials in its userinfo, query and path.
+            href: self
+                .href
+                .as_deref()
+                .map(|href| redact_url_with(href, classes).into_owned()),
+            download: self.download,
+            in_form: self.in_form,
+            form_action: self
+                .form_action
+                .as_deref()
+                .map(|action| redact_url_with(action, classes).into_owned()),
+            value,
         }
-        // A URL can carry credentials in its userinfo, query and path.
-        if let Some(href) = &out.href {
-            out.href = Some(redact_url_with(href, classes).into_owned());
-        }
-        if let Some(action) = &out.form_action {
-            out.form_action = Some(redact_url_with(action, classes).into_owned());
-        }
-        for text in [&mut out.label, &mut out.name, &mut out.role]
-            .into_iter()
-            .flatten()
-        {
-            *text = redact_with(text, classes).into_owned();
-        }
-        out
     }
 }
 
@@ -323,12 +351,16 @@ const NAMED_KEYS: &[&str] = &[
 ];
 
 fn is_named_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    if NAMED_KEYS.contains(&lower.as_str()) || lower.starts_with("numpad") {
+    if NAMED_KEYS.iter().any(|named| key.eq_ignore_ascii_case(named))
+        || key
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"numpad"))
+    {
         return true;
     }
-    lower.strip_prefix('f').is_some_and(|digits| {
-        !digits.is_empty() && digits.len() <= 2 && digits.chars().all(|c| c.is_ascii_digit())
+    key.strip_prefix(['f', 'F']).is_some_and(|digits| {
+        !digits.is_empty() && digits.len() <= 2 && digits.bytes().all(|b| b.is_ascii_digit())
     })
 }
 
@@ -337,32 +369,40 @@ pub fn parse_key(text: &str) -> KeySpec {
     if text.is_empty() {
         return KeySpec::default();
     }
-    let mut parts: Vec<&str> = text.split('+').collect();
-    let key = parts.pop().unwrap_or_default();
-    let mut spec = KeySpec::default();
-    let mut combo = !parts.is_empty();
-    for modifier in &parts {
-        match modifier.trim().to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => spec.ctrl = true,
-            "alt" | "option" => spec.alt = true,
-            "shift" => spec.shift = true,
-            "meta" | "cmd" | "command" | "win" | "super" => spec.meta = true,
-            // `+` and `C++` are typed text, not a combination.
-            _ => {
+    if let Some((mods, key)) = text.rsplit_once('+') {
+        let mut spec = KeySpec::default();
+        let mut combo = true;
+        for modifier in mods.split('+') {
+            let trimmed = modifier.trim();
+            if trimmed.eq_ignore_ascii_case("ctrl") || trimmed.eq_ignore_ascii_case("control") {
+                spec.ctrl = true;
+            } else if trimmed.eq_ignore_ascii_case("alt") || trimmed.eq_ignore_ascii_case("option")
+            {
+                spec.alt = true;
+            } else if trimmed.eq_ignore_ascii_case("shift") {
+                spec.shift = true;
+            } else if trimmed.eq_ignore_ascii_case("meta")
+                || trimmed.eq_ignore_ascii_case("cmd")
+                || trimmed.eq_ignore_ascii_case("command")
+                || trimmed.eq_ignore_ascii_case("win")
+                || trimmed.eq_ignore_ascii_case("super")
+            {
+                spec.meta = true;
+            } else {
+                // `+` and `C++` are typed text, not a combination.
                 combo = false;
                 break;
             }
         }
-    }
-    if combo {
-        spec.key = key.to_owned();
-        spec
-    } else {
-        KeySpec {
-            key: text.to_owned(),
-            typed: !is_named_key(text),
-            ..KeySpec::default()
+        if combo {
+            spec.key = key.to_owned();
+            return spec;
         }
+    }
+    KeySpec {
+        key: text.to_owned(),
+        typed: !is_named_key(text),
+        ..KeySpec::default()
     }
 }
 
@@ -512,21 +552,33 @@ impl EffectRequest {
 
     /// A copy redacted under the given classes.
     pub fn redacted_with(&self, classes: &Redaction) -> Self {
-        let mut out = self.clone();
-        let password = out.target.as_ref().is_some_and(Element::is_password);
-        if let Some(text) = &out.text {
-            out.text = Some(if password {
-                redact_field(ElementKind::PasswordInput, text).into_owned()
-            } else {
-                redact_with(text, classes).into_owned()
-            });
+        let password = self.target.as_ref().is_some_and(Element::is_password);
+        Self {
+            op: self.op,
+            at: self.at,
+            from: self.from,
+            object_id: self.object_id,
+            text: self.text.as_deref().map(|text| {
+                if password {
+                    redact_field(ElementKind::PasswordInput, text).into_owned()
+                } else {
+                    redact_with(text, classes).into_owned()
+                }
+            }),
+            button: self.button,
+            hold_ms: self.hold_ms,
+            count: self.count,
+            destination: self
+                .destination
+                .as_deref()
+                .map(|destination| redact_url_with(destination, classes).into_owned()),
+            epoch: self.epoch,
+            revision: self.revision,
+            scene_url: self.scene_url.clone(),
+            target: self.target.as_ref().map(|t| t.redacted_with(classes)),
+            drop_target: self.drop_target.as_ref().map(|t| t.redacted_with(classes)),
+            hit: self.hit,
         }
-        if let Some(destination) = &out.destination {
-            out.destination = Some(redact_url_with(destination, classes).into_owned());
-        }
-        out.target = out.target.as_ref().map(|t| t.redacted_with(classes));
-        out.drop_target = out.drop_target.as_ref().map(|t| t.redacted_with(classes));
-        out
     }
 
     /// Binding for a human approval of this exact effect under `rule`.
@@ -593,19 +645,20 @@ impl EffectRequest {
     }
 }
 
-/// `btnDeleteAccount` becomes `btn Delete Account`, so that a keyword inside
-/// an identifier is still found on its boundary.
-fn split_camel_case(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 4);
+/// `btnDeleteAccount` becomes `btn delete account` directly in `out`, so that
+/// a keyword inside an identifier is still found on its boundary without extra
+/// intermediate allocations.
+fn push_camel_lower(out: &mut String, text: &str) {
     let mut previous: Option<char> = None;
     for c in text.chars() {
         if c.is_uppercase() && previous.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit()) {
             out.push(' ');
         }
-        out.push(c);
+        for lc in c.to_lowercase() {
+            out.push(lc);
+        }
         previous = Some(c);
     }
-    out
 }
 
 #[cfg(test)]

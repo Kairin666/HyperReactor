@@ -26,13 +26,32 @@ impl TrieNode {
         if other.terminal { self.terminal = true; }
         for (k, v) in &other.children { self.children.entry(k.clone()).or_default().merge(v); }
     }
-    fn project(&self, value: &Value) -> Option<Value> {
-        if self.terminal { return Some(value.clone()); }
-        let obj = value.as_object()?;
+    fn project(&self, value: Value) -> Option<Value> {
+        if self.terminal {
+            return Some(value);
+        }
+        let Value::Object(mut map) = value else {
+            return None;
+        };
         let mut out = Map::new();
-        for (key, child_value) in obj {
-            let Some(child) = self.children.get(key) else { continue; };
-            if let Some(projected) = child.project(child_value) { out.insert(key.clone(), projected); }
+        if self.children.len() * 2 < map.len() {
+            for (key, child) in &self.children {
+                let Some(child_value) = map.remove(key) else {
+                    continue;
+                };
+                if let Some(projected) = child.project(child_value) {
+                    out.insert(key.clone(), projected);
+                }
+            }
+        } else {
+            for (key, child_value) in map {
+                let Some(child) = self.children.get(&key) else {
+                    continue;
+                };
+                if let Some(projected) = child.project(child_value) {
+                    out.insert(key, projected);
+                }
+            }
         }
         if out.is_empty() { None } else { Some(Value::Object(out)) }
     }
@@ -164,7 +183,7 @@ impl FieldAccess {
     }
     pub(crate) fn project_json(&self, body: &str) -> Result<Option<String>, serde_json::Error> {
         let value: Value = serde_json::from_str(body)?;
-        Ok(self.trie.project(&value).map(|projected| projected.to_string()))
+        Ok(self.trie.project(value).map(|projected| projected.to_string()))
     }
     /// True only for v2 nested path grants; legacy v1 remains literal top-level.
     pub fn is_nested(&self) -> bool { matches!(self.raw, RawAccess::V2(_)) }
@@ -201,6 +220,9 @@ fn validate_stored_paths(paths: &[Vec<String>]) -> Result<(), ()> {
     Ok(())
 }
 fn canonicalize_paths(mut paths: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    if paths.len() <= 1 {
+        return paths;
+    }
     // Vec<String> lexicographic UTF-8 byte order; equal paths dedupe; any
     // path covered by an accepted shorter terminal prefix is dropped.
     paths.sort();
@@ -242,4 +264,19 @@ fn parse_dotted_path(raw: &str) -> Result<Vec<String>, ()> {
     for segment in &segments { decoded_bytes = decoded_bytes.saturating_add(segment.len()); }
     if decoded_bytes > MAX_DECODED_PATH_BYTES { return Err(()); }
     Ok(segments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_json_moves_allowed_subtrees_and_drops_empty_branches() {
+        let access = FieldAccess::from_host_paths(&["user.name", "meta"]).unwrap();
+        let raw = r#"{"user":{"name":"alice","secret":1},"other":{"k":2},"meta":[1,2]}"#;
+        let out = access.project_json(raw).unwrap().unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed, serde_json::json!({"user":{"name":"alice"},"meta":[1,2]}));
+        assert_eq!(access.project_json(r#"{"other":1}"#).unwrap(), None);
+    }
 }

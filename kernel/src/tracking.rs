@@ -597,15 +597,15 @@ pub mod continuous {
     }
     /// Velocity over the whole window, not the last two fixes. Times are taken
     /// relative to the oldest fix, so the sums stay far inside `i128`.
-    fn fit(fixes: &[Fix]) -> Option<Slope> {
-        let n = fixes.len();
+    fn fit_slices(first: &[Fix], second: &[Fix]) -> Option<Slope> {
+        let n = first.len() + second.len();
         if n < 2 {
             return None;
         }
-        let origin = fixes[0].captured_us;
+        let origin = first.first().or_else(|| second.first())?.captured_us;
         let (mut st, mut stt, mut sx, mut sy, mut stx, mut sty) =
             (0i128, 0i128, 0i128, 0i128, 0i128, 0i128);
-        for f in fixes {
+        for f in first.iter().chain(second.iter()) {
             let t = i128::from(f.captured_us.checked_sub(origin)?);
             let (x, y) = (i128::from(f.center.0), i128::from(f.center.1));
             st += t;
@@ -627,7 +627,7 @@ pub mod continuous {
     /// when the fixes carry no velocity yet.
     fn extrapolate(fixes: &[Fix], now_us: u64) -> Option<(i32, i32)> {
         let last = fixes.last()?;
-        let slope = fit(fixes)?;
+        let slope = fit_slices(fixes, &[])?;
         let dt = i128::from(now_us.checked_sub(last.captured_us)?);
         let project = |anchor: i32, num: i128| {
             i32::try_from(i128::from(anchor) + div_round(num * dt, slope.den)).ok()
@@ -804,8 +804,8 @@ pub mod continuous {
         }
         /// Velocity estimated from the trajectory, in px/s per axis, rounded.
         pub fn velocity_px_s(&self) -> Option<(i64, i64)> {
-            let fixes: Vec<Fix> = self.track.fixes.iter().copied().collect();
-            let slope = fit(&fixes)?;
+            let (first, second) = self.track.fixes.as_slices();
+            let slope = fit_slices(first, second)?;
             let per_second = |num: i128| i64::try_from(div_round(num * 1_000_000, slope.den)).ok();
             Some((per_second(slope.x)?, per_second(slope.y)?))
         }
@@ -1068,6 +1068,34 @@ pub mod continuous {
                 return Err(State::Occluded);
             }
             Ok(Accept::Observed(hit))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn fit_slices_matches_contiguous_across_wrapped_deque() {
+            let mut traj = Trajectory::new(
+                4,
+                Fix {
+                    center: (0, 0),
+                    captured_us: 0,
+                },
+            );
+            for i in 1..=6u64 {
+                traj.push(Fix {
+                    center: ((i * 10) as i32, (i * 20) as i32),
+                    captured_us: i * 1_000_000,
+                });
+            }
+            let contiguous: Vec<Fix> = traj.fixes.iter().copied().collect();
+            let (a, b) = traj.fixes.as_slices();
+            assert!(!a.is_empty() && !b.is_empty(), "test requires wrapped ring");
+            let s_split = fit_slices(a, b).unwrap();
+            let s_flat = fit_slices(&contiguous, &[]).unwrap();
+            assert_eq!((s_split.x, s_split.y, s_split.den), (s_flat.x, s_flat.y, s_flat.den));
         }
     }
 }
