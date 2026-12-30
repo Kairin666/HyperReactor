@@ -436,6 +436,8 @@ pub enum AssemblyError {
     NoRecipe,
     /// A feed has no prepared block.
     MissingInput { feed: Option<u32> },
+    /// The final suffix falls short of a required feed's minimum.
+    MediaShortfall { block: usize, feed: u32, required: u32, available: u32 },
     /// The round's only observation source has no frame at all.
     NoObservation { feed: Option<u32> },
     /// An audio block; no encoder is wired.
@@ -1954,6 +1956,9 @@ fn assemble_with<R>(
             .latency
             .key(&model, &provider, effort, protocol, image_load);
         if final_key.image_tier == key.image_tier || attempts >= 8 {
+            if let Some(config) = config.as_deref() {
+                require_media(config, &parts)?;
+            }
             // A retry rebuilds this suffix. Materialize only the final one.
             // Lazy history snapshot: capture only small text/metadata and cheap
             // Arc prepared-block origins. Materialization at commit clones own
@@ -2501,6 +2506,44 @@ impl SuffixPart {
     fn ephemeral(&self) -> bool {
         matches!(self, Self::Image { ephemeral: true, .. })
     }
+}
+
+/// Check the actual suffix after the final budget pass. Neither committed
+/// history nor an ephemeral view can replace input from a required source.
+fn require_media(config: &TriggerConfig, parts: &[SuffixPart]) -> Result<(), AssemblyError> {
+    for (block, spec) in config.input.blocks.iter().enumerate() {
+        if !spec.enabled {
+            continue;
+        }
+        let Some(required) = spec.min_media_items().map_err(|_| AssemblyError::WrongKind)? else {
+            continue;
+        };
+        let (feed, available) = if spec.kind == BlockKind::Audio {
+            let count = parts.iter().filter(|part| matches!(part,
+                SuffixPart::Audio { time: Some(time), url }
+                    if time.position == block && !url.trim().is_empty()
+            )).take(required as usize).count();
+            (block as u32, count)
+        } else {
+            let feed = capture_source_id(spec).ok_or(AssemblyError::WrongKind)?;
+            let key = capture_feed_key(feed);
+            // A repeated reference can render the same frame several times.
+            // Distinct slots count even when a stationary scene has identical pixels.
+            let mut seen = HashSet::new();
+            let count = parts.iter().filter(|part| matches!(part,
+                SuffixPart::Image { origin: Some(origin), ephemeral: false, .. }
+                    if origin.source.feed == key && !origin.as_ref().trim().is_empty()
+                        && (required == 1 || seen.insert(origin.image_index))
+            )).take(required as usize).count();
+            (feed, count)
+        };
+        if available < required as usize {
+            return Err(AssemblyError::MediaShortfall {
+                block, feed, required, available: available as u32,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Take the trailing message's content for budgeting. Only the local request
