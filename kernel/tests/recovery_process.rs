@@ -480,3 +480,5 @@ mod combined_macro_step_pending;
 mod combined_macro_step_then_pending;
 #[path = "recovery_process/combined_macro_step_applied_returned.rs"]
 mod combined_macro_step_applied_returned;
+#[path = "recovery_process/combined_macro_step_then_pending_open.rs"]
+mod combined_macro_step_then_pending_open;
