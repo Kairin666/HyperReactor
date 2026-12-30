@@ -2914,11 +2914,7 @@ fn run(args: Args) -> i32 {
     };
     // Validation runs on the host clock, offset included: an instance that is
     // already expired at `clock.start_us` is refused before anything starts.
-    let start_us = serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|value| value.get("clock")?.get("start_us")?.as_u64())
-        .unwrap_or(0);
-    let (mut config, resolved) = match HostConfig::check(&text, start_us.saturating_add(boot.now_us())) {
+    let (mut config, resolved) = match HostConfig::check_at_start(&text, boot.now_us()) {
         Ok(checked) => checked,
         Err(errors) => return config_failure(&errors),
     };
