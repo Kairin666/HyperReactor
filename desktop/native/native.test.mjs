@@ -19,6 +19,7 @@ const SKIP = !OPT_IN
   ? "opt-in native test: set HRT_TEST_NATIVE_DESKTOP=1 to drive the helper-owned fixture window"
   : (process.platform !== "win32" ? "native desktop test requires Windows" : false);
 const TITLE_PATTERN = /^HyperReact native fixture [0-9a-f]{32}$/;
+const DESKTOP_LOCK = path.join(os.tmpdir(), "hyperreactor-native-desktop-test.lock");
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -33,6 +34,34 @@ function processAlive(pid) {
   }
 }
 
+// The real-input test needs an idle, exclusive interactive desktop. This
+// temp lock makes overlapping runs of this test fail fast (it cannot detect
+// other desktop automation or a human using the machine).
+function acquireDesktopLock() {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      writeFileSync(DESKTOP_LOCK, String(process.pid), { flag: "wx" });
+      return;
+    } catch (error) {
+      if (!error || error.code !== "EEXIST") throw error;
+      let owner = 0;
+      try { owner = Number(readFileSync(DESKTOP_LOCK, "utf8").trim()); } catch (readError) { /* stale lock */ }
+      if (owner > 0 && owner !== process.pid && processAlive(owner)) {
+        throw new Error("another native desktop test is running (pid " + owner + "); run native tests exclusively on an idle interactive desktop");
+      }
+      try { rmSync(DESKTOP_LOCK, { force: true }); } catch (removeError) { /* ignored */ }
+    }
+  }
+  throw new Error("could not acquire the native desktop test lock");
+}
+
+function releaseDesktopLock() {
+  try {
+    const owner = Number(readFileSync(DESKTOP_LOCK, "utf8").trim());
+    if (owner === process.pid) rmSync(DESKTOP_LOCK, { force: true });
+  } catch (error) { /* ignored */ }
+}
+
 class NativeSession {
   constructor({ stepDelayMs = 0 } = {}) {
     this.stepDelayMs = stepDelayMs;
@@ -45,35 +74,43 @@ class NativeSession {
     this.stderr = "";
     this.exit = null;
     this.cleanedUp = false;
+    this.lockHeld = false;
   }
 
   async start() {
-    const args = [ADAPTER, "--owned-fixture", "--fixture-log", this.logPath, "--fixture-trigger", this.triggerPath];
-    if (this.stepDelayMs > 0) args.push("--fixture-step-delay-ms", String(this.stepDelayMs));
-    this.child = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-    this.child.stderr.on("data", (chunk) => {
-      this.stderr += chunk.toString("utf8");
-      if (this.stderr.length > 16384) this.stderr = this.stderr.slice(-16384);
-    });
-    this.exitPromise = new Promise((resolve) => {
-      this.child.once("exit", (code, signal) => {
-        this.exit = { code, signal };
-        for (const [, entry] of this.pending) entry.reject(new Error("adapter exited before reply (code " + String(code) + ")"));
-        this.pending.clear();
-        resolve(this.exit);
+    acquireDesktopLock();
+    this.lockHeld = true;
+    try {
+      const args = [ADAPTER, "--owned-fixture", "--fixture-log", this.logPath, "--fixture-trigger", this.triggerPath];
+      if (this.stepDelayMs > 0) args.push("--fixture-step-delay-ms", String(this.stepDelayMs));
+      this.child = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+      this.child.stderr.on("data", (chunk) => {
+        this.stderr += chunk.toString("utf8");
+        if (this.stderr.length > 16384) this.stderr = this.stderr.slice(-16384);
       });
-    });
-    this.rl = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
-    this.rl.on("line", (line) => {
-      let message;
-      try { message = JSON.parse(line); } catch (error) { return; }
-      this.messages.push(message);
-      if (message && message.id !== undefined && this.pending.has(message.id)) {
-        const entry = this.pending.get(message.id);
-        this.pending.delete(message.id);
-        entry.resolve(message);
-      }
-    });
+      this.exitPromise = new Promise((resolve) => {
+        this.child.once("exit", (code, signal) => {
+          this.exit = { code, signal };
+          for (const [, entry] of this.pending) entry.reject(new Error("adapter exited before reply (code " + String(code) + ")"));
+          this.pending.clear();
+          resolve(this.exit);
+        });
+      });
+      this.rl = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
+      this.rl.on("line", (line) => {
+        let message;
+        try { message = JSON.parse(line); } catch (error) { return; }
+        this.messages.push(message);
+        if (message && message.id !== undefined && this.pending.has(message.id)) {
+          const entry = this.pending.get(message.id);
+          this.pending.delete(message.id);
+          entry.resolve(message);
+        }
+      });
+    } catch (error) {
+      this.releaseLock();
+      throw error;
+    }
   }
 
   request(msg, timeoutMs = 6000) {
@@ -176,6 +213,12 @@ class NativeSession {
     try { rmSync(this.triggerPath, { force: true }); } catch (error) { /* ignored */ }
   }
 
+  releaseLock() {
+    if (!this.lockHeld) return;
+    this.lockHeld = false;
+    releaseDesktopLock();
+  }
+
   async cleanup() {
     if (this.cleanedUp) return;
     this.cleanedUp = true;
@@ -196,6 +239,7 @@ class NativeSession {
     if (process.env.HRT_KEEP_NATIVE_LOGS !== "1") {
       try { rmSync(this.tempDir, { recursive: true, force: true }); } catch (error) { /* ignored */ }
     }
+    this.releaseLock();
   }
 }
 
@@ -227,13 +271,216 @@ function pngSize(buffer) {
   return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
 }
 
+function near(a, b, tolerance = 2) {
+  return Math.abs(a - b) <= tolerance;
+}
+
+function cursorNote(entry, expected) {
+  if (!entry || !entry.cursor) return "no cursor sample";
+  return near(entry.cursor.x, expected.x, 2) && near(entry.cursor.y, expected.y, 2)
+    ? "cursor matched"
+    : "cursor differed from requested (concurrent pointer motion; requested coordinates are authoritative)";
+}
+
+async function ownForegroundScene(session) {
+  const scene = await session.request({ type: "scene" });
+  assert.equal(scene.type, "scene", "scene reply: " + JSON.stringify(scene));
+  assert.equal(scene.visible, true, "owned fixture must be visible");
+  assert.equal(scene.foreground, true, "owned fixture must be the foreground window; refusing to inject or retry against another window");
+  assert.match(scene.title, TITLE_PATTERN);
+  return scene;
+}
+
+// Retry policy for evidence collection: only an applied receipt (no product
+// failure) whose fixture evidence was perturbed by concurrent pointer motion
+// is retried, and only after a fresh scene confirms the owned fixture is still
+// the foreground window. Rejected/uncertain receipts are product results and
+// are never retried.
+async function moveMappingEvidence(session, at, dev, screen) {
+  let lastError = "";
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const scene = await ownForegroundScene(session);
+    const before = session.readLog().length;
+    const receipt = await session.request({ type: "act", op: "move", epoch: scene.epoch, at });
+    if (receipt.status !== "applied") throw new Error("move failed at the product level and was not retried: " + JSON.stringify(receipt));
+    const entries = session.readLog();
+    let logIndex = -1;
+    for (let i = before; i < entries.length; i += 1) {
+      const e = entries[i];
+      if (e.kind === "input" && e.action === "move" && e.requested && e.requested.x === screen.x && e.requested.y === screen.y) { logIndex = i; break; }
+    }
+    if (logIndex < 0) {
+      await ownForegroundScene(session);
+      lastError = "no helper input move log matching requested " + JSON.stringify(screen);
+      await delay(25);
+      continue;
+    }
+    const logEntry = entries[logIndex];
+    let moveEvent;
+    try {
+      moveEvent = await session.waitLogEntry((e, i) => i > before && e.kind === "fixture" && e.event === "mousemove" && near(e.x, dev.x, 2) && near(e.y, dev.y, 2), 1200);
+    } catch (error) {
+      await ownForegroundScene(session);
+      lastError = "no fixture mousemove at mapped client pixel " + JSON.stringify(dev);
+      await delay(25);
+      continue;
+    }
+    const cursorOk = logEntry.cursor && near(logEntry.cursor.x, screen.x, 2) && near(logEntry.cursor.y, screen.y, 2);
+    if (!cursorOk) {
+      await ownForegroundScene(session);
+      lastError = "cursor " + JSON.stringify(logEntry.cursor) + " differed from requested " + JSON.stringify(screen);
+      await delay(25);
+      continue;
+    }
+    return { receipt, logEntry, moveEvent, attempts: attempt };
+  }
+  throw new Error("move mapping evidence not confirmed after safe retries: " + lastError);
+}
+
+async function clickMappingEvidence(session, at, dev, screen) {
+  let lastError = "";
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const scene = await ownForegroundScene(session);
+    const before = session.readLog().length;
+    const receipt = await session.request({ type: "act", op: "click", epoch: scene.epoch, at, button: "left", hold_ms: 25, count: 1 });
+    if (receipt.status !== "applied") throw new Error("click failed at the product level and was not retried: " + JSON.stringify(receipt));
+    const entries = session.readLog();
+    let downIndex = -1;
+    for (let i = before; i < entries.length; i += 1) {
+      const e = entries[i];
+      if (e.kind === "input" && e.action === "move_down" && e.button === "left" && e.requested && e.requested.x === screen.x && e.requested.y === screen.y) { downIndex = i; break; }
+    }
+    if (downIndex < 0) {
+      await ownForegroundScene(session);
+      lastError = "no helper move_down log matching requested " + JSON.stringify(screen);
+      await delay(25);
+      continue;
+    }
+    const logEntry = entries[downIndex];
+    let clickDown;
+    try {
+      clickDown = await session.waitLogEntry((e, i) => i > before && e.kind === "fixture" && e.event === "mousedown" && e.button === "left" && near(e.x, dev.x, 2) && near(e.y, dev.y, 2), 1200);
+    } catch (error) {
+      await ownForegroundScene(session);
+      lastError = "no fixture mousedown at mapped client pixel " + JSON.stringify(dev);
+      await delay(25);
+      continue;
+    }
+    let clickUp;
+    try {
+      // A concurrent user can move the pointer during the 25 ms hold; mouse
+      // capture still delivers mouseup to the fixture (coordinates secondary).
+      clickUp = await session.waitLogEntry((e, i) => i > clickDown.index && e.kind === "fixture" && e.event === "mouseup" && e.button === "left", 1200);
+    } catch (error) {
+      await ownForegroundScene(session);
+      lastError = "no fixture mouseup after mousedown";
+      await delay(25);
+      continue;
+    }
+    const cursorOk = logEntry.cursor && near(logEntry.cursor.x, screen.x, 2) && near(logEntry.cursor.y, screen.y, 2);
+    if (!cursorOk) {
+      await ownForegroundScene(session);
+      lastError = "cursor " + JSON.stringify(logEntry.cursor) + " differed from requested " + JSON.stringify(screen);
+      await delay(25);
+      continue;
+    }
+    return { receipt, logEntry, clickDown, clickUp, attempts: attempt };
+  }
+  throw new Error("click mapping evidence not confirmed after safe retries: " + lastError);
+}
+
+async function dragMappingEvidence(session, spec) {
+  let lastError = "";
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const scene = await ownForegroundScene(session);
+    const before = session.readLog().length;
+    const receipt = await session.request({ type: "act", op: "drag", epoch: scene.epoch, from: spec.from, at: spec.to, button: "left", hold_ms: 10 });
+    if (receipt.status !== "applied") throw new Error("drag failed at the product level and was not retried: " + JSON.stringify(receipt));
+    const entries = session.readLog();
+    let downIndex = -1;
+    for (let i = before; i < entries.length; i += 1) {
+      const e = entries[i];
+      if (e.kind === "input" && e.action === "move_down" && e.button === "left" && e.requested && e.requested.x === spec.startScreen.x && e.requested.y === spec.startScreen.y) { downIndex = i; break; }
+    }
+    if (downIndex < 0) {
+      await ownForegroundScene(session);
+      lastError = "no helper move_down log at drag start";
+      await delay(25);
+      continue;
+    }
+    let clickDown;
+    try {
+      clickDown = await session.waitLogEntry((e, i) => i > before && e.kind === "fixture" && e.event === "mousedown" && e.button === "left" && near(e.x, spec.startDev.x, 2) && near(e.y, spec.startDev.y, 2), 1200);
+    } catch (error) {
+      await ownForegroundScene(session);
+      lastError = "no fixture mousedown at drag start";
+      await delay(25);
+      continue;
+    }
+    let clickUp;
+    try {
+      clickUp = await session.waitLogEntry((e, i) => i > clickDown.index && e.kind === "fixture" && e.event === "mouseup" && e.button === "left", 1500);
+    } catch (error) {
+      await ownForegroundScene(session);
+      lastError = "no fixture mouseup after drag";
+      await delay(25);
+      continue;
+    }
+    let evidenceError = "";
+    let cursorError = "";
+    const stepLogs = [];
+    let searchFrom = downIndex + 1;
+    for (let s = 0; s < spec.stepScreens.length; s += 1) {
+      const expectedScreen = spec.stepScreens[s];
+      const expectedDev = spec.stepDevs[s];
+      let stepIndex = -1;
+      for (let i = searchFrom; i < entries.length; i += 1) {
+        const e = entries[i];
+        if (e.kind === "input" && e.action === "move" && e.requested && e.requested.x === expectedScreen.x && e.requested.y === expectedScreen.y) { stepIndex = i; break; }
+      }
+      if (stepIndex < 0) { evidenceError = "missing helper move log for drag step " + (s + 1); break; }
+      const stepEntry = entries[stepIndex];
+      if (!(stepEntry.cursor && near(stepEntry.cursor.x, expectedScreen.x, 2) && near(stepEntry.cursor.y, expectedScreen.y, 2))) {
+        cursorError = "step " + (s + 1) + " cursor " + JSON.stringify(stepEntry.cursor) + " differed from requested " + JSON.stringify(expectedScreen);
+      }
+      let fixtureMove;
+      try {
+        fixtureMove = await session.waitLogEntry((e, i) => i > clickDown.index && i < clickUp.index && e.kind === "fixture" && e.event === "mousemove" && e.button === "left" && near(e.x, expectedDev.x, 2) && near(e.y, expectedDev.y, 2), 1200);
+      } catch (error) {
+        evidenceError = "no fixture mousemove for drag step " + (s + 1) + " at " + JSON.stringify(expectedDev);
+        break;
+      }
+      stepLogs.push({ entry: stepEntry, index: stepIndex, fixture: fixtureMove.entry });
+      searchFrom = stepIndex + 1;
+    }
+    if (evidenceError) {
+      await ownForegroundScene(session);
+      lastError = evidenceError;
+      await delay(25);
+      continue;
+    }
+    if (!(entries[downIndex].cursor && near(entries[downIndex].cursor.x, spec.startScreen.x, 2) && near(entries[downIndex].cursor.y, spec.startScreen.y, 2))) {
+      cursorError = "start cursor " + JSON.stringify(entries[downIndex].cursor) + " differed from requested " + JSON.stringify(spec.startScreen);
+    }
+    if (cursorError) {
+      await ownForegroundScene(session);
+      lastError = cursorError;
+      await delay(25);
+      continue;
+    }
+    return { receipt, clickDown, clickUp, stepLogs, startLog: entries[downIndex], attempts: attempt };
+  }
+  throw new Error("drag mapping evidence not confirmed after safe retries: " + lastError);
+}
+
 test("opt-in native: scene, actual DPI mapping, GDI capture and helper cleanup", { skip: SKIP }, async (t) => {
   const session = await openSession(t);
   const scene = await session.ownWindow();
   const init = await session.initInfo();
   const dpr = scene.viewport.dpr;
   assert.equal(dpr, init.state.dpi / 96, "DPR comes from GetDpiForWindow of the fixture");
-  assert.equal(init.state.dpi, init.systemDpi, "single-monitor sample: window DPI equals system DPI");
+  // Window DPI need not equal system DPI on mixed-DPI/remote hosts; the
+  // viewport below is derived from the window DPI actually reported.
   assert.equal(init.state.foreground, true, "startup foreground was the owned fixture");
   assert.equal(init.state.title, scene.title);
   assert.equal(init.state.width, 880);
@@ -327,31 +574,24 @@ test("opt-in native: real pointer, click, drag and keyboard input reach the owne
   const screenY = (dev) => init.state.originY + dev;
   const near = (a, b, tolerance = 2) => Math.abs(a - b) <= tolerance;
 
-  // 1) Pointer move: helper cursor and the owned window both see mapped pixels.
+  // 1) Pointer move: first match the helper input log's requested screen
+  // pixel and the fixture mousemove, then check the actual cursor position.
+  // Retries happen only for an applied receipt after the scene confirms this
+  // fixture is still foreground; product failures are never retried.
   const movePoint = { x: 120.5, y: 90.25 };
   const moveDev = { x: devX(movePoint.x), y: devY(movePoint.y) };
   const moveScreen = { x: screenX(moveDev.x), y: screenY(moveDev.y) };
-  const move = await session.request({ type: "act", op: "move", epoch, at: movePoint });
-  assert.equal(move.status, "applied", "move receipt: " + JSON.stringify(move));
-  assert.match(move.detail, new RegExp("pointer=" + moveDev.x + "," + moveDev.y));
-  const moveLog = await session.waitLogEntry((e) => e.kind === "input" && e.action === "move" && e.requested.x === moveScreen.x && e.requested.y === moveScreen.y);
-  assert.ok(near(moveLog.entry.cursor.x, moveScreen.x, 2), "actual cursor X " + moveLog.entry.cursor.x + " vs " + moveScreen.x);
-  assert.ok(near(moveLog.entry.cursor.y, moveScreen.y, 2), "actual cursor Y " + moveLog.entry.cursor.y + " vs " + moveScreen.y);
-  const moveEvent = await session.waitLogEntry((e, i, entries) => i >= moveLog.index && e.kind === "fixture" && e.event === "mousemove" && near(e.x, moveDev.x, 2) && near(e.y, moveDev.y, 2));
-  assert.ok(moveEvent.entry.t >= 0);
-  console.log("[native] move css=(" + movePoint.x + "," + movePoint.y + ") device=(" + moveDev.x + "," + moveDev.y + ") screen=(" + moveScreen.x + "," + moveScreen.y + ") cursor=(" + moveLog.entry.cursor.x + "," + moveLog.entry.cursor.y + ") fixture=(" + moveEvent.entry.x + "," + moveEvent.entry.y + ")");
+  const moveEvidence = await moveMappingEvidence(session, movePoint, moveDev, moveScreen);
+  assert.match(moveEvidence.receipt.detail, new RegExp("pointer=" + moveDev.x + "," + moveDev.y));
+  console.log("[native] move css=(" + movePoint.x + "," + movePoint.y + ") device=(" + moveDev.x + "," + moveDev.y + ") screen=(" + moveScreen.x + "," + moveScreen.y + ") requested=(" + moveEvidence.logEntry.requested.x + "," + moveEvidence.logEntry.requested.y + ") cursor=(" + moveEvidence.logEntry.cursor.x + "," + moveEvidence.logEntry.cursor.y + ") fixture=(" + moveEvidence.moveEvent.entry.x + "," + moveEvidence.moveEvent.entry.y + ") attempts=" + moveEvidence.attempts);
 
   // 2) Click: down and up arrive at the mapped client pixel with the real button.
   const clickPoint = { x: 160, y: 110 };
   const clickDev = { x: devX(clickPoint.x), y: devY(clickPoint.y) };
-  const clickStartIndex = session.readLog().length;
-  const click = await session.request({ type: "act", op: "click", epoch, at: clickPoint, button: "left", hold_ms: 25, count: 1 });
-  assert.equal(click.status, "applied", "click receipt: " + JSON.stringify(click));
-  const clickDown = await session.waitLogEntry((e, i, entries) => i >= clickStartIndex && e.kind === "fixture" && e.event === "mousedown" && e.button === "left" && near(e.x, clickDev.x, 2) && near(e.y, clickDev.y, 2));
-  // A concurrent user can move the pointer during the 25 ms hold; mouse capture still delivers mouseup to the fixture with coordinates that may be outside its client area.
-  const clickUp = await session.waitLogEntry((e, i) => i > clickDown.index && e.kind === "fixture" && e.event === "mouseup" && e.button === "left");
-  assert.ok(clickUp.entry.t >= clickDown.entry.t, "mouseup follows mousedown");
-  console.log("[native] click css=(" + clickPoint.x + "," + clickPoint.y + ") device=(" + clickDev.x + "," + clickDev.y + ") fixture mousedown=(" + clickDown.entry.x + "," + clickDown.entry.y + ") mouseup=(" + clickUp.entry.x + "," + clickUp.entry.y + ")");
+  const clickScreen = { x: screenX(clickDev.x), y: screenY(clickDev.y) };
+  const clickEvidence = await clickMappingEvidence(session, clickPoint, clickDev, clickScreen);
+  assert.ok(clickEvidence.clickUp.entry.t >= clickEvidence.clickDown.entry.t, "mouseup follows mousedown");
+  console.log("[native] click css=(" + clickPoint.x + "," + clickPoint.y + ") device=(" + clickDev.x + "," + clickDev.y + ") requested=(" + clickEvidence.logEntry.requested.x + "," + clickEvidence.logEntry.requested.y + ") cursor=(" + clickEvidence.logEntry.cursor.x + "," + clickEvidence.logEntry.cursor.y + ") fixture mousedown=(" + clickEvidence.clickDown.entry.x + "," + clickEvidence.clickDown.entry.y + ") mouseup=(" + clickEvidence.clickUp.entry.x + "," + clickEvidence.clickUp.entry.y + ") attempts=" + clickEvidence.attempts);
 
   // 3) Keyboard: press, key_down/key_up and hold_key arrive as the named keys.
   const keyMark = session.readLog().length;
@@ -375,26 +615,32 @@ test("opt-in native: real pointer, click, drag and keyboard input reach the owne
   assert.deepEqual(releaseAfterKeys.released, [], "nothing remains held after explicit key ups");
   console.log("[native] keys press A hold_ms=25; key_down/up B; hold_key/key_up Shift; fixture received keydown/keyup for A,B,Shift");
 
-  // 4) Drag: down at the start, real moves, up near the destination.
+  // 4) Drag: down at the start, real moves, up after the destination.
   const dragStartCss = { x: 40, y: 140 };
   const dragEndCss = { x: 120, y: 140 };
   const dragStartDev = { x: devX(dragStartCss.x), y: devY(dragStartCss.y) };
   const dragEndDev = { x: devX(dragEndCss.x), y: devY(dragEndCss.y) };
-  const dragMark = session.readLog().length;
-  const drag = await session.request({ type: "act", op: "drag", epoch, from: dragStartCss, at: dragEndCss, button: "left", hold_ms: 10 });
-  assert.equal(drag.status, "applied", "drag receipt: " + JSON.stringify(drag));
-  assert.match(drag.detail, /steps=5/);
-  const dragDown = await session.waitLogEntry((e, i) => i >= dragMark && e.kind === "fixture" && e.event === "mousedown" && e.button === "left" && near(e.x, dragStartDev.x, 2) && near(e.y, dragStartDev.y, 2));
-  const dragUp = await session.waitLogEntry((e, i) => i > dragDown.index && e.kind === "fixture" && e.event === "mouseup" && e.button === "left");
-  const dragLogEntries = session.readLog();
-  const endScreen = { x: screenX(dragEndDev.x), y: screenY(dragEndDev.y) };
-  const dragStepLog = await session.waitLogEntry((e) => e.kind === "input" && e.action === "move" && near(e.cursor.x, endScreen.x, 2) && near(e.cursor.y, endScreen.y, 2));
-  assert.ok(dragStepLog.index > dragDown.index && dragStepLog.index < dragUp.index, "the last drag step reached the destination before mouseup");
-  const dragMoves = dragLogEntries.slice(dragDown.index, dragUp.index).filter((e) => e.kind === "fixture" && e.event === "mousemove" && e.button === "left" && e.x > dragStartDev.x + 5 && e.x < dragEndDev.x);
-  assert.ok(dragMoves.length >= 2, "intermediate drag moves were delivered with the button down (count " + dragMoves.length + ")");
+  const dragStartScreen = { x: screenX(dragStartDev.x), y: screenY(dragStartDev.y) };
+  const dragSteps = 5;
+  const stepScreens = [];
+  const stepDevs = [];
+  for (let step = 1; step <= dragSteps; step += 1) {
+    const css = {
+      x: dragStartCss.x + ((dragEndCss.x - dragStartCss.x) * step) / dragSteps,
+      y: dragStartCss.y + ((dragEndCss.y - dragStartCss.y) * step) / dragSteps,
+    };
+    const dev = { x: devX(css.x), y: devY(css.y) };
+    stepDevs.push(dev);
+    stepScreens.push({ x: screenX(dev.x), y: screenY(dev.y) });
+  }
+  const dragEvidence = await dragMappingEvidence(session, {
+    from: dragStartCss, to: dragEndCss, startScreen: dragStartScreen, startDev: dragStartDev, stepScreens, stepDevs,
+  });
+  assert.match(dragEvidence.receipt.detail, /steps=5/);
+  assert.equal(dragEvidence.stepLogs.length, dragSteps, "every drag step was requested at its mapped screen pixel");
   const releaseAfterDrag = await session.request({ type: "release", keys: null, buttons: null });
   assert.deepEqual(releaseAfterDrag.released, []);
-  console.log("[native] drag start=(" + dragStartDev.x + "," + dragStartDev.y + ") end=(" + dragEndDev.x + "," + dragEndDev.y + ") steps=5 mousedown->mouseup fixture events; intermediate moves=" + dragMoves.length);
+  console.log("[native] drag start=(" + dragStartDev.x + "," + dragStartDev.y + ") end=(" + dragEndDev.x + "," + dragEndDev.y + ") steps=5; helper requested steps=" + dragEvidence.stepLogs.length + "; fixture mousedown+step mousemoves+mouseup; attempts=" + dragEvidence.attempts);
 
   const finalScene = await session.ownWindow();
   assert.equal(finalScene.epoch, epoch, "normal input did not change the scene");
@@ -510,11 +756,13 @@ test("opt-in native: drag focus loss and estop return uncertain, report steps an
   const toCss = { x: 330, y: 60 }; // distance 300 CSS px -> 19 steps
   const fromDev = { x: devX(fromCss.x), y: devY(fromCss.y) };
   const toDev = { x: devX(toCss.x), y: devY(toCss.y) };
-  const fromScreenX = init.state.originX + fromDev.x;
+  const fromScreen = { x: init.state.originX + fromDev.x, y: init.state.originY + fromDev.y };
   const toScreenX = init.state.originX + toDev.x;
   const drag = session.request({ type: "act", op: "drag", epoch, from: fromCss, at: toCss, button: "left", hold_ms: 0 }, 9000);
-  const startEntry = await session.waitLogEntry((e) => e.kind === "input" && e.action === "move_down" && e.button === "left" && near(e.cursor.x, fromScreenX, 2), 4000);
-  await session.waitLogEntry((e, i) => i > startEntry.index && e.kind === "input" && e.action === "move" && e.cursor.x > fromScreenX + 8 && e.cursor.x < toScreenX, 4000);
+  // Match the helper's requested screen pixel first; the cursor value is a
+  // secondary observation that (under concurrent desktop use) may drift.
+  const startEntry = await session.waitLogEntry((e) => e.kind === "input" && e.action === "move_down" && e.button === "left" && e.requested && near(e.requested.x, fromScreen.x, 2) && near(e.requested.y, fromScreen.y, 2), 4000);
+  await session.waitLogEntry((e, i) => i > startEntry.index && e.kind === "input" && e.action === "move" && e.requested && e.requested.x > fromScreen.x + 8 && e.requested.x < toScreenX && near(e.requested.y, fromScreen.y, 2), 4000);
   session.triggerBlur();
   const focusReceipt = await drag;
   assert.equal(focusReceipt.status, "uncertain", "drag focus-loss receipt: " + JSON.stringify(focusReceipt));
@@ -530,8 +778,9 @@ test("opt-in native: drag focus loss and estop return uncertain, report steps an
   const inputAfterFocusLoss = session.readLog().filter((e) => e.kind === "input" && e.t > releasedDrag.entry.t);
   assert.equal(inputAfterFocusLoss.filter((e) => e.action === "move").length, 0, "no further drag moves after focus loss");
   const lastMove = session.readLog().filter((e) => e.kind === "input" && e.action === "move").at(-1);
-  assert.ok(lastMove.cursor.x < toScreenX - 5, "the drag did not reach the destination before stopping");
-  console.log("[native] drag focus loss: receipt=uncertain/epoch_mismatch; detail=" + focusReceipt.detail + "; fixture mouseup at t=" + upAfterBlur.entry.t + "; last move x=" + lastMove.cursor.x + " < destination x=" + toScreenX);
+  const lastRequested = lastMove && lastMove.requested ? lastMove.requested : lastMove.cursor;
+  assert.ok(lastRequested.x < toScreenX - 5, "the drag did not reach the destination before stopping");
+  console.log("[native] drag focus loss: receipt=uncertain/epoch_mismatch; detail=" + focusReceipt.detail + "; fixture mouseup at t=" + upAfterBlur.entry.t + "; last requested x=" + lastRequested.x + " < destination x=" + toScreenX + "; start " + cursorNote(startEntry.entry, fromScreen));
 
   // Clear the trigger, bring the target back, continue.
   session.clearTrigger();
@@ -550,11 +799,11 @@ test("opt-in native: drag focus loss and estop return uncertain, report steps an
   const to2 = { x: 340, y: 120 }; // distance 300 CSS px -> 19 steps
   const from2Dev = { x: devX(from2.x), y: devY(from2.y) };
   const to2Dev = { x: devX(to2.x), y: devY(to2.y) };
-  const from2ScreenX = init.state.originX + from2Dev.x;
+  const from2Screen = { x: init.state.originX + from2Dev.x, y: init.state.originY + from2Dev.y };
   const to2ScreenX = init.state.originX + to2Dev.x;
   const drag2 = session.request({ type: "act", op: "drag", epoch: refocused.epoch, from: from2, at: to2, button: "left", hold_ms: 0 }, 9000);
-  const start2 = await session.waitLogEntry((e) => e.kind === "input" && e.action === "move_down" && e.button === "left" && near(e.cursor.x, from2ScreenX, 2) && e.t > (lastMove ? lastMove.t : 0), 5000);
-  await session.waitLogEntry((e, i) => i > start2.index && e.kind === "input" && e.action === "move" && e.cursor.x > from2ScreenX + 8 && e.cursor.x < to2ScreenX, 4000);
+  const start2 = await session.waitLogEntry((e) => e.kind === "input" && e.action === "move_down" && e.button === "left" && e.requested && near(e.requested.x, from2Screen.x, 2) && near(e.requested.y, from2Screen.y, 2) && e.t > (lastMove ? lastMove.t : 0), 5000);
+  await session.waitLogEntry((e, i) => i > start2.index && e.kind === "input" && e.action === "move" && e.requested && e.requested.x > from2Screen.x + 8 && e.requested.x < to2ScreenX && near(e.requested.y, from2Screen.y, 2), 4000);
   const stopStart = Date.now();
   session.raw({ type: "estop", reason: "native test estop" });
   const stopReceipt = await drag2;
@@ -584,7 +833,7 @@ test("opt-in native: drag focus loss and estop return uncertain, report steps an
   assert.equal(session.readLog().filter((e) => e.kind === "input" && e.t > releasedStop.entry.t && e.action === "move").length, 0, "estop latches; no automatic replay after estop");
   const helloAgain = await session.hello();
   assert.ok(helloAgain.caps, "hello still answers after estop");
-  console.log("[native] drag estop: receipt=uncertain/estop in " + stopElapsed + " ms; detail=" + stopReceipt.detail + "; fixture mouseup at t=" + upAfterStop.entry.t + "; log=" + logWarn.msg);
+  console.log("[native] drag estop: receipt=uncertain/estop in " + stopElapsed + " ms; detail=" + stopReceipt.detail + "; fixture mouseup at t=" + upAfterStop.entry.t + "; start " + cursorNote(start2.entry, from2Screen) + "; log=" + logWarn.msg);
 
   const { init: initAgain, exitLog } = await finishCleanly(session);
   assert.equal(exitLog.pid, initAgain.pid);

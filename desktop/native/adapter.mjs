@@ -136,7 +136,7 @@ class ActAbort extends Error {
 const TARGET_OPS = new Set(["move", "click", "scroll", "drag"]);
 const PRE_INJECTION_CODES = new Set([
   "epoch_mismatch", "not_foreground", "target_hidden", "target_detached",
-  "estop", "already_pressed", "not_pressed", "invalid_request",
+  "estop", "already_pressed", "not_pressed", "invalid_request", "out_of_viewport",
 ]);
 
 function isFiniteNumber(value) {
@@ -411,10 +411,19 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
   // ---------------------------------------------------------- input helpers
   async function backendStep(job, cmd) {
     checkpoint(job);
+    // Once a device-effecting command is handed to the helper it may execute
+    // even if its reply never arrives. Mark the act touched BEFORE sending so
+    // estop/bye/disconnect while a command is in flight can never produce a
+    // rejected receipt. Only an explicit helper answer that proves no
+    // injection happened (pre-injection refusal) can clear this again.
+    job.touched = true;
     let reply;
     try { reply = await waitBackend(job, cmd); }
     catch (error) {
-      if (error instanceof ActAbort) throw error;
+      if (error instanceof ActAbort) {
+        job.abortedPending = typeof cmd.action === "string" ? cmd.action : String(cmd.cmd);
+        throw error;
+      }
       const detail = error instanceof BackendTimeout
         ? "native helper timed out during an input step"
         : "native helper failed during an input step: " + String(error && error.message ? error.message : error);
@@ -423,33 +432,54 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
     if (reply && reply.held) syncHeld(reply.held);
     if (reply && reply.cursor && isFiniteNumber(reply.cursor.x) && isFiniteNumber(reply.cursor.y)) cursor = { x: reply.cursor.x, y: reply.cursor.y };
     if (!reply || typeof reply !== "object") throw new StepFailure("internal", "native helper returned no reply", { ambiguous: true });
+    if (reply.ok === true) job.confirmedEffect = true;
     return reply;
   }
   function refuseOrFail(reply, job) {
     const code = reply && reply.code ? reply.code : "internal";
     const message = reply && reply.message ? reply.message : code;
-    if (PRE_INJECTION_CODES.has(code) && !job.touched) throw new Refused(code, message);
+    if (PRE_INJECTION_CODES.has(code) && !job.confirmedEffect) {
+      // The helper explicitly refused before injecting and no earlier step of
+      // this act succeeded: the device is confirmed untouched.
+      job.touched = false;
+      throw new Refused(code, message);
+    }
     throw new StepFailure(code, message, { ambiguous: true });
   }
   async function actStep(job, cmd) {
     const reply = await backendStep(job, cmd);
     if (reply.ok !== true) refuseOrFail(reply, job);
-    job.touched = true;
+    return reply;
+  }
+  async function claimedStep(job, cmd, resource) {
+    // Claim the key/button before issuing the command. If estop/bye/focus loss
+    // interrupts the in-flight command, the receipt cleanup can still lift the
+    // key or button the helper may have pressed. An explicit pre-injection
+    // refusal (or an unambiguous failure before any effect) clears the claim.
+    job.resource = resource;
+    let reply;
+    try { reply = await backendStep(job, cmd); }
+    catch (error) {
+      if (error instanceof Refused) job.resource = null;
+      throw error;
+    }
+    if (reply.ok !== true) {
+      const code = reply && reply.code ? reply.code : "internal";
+      const preInjection = PRE_INJECTION_CODES.has(code);
+      try { refuseOrFail(reply, job); }
+      catch (error) {
+        if (preInjection) job.resource = null;
+        throw error;
+      }
+    }
+    job.confirmedEffect = true;
     return reply;
   }
   async function moveDown(job, planEpoch, x, y, button) {
-    const reply = await backendStep(job, { cmd: "input", action: "move_down", epoch: planEpoch, x, y, button });
-    if (reply.ok !== true) refuseOrFail(reply, job);
-    job.touched = true;
-    job.resource = { kind: "button", name: button };
-    return reply;
+    return claimedStep(job, { cmd: "input", action: "move_down", epoch: planEpoch, x, y, button }, { kind: "button", name: button });
   }
   async function pressButton(job, planEpoch, button) {
-    const reply = await backendStep(job, { cmd: "input", action: "button_down", epoch: planEpoch, button });
-    if (reply.ok !== true) refuseOrFail(reply, job);
-    job.touched = true;
-    job.resource = { kind: "button", name: button };
-    return reply;
+    return claimedStep(job, { cmd: "input", action: "button_down", epoch: planEpoch, button }, { kind: "button", name: button });
   }
   async function liftButton(job, planEpoch, button) {
     const reply = await backendStep(job, { cmd: "input", action: "button_up", epoch: planEpoch, button });
@@ -462,11 +492,7 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
     refuseOrFail(reply, job);
   }
   async function pressKey(job, planEpoch, key) {
-    const reply = await backendStep(job, { cmd: "input", action: "key_down", epoch: planEpoch, key });
-    if (reply.ok !== true) refuseOrFail(reply, job);
-    job.touched = true;
-    job.resource = { kind: "key", name: key };
-    return reply;
+    return claimedStep(job, { cmd: "input", action: "key_down", epoch: planEpoch, key }, { kind: "key", name: key });
   }
   async function liftKey(job, planEpoch, key) {
     const reply = await backendStep(job, { cmd: "input", action: "key_up", epoch: planEpoch, key });
@@ -716,8 +742,11 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
       }
       case "key_up": {
         const reply = await backendStep(job, { cmd: "input", action: "key_up", epoch: planEpoch, key: plan.key });
-        if (reply.ok === true) { job.touched = true; return "key=" + plan.key; }
-        if (reply.code === "not_pressed") throw new Refused("not_pressed", "the key " + plan.key + " is not held");
+        if (reply.ok === true) return "key=" + plan.key;
+        if (reply.code === "not_pressed") {
+          if (!job.confirmedEffect) job.touched = false; // explicit refusal before injecting, no earlier effect
+          throw new Refused("not_pressed", "the key " + plan.key + " is not held");
+        }
         if (reply.code === "sendinput_failed") throw new StepFailure("sendinput_failed", reply.message || "SendInput key up failed; the " + plan.key + " key remains held", { ambiguous: true });
         refuseOrFail(reply, job);
         break;
@@ -731,7 +760,6 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
         await actStep(job, { cmd: "input", action: "move", epoch: planEpoch, x: plan.point.x, y: plan.point.y });
         const reply = await backendStep(job, { cmd: "input", action: "wheel", epoch: planEpoch, dx: plan.dx, dy: plan.dy });
         if (reply.ok !== true) refuseOrFail(reply, job);
-        job.touched = true;
         return "wheel dx=" + plan.dx + " dy=" + plan.dy + "; notches=" + String(reply.notchesX) + "," + String(reply.notchesY);
       }
       case "drag": {
@@ -758,7 +786,6 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
       case "focus": {
         const reply = await backendStep(job, { cmd: "focus", epoch: planEpoch, restore: plan.restore === true });
         if (reply.ok === true) {
-          job.touched = true;
           const note = reply.detail ? String(reply.detail) : "focus foreground";
           return note + "; window=" + TARGET_ID;
         }
@@ -878,6 +905,12 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
         code = error && error.code ? error.code : "internal";
         base = String(error && error.message ? error.message : error);
       }
+      if (error instanceof ActAbort && job.abortedPending) {
+        // The command had already been written toward the helper when the
+        // interruption arrived; its effect is unknown even if the helper
+        // never replies (stop/shutdown or the helper's own cleanup lifts it).
+        base += "; helper " + job.abortedPending + " command was already issued and its outcome is uncertain";
+      }
       let cleanupNote = "";
       if (job.resource) {
         const resource = job.resource;
@@ -909,7 +942,7 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
   function enqueueAct(id, msg) {
     const job = {
       id, msg, state: "queued", received: now(), abortInfo: null, wakeups: new Set(),
-      touched: false, resource: null, progress: null, startedAt: 0,
+      touched: false, confirmedEffect: false, abortedPending: null, resource: null, progress: null, startedAt: 0,
     };
     jobs.set(id, job);
     deviceChain = deviceChain.then(async () => {
@@ -1377,7 +1410,7 @@ export function createHelperBackend(config, { helperDir } = {}) {
       return;
     }
     if (message.type === "state") {
-      dispatch({ type: "state", generation: message.generation, state: message.state, released: message.released, reason: message.reason });
+      dispatch({ type: "state", generation: message.generation, state: message.state, released: message.released, held: message.held, reason: message.reason });
       return;
     }
   });
@@ -1472,7 +1505,14 @@ async function main(argv) {
   let backend;
   try {
     backend = createHelperBackend(config);
-    const ready = await backend.ready;
+    let readyTimer = null;
+    const readyTimeout = new Promise((resolve, reject) => {
+      readyTimer = setTimeout(() => reject(new Error("native helper did not become ready within 30 seconds")), 30000);
+      if (typeof readyTimer.unref === "function") readyTimer.unref();
+    });
+    let ready;
+    try { ready = await Promise.race([backend.ready, readyTimeout]); }
+    finally { clearTimeout(readyTimer); }
     if (!ready || ready.ok !== true) throw new Error("native helper did not become ready");
   } catch (error) {
     process.stderr.write("native desktop adapter: " + String(error && error.message ? error.message : error) + "\n");

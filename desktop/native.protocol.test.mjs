@@ -1329,3 +1329,302 @@ test("helper commands are encoded deterministically and CLI config validation is
   assert.equal(new Set(KEYS).size, 68, "the host key table has 68 named keys");
   assert.ok(KEYS.includes("CapsLock") && KEYS.includes("PageUp") && KEYS.includes("F12"));
 });
+
+
+// --------------------------------------------------------------- race regression
+// Reviewer regression: estop/bye/disconnect while a device-effecting helper
+// command has already been issued but its success reply has not arrived must
+// never be reported as rejected. The fake helper below applies the input
+// effect immediately (like SendInput inside the real helper), then holds the
+// reply until the test releases/rejects the gate.
+class DelayedBackend extends MemoryBackend {
+  constructor(options = {}) {
+    super(options);
+    this.gates = new Map();
+    this.effects = [];
+  }
+
+  delayNext(key, options = {}) {
+    const gate = { before: options.before === true };
+    gate.promise = new Promise((resolve, reject) => { gate.resolve = resolve; gate.reject = reject; });
+    const queue = this.gates.get(key) || [];
+    queue.push(gate);
+    this.gates.set(key, queue);
+    return gate;
+  }
+
+  delayInput(action, options) {
+    return this.delayNext("input:" + action, options);
+  }
+
+  async call(cmd) {
+    if (this.dead) throw new Error("native helper exited");
+    const key = cmd.cmd === "input" ? "input:" + cmd.action : cmd.cmd;
+    this.calls.push(clone(cmd));
+    const queue = this.gates.get(key);
+    const gate = queue && queue.length ? queue.shift() : null;
+    if (gate && gate.before) await gate.promise;
+    const handler = this.overrides.get(key);
+    let reply;
+    if (handler) reply = await handler(cmd, this);
+    else reply = this.defaultCall(cmd);
+    this.effects.push(key);
+    if (gate) {
+      if (gate.before) this.effects.push("reply:" + key);
+      else {
+        await gate.promise;
+        this.effects.push("reply:" + key);
+      }
+    }
+    return reply;
+  }
+
+  disconnectAfterEffect(code = 1) {
+    // A helper that exits after the effect: its own stdin-EOF cleanup lifts
+    // held inputs, and later adapter calls cannot reach it any more.
+    const released = this.lift({ keys: [...this.held.keys], buttons: [...this.held.buttons] });
+    this.dead = true;
+    this.emit({ type: "exit", code, signal: null });
+    return released;
+  }
+}
+
+function delayedHarness(t, options = {}) {
+  const backend = new DelayedBackend(options);
+  const h = createHarness({ backend, callTimeoutMs: options.callTimeoutMs ?? 2000 });
+  t.after(() => h.cleanup());
+  return h;
+}
+
+function inputCallCount(backend, action) {
+  return backend.calls.filter((c) => c.cmd === "input" && c.action === action).length;
+}
+
+test("estop while a helper input reply is pending returns uncertain and lifts the claimed input on every op path", async (t) => {
+  const scenarios = [
+    { name: "move", msg: { op: "move", at: { x: 10, y: 10 } }, pending: "move", extras: [] },
+    { name: "click", msg: { op: "click", at: { x: 10, y: 10 } }, pending: "move_down", extras: ["after 0 of 1 clicks", "the button left was released"] },
+    { name: "drag", msg: { op: "drag", from: { x: 10, y: 10 }, at: { x: 42, y: 10 } }, pending: "move_down", extras: ["after 0 of 2 steps", "the destination was not reached", "the button left was released"] },
+    { name: "press", msg: { op: "press", text: "A", hold_ms: 0 }, pending: "key_down", extras: ["after 0 of 1 key presses", "the key A was released"] },
+    { name: "key_down", msg: { op: "key_down", text: "B" }, pending: "key_down", extras: ["the key B was released"] },
+    { name: "hold_key", msg: { op: "hold_key", text: "Shift" }, pending: "key_down", extras: ["the key Shift was released"] },
+    { name: "hold_button", msg: { op: "hold_button", text: "left" }, pending: "button_down", extras: ["the button left was released"] },
+    { name: "scroll", msg: { op: "scroll", at: { x: 10, y: 10 }, text: "0,40" }, pending: "wheel", extras: [] },
+    { name: "focus", msg: { op: "focus" }, pending: "focus", command: true, extras: [] },
+    { name: "key_up", setup: async (h) => {
+      const held = await h.act({ op: "hold_key", epoch: 1, text: "C" });
+      assert.equal(held.status, "applied");
+    }, msg: { op: "key_up", text: "C" }, pending: "key_up", extras: [] },
+  ];
+  for (const scenario of scenarios) {
+    const h = delayedHarness(t);
+    await h.hello();
+    if (scenario.setup) await scenario.setup(h);
+    const gate = scenario.command ? h.backend.delayNext(scenario.pending) : h.backend.delayInput(scenario.pending);
+    const begun = h.startAct({ ...scenario.msg, epoch: 1 });
+    const effectKey = scenario.command ? scenario.pending : "input:" + scenario.pending;
+    await h.waitUntil(() => h.backend.effects.includes(effectKey));
+    const pendingBefore = scenario.command ? 1 : inputCallCount(h.backend, scenario.pending);
+    assert.equal(pendingBefore, 1, scenario.name + ": exactly one helper command was issued");
+    h.advance(5);
+    h.send({ type: "estop", reason: "race-estop" });
+    const receipt = await begun.receipt;
+    assert.equal(receipt.status, "uncertain", scenario.name + " must not be rejected: " + JSON.stringify(receipt));
+    assert.equal(receipt.code, "estop", scenario.name);
+    assert.match(receipt.detail, /interrupted by estop: race-estop/, scenario.name);
+    assert.ok(receipt.detail.includes("helper " + scenario.pending + " command was already issued and its outcome is uncertain"), scenario.name + ": " + receipt.detail);
+    for (const text of scenario.extras) assert.ok(receipt.detail.includes(text), scenario.name + " detail should include " + text + ": " + receipt.detail);
+    assert.ok(receipt.started_ns < receipt.finished_ns, scenario.name + ": started is before the interrupt");
+    await h.waitUntil(() => h.backend.held.keys.length === 0 && h.backend.held.buttons.length === 0);
+    // The delayed reply arrives after the estop: it must not replay or change the receipt.
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const release = await h.call({ type: "release", keys: null, buttons: null });
+    assert.deepEqual(release.released, [], scenario.name + ": nothing remains held");
+    assert.deepEqual(h.backend.held, { keys: [], buttons: [] }, scenario.name);
+    if (!scenario.command) assert.equal(inputCallCount(h.backend, scenario.pending), pendingBefore, scenario.name + ": no replay");
+    const receipts = h.messages.filter((m) => m.type === "act" && m.id === begun.id);
+    assert.equal(receipts.length, 1, scenario.name + ": exactly one receipt");
+    assert.equal(receipts[0].status, "uncertain");
+  }
+});
+
+test("bye and stdin EOF while a helper input reply is pending return uncertain, release the input and exit", async (t) => {
+  const scenarios = [
+    { name: "click", msg: { op: "click", at: { x: 10, y: 10 } }, pending: "move_down", extras: ["after 0 of 1 clicks", "the button left was released"] },
+    { name: "press", msg: { op: "press", text: "A", hold_ms: 0 }, pending: "key_down", extras: ["after 0 of 1 key presses", "the key A was released"] },
+    { name: "drag", msg: { op: "drag", from: { x: 10, y: 10 }, at: { x: 42, y: 10 } }, pending: "move_down", extras: ["after 0 of 2 steps", "the destination was not reached", "the button left was released"] },
+    { name: "hold_key", msg: { op: "hold_key", text: "Shift" }, pending: "key_down", extras: ["the key Shift was released"] },
+  ];
+  for (const scenario of scenarios) {
+    const h = delayedHarness(t);
+    await h.hello();
+    const gate = h.backend.delayInput(scenario.pending);
+    const begun = h.startAct({ ...scenario.msg, epoch: 1 });
+    await h.waitUntil(() => h.backend.effects.includes("input:" + scenario.pending));
+    const pendingBefore = inputCallCount(h.backend, scenario.pending);
+    assert.equal(pendingBefore, 1);
+    h.advance(5);
+    const byePromise = h.call({ type: "bye" });
+    const receipt = await begun.receipt;
+    const byeReply = await byePromise;
+    assert.equal(byeReply.type, "bye", scenario.name);
+    assert.equal(receipt.status, "uncertain", scenario.name + " bye must not be rejected: " + JSON.stringify(receipt));
+    assert.equal(receipt.code, "estop");
+    assert.match(receipt.detail, /interrupted by adapter shutdown/, scenario.name);
+    assert.ok(receipt.detail.includes("helper " + scenario.pending + " command was already issued and its outcome is uncertain"), scenario.name + ": " + receipt.detail);
+    for (const text of scenario.extras) assert.ok(receipt.detail.includes(text), scenario.name + " detail should include " + text + ": " + receipt.detail);
+    assert.ok(receipt.started_ns < receipt.finished_ns);
+    assert.equal(await h.adapter.closed, 0);
+    assert.deepEqual(h.backend.held, { keys: [], buttons: [] }, scenario.name + ": input lifted on exit");
+    assert.ok(h.backend.calls.some((c) => c.cmd === "shutdown"));
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(inputCallCount(h.backend, scenario.pending), pendingBefore, scenario.name + ": no replay after late reply");
+    const receipts = h.messages.filter((m) => m.type === "act" && m.id === begun.id);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].status, "uncertain");
+  }
+
+  // stdin EOF follows the same abort path as bye (no bye reply is emitted).
+  const h = delayedHarness(t);
+  await h.hello();
+  const gate = h.backend.delayInput("key_down");
+  const begun = h.startAct({ op: "press", epoch: 1, text: "A", hold_ms: 0 });
+  await h.waitUntil(() => h.backend.effects.includes("input:key_down"));
+  h.advance(5);
+  const eofPromise = h.adapter.eof();
+  const receipt = await begun.receipt;
+  assert.equal(receipt.status, "uncertain", "EOF while pending must not be rejected: " + JSON.stringify(receipt));
+  assert.equal(receipt.code, "estop");
+  assert.match(receipt.detail, /interrupted by adapter shutdown/);
+  assert.match(receipt.detail, /the key A was released/);
+  assert.ok(receipt.started_ns < receipt.finished_ns);
+  assert.equal(await eofPromise, 0);
+  assert.deepEqual(h.backend.held, { keys: [], buttons: [] });
+  assert.equal(h.messages.some((m) => m.type === "bye"), false);
+  gate.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(inputCallCount(h.backend, "key_down"), 1, "EOF did not replay the command");
+});
+
+test("disconnect or unexpected helper exit while an input reply is pending returns uncertain, never rejected", async (t) => {
+  // Broken reply while the helper can still process cleanup release.
+  {
+    const h = delayedHarness(t);
+    await h.hello();
+    const gate = h.backend.delayInput("key_down");
+    const begun = h.startAct({ op: "press", epoch: 1, text: "A", hold_ms: 0 });
+    await h.waitUntil(() => h.backend.effects.includes("input:key_down"));
+    assert.deepEqual(h.backend.held.keys, ["A"]);
+    h.advance(5);
+    gate.reject(new Error("native helper pipe closed"));
+    const receipt = await begun.receipt;
+    assert.equal(receipt.status, "uncertain", "broken reply must be uncertain: " + JSON.stringify(receipt));
+    assert.equal(receipt.code, "internal");
+    assert.match(receipt.detail, /native helper failed during an input step: native helper pipe closed/);
+    assert.match(receipt.detail, /the key A was released/);
+    assert.ok(receipt.started_ns < receipt.finished_ns);
+    assert.deepEqual(h.backend.held, { keys: [], buttons: [] });
+    const release = await h.call({ type: "release", keys: null, buttons: null });
+    assert.deepEqual(release.released, []);
+    assert.equal(inputCallCount(h.backend, "key_down"), 1, "no replay after broken reply");
+    assert.equal(h.messages.filter((m) => m.type === "act" && m.id === begun.id).length, 1);
+  }
+
+  // Helper exits while its input command is in flight. Its own EOF cleanup
+  // lifts the button, but the adapter cannot confirm that so it must say so.
+  {
+    const h = delayedHarness(t);
+    await h.hello();
+    const gate = h.backend.delayInput("move_down");
+    const begun = h.startAct({ op: "click", epoch: 1, at: { x: 10, y: 10 } });
+    await h.waitUntil(() => h.backend.effects.includes("input:move_down"));
+    assert.deepEqual(h.backend.held.buttons, ["left"]);
+    h.advance(5);
+    const releasedByHelper = h.backend.disconnectAfterEffect(1);
+    assert.deepEqual(releasedByHelper.sort(), ["button:left"]);
+    const receipt = await begun.receipt;
+    assert.equal(receipt.status, "uncertain", "helper exit while pending must be uncertain: " + JSON.stringify(receipt));
+    assert.equal(receipt.code, "internal");
+    assert.match(receipt.detail, /native helper exited/);
+    assert.ok(receipt.detail.includes("helper move_down command was already issued and its outcome is uncertain"), receipt.detail);
+    assert.match(receipt.detail, /after 0 of 1 clicks/);
+    assert.match(receipt.detail, /the button left was not confirmed released/);
+    assert.ok(receipt.started_ns < receipt.finished_ns);
+    assert.deepEqual(h.backend.held, { keys: [], buttons: [] });
+    const estop = await h.waitFor((m) => m.type === "estop");
+    assert.equal(estop.reason, "native helper exited");
+    assert.equal(await h.adapter.closed, 1);
+    assert.equal(inputCallCount(h.backend, "move_down"), 1, "no replay after helper exit");
+    assert.equal(h.messages.filter((m) => m.type === "act" && m.id === begun.id).length, 1);
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(inputCallCount(h.backend, "move_down"), 1);
+  }
+});
+
+test("tri-state boundary: explicit pre-injection refusal is rejected, but unknown outcomes and post-effect refusals are uncertain", async (t) => {
+  // A delayed explicit pre-injection refusal, with no prior effect, is rejected.
+  {
+    const h = delayedHarness(t);
+    await h.hello();
+    h.backend.override("input:move", () => ({ type: "reply", seq: 0, ok: false, code: "epoch_mismatch", message: "scene epoch is 2" }));
+    const gate = h.backend.delayInput("move", { before: true });
+    const begun = h.startAct({ op: "move", epoch: 1, at: { x: 10, y: 10 } });
+    await h.waitUntil(() => inputCallCount(h.backend, "move") === 1);
+    assert.equal(h.messages.some((m) => m.type === "act" && m.id === begun.id), false, "no receipt before the helper answers");
+    gate.resolve();
+    const receipt = await begun.receipt;
+    assert.equal(receipt.status, "rejected", "helper proved no injection happened: " + JSON.stringify(receipt));
+    assert.equal(receipt.code, "epoch_mismatch");
+    assert.equal(receipt.detail, "scene epoch is 2");
+    assert.equal(receipt.started_ns, receipt.finished_ns, "rejected uses the decision instant");
+    assert.deepEqual(h.backend.held, { keys: [], buttons: [] });
+  }
+
+  // If estop arrives before that same refusal reply, the outcome is unknown.
+  {
+    const h = delayedHarness(t);
+    await h.hello();
+    h.backend.override("input:move", () => ({ type: "reply", seq: 0, ok: false, code: "epoch_mismatch", message: "scene epoch is 2" }));
+    const gate = h.backend.delayInput("move", { before: true });
+    const begun = h.startAct({ op: "move", epoch: 1, at: { x: 10, y: 10 } });
+    await h.waitUntil(() => inputCallCount(h.backend, "move") === 1);
+    h.advance(5);
+    h.send({ type: "estop", reason: "race-estop" });
+    const receipt = await begun.receipt;
+    assert.equal(receipt.status, "uncertain", "estop before the refusal reply cannot be rejected: " + JSON.stringify(receipt));
+    assert.equal(receipt.code, "estop");
+    assert.ok(receipt.started_ns < receipt.finished_ns);
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const release = await h.call({ type: "release", keys: null, buttons: null });
+    assert.deepEqual(release.released, []);
+    assert.deepEqual(h.backend.held, { keys: [], buttons: [] });
+    assert.equal(h.messages.filter((m) => m.type === "act" && m.id === begun.id).length, 1);
+  }
+
+  // A drag whose start press succeeded and whose next step is explicitly
+  // refused before injection is still uncertain: the button was already down
+  // and the receipt cleanup has to lift it.
+  {
+    const h = delayedHarness(t);
+    await h.hello();
+    h.backend.override("input:move", () => {
+      h.advance(5);
+      return { type: "reply", seq: 0, ok: false, code: "epoch_mismatch", message: "step refused" };
+    });
+    const receipt = await h.act({ op: "drag", epoch: 1, from: { x: 10, y: 10 }, at: { x: 42, y: 10 }, button: "left" });
+    assert.equal(receipt.status, "uncertain", "a post-effect refusal cannot be rejected: " + JSON.stringify(receipt));
+    assert.equal(receipt.code, "epoch_mismatch");
+    assert.match(receipt.detail, /step refused/);
+    assert.match(receipt.detail, /after 0 of 2 steps/);
+    assert.match(receipt.detail, /the destination was not reached/);
+    assert.match(receipt.detail, /the button left was released/);
+    assert.ok(receipt.started_ns < receipt.finished_ns);
+    assert.deepEqual(h.backend.held, { keys: [], buttons: [] });
+    assert.equal(inputCallCount(h.backend, "move_down"), 1);
+    assert.equal(inputCallCount(h.backend, "move"), 1, "no automatic replay of the refused step");
+  }
+});

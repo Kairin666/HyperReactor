@@ -313,12 +313,13 @@ public static class Helper {
     lastState = now;
     string line = "{\"type\":\"state\",\"generation\":" + generation.ToString(CultureInfo.InvariantCulture)
       + ",\"state\":" + StateJson(now) + ",\"released\":" + Arr(result.released)
+      + ",\"held\":" + HeldJsonLocked()
       + ",\"reason\":\"" + reason + "\"}";
     WriteLine(line);
     LogEvent("{\"kind\":\"state\",\"t\":" + clock.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture)
       + ",\"generation\":" + generation.ToString(CultureInfo.InvariantCulture)
       + ",\"reason\":\"" + reason + "\",\"state\":" + StateJson(now)
-      + ",\"released\":" + Arr(result.released) + "}");
+      + ",\"released\":" + Arr(result.released) + ",\"held\":" + HeldJsonLocked() + "}");
   }
 
   // ------------------------------------------------------------- SendInput
@@ -726,6 +727,9 @@ public static class Helper {
     lock (inputLock) {
       string gate = GateLocked(epoch);
       if (gate != null) return ReplyErrHeld(seq, gate, gate);
+      if (x < lastState.originX || y < lastState.originY || x >= lastState.originX + lastState.width || y >= lastState.originY + lastState.height) {
+        return ReplyErrHeld(seq, "out_of_viewport", "the requested point is not inside the configured target");
+      }
       int err;
       bool ok = SendMouseMoveAbs(x, y, out err);
       if (!ok) return ReplyErrHeld(seq, "sendinput_failed", "SendInput mouse move failed: " + err.ToString(CultureInfo.InvariantCulture));
@@ -865,6 +869,12 @@ public static class Helper {
     lock (inputLock) {
       string gate = GateLocked(epoch);
       if (gate != null) return ReplyErrHeld(seq, gate, gate);
+      POINT pointerNow;
+      GetCursorPos(out pointerNow);
+      if (pointerNow.X < lastState.originX || pointerNow.Y < lastState.originY
+          || pointerNow.X >= lastState.originX + lastState.width || pointerNow.Y >= lastState.originY + lastState.height) {
+        return ReplyErrHeld(seq, "out_of_viewport", "the pointer is not over the configured target");
+      }
       int nx = WheelNotches(dx);
       int ny = WheelNotches(dy);
       int insertedX = 0, insertedY = 0;

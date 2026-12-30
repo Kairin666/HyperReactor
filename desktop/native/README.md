@@ -170,18 +170,28 @@ compatibility but the native adapter does not hide or alter the OS caret.
   act's remaining steps; the act returns `uncertain` with code `released`.
 * `estop` latches for the rest of the adapter process. Queued acts are
   rejected `estop`, an in-flight act is interrupted immediately (`uncertain`
-  if it had already touched the device, otherwise `rejected`), and all held
-  keys/buttons are lifted through a helper `stop` latch and `SendInput` ups.
+  if it had already touched the device or a device-effecting helper command
+  had already been issued, otherwise `rejected`), and all held keys/buttons
+  are lifted through a helper `stop` latch and `SendInput` ups.
   It does not wait for `hold_ms` or for queued acts. `hello`, `scene`,
   `capture` and `release` still work after estop; every later act is
   `rejected/estop`. There is no reset; restart the adapter.
-* Tri-state: `rejected` is returned only when no device step happened (all
-  validations and the scene/epoch checks pass before the first input, and a
-  helper pre-injection gate refusal on the untouched device is rejected).
-  `applied` is returned only after every `SendInput` step reported success.
-  Any `SendInput` failure, partial batch, helper timeout, unexpected helper
-  failure, estop/focus-loss/release interruption after touching the device,
-  or mid-drag scene change is `uncertain` (codes include `sendinput_failed`,
+* Tri-state: a device-effecting helper command (`move`, `move_down`,
+  `button_down`/`button_up`, `key_down`/`key_up`, `wheel`, `focus`) marks the
+  act touched **before** it is handed to the helper. Once sent, the command
+  may execute even if its reply never arrives: `estop`, `bye`, stdin EOF,
+  helper disconnect/exit or a scene/focus abort while such a command is in
+  flight is always `uncertain` (never `rejected`), keeps the abort code, and
+  its detail states that the helper command was already issued and its
+  outcome is uncertain. Press commands claim their key/button before issue so
+  receipt cleanup can lift what the helper may have pressed (and helper
+  `stop`/shutdown also lifts held input). Only when no device-effecting command
+  was issued, or the helper explicitly replied with a pre-injection refusal
+  and no earlier step of the act had succeeded, is the receipt `rejected`
+  (`started_ns == finished_ns`). `applied` is returned only after every step
+  replied success. Any `SendInput` failure, partial batch, helper timeout,
+  unexpected helper failure, post-effect refusal, or interruption after a
+  device command was issued is `uncertain` (codes include `sendinput_failed`,
   `internal`, `estop`, `epoch_mismatch`, `released`, `target_detached`).
   `applied` means the OS accepted every step and all foreground/epoch gates
   passed; it is not proof that the target application processed the event.
@@ -189,9 +199,12 @@ compatibility but the native adapter does not hide or alter the OS caret.
   reason, `after N of M steps`, whether the destination was reached, and
   whether the button was really released or not confirmed released.
 * `bye` and stdin EOF interrupt any in-flight/queued work with estop-style
-  receipts, lift held inputs via helper shutdown, restore the helper-recorded
-  startup cursor, close helper-owned windows (owned-fixture mode) and exit.
-  `bye` replies `{}` after cleanup.
+  receipts: an act whose helper input command was already issued is
+  `uncertain` with detail `interrupted by adapter shutdown` plus the issued
+  command and release result, never `rejected`. Cleanup lifts claimed/held
+  inputs before helper shutdown, restores the helper-recorded startup cursor,
+  closes helper-owned windows (owned-fixture mode) and exits. `bye` replies
+  `{}` after cleanup.
 
 ### Additional reason codes used by this adapter
 
@@ -275,15 +288,41 @@ node --test desktop/native/native.test.mjs
 ```
 
 Without `HRT_TEST_NATIVE_DESKTOP=1` the four native cases are skipped, so the
-default run neither creates a window nor sends OS input. The native test
-checks:
+default run neither creates a window nor sends OS input.
+
+### Exclusive desktop requirement
+
+Run the opt-in native test only on an **idle, exclusive interactive desktop**.
+Do not run it concurrently with another native desktop test, another session
+of itself, desktop automation (CUA/macro tools), or while a person is actively
+using the mouse/keyboard or switching windows. All fixture windows would
+otherwise contend for the same foreground and cursor. The test acquires a
+temp lock file so overlapping runs of this test fail fast with a clear
+message, but it cannot detect other automation or a human user. Independent
+review, the lead's focused gate and this work's own first non-exclusive run
+all saw native failures caused by concurrent pointer/focus activity (details
+in the checkpoint); those failure logs are retained in the review records and
+are not hidden. Re-run the suite alone for verification and quote that
+exclusive run.
+
+Evidence order in the native test: it first matches the helper's input log
+requested screen pixel and the fixture's `WM_MOUSEMOVE`/button/key events,
+then checks the actual cursor position as secondary evidence. Only when the
+receipt was `applied` (no product failure) and a fresh scene confirms the
+owned fixture is still the foreground window is a disturbed evidence attempt
+retried (at most 3 attempts). `rejected`/`uncertain` receipts are product
+results and are never retried; loss of the foreground fails instead of
+injecting into another window.
+
+The native test checks:
 
 * helper-owned window title is unique and it is the foreground window before
   every injection;
 * actual window DPI/DPR, client rectangle and CSS viewport, plus PNG/JPEG
   device and CSS captures with geometry and non-uniform pixels;
-* real pointer movement and coordinate mapping seen by both `GetCursorPos`
-  and the fixture's `WM_MOUSEMOVE`;
+* real pointer movement and coordinate mapping verified first from the
+  helper input log's requested pixel and the fixture's `WM_MOUSEMOVE`, with
+  `GetCursorPos` as secondary evidence;
 * real left-button click down/up and keyboard `press`, `key_down`/`key_up`,
   `hold_key`/`key_up` delivered to the fixture;
 * a real five-step drag delivered as button-down, intermediate moves and
@@ -307,11 +346,23 @@ Physical screen 2944 × 1840, helper `monitorCount = 1`, `systemDpi = 192`
 (200%), fixture window DPI 192 (dpr 2.0), physical client 880 × 520 ->
 CSS viewport 440 × 260.
 
-* `node --test desktop/native.protocol.test.mjs`: 19/19 passed (in-memory
-  backend only).
-* `HRT_TEST_NATIVE_DESKTOP=1 node --test desktop/native/native.test.mjs`:
-  4/4 passed. Key output is kept in
+* `node --test desktop/native.protocol.test.mjs`: 23/23 passed (in-memory
+  backend only; the original 19 cases plus 4 deterministic in-flight
+  estop/bye/EOF/disconnect regression cases added after independent review).
+* `HRT_TEST_NATIVE_DESKTOP=1 node --test desktop/native/native.test.mjs`
+  (exclusive idle desktop, after the tri-state fix): 4/4 passed, all mapping
+  attempts=1 and no retry needed. Key output is kept in
   [`docs/checkpoints/2026-12-30-native-desktop.md`](../../docs/checkpoints/2026-12-30-native-desktop.md).
+* Independent review found a severe tri-state race (estop/bye while a helper
+  input command was in flight reported `rejected` although the helper had
+  pressed the key/button). It is fixed here, the reviewer's two repro
+  scripts now report `uncertain` with an empty held set, and the 4 new
+  regression cases cover every op path. Earlier concurrent native runs
+  (reviewer 2 pass/2 fail and 3 pass/1 fail; lead gate while concurrent; this
+  work's own first non-exclusive run 3 pass/1 fail) are retained in review
+  records and disclosed in the checkpoint, not hidden; the post-fix
+  exclusive rerun is 4/4. The lead's focused gate also saw 2/4 pass while
+  concurrent with review.
 * `cargo check --locked --all-features --all-targets --manifest-path kernel/Cargo.toml`
   with the shared target directory: exit 0 (no Rust files changed by this
   work; pre-existing warnings only).
@@ -340,6 +391,17 @@ CSS viewport 440 × 260.
   40 CSS-pixel notches.
 * No touch/pen input, no multi-pointer, no Unicode text injection, no
   `dblclick`/`fill`/`hover`/`virtual_click`, no candidates/eval.
+* Real native runs exercised only `move`, left `click`, a five-step `drag`,
+  `press`/`key_down`/`key_up`/`hold_key`/`hold_button` with A/B/Shift, and
+  focus loss/estop interruption. `scroll`/wheel, right/middle buttons,
+  `focus restore:true`, and dynamic DPI/geometry/title/hide/destroy
+  invalidation are covered by in-memory protocol tests but were not exercised
+  against the real OS in this verification. Whether Add-Type/PowerShell can
+  briefly flash a console is also unverified (`windowsHide:true` hides the
+  PowerShell process window).
+* Foreground restoration at adapter exit is implemented only for
+  `--owned-fixture` mode; `--title`/`--process` sessions restore the startup
+  cursor but do not change/restore another window's foreground on exit.
 * Target matching happens once at launch; a title change keeps the pinned
   HWND. A process with more than one visible top-level window is ambiguous
   and refused.
@@ -353,16 +415,29 @@ CSS viewport 440 × 260.
   motion and button-down in one `SendInput` batch, but this is not an OS
   guarantee. The helper never retargets to the new foreground window; the
   next check refuses further steps and the scene epoch is invalidated.
-* A concurrent user moving the real mouse or switching windows can perturb
-  results during a native test run (the verification machine had unrelated
-  pointer activity). The test searches for its expected fixture events, and
-  the helper only injects while its own fixture is foreground and the pointer
-  is inside it; if another window takes the foreground the act is rejected or
-  interrupted rather than retargeted.
+* The native test must be run exclusively on an idle interactive desktop;
+  it is not safe to run concurrently with another native test or desktop
+  automation. Concurrent pointer/focus activity can make evidence
+  collection flaky even though the adapter only injects while its own
+  fixture is foreground and the pointer/requested pixel is inside it; if
+  another window takes the foreground the act is rejected or interrupted
+  rather than retargeted. The temp lock only detects overlapping runs of this
+  test.
 * Windows can silently discard `SendInput` in some cases (for example UIPI).
   The helper treats a `SendInput` failure as `uncertain`; if the OS accepts
   the call but never delivers it, `applied` still only means acceptance by
   `SendInput`, not observed application behavior.
+* The helper's main loop handles commands synchronously: a large `capture`
+  (GDI copy plus PNG/JPEG encode) can delay the helper's processing of a
+  following `stop`/`release` command. The adapter itself aborts acts and
+  queues a helper `stop` immediately, but actual key/button ups wait for the
+  helper's current command to return. Native tests do not combine a long
+  capture with held input and estop.
+* If the helper process crashes or is force-killed by the Host job, no
+  process remains to send key-ups or restore the cursor; the adapter emits
+  `estop` and reports uncertain receipts, and the helper's normal stdin-EOF
+  cleanup only runs when it exits cleanly. The helper startup wait is bounded
+  to 30 seconds.
 * Cursor restoration and best-effort foreground restoration run at shutdown,
   but a concurrently moving user pointer may move again immediately after.
 * Helper state changes are detected by 20 ms polling plus pre-input samples;
