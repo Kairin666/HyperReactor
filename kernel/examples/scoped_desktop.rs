@@ -34,6 +34,9 @@ fn drag(ctx: &mut ProgramCtx) -> Result<(), String> {
             y: 43,
             restore: false,
         },
+        // Tap Delete explicitly. It must not be released again with Shift.
+        Action::HoldKey { code: 0x2e },
+        Action::KeyUp { code: 0x2e },
         Action::HoldKey { code: 0x10 },
         Action::HoldButton {
             button: Button::Left,
@@ -153,15 +156,17 @@ fn run(blur: bool) {
             .iter()
             .filter(|e| e.kind == EventKind::EffectDispatched)
             .count(),
-        4
+        6
     );
     let applied: Vec<_> = events
         .iter()
         .filter(|e| e.kind == EventKind::EffectApplied)
         .collect();
-    assert_eq!(applied.len(), 4, "{events:?}");
+    assert_eq!(applied.len(), 6, "{events:?}");
     assert_eq!(applied[0].data["reason"], "pointer=-993,123");
-    assert_eq!(applied[3].data["reason"], "pointer=-894,175");
+    assert_eq!(applied[1].data["op"], "hold_key");
+    assert_eq!(applied[2].data["op"], "key_up");
+    assert_eq!(applied[5].data["reason"], "pointer=-894,175");
     let cleanup = events
         .iter()
         .find(|e| e.kind.as_str() == "input.released")
@@ -185,7 +190,7 @@ fn run(blur: bool) {
             .any(|e| e.round == cleanup.round && e.kind == EventKind::RoundFinished)
     );
     println!(
-        "synthetic desktop: blur={blur}, click refused locally, 4 applied, cleanup={}",
+        "synthetic desktop: blur={blur}, click refused locally, 6 applied, cleanup={}",
         cleanup.data["released"]
     );
     drop(host);

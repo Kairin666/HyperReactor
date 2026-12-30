@@ -75,6 +75,28 @@ test("fractional viewport products keep whole pixels and reject the first outsid
   }
 });
 
+test("canonical Host key names preserve pointer position and release by exact name", () => {
+  const { target, send, act } = session();
+  assert.equal(act("move", { at: { x: 959 / 1.5, y: 599 / 1.5 } }).status, "applied");
+  for (const text of [
+    "CapsLock", "PageUp", "PageDown", "End", "Home", "Insert", "Delete",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+  ]) {
+    assert.equal(act("hold_key", { text }).status, "applied", text);
+    assert.equal(act("key_down", { text }).code, "already_pressed", text);
+    assert.equal(act("key_up", { text }).status, "applied", text);
+  }
+  assert.equal(act("key_down", { text: "Delete" }).status, "applied");
+  for (const text of ["delete", " Delete ", "a", "f12", "F0", "F13", "Ctrl+A", "code:46"]) {
+    assert.equal(act("hold_key", { text }).code, "invalid_request", text);
+    assert.equal(act("key_up", { text }).code, "invalid_request", text);
+  }
+  assert.deepEqual(send("release", { keys: ["delete"] }).released, []);
+  assert.deepEqual(send("release", { keys: ["Delete"] }).released, ["key:Delete"]);
+  assert.equal(act("key_up", { text: "Delete" }).code, "not_pressed");
+  assert.deepEqual(target.pointer, { x: -65, y: 679 });
+});
+
 test("selective releases report only actual transitions, malformed requests change nothing", () => {
   const { send, act } = session();
   assert.equal(act("hold_key", { text: "Shift" }).status, "applied");

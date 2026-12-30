@@ -17,8 +17,9 @@ cargo run --offline --locked --all-features --manifest-path kernel/Cargo.toml --
 The [example](../kernel/examples/scoped_desktop.rs) runs a one-shot program
 Trigger twice, each time with a fresh device process. Host refuses an
 unsupported click before dispatch. The same program then moves the pointer,
-holds Shift and the left button, and moves again. The example checks the
-four applied receipts and the originating round's release receipt.
+presses and releases Delete, holds Shift and the left button, and moves again.
+The example checks the six applied receipts and verifies that the originating
+round's cleanup never releases Delete a second time.
 
 | Device command | What releases the inputs | Subsequent Host cleanup receipt |
 | --- | --- | --- |
@@ -41,9 +42,15 @@ DOM elements. Keep normal policy for other targets.
   sends a foreground-false scene event before the move receipt. Input never
   follows another window. Restart the demo to regain focus.
 - The adapter advertises `move`, `hold_button`, `hold_key`, `key_down` and
-  `key_up`. It accepts left, middle and right buttons and a small set of named
-  keys. It has no layout translation, object targeting, timed actions, atomic
-  drag, capture, candidate listing or evaluation.
+  `key_up`. It accepts left, middle and right buttons and all 68 named keys
+  from the [Host key table](../kernel/src/host/device_bridge.rs), including
+  `CapsLock`, `Delete` and `F1` through `F12`. Host intent and macro parsing
+  trim names and ignore ASCII case. The wire commands and selective releases
+  use exact names such as `A` and `PageUp`. Actions reject unknown `code:<n>`
+  keys and chords such as `Ctrl+A`.
+- Keys track held state only. There is no lock toggling, layout translation,
+  object targeting, timed action, atomic drag, capture, candidate listing or
+  evaluation.
 - Actions are single synchronous transitions. There is no adapter work queue
   for `cancel` to withdraw from. `release` reports only inputs actually lifted.
   `estop` clears held state and blocks further actions until process exit.
