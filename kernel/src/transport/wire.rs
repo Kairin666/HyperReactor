@@ -1140,10 +1140,9 @@ struct ChatToolCallState {
 ///   FunctionArgsDone events and one Completed carrying the usage receipt.
 /// * Every other finish_reason (length, content_filter, function_call,
 ///   unknown) -> Failed (terminal).
-/// * Malformed or incomplete tool calls, conflicting or duplicate indices,
-///   ids or function names, unknown types, refusals, audio deltas,
-///   non-assistant roles or non-zero choice indexes are protocol failures,
-///   never dropped content.
+/// * Malformed or incomplete tool calls, conflicting indices, ids or function
+///   names, unknown types, refusals, audio deltas, non-assistant roles or
+///   non-zero choice indexes are protocol failures, never dropped content.
 /// * Any non-empty content, reasoning or tool delta after finish_reason is a
 ///   protocol failure, not extra output appended to a completed answer.
 /// * Empty message lists and empty content arrays are refused in preflight;
