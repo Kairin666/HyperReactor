@@ -25,11 +25,14 @@ fn summarize(mut v: Vec<u64>, min_samples: usize) -> Option<Summary> {
     if n == 0 || n < min_samples {
         return None;
     }
-    v.sort_unstable();
+    let p50_idx = n.div_ceil(2) - 1;
+    let p95_idx = (95 * n).div_ceil(100) - 1;
+    let (_, &mut p95_us, _) = v.select_nth_unstable(p95_idx);
+    let (_, &mut p50_us, _) = v[..=p95_idx].select_nth_unstable(p50_idx);
     Some(Summary {
         samples: n,
-        p50_us: v[n.div_ceil(2) - 1],
-        p95_us: v[(95 * n).div_ceil(100) - 1],
+        p50_us,
+        p95_us,
     })
 }
 
@@ -73,6 +76,9 @@ impl Series {
 
     /// Off the dispatch path. `None` while fewer than `min_samples` are known.
     pub fn snapshot(&self, min_samples: usize) -> Option<Summary> {
+        if self.data.is_empty() || self.data.len() < min_samples {
+            return None;
+        }
         summarize(self.data.clone(), min_samples)
     }
 }
@@ -135,10 +141,29 @@ impl Window {
 
     /// Off the dispatch path. Reuse the returned snapshot across requests.
     pub fn snapshot(&self) -> Timing {
+        if self.data.is_empty() {
+            return Timing {
+                ttft: None,
+                ttfa: None,
+                response: None,
+            };
+        }
+        let mut actions = Vec::new();
+        let mut firsts = Vec::new();
+        let mut responses = Vec::with_capacity(self.data.len());
+        for s in &self.data {
+            if let Some(a) = s.action {
+                actions.push(a);
+            }
+            if let Some(f) = s.first {
+                firsts.push(f);
+            }
+            responses.push(s.response);
+        }
         Timing {
-            ttfa: summarize(self.data.iter().filter_map(|s| s.action).collect(), 1),
-            ttft: summarize(self.data.iter().filter_map(|s| s.first).collect(), 1),
-            response: summarize(self.data.iter().map(|s| s.response).collect(), 1),
+            ttfa: summarize(actions, 1),
+            ttft: summarize(firsts, 1),
+            response: summarize(responses, 1),
         }
     }
 }
@@ -559,10 +584,13 @@ impl TimelineStore {
         };
         derived.net_rtt_us = network_us.or(derived.net_rtt_us);
         let capacity = self.config.capacity;
-        self.buckets
-            .entry(key.clone())
-            .or_insert_with(|| StageSeries::new(capacity))
-            .push(&derived);
+        if let Some(series) = self.buckets.get_mut(key) {
+            series.push(&derived);
+        } else {
+            let mut series = StageSeries::new(capacity);
+            series.push(&derived);
+            self.buckets.insert(key.clone(), series);
+        }
         true
     }
 
@@ -583,7 +611,12 @@ impl TimelineStore {
     /// `None` while the bucket has too few TTFA samples.
     pub fn overrun_us(&self, key: &BucketKey, target_ms: u64) -> Option<u64> {
         let target = target_ms.saturating_mul(1000);
-        Some(self.snapshot(key).ttfa?.p95_us.saturating_sub(target))
+        let summary = self
+            .buckets
+            .get(key)?
+            .ttfa
+            .snapshot(self.config.min_samples)?;
+        Some(summary.p95_us.saturating_sub(target))
     }
 
     /// Planned fires before the first token and before the first action, from the
@@ -599,20 +632,96 @@ impl TimelineStore {
         let Round::Model(schedule) = round else {
             return RoundForecast::default();
         };
-        let t = self.snapshot(key);
+        let Some(series) = self.buckets.get(key) else {
+            return RoundForecast::default();
+        };
+        let min_samples = self.config.min_samples;
         let f = schedule.forecast(
             now,
             expiry,
             remaining,
             Timing {
-                ttft: t.ttft,
-                ttfa: t.ttfa,
-                response: t.response,
+                ttft: series.ttft.snapshot(min_samples),
+                ttfa: series.ttfa.snapshot(min_samples),
+                response: series.response.snapshot(min_samples),
             },
         );
         RoundForecast {
             before_token: f.before_first,
             before_action: f.before_action,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarize_select_matches_sorted_quantiles() {
+        for n in 1usize..=64 {
+            let input: Vec<u64> = (0..n as u64).map(|i| ((i * 37) % 53) * 100).collect();
+            let got = summarize(input.clone(), 1).unwrap();
+            let mut sorted = input;
+            sorted.sort_unstable();
+            assert_eq!(got.samples, n);
+            assert_eq!(got.p50_us, sorted[n.div_ceil(2) - 1]);
+            assert_eq!(got.p95_us, sorted[(95 * n).div_ceil(100) - 1]);
+        }
+        assert!(Series::new(8).snapshot(1).is_none());
+    }
+
+    #[test]
+    fn store_overrun_and_forecast_match_full_snapshot_across_repeat_records() {
+        let mut store = TimelineStore::new(LatencyConfig {
+            capacity: 32,
+            min_samples: 3,
+            ..LatencyConfig::default()
+        });
+        let key = store.key("m", "p", Effort::Low, Protocol::Functions, ImageLoad::default());
+        assert_eq!(store.overrun_us(&key, 10), None);
+        assert_eq!(
+            store.forecast(
+                &key,
+                Round::Model(Schedule::Once { due_us: 100 }),
+                0,
+                1000,
+                5
+            ),
+            RoundForecast::default()
+        );
+        for (i, d) in [20_000u64, 50_000, 90_000].into_iter().enumerate() {
+            let base = (i as u64) * 1_000_000;
+            let tl = RoundTimeline {
+                sent_us: Some(base),
+                first_token_us: Some(base + 10_000),
+                first_action_us: Some(base + d),
+                round_end_us: Some(base + d + 5_000),
+                ..RoundTimeline::default()
+            };
+            assert!(store.record(&key, &tl));
+        }
+        let full = store.snapshot(&key);
+        assert_eq!(
+            store.overrun_us(&key, 30),
+            Some(full.ttfa.unwrap().p95_us - 30_000)
+        );
+        let sched = Schedule::Periodic {
+            next_us: 100,
+            interval_us: std::num::NonZeroU64::new(15_000).unwrap(),
+        };
+        let fast = store.forecast(&key, Round::Model(sched), 0, 500_000, 10);
+        let expected = sched.forecast(
+            0,
+            500_000,
+            10,
+            Timing {
+                ttft: full.ttft,
+                ttfa: full.ttfa,
+                response: full.response,
+            },
+        );
+        assert_eq!(fast.before_token, expected.before_first);
+        assert_eq!(fast.before_action, expected.before_action);
     }
 }
