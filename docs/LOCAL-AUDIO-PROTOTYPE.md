@@ -161,8 +161,10 @@ independent wire/vision work and later wired by the owners of PR #201/#207.
   with physical speech in this pass. WASAPI loopback IS verified on this
   machine/default speaker route with synthetic TTS (soundcard 0.4.6); other
   machines/drivers, non-default endpoints, muted/exclusive/DRM audio and
-  faster-whisper-GPU loopback remain unverified. Still unverified: live mic
-  speech/noise, full Rust Host integration, joint co-residency with the OCR
+  faster-whisper-GPU loopback remain unverified. WASAPI loopback captures every
+  application sound on the default output, so use it only in quiet/owned
+  synthetic/public-audio contexts and never commit real loopback transcripts.
+  Still unverified: live mic speech/noise, full Rust Host integration, joint co-residency with the OCR
   worker (stats/refusal interfaces exist), long-running thermal/CPU behaviour,
   echo-aware barge-in, adaptive endpoint/speaker diarization.
 - tiny loses context on short VAD-segmented multi-sentence public speech

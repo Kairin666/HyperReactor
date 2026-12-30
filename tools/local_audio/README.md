@@ -461,6 +461,14 @@ need a safe real-hardware manual run. `run-microphone` never falls back to WAV
 or synthesized audio, so a failed device cannot masquerade as a successful run.
 
 ### Optional WASAPI loopback (`--input-source loopback`)
+> **Privacy / quiet-output warning.** WASAPI loopback captures every sound
+> rendered to the selected default output — our synthetic playback plus
+> notifications, other applications, calls or media. Use it only in a quiet,
+> owned output context where all captured audio is synthetic or public; never
+> run it over private content, and never commit real loopback transcripts or
+> raw captures. The committed evidence is a sanitized summary/probe from
+> synthetic SAPI TTS only; raw samples are never saved or returned.
+
 
 On Windows, `run-microphone` can lazily use the optional open-source
 [`soundcard`](https://pypi.org/project/soundcard/) 0.4.6 WASAPI loopback path
@@ -547,7 +555,7 @@ downloads listed above). The three environment variables are:
 | `test_pipeline.py` | 23 | Partial revisions, Host-mirror TTL at admission, queue peak/bound, paused consumer, barge-in, permission withdrawal, **control TTL expiry/boundary/replay**, **worker final TTL before admission**. |
 | `test_serve_jsonl.py` | 2 | Resident JSONL transport: two transcribes succeed with equal results and fresh sessions; missing file error does not poison next request. |
 | `test_microphone.py` | 10 | **Fake sounddevice only, never real hardware**: 5 probe tests (default + explicit device, 0.5 s/8000 frames, RMS/peak stats, JSON stats-only, no files/raw samples, query/enter/read typed `opened=false` and `raw_audio_saved=false`) + 5 run-microphone tests (fake-device PCM → fake LengthBackend/EnergyVad worker → partials/final/gate acks; CLI outputs JSONL/stats/summary only; typed nonzero device enter/read failures with no fallback/output files; duration/chunk/empty-read validation). |
-| `test_loopback.py` | 4 | **Fake soundcard/winsound only, never real hardware/audio**: loopback chunks downmix stereo float PCM and start/purge synthetic WAV playback; stats-only probe; all typed LoopbackError paths (missing dependency, no speaker, non-loopback endpoint, open/read/empty/playback failures, invalid args) with no fallback; CLI loopback full chain (fake adapter+fake worker) outputs wasapi_loopback summary/JSONL/stats, plus CLI typed failure exit 5/no outputs. |
+| `test_loopback.py` | 4 | **Fake soundcard/winsound only, never real hardware/audio**: loopback chunks downmix stereo float PCM and start/purge synthetic WAV playback; stats-only probe; major typed LoopbackError paths (missing dependency, no speaker, non-loopback endpoint, open/read/empty/playback failures, invalid args) with no fallback; CLI loopback full chain (fake adapter+fake worker) outputs wasapi_loopback summary/JSONL/stats, plus CLI typed failure exit 5/no outputs. |
 | **unit subtotal (no env/models)** | **78** | Offline, fast, no microphone or audio-device permissions/dependencies. |
 | `test_real_models.py` | 8 | Optional real models (skip without `HR_LOCAL_AUDIO_CACHE`/CUDA libs): GPU tiny en/zh, CPU sherpa, budget refusal/explicit device, CPU+GPU serve-jsonl two-request reuse, **real CPU sherpa + Silero fed by fake sounddevice synthetic TTS PCM through `run-microphone`**. |
 | `test_rust_conformance.py` | 1 | Optional compiled Rust probe via `HR_AUDIO_GATE_PROBE`: 125 commands, 18 gate + 107 state checks, 0 mismatches. |
@@ -677,5 +685,51 @@ pre-existing in untouched kernel files; our example compiled clean.
 
 ## Handoff / next steps
 
-- Beneficiary: HyperReactor voice front-end contributors needing a local
-  VAD/ASR capture prototype that respects existing VoiceGate partial/final/
+- **Beneficiary**: HyperReactor voice front-end contributors needing a local
+  capture/VAD/ASR prototype that respects existing VoiceGate partial/final/
+  Stop/Redirect semantics without touching wire/vision work. The tool covers
+  real WAV chunk replay (`run-wav`), real sounddevice microphone capture
+  (`run-microphone`, default), optional lazy `soundcard` WASAPI loopback of the
+  default speaker (`run-microphone --input-source loopback --play-wav`),
+  stats-only probes, and a resident `serve-jsonl` worker; evidence and tests
+  are documented above.
+- **Must stay intact**: Rust Host authority (this is a Python mirror/prototype,
+  not the Host); live permission checks at admission (revocation while pending/
+  before commit must reject with no dispatch); bounded pending queue and
+  transcript backlog with the prototype-local half-open TTL recheck before
+  pending admission (documented as stricter than current Rust Host, not
+  equivalent) and real `max_len_observed` statistics; no-retroactive-final
+  dedupe; only named voice rounds cancelled by Redirect; deterministic local
+  Stop with one estop; typed device/GPU-budget failures with **no silent CPU/
+  physical-mic/WAV/synthetic fallback**; no model binaries, private audio, raw
+  samples, paths or accounts in the repository. `soundcard==0.4.6` is optional
+  (`requirements-optional.txt`) and lazy-imported; default tests use fake
+  soundcard/winsound and never open real hardware or play real audio.
+- **Verified state (2026-12-30)**: 87 pytest tests passed with the three env
+  variables (78 unit incl. fake WAV/microphone/loopback paths, 8 optional real
+  model tests, 1 compiled Rust probe; `voice_control` 27 passed separately);
+  GPU faster-whisper tiny and CPU sherpa evidence regenerated with real queue
+  peak 1; physical-microphone probe opened once with stats only; real sherpa
+  CPU + Silero `run-microphone` test fed by fake sounddevice synthetic TTS;
+  **real WASAPI loopback** of synthetic SAPI TTS WAV through winsound on this
+  machine's default speaker produced the exact final with real Silero + sherpa
+  CPU (4.5 s / 72,000 frames; wall 4615.9 ms; RSS 154.4 MiB; `wasapi_loopback`,
+  `raw_audio_saved=false`; sanitized evidence `loopback-wasapi-sapi-en-sherpa.json`
+  and `loopback-wasapi-probe.json`).
+- **Remaining risks / unverified**: host mirror is a pinned subset, not an
+  independent Host; full Rust Host + live ASR integration was not performed
+  and PR #201/#207 integration paths are untouched; physical-microphone speech
+  -> VAD -> ASR accuracy, noise/echo/permission UX remain unverified (only
+  stats-only manual mic probe and fake-device full chains exist); WASAPI
+  loopback was verified only on this machine's default speaker route with
+  synthetic TTS — other machines/drivers, non-default endpoints, muted/
+  exclusive-mode/DRM-protected audio and **faster-whisper GPU loopback** were
+  not tested; loopback captures all default-output application sounds and must
+  be used only with quiet/owned synthetic or public audio (never commit real
+  loopback transcripts); joint OCR co-residency is not in committed evidence;
+  tiny short-segment quality/traditional-script output, sherpa second-segment/
+  zh errors, uncalibrated confidence; first-partial immediate admission means
+  only still-pending partials actually merge (no retroactive final); barge-in
+  is VAD-onset, not echo-aware; long-running thermal/CPU, echo cancellation,
+  speaker diarization and adaptive endpointing are not implemented; soundcard/
+  winsound loopback is Windows-only optional scope.
