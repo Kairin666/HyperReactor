@@ -510,6 +510,158 @@ test("act fill replaces the value of a field", async () => {
   assert.equal(notFillable.code, "not_fillable");
 });
 
+test("coordinate fill targets the text control at the point without an object id", async () => {
+  // Fixed fixture coordinates, not the origin: the text input and textarea
+  // sit at known viewport CSS points (815, 240) and (815, 305).
+  const pointerBefore = await adapter.json("#pointer-out");
+  const fieldReply = applied(
+    await adapter.actAt({ op: "fill", at: { x: 815, y: 240 }, text: "typed at a point" }),
+  );
+  assert.equal(fieldReply.code, undefined);
+  assert.equal((await adapter.evalValue("#fill-at-field", ["value"]))[0].value, "typed at a point");
+  applied(await adapter.actAt({ op: "fill", at: { x: 815, y: 305 }, text: "area at a point" }));
+  assert.equal((await adapter.evalValue("#fill-at-area", ["value"]))[0].value, "area at a point");
+  // Filling by coordinate does not move the pointer.
+  const pointerAfter = await adapter.json("#pointer-out");
+  assert.equal(pointerAfter.moves, pointerBefore.moves);
+  assert.deepEqual([pointerAfter.x, pointerAfter.y], [pointerBefore.x, pointerBefore.y]);
+  // The object form keeps its existing behavior alongside the coordinate form.
+  const item = await adapter.object("Type here");
+  applied(await adapter.actAt({ op: "fill", object_id: item.object_id, text: "object form" }));
+  assert.equal((await adapter.evalValue("#field", ["value"]))[0].value, "object form");
+});
+
+test("coordinate fill refuses non-fillable, blocked, hidden, covered and out-of-viewport points", async () => {
+  const values = async () =>
+    Promise.all([
+      adapter.evalValue("#fill-at-covered", ["value"]),
+      adapter.evalValue("#fill-at-link-input", ["value"]),
+      adapter.evalValue("#fill-at-faded", ["value"]),
+      adapter.evalValue("#fill-at-disabled", ["value"]),
+      adapter.evalValue("#fill-at-field", ["value"]),
+    ]).then((rows) => rows.map(([row]) => row.value));
+  const before = await values();
+  const pointerBefore = await adapter.json("#pointer-out");
+  const keysBefore = (await adapter.json("#keys-out")).length;
+  const inputsBefore = adapter.messages.filter((msg) => msg.kind === "user_input").length;
+  const cases = [
+    [{ x: 940, y: 420 }, "not_fillable"], // a button, not a text control
+    [{ x: 815, y: 370 }, "blocked_target"], // disabled input
+    [{ x: 815, y: 490 }, "blocked_target"], // input inside a link
+    [{ x: 815, y: 550 }, "target_hidden"], // opacity: 0 input
+    [{ x: 815, y: 430 }, "occluded"], // input under the cover
+    [{ x: 1280, y: 40 }, "out_of_viewport"],
+  ];
+  for (const [at, code] of cases) {
+    const reply = await adapter.actAt({ op: "fill", at, text: "must not appear" });
+    assert.equal(reply.status, "rejected", `${JSON.stringify(at)} should be rejected`);
+    assert.equal(reply.code, code, `${JSON.stringify(at)}: ${reply.detail}`);
+  }
+  const malformed = [
+    { op: "fill", at: { x: "815", y: 240 }, text: "x" },
+    { op: "fill", at: { x: 815 }, text: "x" },
+    { op: "fill", at: { x: 815, y: 240 }, text: 5 },
+  ];
+  for (const fields of malformed) {
+    const reply = await adapter.actAt(fields);
+    assert.equal(reply.status, "rejected", JSON.stringify(fields));
+    assert.equal(reply.code, "invalid_request", JSON.stringify(fields));
+  }
+  assert.deepEqual(await values(), before, "a rejected coordinate fill must not change any value");
+  const pointerAfter = await adapter.json("#pointer-out");
+  assert.equal(pointerAfter.moves, pointerBefore.moves, "a rejected fill must not move the pointer");
+  assert.equal((await adapter.json("#keys-out")).length, keysBefore, "a rejected fill must not press keys");
+  assert.equal(
+    adapter.messages.filter((msg) => msg.kind === "user_input").length,
+    inputsBefore,
+    "a rejected fill must not report user input",
+  );
+});
+
+test("coordinate clear suppresses its own Delete and leaves the scene revision alone", async () => {
+  // A fresh page keeps earlier tests' pending DOM mutations out of the
+  // scene revision this case measures.
+  const device = await Adapter.start();
+  try {
+    const at = { x: 815, y: 240 };
+    applied(await device.actAt({ op: "fill", at, text: "to be cleared" }));
+    assert.equal((await device.evalValue("#fill-at-field", ["value"]))[0].value, "to be cleared");
+    const before = await device.scene();
+    const inputsBefore = device.messages.filter((msg) => msg.kind === "user_input").length;
+    applied(await device.actAt({ op: "fill", at, text: "" }));
+    assert.equal((await device.evalValue("#fill-at-field", ["value"]))[0].value, "");
+    // Wait past the 50 ms mutation debounce: nothing in the page changed, and
+    // the Delete Playwright used to clear is not reported as user input.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const after = await device.scene();
+    assert.equal(after.epoch, before.epoch);
+    assert.equal(after.revision, before.revision, "a coordinate clear must not dirty the scene");
+    assert.equal(
+      device.messages.filter((msg) => msg.kind === "user_input").length,
+      inputsBefore,
+      "the clear's own Delete must not be reported",
+    );
+  } finally {
+    await device.stop();
+  }
+});
+
+test("coordinate fill obeys epoch, revision, ttl and estop before typing", async () => {
+  const at = { x: 815, y: 240 };
+  const current = await adapter.scene();
+  const keysBefore = (await adapter.json("#keys-out")).length;
+  const valueBefore = (await adapter.evalValue("#fill-at-field", ["value"]))[0].value;
+  const oldEpoch = await adapter.request("act", {
+    op: "fill", at, text: "stale epoch", epoch: current.epoch - 1, ttl_ms: 10_000,
+  });
+  assert.equal(oldEpoch.status, "rejected");
+  assert.equal(oldEpoch.code, "epoch_mismatch");
+  const oldRevision = await adapter.request("act", {
+    op: "fill", at, text: "stale revision",
+    epoch: current.epoch, revision: Math.max(0, current.revision - 1), ttl_ms: 10_000,
+  });
+  assert.equal(oldRevision.status, "rejected");
+  assert.equal(oldRevision.code, "revision_mismatch");
+  assert.equal(
+    (await adapter.evalValue("#fill-at-field", ["value"]))[0].value,
+    valueBefore,
+    "a stale fill must not type",
+  );
+  assert.equal((await adapter.json("#keys-out")).length, keysBefore);
+
+  const device = await Adapter.start();
+  try {
+    const epoch = await device.epoch();
+    // A coordinate fill waits in the same serial act queue and can expire.
+    const blocker = device.open("act", { op: "press", text: "a", hold_ms: 400, epoch, ttl_ms: 60_000 });
+    const impatient = device.open("act", { op: "fill", at, text: "too late", epoch, ttl_ms: 50 });
+    const [first, second] = await Promise.all([blocker.reply, impatient.reply]);
+    applied(first);
+    assert.equal(second.status, "rejected");
+    assert.equal(second.code, "expired");
+    assert.equal((await device.evalValue("#fill-at-field", ["value"]))[0].value, "");
+    // An estop rejects a queued coordinate fill before it types.
+    const keys = (await device.json("#keys-out")).length;
+    const running = device.open("act", { op: "press", text: "b", hold_ms: 3000, epoch, ttl_ms: 60_000 });
+    const queuedFill = device.open("act", { op: "fill", at, text: "must not type", epoch, ttl_ms: 60_000 });
+    await device.until(async () => (await device.json("#keys-out")).length > keys, "the long press to start");
+    device.write(JSON.stringify({ type: "estop", reason: "queued fill stop" }));
+    const [runningReply, fillReply] = await Promise.all([running.reply, queuedFill.reply]);
+    assert.equal(runningReply.status, "uncertain");
+    assert.equal(runningReply.code, "estop");
+    assert.equal(fillReply.status, "rejected");
+    assert.equal(fillReply.code, "estop");
+    assert.equal((await device.evalValue("#fill-at-field", ["value"]))[0].value, "");
+    // The stop latches: later coordinate fills are rejected too.
+    const stopped = await device.actAt({ op: "fill", at, text: "after stop" });
+    assert.equal(stopped.status, "rejected");
+    assert.equal(stopped.code, "estop");
+    assert.equal((await device.evalValue("#fill-at-field", ["value"]))[0].value, "");
+  } finally {
+    await device.stop();
+  }
+});
+
 test("act press holds the key for hold_ms", async () => {
   const before = (await adapter.json("#keys-out")).length;
   applied(await adapter.actAt({ op: "press", text: "a", hold_ms: 80 }));

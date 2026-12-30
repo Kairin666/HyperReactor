@@ -1168,6 +1168,86 @@ async function stopWatchingClear(watch) {
   return stamp;
 }
 
+// A coordinate fill has no object id to bind the target to. The topmost
+// hit element at the point becomes a real DOM handle and is validated with
+// the same checks as an object target; that exact handle is what gets filled
+// (and what watchClear observes when the text is empty). Nothing is filled
+// unless the element on top is a visible, enabled, unblocked text control.
+async function fillTargetAt(point) {
+  let handle;
+  try {
+    handle = await page.evaluateHandle(
+      ([x, y]) => document.elementFromPoint(x, y),
+      [point.x, point.y],
+    );
+  } catch (error) {
+    refuse("target_detached", "the target at the point is no longer on the page");
+  }
+  const element = handle.asElement();
+  if (!element) {
+    discard(handle);
+    refuse("not_fillable", "no text input or textarea at the point");
+  }
+  let info;
+  try {
+    info = await element.evaluate(
+      (e, [x, y]) => {
+        const stack = document.elementsFromPoint(x, y);
+        const top = stack[0] ?? null;
+        return {
+          connected: e.isConnected,
+          visible: e.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }),
+          hit: !!top && (e === top || e.contains(top)),
+          blocked:
+            !!e.closest("a,iframe,form[action],[disabled]") ||
+            e.matches(":disabled") ||
+            /^reset$/i.test(e.innerText?.trim() ?? ""),
+          fillable: e.matches("input[type=text],input:not([type]),textarea"),
+          // A text control hidden below the topmost hit is an occluded
+          // target; anything else at the point is simply not fillable.
+          coveredFillable: stack
+            .slice(1)
+            .some(other => other.matches("input[type=text],input:not([type]),textarea")),
+          inside: x >= 0 && x < innerWidth && y >= 0 && y < innerHeight,
+        };
+      },
+      [point.x, point.y],
+    );
+  } catch (error) {
+    discard(element);
+    refuse("target_detached", "the element at the point is no longer on the page");
+  }
+  if (!info.connected) {
+    discard(element);
+    refuse("target_detached", "the element at the point left the page");
+  }
+  if (!info.visible) {
+    discard(element);
+    refuse("target_hidden", "the element at the point is not visible");
+  }
+  if (info.blocked) {
+    discard(element);
+    refuse("blocked_target", "the element at the point must not be acted on");
+  }
+  if (!info.inside) {
+    discard(element);
+    refuse("out_of_viewport", "the point is outside the viewport");
+  }
+  if (!info.hit) {
+    discard(element);
+    refuse("occluded", "another element covers the point");
+  }
+  if (!info.fillable) {
+    discard(element);
+    if (info.coveredFillable) refuse("occluded", "another element covers the text input at the point");
+    refuse("not_fillable", "fill needs a text input or textarea");
+  }
+  // The handle belongs to this act only, unlike listed object handles.
+  // discard() defers disposal until no act is running.
+  discard(element);
+  return element;
+}
+
 // Resolves and validates the target of an act without touching the device.
 async function planAct(msg) {
   const op = msg.op;
@@ -1205,7 +1285,9 @@ async function planAct(msg) {
   }
   if (op === "fill" && typeof msg.text !== "string") refuse("invalid_request", "fill needs text");
   const own = ownEvents(op, count);
-  const needsElement = ["fill", "drag", "hover"].includes(op);
+  // `fill` may target `at` instead of an object; `drag` and `hover` still
+  // need an object_id (a coordinate drag uses `from`).
+  const needsElement = ["drag", "hover"].includes(op);
   // `from` is the origin of a coordinate drag, and only `drag` reads it.
   // Its type is checked whenever it is there, also when `object_id` is the
   // origin; its value then counts for nothing.
@@ -1273,6 +1355,9 @@ async function planAct(msg) {
       if (msg.at === undefined || msg.at === null) refuse("invalid_request", `${op} needs at or object_id`);
       point = pointOf(msg.at);
     }
+  }
+  if (op === "fill" && !element) {
+    element = await fillTargetAt(point);
   }
   const plan = {
     op,

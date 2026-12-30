@@ -89,7 +89,7 @@ Rust → 适配器：
 |---|---|---|---|
 | `click` | `at` 或 `object_id` 的中心 | `button`、`hold_ms`、`count` | 移动到目标点，按下，`hold_ms` 后松开，重复 `count` 次 |
 | `dblclick` | 同上 | `button`、`hold_ms` | 两次按下松开，第二次 `clickCount=2` |
-| `fill` | `object_id`（文本框或文本域） | `text` | Playwright `fill` |
+| `fill` | `object_id` 或 `at`（该点最上层命中的文本框或文本域） | `text` | Playwright `fill`；对象形式与坐标形式都把目标绑定到真实 DOM 元素句柄 |
 | `press` | 无 | `text`（键名）、`hold_ms` | 按下，保持，松开 |
 | `key_down` | 无 | `text`（键名） | 按下并保持 |
 | `key_up` | 无 | `text`（键名） | 松开；键没有按住时 `rejected`（`not_pressed`） |
@@ -126,7 +126,8 @@ Rust → 适配器：
 - `rejected` 的 act 不触碰设备：指针不移动，不产生按键或按钮事件。
 - 回执三态：`rejected` = 确定没有触碰设备；`applied` = 动作已按请求完成；`uncertain` = 可能已产生效果，宿主不得重放。`drag` 中途停止是 `uncertain` 的一个例子（见第 7 节）。
 - 同时给出 `object_id` 和 `at` 时，`at` 必须落在该对象上（`elementFromPoint` 命中），否则 `occluded`（`drag` 除外，它的 `at` 是终点）。
-- `fill` 清空文本框时，Playwright 会全选并发送 `Delete`。仅当清空成功且隔离脚本与目标元素在同一文档中记录到同一次无修饰按键时，适配器才过滤这次 `user_input`。安装监听和读取结果各最多等待 100 ms。超时、急停、清空失败或检测到重叠按键时保留输入，清空结束后不再过滤。浏览器没有提供按键来源，用户恰在同一全选框内按下唯一一次相同的 `Delete` 时仍无法区分。
+ - 坐标 `fill`（只给 `at`、不给 `object_id`）：`at` 是视口 CSS 像素点。适配器在解析目标时取 `document.elementFromPoint(x, y)` 的最上层命中元素作为真实 DOM 句柄，并按对象目标同样的条件校验：仍在文档上、可见（`checkVisibility`，含 opacity）、命中栈最上层就是它、未处于 `a`/`iframe`/`form[action]`/`[disabled]` 内且不是 `:disabled`、文本不是 `reset`、是 `input[type=text]`、无 `type` 的 `input` 或 `textarea`。它不使用 `undefined` 元素，不按坐标回放，也不向页面注入业务状态；该句柄只属于本动作，无在途动作后释放。拒绝发生在任何输入之前：`at` 缺失或类型不对为 `invalid_request`；点越出视口为 `out_of_viewport`；该点没有命中元素，或最上层不是可填写控件且其下也没有文本控件为 `not_fillable`；最上层不是可填写控件但命中栈下方有文本控件为 `occluded`；命中链接/框架/可提交表单/禁用元素（含 `:disabled`）或文本为 `reset` 为 `blocked_target`；可见性校验失败为 `target_hidden`；探测时元素已脱离文档为 `target_detached`。
+ - `fill` 清空文本框时，Playwright 会全选并发送 `Delete`。仅当清空成功且隔离脚本与目标元素在同一文档中记录到同一次无修饰按键时，适配器才过滤这次 `user_input`。安装监听和读取结果各最多等待 100 ms。超时、急停、清空失败或检测到重叠按键时保留输入，清空结束后不再过滤。浏览器没有提供按键来源，用户恰在同一全选框内按下唯一一次相同的 `Delete` 时仍无法区分。对象形式与坐标形式走同一条清空路径：监听装在解析并命中后的那个元素句柄上，过滤后的 `Delete` 不产生 `user_input`；适配器本身不为它推进场景 revision（页面脚本因该按键自行改动 DOM 时仍按正常的 DOM mutation 计）。
 - 目标在执行前重新校验：已脱离页面、不可见、被遮挡、位于 `a`/`iframe`/`form[action]`/`[disabled]` 内或文本为 `reset`，都拒绝。
 - 不使用目标的 op（`press`、`key_down`、`key_up`、`hold_key`、`hold_button`、`focus`）忽略 `at` 与 `object_id`。
 - `act` 按到达顺序串行执行；`release` **不排队等在途 act 后面**（尤其不等待 `press`/`click`/`drag` 的 `hold_ms` 睡眠），而在单独的释放顺序中立即执行：在途动作已经按住的键或按钮会在 `hold_ms` 尚未结束时抬起，原 act 之后的无跟随步骤不再重复抬起。只读请求各自独立处理，互不阻塞。
@@ -172,9 +173,9 @@ Rust → 适配器：
 | `unknown_object` | `object_id` 不在当前列表里 | act |
 | `target_detached` | 目标已离开页面 | act |
 | `target_hidden` | 目标不可见 | act |
-| `blocked_target` | 目标在链接、框架、可提交表单或禁用元素内，或文本为 `reset` | act |
-| `occluded` | 目标点被别的元素盖住 | act |
-| `not_fillable` | `fill` 的目标不是文本框 | act |
+| `blocked_target` | 目标在链接、框架、可提交表单或禁用元素（含 `:disabled`）内，或文本为 `reset` | act |
+| `occluded` | 目标点被别的元素盖住；坐标 `fill` 时命中栈最上层不是可填写控件但下方有文本控件 | act |
+| `not_fillable` | `fill` 的目标不是文本框；坐标 `fill` 时该点没有可填写的文本控件 | act |
 | `not_pressed` | `key_up` 的键没有按住 | act |
 | `estop` | 紧停：未开始的拒绝，在途的中断 | act |
 | `cancelled` | 开始之前被取消 | act |
@@ -287,6 +288,7 @@ Windows 上，每个 `StdioAdapter` 在设备开始运行前，把本次启动�
 - Rust：`kernel/tests/adapter.rs`，设备是假适配器 `kernel/tests/fixtures/adapter-echo.mjs`（可暂停读取、停止读取后退出、发出任意行）。覆盖：请求响应关联（含乱序）、主动事件与优先通道、estop 越过排队请求并拒绝未开始的 act、cancel、断流结算且不重放、时钟换算、协议噪声、超限、hello 失败、`drag` 的起点 `from` 过线后被设备原样读出（坐标起点、对象起点、两者都给、不带 `from` 的旧请求）。`from` 的线格式另由 `kernel/src/adapter/protocol.rs` 的单元测试覆盖（带坐标、缺省为 `null`、与 `object_id` 并存）。
 - Rust：`kernel/tests/adapter_geometry.rs`，坐标契约：DPR 1 / 1.5 / 2 × `css` / `device` × 整屏 / ROI 偏移 / 奇数原点与奇数尺寸的换算、最后一列与最后一行、视口边界夹紧、图像外拒绝、`from_viewport` 不是单值逆；`capture` 响应里的 `geometry` 经一个用 `node -e` 启动的假适配器过线解码，以及不可用的几何被拒。
 - Node：`browser/adapter.test.mjs`（`node --test`），headless Chrome（设 `HRT_TEST_CHANNEL=msedge` 时同一页面与用例改跑已安装的 Microsoft Edge）加本地 `browser/adapter-fixture.html`（file://）。覆盖：每种 `act.op`、`scene`、`capture`、`candidates`、`release`、`eval`、epoch 校验窗口的两侧、`rejected` 无副作用、ttl 过期、cancel（含三行同块）、estop、主动事件、并发不阻塞、启动失败、进程退出。不访问外网。
+ - Node：同一文件里的坐标 `fill` 用例：固定非原点坐标 `(815, 240)` / `(815, 305)` 命中文本输入与 textarea 并返回 `applied`，对象形式 fill 同时保持原行为；非可填写按钮、禁用输入、链接内输入、`opacity: 0` 输入、被覆盖层遮挡的输入和越界点分别以 `not_fillable` / `blocked_target` / `target_hidden` / `occluded` / `out_of_viewport` 拒绝且无值变化、无按键、无指针移动；空文本坐标清除后值为空、无 `user_input` 事件且 revision 不变；过期 epoch/revision、排队超时和 estop（排队中与锁存后）都不产生输入。
 - Node：同一文件里的拖动用例：坐标起点（`from` + `at`）与对象起点（`object_id` + `at`）都命中（指针事件与原生拖放的 `drop`）；两者都给时 `object_id` 为准并在 `detail` 里记明；步数按距离（10 / 16 / 17 / 40 / 1000 CSS 像素 → 1 / 1 / 2 / 3 / 24 步）；缺起点、缺终点、起点等于终点、起点或终点越界、`from` 类型非法（含 `object_id` 在场）都 `rejected` 且带正确 `code`、不触碰设备；对象起点的中心越出视口为 `out_of_viewport`；其它 op 忽略 `from`；拖动中途场景代次变化回 `uncertain`（`epoch_mismatch`）且按键已松开、后续步骤未执行；estop 中断拖动时按键已松开。
 - Node：同一文件里的坐标用例，`--device-scale-factor` 1、1.5、2 各跑一遍：`scene` 的 dpr、图像尺寸与 `geometry` 字段、候选坐标是视口 CSS 像素、换算后的 `click` 命中控件、奇数 ROI（781,361 起 241×241）的图像尺寸与末像素换算，以及不换算时点不中。
 - 测试自己负责收尾：每个适配器进程都通过 `bye` 或关闭 stdin 结束；全部用例结束后等待本次启动的 Chrome 进程从系统进程表里消失（Windows 上最多等 60 秒）。
