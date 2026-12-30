@@ -486,3 +486,5 @@ mod combined_macro_step_then_pending_open;
 mod combined_macro_step_then_rejected;
 #[path = "recovery_process/combined_conflict_commit_applied_rejected.rs"]
 mod combined_conflict_commit_applied_rejected;
+#[path = "recovery_process/combined_conflict_commit_applied_uncertain.rs"]
+mod combined_conflict_commit_applied_uncertain;
