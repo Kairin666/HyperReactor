@@ -1,5 +1,12 @@
 //! P08 configuration-level recovery tests: durable host open, checkpoint_now,
 //! fail-closed restart, pause/resume, revoked authority and macro retirement.
+//! The checkpoint configuration and off-mode checks also run without SQLite.
+use hyperreactor_kernel::host::{
+    Host, HostDeps, ManualClock,
+    config::{HostConfig, ArchiveMode, CheckpointMode, RecoveryRestartMode},
+    testing::{RecordingDevice, RecordingOutput, scene},
+};
+#[cfg(feature = "sqlite")]
 use hyperreactor_kernel::{
     Handle, Rights, Ring,
     contract::{
@@ -8,19 +15,16 @@ use hyperreactor_kernel::{
         perm::Level,
     },
     entries::Access,
-    host::{
-        Host, HostDeps, ManualClock,
-        config::{HostConfig, ArchiveMode, CheckpointMode, RecoveryRestartMode},
-        program::{Body, EntrySpec, ProgramCtx, ProgramRegistry, ProgramSpec},
-        testing::{RecordingDevice, RecordingOutput, scene},
-    },
+    host::program::{Body, EntrySpec, ProgramCtx, ProgramRegistry, ProgramSpec},
     macros::{MacroBudget, MacroDef, Principal as MacroPrincipal, Step, StepBody, ReturnStep, ValueTemplate, ValueType, RightsSpec, EffectScope, MacroLifetime},
     programs::{Limits, Policy},
     triggers::Event,
 };
+#[cfg(feature = "sqlite")]
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+#[cfg(feature = "sqlite")]
 use std::time::Duration;
 
 const NOW: u64 = 5_000_000;
@@ -42,13 +46,16 @@ fn durable_config(dir: &Path) -> HostConfig {
     config.checkpoint.path = Some(dir.join("state.json").to_string_lossy().into_owned());
     config
 }
+#[cfg(feature = "sqlite")]
 fn limits() -> Limits { Limits { concurrency: 4.try_into().unwrap(), pending_per_trigger: 8.try_into().unwrap(), default: Policy::Ordered, rights: Rights::ALL } }
+#[cfg(feature = "sqlite")]
 fn registry(counter: Arc<AtomicU64>) -> ProgramRegistry {
     let body = Arc::new(move |ctx: &mut ProgramCtx| { counter.fetch_add(1, Ordering::SeqCst); ctx.reply(json!({"ok": true})); Ok(()) });
     let mut registry = ProgramRegistry::new();
     registry.install(ProgramSpec::new(77, limits()).entry(EntrySpec { name: "run".to_owned(), access: Access::Concurrent(1.try_into().unwrap()), default: Policy::Ordered, rights: Rights::ALL, body: Body::Thread(body) }));
     registry
 }
+#[cfg(feature = "sqlite")]
 fn program_trigger(max_fires: u32) -> TriggerConfig {
     let mut config = TriggerConfig::default();
     config.source.kind = SourceKind::External;
@@ -60,7 +67,9 @@ fn program_trigger(max_fires: u32) -> TriggerConfig {
     config.lifecycle.renew_mode = RenewMode::Auto;
     config
 }
+#[cfg(feature = "sqlite")]
 struct Rig { host: Host, counter: Arc<AtomicU64> }
+#[cfg(feature = "sqlite")]
 fn host_at(config: HostConfig, registry: ProgramRegistry) -> Rig {
     let counter = Arc::new(AtomicU64::new(0));
     let _ = counter; // counter is provided by caller's registry closure
@@ -74,7 +83,9 @@ fn host_at(config: HostConfig, registry: ProgramRegistry) -> Rig {
     let host = Host::try_new(config, deps).expect("host start");
     Rig { host, counter: Arc::new(AtomicU64::new(0)) }
 }
+#[cfg(feature = "sqlite")]
 fn rig(dir: &Path, registry: ProgramRegistry) -> Rig { host_at(durable_config(dir), registry) }
+#[cfg(feature = "sqlite")]
 fn echo_macro(id: &str, version: u32) -> MacroDef {
     MacroDef {
         id: id.to_owned(), version, name: id.to_owned(), description: String::new(), owner: "T1".to_owned(), ring: TriggerRing::Supervisor,
@@ -85,6 +96,7 @@ fn echo_macro(id: &str, version: u32) -> MacroDef {
         lifetime: MacroLifetime::default(), required_rights: RightsSpec::default(),
     }
 }
+#[cfg(feature = "sqlite")]
 fn write_checkpoint_text(dir: &Path, text: &str) { std::fs::write(dir.join("state.json"), text).unwrap(); }
 
 #[test]
@@ -102,6 +114,7 @@ fn configuration_off_is_default_and_invalid_durable_recovery_combinations_are_re
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn checkpoint_roundtrip_pauses_restored_trigger_preserves_authority_and_resumes_only_explicitly() {
     let dir = temp_dir("roundtrip");
@@ -166,6 +179,7 @@ fn checkpoint_roundtrip_pauses_restored_trigger_preserves_authority_and_resumes_
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn corrupt_truncated_bad_checksum_unknown_schema_and_missing_archive_fail_closed() {
     let dir = temp_dir("failclosed");
@@ -187,10 +201,13 @@ fn corrupt_truncated_bad_checksum_unknown_schema_and_missing_archive_fail_closed
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 fn hex_bytes(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+#[cfg(feature = "sqlite")]
 fn reopen(dir: &Path) -> Host {
     open_durable_host(durable_config(dir)).expect("reopen checkpoint")
 }
+#[cfg(feature = "sqlite")]
 fn open_durable_host(config: HostConfig) -> Result<Host, String> {
     let device = Arc::new(RecordingDevice::new(scene("https://example.com/recovery", 1, 1)));
     let mut deps = HostDeps::new(device);
@@ -258,6 +275,7 @@ fn archive_watermark_includes_commits_without_a_live_trigger_head() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn builtin_tool_check_and_restart_agree_on_binding_identity_and_legacy_snapshots() {
     use hyperreactor_kernel::{checkpoint::CheckpointEnvelope, host::recovery::inspect_recovery_checkpoint};
@@ -327,6 +345,7 @@ fn builtin_tool_check_and_restart_agree_on_binding_identity_and_legacy_snapshots
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn builtin_tool_validation_precedes_kernel_replacement() {
     use hyperreactor_kernel::{checkpoint::CheckpointEnvelope, host::recovery::restore_on_start};
@@ -348,6 +367,7 @@ fn builtin_tool_validation_precedes_kernel_replacement() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn builtin_tool_restart_does_not_adopt_a_recycled_slot_or_custom_alias() {
     let dir = temp_dir("tool-reuse");
@@ -372,6 +392,7 @@ fn builtin_tool_restart_does_not_adopt_a_recycled_slot_or_custom_alias() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn write_failure_preserves_previous_good_checkpoint_fail_stops_and_same_path_is_exclusive() {
     let dir = temp_dir("writefail");
@@ -401,6 +422,7 @@ fn write_failure_preserves_previous_good_checkpoint_fail_stops_and_same_path_is_
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn pending_descriptors_are_reported_once_as_interrupted_abandoned_or_uncertain_and_never_restored() {
     let dir = temp_dir("pending");
@@ -426,6 +448,7 @@ fn pending_descriptors_are_reported_once_as_interrupted_abandoned_or_uncertain_a
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn schema_v0_is_migrated_after_checksum_verification() {
     let dir = temp_dir("v0");
@@ -461,6 +484,7 @@ fn off_mode_checkpoint_now_does_no_io() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn resume_all_consumes_each_recovery_pause_only_once() {
     use hyperreactor_kernel::contract::{ConfigVersion, Status};
@@ -523,26 +547,31 @@ fn resume_all_consumes_each_recovery_pause_only_once() {
     assert_eq!(states, [Status::Paused; 2]);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn interrupted_last_fire_is_not_a_resumable_trigger() {
     check_interrupted_limit(false, false);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn interrupted_once_is_not_a_resumable_trigger() {
     check_interrupted_limit(true, false);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn interrupted_last_fire_of_a_confirmation_releases_its_slot() {
     check_interrupted_limit(false, true);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn interrupted_once_confirmation_releases_its_slot() {
     check_interrupted_limit(true, true);
 }
 
+#[cfg(feature = "sqlite")]
 fn check_interrupted_limit(once: bool, confirmation: bool) {
     use hyperreactor_kernel::contract::Status;
 
@@ -591,6 +620,7 @@ fn check_interrupted_limit(once: bool, confirmation: bool) {
     assert_eq!(status, (!once).then_some(Status::Exhausted));
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn durable_resume_keeps_only_the_unstarted_grace_confirmation() {
     use hyperreactor_kernel::{Decision, Outcome, contract::Status};
@@ -629,6 +659,7 @@ fn durable_resume_keeps_only_the_unstarted_grace_confirmation() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn durable_restart_preserves_only_committed_children_and_their_authority() {
     use hyperreactor_kernel::{contract::Status, timing::Window};
@@ -693,6 +724,7 @@ fn durable_restart_preserves_only_committed_children_and_their_authority() {
     }
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn llm_trigger_definition_and_recipe_restore_paused_without_issuing_a_model_request() {
     let dir = temp_dir("recipe");
@@ -715,6 +747,7 @@ fn llm_trigger_definition_and_recipe_restore_paused_without_issuing_a_model_requ
     drop(host2); let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn macro_expiry_and_approval_revocation_survive_restart() {
     let dir = temp_dir("macro-expiry");
@@ -738,6 +771,7 @@ fn macro_expiry_and_approval_revocation_survive_restart() {
     drop(host2); let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn idle_steps_replace_their_barrier_and_keep_real_envelope_fields() {
     use hyperreactor_kernel::{checkpoint::decode_envelope, host::recovery::state_signature};
@@ -780,6 +814,7 @@ fn idle_steps_replace_their_barrier_and_keep_real_envelope_fields() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn step_write_ahead_marker_is_reported_once_as_uncertain_and_never_replayed() {
     let dir = temp_dir("write-ahead");
@@ -872,6 +907,7 @@ fn field_restricted_archive_read_and_sql_projection_survive_checkpoint_restart()
     drop(peer); drop(host2); let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 fn receipt_policy() -> hyperreactor_kernel::security::Policy {
     let mut policy = hyperreactor_kernel::security::Policy::default();
     for rule in [
@@ -885,6 +921,7 @@ fn receipt_policy() -> hyperreactor_kernel::security::Policy {
     policy
 }
 
+#[cfg(feature = "sqlite")]
 fn receipt_registry(entries: &[(&str, u64, Arc<AtomicU64>)]) -> ProgramRegistry {
     let limits = || Limits {
         concurrency: 4.try_into().unwrap(),
@@ -917,6 +954,7 @@ fn receipt_registry(entries: &[(&str, u64, Arc<AtomicU64>)]) -> ProgramRegistry 
     registry
 }
 
+#[cfg(feature = "sqlite")]
 fn receipt_trigger(channel: &str, function: &str, max_fires: u32) -> TriggerConfig {
     let mut config = TriggerConfig::default();
     config.source.kind = SourceKind::External;
@@ -929,6 +967,7 @@ fn receipt_trigger(channel: &str, function: &str, max_fires: u32) -> TriggerConf
     config
 }
 
+#[cfg(feature = "sqlite")]
 fn open_receipt_host(dir: &Path, device: Arc<RecordingDevice>, registry: ProgramRegistry) -> Host {
     let mut config = durable_config(dir);
     config.security.policy = receipt_policy();
@@ -939,6 +978,7 @@ fn open_receipt_host(dir: &Path, device: Arc<RecordingDevice>, registry: Program
     Host::try_new(config, deps).expect("open durable receipt Host")
 }
 
+#[cfg(feature = "sqlite")]
 fn receipt_handle(envelope: &hyperreactor_kernel::checkpoint::CheckpointEnvelope) -> hyperreactor_kernel::checkpoint::HandleCheckpoint {
     let slot = envelope.payload.kernel.slots.iter().find(|slot| slot.slot == 0).expect("slot 0 checkpoint");
     hyperreactor_kernel::checkpoint::HandleCheckpoint {
@@ -948,6 +988,7 @@ fn receipt_handle(envelope: &hyperreactor_kernel::checkpoint::CheckpointEnvelope
     }
 }
 
+#[cfg(feature = "sqlite")]
 fn synthetic_receipt(handle: &hyperreactor_kernel::checkpoint::HandleCheckpoint, index: u64) -> hyperreactor_kernel::checkpoint::DeviceRecord {
     use hyperreactor_kernel::checkpoint::{DeviceActionId, DeviceOutcome, DeviceRecord};
     DeviceRecord {
@@ -962,11 +1003,13 @@ fn synthetic_receipt(handle: &hyperreactor_kernel::checkpoint::HandleCheckpoint,
     }
 }
 
+#[cfg(feature = "sqlite")]
 fn seal_receipt_checkpoint(dir: &Path, envelope: &mut hyperreactor_kernel::checkpoint::CheckpointEnvelope) {
     envelope.checksum = hyperreactor_kernel::checkpoint::payload_checksum(&envelope.payload).unwrap();
     write_checkpoint_text(dir, &serde_json::to_string(envelope).unwrap());
 }
 
+#[cfg(feature = "sqlite")]
 fn pump_receipt_done(host: &mut Host, now: &mut u64, done: &AtomicU64, label: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while done.load(Ordering::SeqCst) == 0 {
@@ -986,6 +1029,7 @@ fn pump_receipt_done(host: &mut Host, now: &mut u64, done: &AtomicU64, label: &s
     }
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn restored_receipt_history_lists_a_pending_ticket_outside_the_256_history_and_evicts_fifo_on_settle() {
     use hyperreactor_kernel::checkpoint::{CheckpointEnvelope, DeviceOutcome, DeviceRecord};
@@ -1064,6 +1108,7 @@ fn restored_receipt_history_lists_a_pending_ticket_outside_the_256_history_and_e
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn restoring_a_pending_record_into_full_history_converts_it_to_uncertain_and_stays_bounded() {
     use hyperreactor_kernel::checkpoint::{CheckpointEnvelope, DeviceActionId, DeviceOutcome, DeviceRecord};
@@ -1114,6 +1159,7 @@ fn restoring_a_pending_record_into_full_history_converts_it_to_uncertain_and_sta
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 fn try_receipt_host(dir: &Path, registry: ProgramRegistry) -> Result<Host, String> {
     let mut config = durable_config(dir);
     config.security.policy = receipt_policy();
@@ -1125,6 +1171,7 @@ fn try_receipt_host(dir: &Path, registry: ProgramRegistry) -> Result<Host, Strin
     Host::try_new(config, deps)
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn invalid_or_duplicate_device_receipt_identity_checkpoint_fails_closed() {
     use hyperreactor_kernel::checkpoint::{CheckpointEnvelope, DeviceActionId, DeviceOutcome, DeviceRecord};
@@ -1172,6 +1219,7 @@ fn invalid_or_duplicate_device_receipt_identity_checkpoint_fails_closed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn legacy_v1_checkpoint_without_device_records_restores_and_records_new_receipts() {
     use hyperreactor_kernel::checkpoint::{CheckpointEnvelope, DeviceOutcome};

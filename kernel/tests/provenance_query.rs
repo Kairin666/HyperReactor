@@ -16,7 +16,7 @@ use hyperreactor_kernel::{
     history::{Principal as ArchivePrincipal, Scope as ArchiveScope, Verb as ArchiveVerb},
     host::{
         Host, HostDeps, ManualClock,
-        config::{AuditQueryConfig, HostConfig},
+        config::HostConfig,
         testing::{RecordingDevice, RecordingOutput},
     },
     obs::{EventBus, EventKind},
@@ -1213,36 +1213,6 @@ fn audit_capacity_is_configurable_bounded_and_reports_evictions() {
     assert!(receipt["audit"]["retained"].as_u64().unwrap() <= 4);
     let after = rig.host.audit_stats().unwrap();
     assert!(after.retained <= 4 && after.dropped > 0);
-
-    // Config validation rejects an unbounded/zero ring before startup.
-    let bad = HostConfig {
-        audit: AuditQueryConfig {
-            query_enabled: true,
-            capacity: 0,
-            journal: Default::default(),
-        },
-        ..HostConfig::default()
-    };
-    let errors = bad.resolve(NOW).expect_err("capacity zero is rejected");
-    assert!(
-        errors.iter().any(|error| error.path == "audit.capacity"),
-        "{errors:?}"
-    );
-    let huge = HostConfig {
-        audit: AuditQueryConfig {
-            query_enabled: true,
-            capacity: 65_537,
-            journal: Default::default(),
-        },
-        ..HostConfig::default()
-    };
-    let errors = huge
-        .resolve(NOW)
-        .expect_err("capacity above 65536 is rejected");
-    assert!(
-        errors.iter().any(|error| error.path == "audit.capacity"),
-        "{errors:?}"
-    );
 }
 
 #[test]
@@ -1295,22 +1265,5 @@ fn trace_is_not_a_compact_shortcut_and_requires_its_core_offer() {
             .as_str()
             .is_some_and(|message| message.contains("not offered")),
         "{receipt}"
-    );
-}
-
-#[test]
-fn audit_config_parses_from_the_documented_json_section() {
-    let config = HostConfig::from_json_str(r#"{"audit":{"query_enabled":true,"capacity":17}}"#)
-        .expect("the documented audit section parses");
-    assert!(config.audit.query_enabled);
-    assert_eq!(config.audit.capacity, 17);
-    let default = HostConfig::from_json_str("{}").expect("empty config");
-    assert!(!default.audit.query_enabled);
-    assert_eq!(default.audit.capacity, 4096);
-    let unknown = HostConfig::from_json_str(r#"{"audit":{"query_enabled":true,"raw":true}}"#)
-        .expect_err("unknown audit fields are rejected");
-    assert!(
-        unknown.iter().any(|error| error.path.contains("raw")),
-        "{unknown:?}"
     );
 }

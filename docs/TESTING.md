@@ -92,6 +92,17 @@ On 2026-12-30 the full browser suite passed 15 cases on this branch with both
 offsets at 10000000 on installed Chrome (184 s, 0 failed), and the synthetic
 commands above passed with their expected boundaries.
 
+## Optional storage
+
+For changes to optional storage dependencies, exercise both sides of the feature boundary. The first command runs the audit configuration, goal schema and checkpoint configuration checks without opening an archive. The second also exercises real storage, including a subprocess restart.
+
+```sh
+cargo test --locked --manifest-path kernel/Cargo.toml --no-default-features --test goal_contract --test audit_config --test host_recovery -- --test-threads=1
+cargo test --locked --manifest-path kernel/Cargo.toml --no-default-features --features sqlite --test goal_contract --test audit_config --test host_recovery --test provenance_query --test goals_atomic_cli --test program_pending_recovery -- --test-threads=1
+```
+
+Cargo reports a missing `sqlite` feature if you explicitly request a storage-only target such as `recovery_process` without it. A target omitted for missing features contributes no passing tests.
+
 ## Focus a change
 
 ```sh

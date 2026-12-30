@@ -1,6 +1,9 @@
 //! PHASE52 G1 operator-only offline Goals frozen CJ1/adversarial contract tests.
-use hyperreactor_kernel::host::goals::{canonical::{canonicalize_json,hash_json,hash_value}, *};
+use hyperreactor_kernel::host::goals::{canonical::{canonicalize_json,hash_json}, *};
+#[cfg(feature = "sqlite")]
+use hyperreactor_kernel::host::goals::canonical::hash_value;
 use serde_json::{json,Value};
+#[cfg(feature = "sqlite")]
 use std::path::PathBuf;
 const NOW:u64=1_000_000;
 fn def(operator:&str,version:u64,parent:Option<u64>)->GoalDefinition{
@@ -12,10 +15,15 @@ fn def(operator:&str,version:u64,parent:Option<u64>)->GoalDefinition{
  let d=GoalDefinition{record_type:GOAL_DEFINITION.into(),goal_id:"goal:phase52-demo".into(),version,parent_version:parent,lineage:Lineage{parent_goal_id:None},created_at_us:NOW,created_by:operator.into(),origin:Origin{kind:"operator".into(),actor:operator.into(),ref_:None},owner:operator.into(),scope:Scope{namespace:"local".into(),entries:vec![]},objective:Objective{statement:"operator attested offline goal".into(),deliverables:vec![Deliverable{id:"d1".into(),description:"deliverable".into(),required:true}],non_goals:None},evaluation:plan,budget:GoalBudget{max_iterations:1,max_active_wall_ms:1000,max_tokens:1,max_cost_micros:None,max_attempts_per_iteration:1,max_concurrent_bindings:1,max_no_progress_iterations:1},stop_conditions:Some(vec![]),definition_hash:String::new()};
  seal_definition(d).expect("valid sealed definition")
 }
+#[cfg(feature = "sqlite")]
 fn cmd(id:&str,actor:&str,rev:u64,epoch:Option<u64>,action:&str,payload:Value)->GoalCommandEnvelope{GoalCommandEnvelope{record_type:GOAL_COMMAND.into(),command_id:id.into(),actor:actor.into(),expected_revision:rev,expected_epoch:epoch,action:action.into(),payload}}
+#[cfg(feature = "sqlite")]
 fn create(ledger:&mut GoalLedger,d:GoalDefinition)->Value{ledger.apply(&cmd("c-create","operator",0,Some(0),"CreateProposal",serde_json::to_value(&d).unwrap()),NOW).expect("create proposal")}
+#[cfg(feature = "sqlite")]
 fn temp(tag:&str)->PathBuf{let p=std::env::temp_dir().join(format!("hr-phase52-{tag}-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let _=std::fs::remove_dir_all(&p);p}
+#[cfg(feature = "sqlite")]
 fn evidence_payload(goal:&str,version:u64,id:&str,subject_byte:char)->Value{json!({"goal_id":goal,"version":version,"evidence_id":id,"subject_hash":subject_byte.to_string().repeat(64),"locator":{"kind":"host_ledger","id":format!("operator-note-{id}")}})}
+#[cfg(feature = "sqlite")]
 fn evidence_result(id:&str,metric:&str,observed:i64)->Value{json!({"criterion_id":id,"outcome":"pass","observed_int":observed,"metric":metric,"proof_refs":[format!("ev-{id}")]})}
 
 #[test] fn frozen_cj1_vectors_and_rejects_exact(){
@@ -24,6 +32,7 @@ fn evidence_result(id:&str,metric:&str,observed:i64)->Value{json!({"criterion_id
  let d=def("operator",1,None);let v=serde_json::to_value(&d).unwrap();let mut unsigned=v.clone();unsigned.as_object_mut().unwrap().remove("definition_hash");let expected=hyperreactor_kernel::host::goals::canonical::hash_value(GOAL_DEFINITION,&unsigned).unwrap();assert_eq!(d.definition_hash,expected);assert_eq!(d.evaluation.plan_hash,evaluation_plan_hash(&d.evaluation).unwrap());
 }
 
+#[cfg(feature = "sqlite")]
 #[test] fn operator_authenticated_exact_acceptance_invalidation_resume_and_derived_standing(){
  let path=temp("lifecycle").join("goals.sqlite");let mut ledger=GoalLedger::open(&path,"operator").expect("open failed");assert_eq!(ledger.operator(),"operator");let d=def("operator",1,None);
  // non-operator command refused before any mutation
@@ -52,10 +61,14 @@ fn evidence_result(id:&str,metric:&str,observed:i64)->Value{json!({"criterion_id
  // Fresh report after resume can be accepted; evaluator_trust_revoked invalidation cannot resume same version.
  let accept2=cmd("c-accept2","operator",5,Some(4),"Accept",json!({"goal_id":"goal:phase52-demo","version":1,"report_id":"report-2","evidence_ids":["ev-exact_ok","ev-p95"],"results":base_results2()}));assert!(ledger.apply(&accept2,NOW+23).is_ok());assert_eq!(ledger.state("goal:phase52-demo",1).unwrap().unwrap().status,GoalStatus::Achieved);let inv_trust=cmd("c-invalidate-trust","operator",6,Some(5),"InvalidateAcceptance",json!({"goal_id":"goal:phase52-demo","version":1,"reason":"evaluator_trust_revoked"}));assert!(ledger.apply(&inv_trust,NOW+24).is_ok());assert_eq!(ledger.state("goal:phase52-demo",1).unwrap().unwrap().status_reason.as_deref(),Some("acceptance_invalidated:evaluator_trust_revoked"));let resume_blocked=cmd("c-resume-trust","operator",7,Some(6),"Resume",json!({"goal_id":"goal:phase52-demo","version":1}));assert!(ledger.apply(&resume_blocked,NOW+25).unwrap_err().contains("Resume refused"));assert_eq!(ledger.state("goal:phase52-demo",1).unwrap().unwrap().status,GoalStatus::Paused);drop(ledger);let _=std::fs::remove_dir_all(path.parent().unwrap());
 }
+#[cfg(feature = "sqlite")]
 fn base_results2()->Vec<Value>{base_results_public()}
+#[cfg(feature = "sqlite")]
 fn base_results_public()->Vec<Value>{vec![evidence_result("exact_ok","",80),evidence_result("p95","p95_ms",80)]}
+#[cfg(feature = "sqlite")]
 fn create_dedupe_check(ledger:&GoalLedger)->bool{ledger.audit_events().unwrap().len()==1&&ledger.state("goal:phase52-demo",1).unwrap().unwrap().status==GoalStatus::Proposed}
 
+#[cfg(feature = "sqlite")]
 #[test] fn pause_resume_restart_pause_supersede_new_version_and_reject_unsupported_g2(){
  let root=temp("restart");let path=root.join("goals.sqlite");let mut ledger=GoalLedger::open(&path,"operator").unwrap();let create1_res=create(&mut ledger,def("operator",1,None));assert_eq!(create1_res["result"]["epoch"],0);assert_eq!(create1_res["result"]["epoch"].as_u64(),Some(ledger.state("goal:phase52-demo",1).unwrap().unwrap().epoch));assert!(ledger.apply(&cmd("c-act1","operator",1,Some(0),"Activate",json!({"goal_id":"goal:phase52-demo","version":1})),NOW).is_ok());
  let pause=cmd("c-pause","operator",2,Some(1),"Pause",json!({"goal_id":"goal:phase52-demo","version":1}));assert!(ledger.apply(&pause,NOW).is_ok());assert_eq!(ledger.state("goal:phase52-demo",1).unwrap().unwrap().status_reason.as_deref(),Some("operator_pause"));let resume=cmd("c-resume","operator",3,Some(2),"Resume",json!({"goal_id":"goal:phase52-demo","version":1}));assert!(ledger.apply(&resume,NOW).is_ok());assert_eq!(ledger.state("goal:phase52-demo",1).unwrap().unwrap().epoch,3);
@@ -74,11 +87,19 @@ fn create_dedupe_check(ledger:&GoalLedger)->bool{ledger.audit_events().unwrap().
  drop(ledger);let _=std::fs::remove_dir_all(&root);
 }
 
-#[test] fn unsupported_auto_preauthorized_evaluator_and_tamper_are_failclosed(){
+// The plan checks are independent of the ledger. Keep the original combined
+// regression when SQLite is available and run the plan checks alone otherwise.
+#[cfg_attr(not(feature = "sqlite"), test)]
+fn unsupported_evaluation_plans_are_rejected() {
  // auto_accept/preauthorized/evaluator receipts are NOT_IMPLEMENTED and fail semantic validation.
  let d=def("operator",1,None);let mut auto=d.evaluation.clone();auto.acceptance_policy.auto_accept=true;assert!(validate_plan(&auto).unwrap_err().contains("RECUSE"));let mut pre=d.evaluation.clone();pre.acceptance_policy.mode="preauthorized_evaluator".into();assert!(validate_plan(&pre).unwrap_err().contains("RECUSE"));let mut ev=d.evaluation.clone();ev.evaluator=EvaluatorRef::RegisteredIndependentEvaluator{evaluator_id:"x".into(),version:1,adapter_hash:"0".repeat(64)};assert!(validate_plan(&ev).unwrap_err().contains("RECUSE"));
  // G1-2: previously ignored predicates/fields must be explicit G1 RECUSE, not silently unsatisfiable/ignored.
  let mut ex=d.evaluation.clone();ex.criteria[0].rule=Rule::Exact{expected:false};assert!(validate_plan(&ex).unwrap_err().contains("RECUSE"));let mut ind=d.evaluation.clone();ind.criteria[0].evidence_requirements.independent_of_candidate=true;assert!(validate_plan(&ind).unwrap_err().contains("RECUSE"));let mut age=d.evaluation.clone();age.acceptance_policy.max_report_age_us=Some(1);assert!(validate_plan(&age).unwrap_err().contains("RECUSE"));let mut prot=d.evaluation.clone();prot.protected_refs=Some(json!({"baselines":[]}));assert!(validate_plan(&prot).unwrap_err().contains("RECUSE"));let mut cost=d.clone();cost.budget.max_cost_micros=Some(1);assert!(validate_definition(&cost).unwrap_err().contains("RECUSE"));let mut stops=d.clone();stops.stop_conditions=Some(vec![StopCondition::MaxIterations]);assert!(validate_definition(&stops).unwrap_err().contains("RECUSE"));
+}
+
+#[cfg(feature = "sqlite")]
+#[test] fn unsupported_auto_preauthorized_evaluator_and_tamper_are_failclosed(){
+ unsupported_evaluation_plans_are_rejected();
  let root=temp("tamper");let path=root.join("goals.sqlite");let mut ledger=GoalLedger::open(&path,"operator").unwrap();create(&mut ledger,def("operator",1,None));let before=ledger.audit_events().unwrap().len();drop(ledger);
  // Tamper while no ledger is open: triggers guard normal writes, but an adversary can drop them; hash revalidation must fail-closed.
  let conn=rusqlite::Connection::open(&path).unwrap();conn.execute_batch("DROP TRIGGER goals_goal_audit_no_UPDATE; UPDATE goal_audit SET event_json=replace(event_json,'CreateProposal','TamperedAction') WHERE seq=1;").unwrap();drop(conn);let reopened=GoalLedger::open(&path,"operator");assert!(reopened.is_err(),"tampered audit must fail closed before restart auto-pause");let e=format!("{:?}",reopened.err().unwrap());assert!(e.contains("audit")&&(e.contains("hash")||e.contains("checksum")),"{e}");assert!(!path.with_file_name("goals.sqlite.lock").exists(),"failed open releases process lock");
@@ -87,8 +108,10 @@ fn create_dedupe_check(ledger:&GoalLedger)->bool{ledger.audit_events().unwrap().
 }
 
 
+#[cfg(feature = "sqlite")]
 fn active_with_evidence(tag:&str)->(PathBuf,PathBuf){let root=temp(tag);let path=root.join("goals.sqlite");let mut ledger=GoalLedger::open(&path,"operator").unwrap();create(&mut ledger,def("operator",1,None));assert!(ledger.apply(&cmd("c-act","operator",1,Some(0),"Activate",json!({"goal_id":"goal:phase52-demo","version":1})),NOW).is_ok());assert!(ledger.apply(&cmd("c-ev","operator",2,Some(1),"RecordOperatorEvidence",evidence_payload("goal:phase52-demo",1,"ev-exact_ok",'a')),NOW).is_ok());drop(ledger);(root,path)}
 
+#[cfg(feature = "sqlite")]
 #[test] fn embedded_hash_triples_and_forged_state_command_links_failclosed(){
  // Evidence embedded hash and column both rewritten to a bogus value while computed canonical hash differs.
  let (root,path)=active_with_evidence("tamper-triple");

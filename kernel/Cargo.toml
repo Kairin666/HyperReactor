@@ -31,6 +31,48 @@ browser-host = ["sqlite","dep:zune-jpeg","dep:base64","dep:jpeg-encoder","dep:pn
 name = "hr-host"
 path = "src/bin/hr-host.rs"
 
+# These integration suites open a real archive or goals ledger. Declare the
+# dependency so an explicit --test request reports the missing feature.
+[[test]]
+name = "fix_concurrent_model_rounds_r2"
+required-features = ["sqlite"]
+
+[[test]]
+name = "goals_atomic_cli"
+required-features = ["sqlite"]
+
+[[test]]
+name = "goals_cli"
+required-features = ["sqlite"]
+
+[[test]]
+name = "program_pending_recovery"
+required-features = ["sqlite"]
+
+[[test]]
+name = "provenance_query"
+required-features = ["sqlite"]
+
+[[test]]
+name = "recovery_hrhost"
+required-features = ["sqlite"]
+
+[[test]]
+name = "recovery_macro_workflow"
+required-features = ["sqlite"]
+
+[[test]]
+name = "recovery_operator_contract"
+required-features = ["sqlite"]
+
+[[test]]
+name = "recovery_process"
+required-features = ["sqlite"]
+
+[[test]]
+name = "recovery_scripted"
+required-features = ["sqlite"]
+
 [[example]]
 name = "history_probe"
 required-features = ["sqlite"]
