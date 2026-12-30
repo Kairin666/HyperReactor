@@ -17,7 +17,7 @@
 # is absent those checks are reported as skipped, never as passing.
 #
 # Every test command is guarded by its result counts: libtest summary lines and
-# passed figures must equal the expected values, and Node TAP suites must report
+# passed figures must equal the expected values, and Node suites must report
 # their expected tests/pass counts with zero failed or skipped. A filter that
 # matches zero tests is a failure, not a pass. If a suite intentionally changes
 # size, review it and update the expected count; never widen a timeout or weaken
@@ -36,6 +36,9 @@ fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 ROOT=$PWD
+
+# shellcheck source=scripts/linux-test-counts.sh
+source "$ROOT/scripts/linux-test-counts.sh"
 
 say() { printf '\n== %s ==\n' "$*"; }
 
@@ -94,31 +97,6 @@ run_cargo_tests() {
   local log="$LOG_DIR/cargo-$label.log"
   run_logged "$label" "$log" cargo test --locked --manifest-path kernel/Cargo.toml --all-features "$@"
   check_cargo_result "$label" "$expected_lines" "$expected_passed" "$log"
-}
-
-# Node's test runner prints a TAP summary. Require every counted test to pass
-# and none to be skipped; an empty Node suite must not become a green step.
-check_node_result() {
-  local label=$1
-  local expected_tests=$2
-  local expected_passed=$3
-  local log=$4
-  local counts tests passed failed cancelled skipped todo
-  counts=$(awk '
-    /^# tests [0-9]+$/ { tests = $3 }
-    /^# pass [0-9]+$/ { passed = $3 }
-    /^# fail [0-9]+$/ { failed = $3 }
-    /^# cancelled [0-9]+$/ { cancelled = $3 }
-    /^# skipped [0-9]+$/ { skipped = $3 }
-    /^# todo [0-9]+$/ { todo = $3 }
-    END { printf "%d %d %d %d %d %d", tests + 0, passed + 0, failed + 0, cancelled + 0, skipped + 0, todo + 0 }
-  ' "$log")
-  read -r tests passed failed cancelled skipped todo <<<"$counts"
-  if (( tests != expected_tests || passed != expected_passed || failed != 0 || cancelled != 0 || skipped != 0 || todo != 0 )); then
-    echo "FAIL: [$label] expected TAP tests=$expected_tests pass=$expected_passed with 0 failed/cancelled/skipped/todo; saw tests=$tests pass=$passed fail=$failed cancelled=$cancelled skipped=$skipped todo=$todo." >&2
-    exit 1
-  fi
-  echo "COUNT: [$label] $passed/$tests passed, 0 failed, 0 skipped."
 }
 
 run_node_tests() {

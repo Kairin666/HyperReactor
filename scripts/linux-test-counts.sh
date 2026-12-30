@@ -1,0 +1,33 @@
+# Result checks shared by verify-linux-portability.sh and test-linux-counts.sh.
+
+# Node 24 defaults to the spec reporter even when output is piped. Older
+# Node versions use TAP. Require one complete summary from either reporter.
+check_node_result() {
+  local label=$1
+  local expected_tests=$2
+  local expected_passed=$3
+  local log=$4
+  local counts tests passed failed cancelled skipped todo
+  if ! counts=$(awk '
+    ($1 == "#" || $1 == "ℹ") && $2 ~ /^(tests|pass|fail|cancelled|skipped|todo)$/ {
+      if (NF != 3 || $3 !~ /^[0-9]+$/ || ($2 in count) || (fields && prefix != $1)) bad = 1
+      prefix = $1
+      count[$2] = $3
+      fields++
+    }
+    END {
+      if (bad || fields != 6) exit 1
+      printf "%d %d %d %d %d %d", count["tests"], count["pass"], count["fail"],
+        count["cancelled"], count["skipped"], count["todo"]
+    }
+  ' "$log"); then
+    echo "FAIL: [$label] expected one complete Node TAP or spec summary." >&2
+    return 1
+  fi
+  read -r tests passed failed cancelled skipped todo <<<"$counts"
+  if (( tests == 0 || passed != tests || tests != expected_tests || passed != expected_passed || failed != 0 || cancelled != 0 || skipped != 0 || todo != 0 )); then
+    echo "FAIL: [$label] expected Node tests=$expected_tests pass=$expected_passed with 0 failed/cancelled/skipped/todo; saw tests=$tests pass=$passed fail=$failed cancelled=$cancelled skipped=$skipped todo=$todo." >&2
+    return 1
+  fi
+  echo "COUNT: [$label] $passed/$tests passed, 0 failed, 0 skipped."
+}
