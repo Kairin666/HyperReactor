@@ -5,7 +5,7 @@
 #     bash scripts/verify-linux-portability.sh
 #
 # Needs: Linux x86_64, stable Rust, a C toolchain, pkg-config, libssl-dev
-# (bundled SQLite / native-tls), Node.js and npm, procps (pgrep) and a mounted
+# (bundled SQLite / native-tls), Node.js 24 and npm, procps (pgrep) and a mounted
 # procfs. Debian/Ubuntu: sudo apt-get install -y build-essential pkg-config
 # libssl-dev procps git
 #
@@ -13,19 +13,17 @@
 # to the Cargo and npm registries.
 #
 # Optional browser leg: if /usr/bin/chromium is executable, the script also
-# runs the system-Chromium adapter suite and seven host-process checks. If it
-# is absent those checks are reported as skipped, never as passing.
+# checks browser identity, the adapter suite and seven host-process cases.
+# If Chromium is absent those checks are reported as skipped, never as passing.
 #
-# Every test command is guarded by its result counts: libtest summary lines and
-# passed figures must equal the expected values, and Node test summaries (TAP or spec) must report
-# their expected tests/pass counts with zero failed or skipped. A filter that
-# matches zero tests is a failure, not a pass. If a suite intentionally changes
-# size, review it and update the expected count; never widen a timeout or weaken
-# an assertion to make the guard pass.
+# Check libtest harness, pass and ignore counts. Node suites must report
+# the expected test and pass counts with no failed or skipped tests.
+# Every selected harness must run at least one test. Review intentional
+# changes in suite size before updating the expected counts. Keep timeouts
+# and assertions intact. Test the counters with bash scripts/test-linux-counts.sh.
 #
-# The branch's evidence was gathered on WSL2 Ubuntu 22.04.5 (Node 22.23.1;
-# browser leg with Chrome for Testing 159.0.8154.112 at /usr/bin/chromium).
-# This script is the handoff for a clean Debian run; read its SKIPPED lines.
+# For results by runtime and revision, see docs/checkpoints/
+# 2026-12-29-linux-portability.md (WSL2) and 2026-12-30-debian-browser.md.
 
 set -euo pipefail
 
@@ -36,6 +34,9 @@ fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 ROOT=$PWD
+
+# shellcheck source=scripts/linux-test-counts.sh
+source "$ROOT/scripts/linux-test-counts.sh"
 
 say() { printf '\n== %s ==\n' "$*"; }
 
@@ -58,34 +59,6 @@ run_logged() {
   fi
 }
 
-# Require the exact libtest summary (lines, passed, zero failed). A filter that
-# matches zero tests exits 0 with "0 passed", which must never count as a pass.
-check_cargo_result() {
-  local label=$1
-  local expected_lines=$2
-  local expected_passed=$3
-  local log=$4
-  local counts lines passed failed ignored
-  counts=$(awk '
-    /^test result: / {
-      lines++
-      for (i = 1; i <= NF; i++) {
-        if ($i == "passed;") passed += $(i - 1)
-        if ($i == "failed;") failed += $(i - 1)
-        if ($i == "ignored;") ignored += $(i - 1)
-      }
-    }
-    END { printf "%d %d %d %d", lines + 0, passed + 0, failed + 0, ignored + 0 }
-  ' "$log")
-  read -r lines passed failed ignored <<<"$counts"
-  if (( lines != expected_lines || passed != expected_passed || failed != 0 )); then
-    echo "FAIL: [$label] expected $expected_lines libtest result line(s) with $expected_passed passed and 0 failed; saw $lines line(s): $passed passed, $failed failed, $ignored ignored." >&2
-    echo "A zero-test filter or an unexpected suite size is a failure here. Review the tests; do not widen timeouts or weaken assertions to make this pass." >&2
-    exit 1
-  fi
-  echo "COUNT: [$label] $passed passed, $failed failed, $ignored ignored ($lines libtest result line(s))."
-}
-
 run_cargo_tests() {
   local label=$1
   local expected_lines=$2
@@ -93,33 +66,7 @@ run_cargo_tests() {
   shift 3
   local log="$LOG_DIR/cargo-$label.log"
   run_logged "$label" "$log" cargo test --locked --manifest-path kernel/Cargo.toml --all-features "$@"
-  check_cargo_result "$label" "$expected_lines" "$expected_passed" "$log"
-}
-
-# Node's test runner prints either TAP ("# tests N", Node 22 / non-TTY) or the
-# spec reporter ("ℹ tests N", Node 24 default). Require every counted test to
-# pass and none to be skipped; an empty Node suite must not become a green step.
-check_node_result() {
-  local label=$1
-  local expected_tests=$2
-  local expected_passed=$3
-  local log=$4
-  local counts tests passed failed cancelled skipped todo
-  counts=$(awk '
-    ($1 == "#" || $1 == "ℹ") && $2 == "tests" && $3 ~ /^[0-9]+$/ { tests = $3 }
-    ($1 == "#" || $1 == "ℹ") && $2 == "pass" && $3 ~ /^[0-9]+$/ { passed = $3 }
-    ($1 == "#" || $1 == "ℹ") && $2 == "fail" && $3 ~ /^[0-9]+$/ { failed = $3 }
-    ($1 == "#" || $1 == "ℹ") && $2 == "cancelled" && $3 ~ /^[0-9]+$/ { cancelled = $3 }
-    ($1 == "#" || $1 == "ℹ") && $2 == "skipped" && $3 ~ /^[0-9]+$/ { skipped = $3 }
-    ($1 == "#" || $1 == "ℹ") && $2 == "todo" && $3 ~ /^[0-9]+$/ { todo = $3 }
-    END { printf "%d %d %d %d %d %d", tests + 0, passed + 0, failed + 0, cancelled + 0, skipped + 0, todo + 0 }
-  ' "$log")
-  read -r tests passed failed cancelled skipped todo <<<"$counts"
-  if (( tests != expected_tests || passed != expected_passed || failed != 0 || cancelled != 0 || skipped != 0 || todo != 0 )); then
-    echo "FAIL: [$label] expected tests=$expected_tests pass=$expected_passed with 0 failed/cancelled/skipped/todo; saw tests=$tests pass=$passed fail=$failed cancelled=$cancelled skipped=$skipped todo=$todo." >&2
-    exit 1
-  fi
-  echo "COUNT: [$label] $passed/$tests passed, 0 failed, 0 skipped."
+  check_cargo_result "$label" "$expected_lines" "$expected_passed" 0 "$log"
 }
 
 run_node_tests() {
@@ -200,18 +147,20 @@ run_cargo_tests w0_process 1 8 --test w0_process -- --test-threads=1
 say "step 8: locked JavaScript dependencies and the default npm test suite"
 npm ci --ignore-scripts --no-audit --no-fund
 run_logged "npm-test" "$LOG_DIR/npm-test.log" npm test
-check_cargo_result "npm-test" 34 1364 "$LOG_DIR/npm-test.log"
+# The materialize_owned_vs_shared microbenchmark is intentionally ignored.
+check_cargo_result "npm-test" 34 1364 1 "$LOG_DIR/npm-test.log"
 check_node_result "desktop-adapter" 11 11 "$LOG_DIR/npm-test.log"
 
 if [[ -x /usr/bin/chromium ]]; then
   say "step 9: system Chromium browser fixtures"
+  run_cargo_tests browser-identity 1 1 --test host_process -- --ignored --exact --nocapture linux_system_chromium_identity
   run_node_tests adapter-launch 2 2 env HRT_TEST_SYSTEM_CHROMIUM=1 node --test browser/adapter-launch.test.mjs
   run_node_tests adapter-linux 60 60 npm run test:adapter:linux
   run_logged "host-process-linux" "$LOG_DIR/cargo-host-process-linux.log" npm run test:host-process:linux
-  check_cargo_result "host-process-linux" 2 7 "$LOG_DIR/cargo-host-process-linux.log"
+  check_cargo_result "host-process-linux" 2 7 0 "$LOG_DIR/cargo-host-process-linux.log"
 else
   say "SKIPPED: /usr/bin/chromium is not executable"
-  echo "The browser adapter and the seven Chromium host-process checks did not run."
+  echo "Browser identity, adapter and the seven Chromium host-process checks did not run."
   echo "Install system Chromium at /usr/bin/chromium and rerun to verify them."
 fi
 

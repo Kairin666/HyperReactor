@@ -1,0 +1,68 @@
+# Result checks shared by verify-linux-portability.sh and test-linux-counts.sh.
+
+# Node 24 defaults to the spec reporter even when output is piped. Older
+# Node versions use TAP. Require one complete summary from either reporter.
+check_node_result() {
+  local label=$1
+  local expected_tests=$2
+  local expected_passed=$3
+  local log=$4
+  local counts tests passed failed cancelled skipped todo
+  if ! counts=$(awk '
+    # FORCE_COLOR keeps the spec reporter colors even through tee.
+    /\033/ { gsub(/\033\[[0-9;]*m/, "") }
+    ($1 == "#" || $1 == "ℹ") && $2 ~ /^(tests|pass|fail|cancelled|skipped|todo)$/ {
+      if (NF != 3 || $3 !~ /^[0-9]+$/ || ($2 in count) || (fields && prefix != $1)) bad = 1
+      prefix = $1
+      count[$2] = $3
+      fields++
+    }
+    END {
+      if (bad || fields != 6) exit 1
+      printf "%d %d %d %d %d %d", count["tests"], count["pass"], count["fail"],
+        count["cancelled"], count["skipped"], count["todo"]
+    }
+  ' "$log"); then
+    echo "FAIL: [$label] expected one complete Node TAP or spec summary." >&2
+    return 1
+  fi
+  read -r tests passed failed cancelled skipped todo <<<"$counts"
+  if (( tests == 0 || passed != tests || tests != expected_tests || passed != expected_passed || failed != 0 || cancelled != 0 || skipped != 0 || todo != 0 )); then
+    echo "FAIL: [$label] expected Node tests=$expected_tests pass=$expected_passed with 0 failed/cancelled/skipped/todo; saw tests=$tests pass=$passed fail=$failed cancelled=$cancelled skipped=$skipped todo=$todo." >&2
+    return 1
+  fi
+  echo "COUNT: [$label] $passed/$tests passed, 0 failed, 0 skipped."
+}
+
+# Each selected harness must run tests. Check ignored separately so an
+# additional ignored test cannot hide behind an unchanged pass count.
+check_cargo_result() {
+  local label=$1
+  local expected_lines=$2
+  local expected_passed=$3
+  local expected_ignored=$4
+  local log=$5
+  local counts lines passed failed ignored
+  if ! counts=$(awk '
+    /^test result: / {
+      if ($0 !~ /^test result: ok\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored;/ || $4 == 0) bad = 1
+      lines++
+      passed += $4
+      failed += $6
+      ignored += $8
+    }
+    END {
+      if (bad || !lines) exit 1
+      printf "%d %d %d %d", lines, passed, failed, ignored
+    }
+  ' "$log"); then
+    echo "FAIL: [$label] expected complete, nonempty libtest results for each harness." >&2
+    return 1
+  fi
+  read -r lines passed failed ignored <<<"$counts"
+  if (( lines != expected_lines || passed != expected_passed || failed != 0 || ignored != expected_ignored )); then
+    echo "FAIL: [$label] expected $expected_lines libtest result line(s) with $expected_passed passed, 0 failed, $expected_ignored ignored; saw $lines line(s): $passed passed, $failed failed, $ignored ignored." >&2
+    return 1
+  fi
+  echo "COUNT: [$label] $passed passed, $failed failed, $ignored ignored ($lines libtest result line(s))."
+}
