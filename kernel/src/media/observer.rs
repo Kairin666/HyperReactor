@@ -200,9 +200,16 @@ impl RequestObserver {
         self.requests.iter().filter(|request| request.trigger == trigger).collect()
     }
 
+    fn iter_blocks(&self) -> impl Iterator<Item = &Block> {
+        self.requests.iter().flat_map(|request| request.blocks.iter())
+    }
+
     /// Every block of every request, in the order they were recorded.
     pub fn blocks(&self) -> Vec<&Block> {
-        self.requests.iter().flat_map(|request| request.blocks.iter()).collect()
+        let total = self.requests.iter().map(|request| request.blocks.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        out.extend(self.iter_blocks());
+        out
     }
 
     pub fn len(&self) -> usize {
@@ -217,17 +224,23 @@ impl RequestObserver {
 
     /// Blocks of one Trigger.
     pub fn by_trigger(&self, trigger: Handle) -> Vec<&Block> {
-        self.blocks().into_iter().filter(|block| block.source.trigger == trigger).collect()
+        self.iter_blocks()
+            .filter(|block| block.source.trigger == trigger)
+            .collect()
     }
 
     /// Blocks of one exact source: Trigger, configuration version and feed id.
     pub fn by_source(&self, source: &Source) -> Vec<&Block> {
-        self.blocks().into_iter().filter(|block| block.source == *source).collect()
+        self.iter_blocks()
+            .filter(|block| block.source == *source)
+            .collect()
     }
 
     /// Blocks of one feed id, whoever asked for them.
     pub fn by_feed(&self, feed_id: &str) -> Vec<&Block> {
-        self.blocks().into_iter().filter(|block| block.source.feed_id == feed_id).collect()
+        self.iter_blocks()
+            .filter(|block| block.source.feed_id == feed_id)
+            .collect()
     }
 
     /// Blocks whose source is not the Trigger and version of the request they
@@ -247,28 +260,30 @@ impl RequestObserver {
 
     /// Blocks of requests anchored at exactly `anchor_us`.
     pub fn anchored_at(&self, anchor_us: u64) -> Vec<&Block> {
-        self.blocks().into_iter().filter(|block| block.time.anchor_us == anchor_us).collect()
+        self.iter_blocks()
+            .filter(|block| block.time.anchor_us == anchor_us)
+            .collect()
     }
 
     /// Blocks that carry a frame captured in `[from_us, to_us]`.
     pub fn with_frame_in(&self, from_us: u64, to_us: u64) -> Vec<&Block> {
-        self.blocks().into_iter().filter(|block| block.has_frame_in(from_us, to_us)).collect()
+        self.iter_blocks()
+            .filter(|block| block.has_frame_in(from_us, to_us))
+            .collect()
     }
 
     // ----------------------------------------------------------- by geometry
 
     /// Blocks whose frames cover exactly `roi`.
     pub fn by_roi(&self, roi: Roi) -> Vec<&Block> {
-        self.blocks()
-            .into_iter()
+        self.iter_blocks()
             .filter(|block| block.geometry.is_some_and(|geometry| geometry.roi == roi))
             .collect()
     }
 
     /// Blocks whose frames lie entirely inside `roi`.
     pub fn within(&self, roi: Roi) -> Vec<&Block> {
-        self.blocks()
-            .into_iter()
+        self.iter_blocks()
             .filter(|block| block.geometry.is_some_and(|geometry| roi.contains(geometry.roi)))
             .collect()
     }
@@ -276,8 +291,7 @@ impl RequestObserver {
     /// Blocks whose frames are not contained in `roi`: pixels outside the
     /// region a reader is entitled to.
     pub fn outside(&self, roi: Roi) -> Vec<&Block> {
-        self.blocks()
-            .into_iter()
+        self.iter_blocks()
             .filter(|block| block.geometry.is_some_and(|geometry| !roi.contains(geometry.roi)))
             .collect()
     }
@@ -285,9 +299,13 @@ impl RequestObserver {
     /// Blocks of one Trigger whose frames are not contained in `authorized`:
     /// what that Trigger was shown beyond its own region.
     pub fn exposed_outside(&self, trigger: Handle, authorized: Roi) -> Vec<&Block> {
-        self.by_trigger(trigger)
-            .into_iter()
-            .filter(|block| block.geometry.is_some_and(|geometry| !authorized.contains(geometry.roi)))
+        self.iter_blocks()
+            .filter(|block| {
+                block.source.trigger == trigger
+                    && block
+                        .geometry
+                        .is_some_and(|geometry| !authorized.contains(geometry.roi))
+            })
             .collect()
     }
 }
