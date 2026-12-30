@@ -358,4 +358,3 @@ mod tests {
         assert_eq!(inner.calls.load(Ordering::SeqCst), 0, "the inner transport must not be called");
     }
 }
-

@@ -1645,4 +1645,3 @@ mod tests {
         assert!(!ChatCompletionsWire.sends_tools(&disabled));
     }
 }
-
