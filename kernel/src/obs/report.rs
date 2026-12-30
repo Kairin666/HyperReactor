@@ -18,7 +18,8 @@ use crate::{
     security::Rule,
     timing::{BucketKey, ImageLoad, ImageTier, LatencyConfig},
 };
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
+use serde::de::value::{Error as DeValueError, StrDeserializer};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -987,12 +988,14 @@ impl RoundBuilder {
             self.provider = text(data, "provider");
         }
         if self.effort.is_none() {
-            self.effort = text(data, "effort")
-                .and_then(|name| serde_json::from_value::<Effort>(Value::String(name)).ok());
+            self.effort = data.get("effort").and_then(Value::as_str).and_then(|name| {
+                Effort::deserialize(StrDeserializer::<DeValueError>::new(name)).ok()
+            });
         }
         if self.protocol.is_none() {
-            self.protocol = text(data, "protocol")
-                .and_then(|name| serde_json::from_value::<Protocol>(Value::String(name)).ok());
+            self.protocol = data.get("protocol").and_then(Value::as_str).and_then(|name| {
+                Protocol::deserialize(StrDeserializer::<DeValueError>::new(name)).ok()
+            });
         }
         if self.image_load.is_none() {
             self.image_load = match (number(data, "images"), number(data, "pixels")) {
@@ -1442,9 +1445,12 @@ fn frame_drop_class(reason: Option<&str>) -> DropClass {
 /// A guard rule is read by name, so the class follows the rule and not the
 /// spelling of its id. Without a rule only the reason text is left.
 fn effect_reject_class(data: &Value) -> DropClass {
-    let rule = text(data, "rule_name").or_else(|| text(data, "rule"));
+    let rule = data
+        .get("rule_name")
+        .or_else(|| data.get("rule"))
+        .and_then(Value::as_str);
     if let Some(rule) = rule {
-        let stale = serde_json::from_value::<Rule>(Value::String(rule.clone()))
+        let stale = Rule::deserialize(StrDeserializer::<DeValueError>::new(rule))
             .ok()
             .is_some_and(|rule| rule == Rule::StaleScene)
             || rule == Rule::StaleScene.id();
@@ -1454,7 +1460,9 @@ fn effect_reject_class(data: &Value) -> DropClass {
             DropClass::GuardVeto
         };
     }
-    let reason = text(data, "reason")
+    let reason = data
+        .get("reason")
+        .and_then(Value::as_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
     if mentions_age(&reason) {
