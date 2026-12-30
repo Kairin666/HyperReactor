@@ -422,3 +422,5 @@ mod combined_program_uncertain_applied_end;
 mod combined_program_uncertain_pending;
 #[path = "recovery_process/combined_model_uncertain_applied.rs"]
 mod combined_model_uncertain_applied;
+#[path = "recovery_process/combined_model_uncertain_rejected.rs"]
+mod combined_model_uncertain_rejected;
