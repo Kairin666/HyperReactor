@@ -448,3 +448,5 @@ mod combined_macro_twice_first_pending;
 mod combined_macro_twice_first_possible;
 #[path = "recovery_process/combined_macro_twice_applied_possible.rs"]
 mod combined_macro_twice_applied_possible;
+#[path = "recovery_process/combined_model_applied_possible.rs"]
+mod combined_model_applied_possible;
