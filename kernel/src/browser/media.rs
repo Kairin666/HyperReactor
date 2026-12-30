@@ -64,7 +64,18 @@ impl Image {
         let digits = [
             0x7b6f, 0x2492, 0x73e7, 0x73cf, 0x5bc9, 0x79cf, 0x79ef, 0x7249, 0x7bef, 0x7bcf,
         ];
-        for (i, d) in n.to_string().bytes().enumerate() {
+        let mut buf = [0u8; 20];
+        let mut pos = buf.len();
+        let mut v = n;
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        for (i, &d) in buf[pos..].iter().enumerate() {
             for j in 0..10 {
                 for k in 0..8 {
                     let on =
@@ -193,22 +204,28 @@ impl Image {
 }
 fn render(kind: &str, frames: &[Image], events: &[(String, i32, i32)]) -> Option<Image> {
     let n = frames.len();
-    let mut out = frames.last()?.clone();
-    let (w, h) = (out.w, out.h);
-    match kind {
-        "flow" if n >= 2 => out.flow(&frames[n - 2]),
+    let last = frames.last()?;
+    let (w, h) = (last.w, last.h);
+    let out = match kind {
+        "flow" if n >= 2 => {
+            let mut out = last.clone();
+            out.flow(&frames[n - 2]);
+            out
+        }
         "rgb" if n >= 3 => {
+            let mut data = vec![0u8; last.data.len()];
             for (ch, k) in [0, n / 2, n - 1].into_iter().enumerate() {
-                for (dst, v) in out
+                let gray = frames[k]
                     .data
-                    .iter_mut()
-                    .skip(ch)
-                    .step_by(3)
-                    .zip(frames[k].gray())
-                {
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|p| ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8);
+                for (dst, v) in data.iter_mut().skip(ch).step_by(3).zip(gray) {
                     *dst = v
                 }
             }
+            Image { w, h, data }
         }
         "rank" if n >= 2 => {
             let mut scores = vec![0i32; w * h * 3];
@@ -220,44 +237,60 @@ fn render(kind: &str, frames: &[Image], events: &[(String, i32, i32)]) -> Option
                     *dst += a * i32::from(*v)
                 }
             }
-            for (dst, v) in out.data.iter_mut().zip(scores) {
-                *dst = (128 + v * 2 / norm).clamp(0, 255) as u8
-            }
+            let data = scores
+                .into_iter()
+                .map(|v| (128 + v * 2 / norm).clamp(0, 255) as u8)
+                .collect();
+            Image { w, h, data }
         }
         "slit" if n >= 2 => {
             let mut pixels = Vec::with_capacity((w + 64) * h * 3);
             for y in 0..h {
-                pixels.extend_from_slice(&out.data[y * w * 3..(y + 1) * w * 3]);
+                pixels.extend_from_slice(&last.data[y * w * 3..(y + 1) * w * 3]);
                 let p = (y * w + w / 2) * 3;
                 for x in 0..64 {
                     pixels.extend_from_slice(&frames[x * n / 64].data[p..p + 3])
                 }
             }
-            out.w += 64;
-            out.data = pixels;
+            Image {
+                w: w + 64,
+                h,
+                data: pixels,
+            }
         }
-        "boxes" if n >= 2 => out.changes(frames),
-        "glyph" => out.glyphs(events),
+        "boxes" if n >= 2 => {
+            let mut out = last.clone();
+            out.changes(frames);
+            out
+        }
+        "glyph" => {
+            let mut out = last.clone();
+            out.glyphs(events);
+            out
+        }
         "trail" if n >= 2 => {
-            out.data.clone_from(&frames[0].data);
+            let mut out = frames[0].clone();
             for f in &frames[1..] {
                 for (dst, v) in out.data.iter_mut().zip(&f.data) {
                     *dst = ((u16::from(*dst) + u16::from(*v)) / 2) as u8
                 }
             }
+            out
         }
         "grid" if n >= 4 => {
+            let mut data = vec![0u8; last.data.len()];
             for y in 0..h {
                 for x in 0..w {
                     let k = (2 * y / h) * 2 + 2 * x / w;
                     let i = ((2 * y % h) * w + (2 * x % w)) * 3;
                     let j = (y * w + x) * 3;
-                    out.data[j..j + 3].copy_from_slice(&frames[k * (n - 1) / 3].data[i..i + 3]);
+                    data[j..j + 3].copy_from_slice(&frames[k * (n - 1) / 3].data[i..i + 3]);
                 }
             }
+            Image { w, h, data }
         }
         _ => return None,
-    }
+    };
     Some(out)
 }
 fn process(job: Job) -> Option<Value> {
@@ -291,8 +324,19 @@ fn process(job: Job) -> Option<Value> {
     Some(Value::Object(output))
 }
 pub fn serve() {
-    for row in io::stdin().lock().lines().map_while(Result::ok) {
-        let result = serde_json::from_str(&row).ok().and_then(process);
+    let mut stdin = io::stdin().lock();
+    let mut row = String::new();
+    loop {
+        row.clear();
+        let Ok(read) = stdin.read_line(&mut row) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        let result = serde_json::from_str(row.trim_end_matches(['\r', '\n']))
+            .ok()
+            .and_then(process);
         send(json!({"images":result}));
     }
 }

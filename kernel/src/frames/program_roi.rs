@@ -1,23 +1,23 @@
 //! Kernel-owned cache for immutable program pins shared across Managed workers.
 use super::*;
 use crate::media::frame::StoredFrame;
-use std::sync::Weak;
+use std::{collections::VecDeque, sync::Weak};
 
 #[derive(Default)]
 pub(crate) struct ProgramMappings {
-    entries: Vec<(Weak<StoredFrame>, Frame)>,
+    entries: VecDeque<(Weak<StoredFrame>, Frame)>,
 }
 
 impl ProgramMappings {
     pub(super) fn get(&mut self, source: &Arc<StoredFrame>, bounds: Roi, reserve: Option<&RoiReserve>) -> io::Result<Frame> {
-        let key = Arc::downgrade(source);
+        let source_ptr = Arc::as_ptr(source);
         self.entries.retain(|(origin, frame)| {
             origin.strong_count() != 0 && !frame.slot.retired.load(Ordering::Acquire)
         });
         if let Some((_, frame)) = self
             .entries
             .iter()
-            .find(|(origin, frame)| origin.ptr_eq(&key) && frame.bounds == bounds)
+            .find(|(origin, frame)| std::ptr::eq(origin.as_ptr(), source_ptr) && frame.bounds == bounds)
         {
             return Ok(frame.clone());
         }
@@ -46,8 +46,8 @@ impl ProgramMappings {
         for (i, dst) in pixels.write().chunks_exact_mut(row).enumerate() {
             let start = offset + i * stride;
             let src = source.pixels.get(start..start + row).ok_or(invalid)?;
-            for (rgba, bgra) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                bgra.copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+            for (rgba, bgra) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+                *bgra = [rgba[2], rgba[1], rgba[0], rgba[3]];
             }
         }
         let frame = Frame {
@@ -69,9 +69,13 @@ impl ProgramMappings {
                 .map(|(_, f)| f.bytes().len())
                 .sum::<usize>();
             while self.entries.len() >= 16 || bytes > ROI_CACHE_BYTES - len {
-                bytes -= self.entries.remove(0).1.bytes().len();
+                if let Some((_, evicted)) = self.entries.pop_front() {
+                    bytes -= evicted.bytes().len();
+                } else {
+                    break;
+                }
             }
-            self.entries.push((key, frame.clone()));
+            self.entries.push_back((Arc::downgrade(source), frame.clone()));
         }
         Ok(frame)
     }
