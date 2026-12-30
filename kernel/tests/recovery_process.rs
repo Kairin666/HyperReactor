@@ -484,3 +484,5 @@ mod combined_macro_step_applied_returned;
 mod combined_macro_step_then_pending_open;
 #[path = "recovery_process/combined_macro_step_then_rejected.rs"]
 mod combined_macro_step_then_rejected;
+#[path = "recovery_process/combined_conflict_commit_applied_rejected.rs"]
+mod combined_conflict_commit_applied_rejected;
