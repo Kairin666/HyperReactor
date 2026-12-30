@@ -6,6 +6,8 @@
 
 **Polish pass (task-18, 2026-12-30):** the child-environment test moved to its own single-test integration target `local_ocr_env.rs`; process-wide env mutation no longer shares a process with the parallel bridge tests. Added recognize response-wait timeout/cancel coverage using fake `--mode hang`, and four more poisoned-result anomalies (`reserved_over_budget`, `nan_confidence`, `text_too_long`, `too_many_regions`). No change to `kernel/src/local_ocr.rs` or the real worker.
 
+**Warm-reuse evaluation (2026-12-30):** the canonical `--self-test` evidence already measured six in-process `recognize_raw` calls after one model load, but the Rust `OcrWorker` path had no same-instance multi-request test and the real-GPU operator test spawned one worker per round. Added a deterministic fake-worker test (lifecycle log: one `ready` per child, same PID across two consecutive successful `recognize` calls, then poison after cancel/malformed result with no retry/respawn), an ignored real-GPU test that reuses one `OcrWorker` for six sequential recognizes on the synthetic UI fixture, and a sanitized summary evidence file. `kernel/src/local_ocr.rs` and the Host integration are unchanged; the production program still spawns one worker per Program round.
+
 A change-driven watcher can hand one changed-region frame to a local EasyOCR
 worker on CUDA and publish only the permitted structured result. This is the
 roadmap item "local OCR or object detector to a real downstream Trigger": the
@@ -24,13 +26,15 @@ only the sanitized schema below.
 | --- | --- |
 | [ocr_worker.py](../tools/local_ocr/ocr_worker.py) | CUDA-only EasyOCR 1.7.2 worker. Newline JSON on stdin/stdout, explicit VRAM budget, typed refusals, synthetic evidence self-test. |
 | [fake_ocr_worker.py](../tools/local_ocr/fake_ocr_worker.py) | Same protocol without torch or a GPU. Used only by the deterministic Rust tests. |
+| [local_ocr_warm_gpu.rs](../kernel/tests/local_ocr_warm_gpu.rs) | Ignored real-GPU warm-reuse probe: one `OcrWorker::spawn`, then six sequential `recognize` calls on that same handle over the synthetic UI fixture. Prints a sanitized JSON summary and optionally writes it to `HR_LOCAL_OCR_WARM_EVIDENCE_OUT`. Not in default runs. |
 | [make_fixture.py](../tools/local_ocr/make_fixture.py) | Draws the deterministic 960x540 synthetic UI screenshot (5 known lines, one Chinese) with Pillow. Not a user capture. |
 | [local_ocr.rs](../kernel/src/local_ocr.rs) | Independent Rust bridge: spawn, handshake, strict schema validation, expiry checks, child kill on cancel/timeout, typed errors. Additive `pub mod local_ocr;` in lib.rs only. |
 | [local_ocr_operator.rs](../kernel/tests/local_ocr_operator.rs) | Real Host + in-process Program tests for the shared semantics; two ignored real-GPU tests. |
-| [local_ocr_bridge.rs](../kernel/tests/local_ocr_bridge.rs) | Deterministic bridge boundary tests (safe with default parallel threads): bad-ready/bad-result rejection, worker crash EOF, oversized line, stalled-stdin write timeout/cancel, hanging-worker recognize-wait timeout/cancel. |
+| [local_ocr_bridge.rs](../kernel/tests/local_ocr_bridge.rs) | Deterministic bridge boundary tests (safe with default parallel threads): bad-ready/bad-result rejection, worker crash EOF, oversized line, stalled-stdin write timeout/cancel, hanging-worker recognize-wait timeout/cancel, and same-worker consecutive reuse plus poison-after-cancel/malformed without retry (lifecycle log proves one PID/one ready). |
 | [local_ocr_env.rs](../kernel/tests/local_ocr_env.rs) | Single-test integration target for the real-subprocess env-scrub canary test. The process-wide env mutation is confined to this binary's only test, so Cargo's default parallel threads are safe; `--test-threads=1` is not needed. |
 | [gpu-easyocr-2026-12-29.json](../tools/local_ocr/evidence/gpu-easyocr-2026-12-29.json) | Raw six-run real-GPU self-test evidence. |
 | [gpu-refusals-2026-12-29.json](../tools/local_ocr/evidence/gpu-refusals-2026-12-29.json) | Raw real-worker refusals for tiny budgets, oversized budget and hidden CUDA. |
+| [gpu-warm-reuse-2026-12-30.json](../tools/local_ocr/evidence/gpu-warm-reuse-2026-12-30.json) | Sanitized real-GPU summary from the ignored Rust-bridge warm-reuse test: one spawn, six sequential `recognize` calls on one `OcrWorker`; timings, memory, texts and region counts only. |
 
 ## Data flow
 
@@ -146,7 +150,12 @@ and waiting for the response. Cancellation is polled during both phases. If
 the pipe stays full, timeout is Timeout { phase: "request_write" } and cancel
 is Cancelled; both kill and reap the child. A timeout, cancellation or
 protocol failure kills and reaps the child; no automatic retry happens on any
-path. A worker call is sequential: one in-flight request per OcrWorker.
+path. A worker call is sequential: one in-flight request per OcrWorker. The same
+live `OcrWorker` can serve consecutive requests: the deterministic bridge test
+proves two successful calls on one child process, and the ignored GPU probe
+runs six sequential `recognize` calls after a single spawn. Any bridge
+error/cancel/timeout still poisons that instance; the next call returns
+`worker_exited` without a retry or reload.
 
 ## Child process environment (scrubbed allowlist)
 
@@ -262,20 +271,24 @@ Run (deterministic, no GPU):
     cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_operator
     cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --lib local_ocr
 
-Observed on 2026-12-30 after the task-18 polish, using Cargo's normal default
-parallel test threads (no --test-threads flag): local_ocr_bridge 6 passed, 0
-failed (1.26-1.48 s, three consecutive runs); local_ocr_env 1 passed, 0 failed
-(0.11-0.12 s, two runs); local_ocr_operator 8 passed, 0 failed, 2 ignored
-(0.64 s; the ignored ones are the real-GPU tests below); local_ocr lib unit
-tests 4 passed. Total deterministic: 19 passed, 0 failed, 2 ignored. Running
-the whole bridge/env pair with --test-threads=1 is no longer required; only
-the two ignored real-GPU tests use --test-threads=1 so two CUDA model loads
-do not compete for the GPU. The operator tests drive the real Host,
+Observed on 2026-12-30 after the warm-reuse evaluation, using Cargo's normal
+default parallel test threads (no --test-threads flag): local_ocr_bridge 7
+passed, 0 failed (about 1.1-1.3 s); local_ocr_env 1 passed, 0 failed (0.10-0.11 s);
+local_ocr_operator 8 passed, 0 failed, 2 ignored (0.50-1.30 s; the ignored ones
+are the real-GPU operator tests below); local_ocr lib unit tests 4 passed.
+Total deterministic: 20 passed, 0 failed, 2 ignored. `local_ocr_warm_gpu` is a
+separate ignored target: 0 passed, 1 ignored by default, and 1 passed, 0
+failed when explicitly run with --ignored (6-17 s observed per run). Running the whole
+bridge/env pair with --test-threads=1 is no longer required; only the three
+ignored real-GPU tests use --test-threads=1 so CUDA model loads do not overlap.
+The operator tests drive the real Host,
 RecordingDevice synthetic changed frames, ProgramCtx change_frame/signal and
 a real child process (the fake worker) over the same JSON protocol; the
 bridge tests drive OcrWorker directly with the fake worker's test-only hooks
-(start marker, anomalies, oversize line, hang/no-read modes); the env test
-spawns the fake worker with --dump-env after setting process-level canaries.
+(start marker, anomalies including anomaly-after N, append-only lifecycle log,
+oversize line, hang/no-read modes); the env test spawns the fake worker with
+--dump-env after setting process-level canaries. The lifecycle log records one
+ready event per child and one request event per fully validated request.
 The fake advertises engine "easyocr" with engine_version "fixture-fake" so
 the bridge's engine/strict ready checks are exercised; it never loads torch
 or a GPU.
@@ -297,16 +310,25 @@ or a GPU.
 | Oversized response line | max_response_bytes=1024, fake emits a 5000-byte unterminated line and stops reading | bridge_rejects_an_oversized_unterminated_response_line_while_reading | rejected as invalid_worker_response naming max_response_bytes 1024 in <2 s (15 s request timeout untouched); next call worker_exited |
 | Stalled stdin write | fake worker --mode no-read; 1024x1024 RGBA8 request (~5.6 MiB line) blocks the pipe; first request_timeout 250 ms, then a 10 s timeout with cancel set at 150 ms | bridge_bounds_a_stalled_worker_stdin_write_by_timeout_and_cancel | timeout is Timeout { phase: "request_write", timeout_ms: 250 } and cancel returns Cancelled before the 10 s deadline; both <2 s; next call worker_exited |
 | Hanging worker response wait | fake worker --mode hang: emits ready, reads and validates the recognize request, then sleeps 30 s without answering. Case 1: request_timeout 250 ms. Case 2: 10 s timeout with cancel set at 150 ms | bridge_bounds_a_hanging_worker_recognize_wait_by_timeout_and_cancel | timeout is Timeout { phase: "recognize", timeout_ms: 250 }, returned after >=200 ms and <2 s; cancel returns Cancelled after >=100 ms and <2 s; both leave the worker poisoned and the next recognize returns worker_exited |
+| Warm reuse (deterministic) | one fake worker with --lifecycle-log; two consecutive recognizes on one OcrWorker (64x48 then 80x40, ids warm-1/warm-2), then a pre-dispatch cancel; second worker: two successes followed by a third invalid_json response (--anomaly-after 3) | bridge_reuses_one_worker_for_consecutive_recognitions_and_keeps_poison_semantics | both responses Recognized with matching id/generation/text and 2 regions; lifecycle log has exactly one ready event per child, one request per validated call and the same PID for every event; cancel -> Cancelled, malformed third -> invalid_worker_response; next call after either -> worker_exited with no new ready/request event (no retry, respawn or reload) |
 | Real GPU happy path | real EasyOCR CUDA child over real ProgramCtx on synthetic 960x540 changed frame | real_gpu_ocr_delivers_structured_result_for_synthetic_change_frame (ignored) | passed; 5/5 expected lines exactly; payload 7 fields; generation/expiry echo; budget 1024; 0 cloud calls |
 | Real GPU refusal | real worker with 64 MiB budget and 1,000,000 MiB budget through the Rust bridge | real_gpu_worker_refuses_oom_and_insufficient_vram_explicitly_without_cpu_fallback (ignored) | cuda_oom (contains "out of memory") and vram_insufficient; both resource refusals; process reaped |
+| Real GPU warm reuse | 1 OcrWorker::spawn + 6 sequential recognize calls on the same handle over real CUDA EasyOCR, synthetic 960x540 UI only | real_gpu_one_worker_serves_six_sequential_recognitions_without_restart (ignored) | release build passed 1/1 (6-17 s observed across runs): load_ms 1886.81, spawn_wall_ms 6531.12; first wall 469.566 ms, warm walls 201.621/178.108/188.388/183.534/187.861 ms (p50 187.861); worker inference 178.292/159.494/167.649/164.133/166.752 ms; 6/6 exact 5 lines, 5 regions; warm peak allocated 400.96-400.99 MiB, reserved 436.0, allocated 110.96, torch free 6646.0; one instance, no respawn |
 
-The ignored real-GPU tests passed twice consecutively on 2026-12-29 after the
+The two ignored real-GPU operator tests passed twice consecutively on 2026-12-29 after the
 healthy-path fixture validity was set to 60 s (see cold-start note below), and
 passed again on 2026-12-30 after the scrubbed-child-environment revision (2
 passed, 0 failed, 37.87 s) and again after the task-18 fake-only hooks polish
 (2 passed, 0 failed, 25.81 s):
 
     cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_operator -- --ignored --test-threads=1
+
+The separate warm-reuse ignored test is run with the optimized test build (the
+committed evidence below is one such run; without --release it also passes but
+debug base64/JSON overhead adds roughly 0.1 s to each recognize call):
+
+    $env:HR_LOCAL_OCR_WARM_EVIDENCE_OUT = "tools/local_ocr/evidence/gpu-warm-reuse-2026-12-30.json"
+    cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --release --test local_ocr_warm_gpu -- --ignored --test-threads=1 --nocapture
 
 ### Cold-start observation that shaped the test
 
@@ -318,8 +340,9 @@ constraint, not a correctness bug: an expired request is refused, never used.
 The healthy-path GPU test uses a 60 s validity and matching host max_age so
 scheduling stalls do not masquerade as OCR success. A production deployment
 should keep a warm/persistent worker or raise the validity only within the
-route's real age policy. The protocol already supports multiple requests per
-worker process; the test program currently spawns one per round for clarity.
+route's real age policy. The protocol and OcrWorker support multiple sequential
+requests per worker process (see warm-reuse evidence below); the test program
+still spawns one per round for clarity.
 
 ## Real-GPU evidence (raw JSON)
 
@@ -357,6 +380,54 @@ Evidence file gpu-easyocr-2026-12-29.json (generated 2026-12-29T15:43:28Z):
   CUDA_VISIBLE_DEVICES=-1 -> exit 2, cuda_unavailable ("CPU OCR fallback is
   not permitted", ~2.3 s).
 
+## Warm-reuse evidence through the Rust OcrWorker (real GPU)
+
+The canonical `--self-test` above measures `OcrSession.recognize_raw` inside
+one Python process; it does not exercise the Rust bridge. The ignored test
+`real_gpu_one_worker_serves_six_sequential_recognitions_without_restart` fills
+that gap: it calls `OcrWorker::spawn` once, then `OcrWorker::recognize` six
+times sequentially on the same live handle, with the synthetic 960x540 UI frame.
+Evidence `gpu-warm-reuse-2026-12-30.json` (generated 2026-12-30T06:35:13Z,
+`build_profile: release`) records:
+
+* Environment: Windows-11-10.0.26200-SP0, Python 3.14.4, torch
+  2.14.0.dev20260613+cu126, easyocr 1.7.2, CUDA runtime 12.6, device
+  "NVIDIA GeForce RTX 4060 Laptop GPU"; 1024 MiB budget; cached ch_sim/en models
+  under `~/.EasyOCR/model`. The fixture is drawn by make_fixture.py in a temp
+  directory, read into memory and the temp directory deleted.
+* Cold spawn: `spawn_wall_ms` 6531.12 from `Command::spawn` through ready; the
+  ready line reports `load_ms` 1886.81 (model load only), after-load allocated
+  102.84 / reserved 148.0 MiB, `free_mib_before_load` 7106.0 MiB, total 8187.5.
+* Six sequential calls on that one worker (ids warm-0..warm-5, generations 1..6;
+  every request id/generation/expiry echo matched): wall_ms = 469.566 (first),
+  then 201.621, 178.108, 188.388, 183.534, 187.861. Warm p50 = 187.861 ms,
+  mean = 187.902, min/max = 178.108/201.621. Worker `inference_ms` = 451.173
+  (first), then 178.292, 159.494, 167.649, 164.133, 166.752; warm p50 =
+  166.752 ms, min/max = 159.494/178.292. `wall_ms` wraps the whole
+  `OcrWorker::recognize` (base64/JSON encode, pipe round trip, worker inference
+  and response decode); `inference_ms` is reader.readtext + CUDA synchronize in
+  the worker.
+* Run-to-run context: an earlier release run gave warm wall p50 167.093 ms
+  (range 166.379-193.097) and warm inference p50 150.840 ms (range
+  146.067-175.572); the first debug-build run gave warm wall p50 284.460 ms and
+  warm inference p50 145.566 ms (same memory values). Expected warm worker
+  inference is therefore roughly 0.15-0.18 s and full `OcrWorker::recognize`
+  took 0.17-0.20 s in these release runs; the debug test build adds about 0.10 s
+  of bridge/JSON/base64 work. These are observations, not a latency guarantee.
+* Correctness: 6/6 calls returned exactly the five ground-truth strings;
+  region_count 5 on every call; all_exact true. The test also checks confidence
+  in [0,1] and four bbox points inside 960x540 for every region.
+* Memory: warm runs 1-5 peak_allocated_mib 400.96-400.99 (first run 392.86),
+  reserved_mib 436.0, allocated_mib 110.96 and torch-reported free_mib 6646.0;
+  all identical across the warm calls. No upward drift was observed over these
+  five warm calls. This is a short single-process stability observation, not a
+  memory-leak proof.
+* Restart: the test holds one `OcrWorker` and calls recognize six times without
+  dropping/spawning between them (`spawn_count: 1`, `respawn_between_requests:
+  false` by construction). The real worker protocol has no PID/restart counter;
+  the deterministic lifecycle-log test is the independent observation that one
+  child PID announced ready once and served two consecutive successful calls.
+
 ## Known limitations and non-claims
 
 * Not a full Untrusted/Managed sandbox or attested worker: the Python child
@@ -374,10 +445,25 @@ Evidence file gpu-easyocr-2026-12-29.json (generated 2026-12-29T15:43:28Z):
   The shared semantics are checked by the real Host tests above; no automatic
   installation into an existing product config, no new public Trigger config
   field. The in-process Program is a test fixture, not a shipped preset.
-* One OCR worker is spawned per Program round in the test program. There is
-  no warm pool, batching, multiple in-flight requests per child, or CPU/GPU
-  utilization scheduler. Cold import/load adds seconds; the evidence warm
-  numbers exclude that; the GPU happy-path passes with a 60 s validity.
+* The OCR Program fixture still spawns one worker per Program round. The
+  bridge and worker can serve sequential requests on one process (deterministic
+  test and optional GPU probe above), but no warm pool, idle TTL/reaping or
+  reuse was integrated into the Host/Trigger/program lifecycle; no batching,
+  multiple in-flight requests per child or CPU/GPU utilization scheduler was
+  added. Cold spawn through ready took 6.5-11.9 s in this round's debug/release
+  runs (worker load_ms 1.6-2.1 s inside that), so a per-round spawn pays it
+  every time; the GPU happy-path passes with a 60 s validity for this reason.
+* Warm-reuse evidence covers one Windows 11 machine, an RTX 4060 Laptop GPU,
+  this exact Python/torch/EasyOCR build, 1024 MiB budget, one worker, one
+  sequential single-flight caller and one synthetic 960x540 frame repeated six
+  times in a short run. Long-running/thermal memory behavior, varying frames,
+  multiple workers, other GPUs/models and reuse inside a real Program round
+  were not tested. In the real-GPU test, "no restart" is by test construction;
+  the same-PID/one-ready proof uses the fake lifecycle log. The deterministic
+  reuse test covers two consecutive successes per child, then a pre-dispatch
+  cancel (first child) or a malformed third response (second child); in-flight
+  timeout/cancel and the other malformed results are covered by separate tests
+  on a fresh worker, not after a long warm sequence.
 * The VRAM cap is enforced by the torch caching allocator for this worker
   process only. It is not an OS-level GPU partition and does not reserve
   memory against other processes; preflight free-space is a conservative
@@ -415,8 +501,11 @@ Evidence file gpu-easyocr-2026-12-29.json (generated 2026-12-29T15:43:28Z):
 
 ## Rollback
 
-The change is additive: revert the commit removes tools/local_ocr,
-kernel/src/local_ocr.rs, the local_ocr module declaration in lib.rs, the new
-integration tests and these docs. Existing Host tests (for example
+The base feature is additive: reverting the branch removes tools/local_ocr,
+kernel/src/local_ocr.rs, the local_ocr module declaration in lib.rs, the
+integration tests and these docs. This warm-reuse evaluation commit is
+additive too: reverting it removes the new warm GPU test and evidence, the
+optional fake hooks, the deterministic bridge test and these notes; no
+production Rust or worker protocol code changed. Existing Host tests (for example
 change_watch's priority_management_edits_and_interrupts_a_watcher_while_an_ordered_peer_commits)
 were re-run unaffected.

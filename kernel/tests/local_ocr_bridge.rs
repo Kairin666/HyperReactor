@@ -10,8 +10,9 @@
 //! env mutation and is safe to run with Cargo's default parallel test threads.
 
 use hyperreactor_kernel::local_ocr::{
-    OcrConfig, OcrError, OcrFrame, OcrRequest, OcrWorker, wall_clock_ms,
+    OcrConfig, OcrError, OcrFrame, OcrOutcome, OcrRequest, OcrWorker, wall_clock_ms,
 };
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -50,6 +51,100 @@ fn fake_extra(mut config: OcrConfig, args: &[&str]) -> OcrConfig {
 }
 fn small_frame_pixels() -> Vec<u8> {
     vec![3u8; 64 * 48 * 4]
+}
+
+fn unique_temp_path(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("{tag}-{}-{nanos}.jsonl", std::process::id()))
+}
+
+/// Read the fake worker's append-only lifecycle log. Each child writes one
+/// `ready` event before announcing ready, then one `request` event for every
+/// fully validated recognize line it reads.
+fn lifecycle_events(path: &Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("lifecycle line {line:?}: {error}"))
+        })
+        .collect()
+}
+
+/// Assert that exactly one process announced ready, that it handled exactly
+/// the listed requests, and that no event came from a different process.
+fn assert_one_ready_and_requests(events: &[Value], request_ids: &[&str]) -> u64 {
+    let ready: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "ready")
+        .collect();
+    assert_eq!(
+        ready.len(),
+        1,
+        "exactly one worker process start/load (events: {events:?})"
+    );
+    let pid = ready[0]["pid"]
+        .as_u64()
+        .expect("ready event carries the worker pid");
+    let observed: Vec<&str> = events
+        .iter()
+        .filter(|event| event["event"] == "request")
+        .map(|event| {
+            event["request_id"]
+                .as_str()
+                .expect("request event carries request_id")
+        })
+        .collect();
+    assert_eq!(
+        observed, request_ids,
+        "only fully validated requests reached the worker (events: {events:?})"
+    );
+    for event in events {
+        assert_eq!(
+            event["pid"].as_u64(),
+            Some(pid),
+            "every event comes from the same process: {events:?}"
+        );
+    }
+    assert_eq!(
+        events.len(),
+        1 + request_ids.len(),
+        "unexpected lifecycle event (events: {events:?})"
+    );
+    pid
+}
+
+fn assert_recognized(
+    outcome: Result<OcrOutcome, OcrError>,
+    request_id: &str,
+    generation: u64,
+    width: u32,
+    height: u32,
+) {
+    match outcome {
+        Ok(OcrOutcome::Recognized(result)) => {
+            assert_eq!(result.request_id, request_id);
+            assert_eq!(result.generation, generation);
+            assert_eq!((result.width, result.height), (width, height));
+            assert_eq!(
+                result.regions.len(),
+                2,
+                "fake result has two regions: {result:?}"
+            );
+            assert_eq!(result.regions[0].text, format!("frame {width}x{height}"));
+            assert_eq!(result.regions[1].text, "保存更改");
+            assert_eq!(result.memory.budget_mib, 1024);
+            assert!(
+                result.completed_at_ms < result.expires_at_ms,
+                "result is still in time"
+            );
+        }
+        other => panic!("expected a Recognized outcome for {request_id}, got {other:?}"),
+    }
 }
 
 #[test]
@@ -171,6 +266,171 @@ fn bridge_reports_nonzero_worker_exit_and_bounded_stderr_tail() {
         Err(error) => error,
     };
     assert_eq!(again.code(), "worker_exited");
+}
+
+#[test]
+fn bridge_reuses_one_worker_for_consecutive_recognitions_and_keeps_poison_semantics() {
+    // The fake worker is one child process. Its lifecycle log proves whether a
+    // second ready/load or request happened, and its response echoes the
+    // width/height of the request being served. Consecutive calls on one
+    // OcrWorker must be served by the same process without reload.
+    let pixels_small = small_frame_pixels();
+    let pixels_wide = vec![5u8; 80 * 40 * 4];
+
+    // Two successes, then a cancellation. A cancelled worker is poisoned and
+    // must not be respawned or automatically retried by the next call.
+    let cancel_log = unique_temp_path("hr-local-ocr-warm-cancel");
+    let config = fake_extra(
+        fake_config("ok", 0),
+        &["--lifecycle-log", cancel_log.to_str().unwrap()],
+    );
+    let mut worker = OcrWorker::spawn(config, None).expect("fake warm worker must start");
+    assert_one_ready_and_requests(&lifecycle_events(&cancel_log), &[]);
+
+    let first = OcrRequest {
+        request_id: "warm-1",
+        generation: 11,
+        expires_at_ms: wall_clock_ms() + 60_000,
+        frame: OcrFrame {
+            width: 64,
+            height: 48,
+            rgba: &pixels_small,
+        },
+    };
+    assert_recognized(worker.recognize(&first, None), "warm-1", 11, 64, 48);
+    let pid = assert_one_ready_and_requests(&lifecycle_events(&cancel_log), &["warm-1"]);
+
+    let second = OcrRequest {
+        request_id: "warm-2",
+        generation: 12,
+        expires_at_ms: wall_clock_ms() + 60_000,
+        frame: OcrFrame {
+            width: 80,
+            height: 40,
+            rgba: &pixels_wide,
+        },
+    };
+    assert_recognized(worker.recognize(&second, None), "warm-2", 12, 80, 40);
+    assert_eq!(
+        assert_one_ready_and_requests(&lifecycle_events(&cancel_log), &["warm-1", "warm-2"]),
+        pid,
+        "both successful responses came from the same process and it never re-announced ready"
+    );
+
+    let cancelled = OcrRequest {
+        request_id: "warm-cancel",
+        generation: 13,
+        expires_at_ms: wall_clock_ms() + 60_000,
+        frame: OcrFrame {
+            width: 64,
+            height: 48,
+            rgba: &pixels_small,
+        },
+    };
+    let always_cancel = || true;
+    let error = worker
+        .recognize(&cancelled, Some(&always_cancel))
+        .expect_err("a cancel before dispatch must return an error");
+    assert_eq!(error.code(), "cancelled");
+    assert_eq!(
+        assert_one_ready_and_requests(&lifecycle_events(&cancel_log), &["warm-1", "warm-2"]),
+        pid,
+        "a pre-dispatch cancel neither sends a request nor reloads the worker"
+    );
+    let again = worker
+        .recognize(&cancelled, None)
+        .expect_err("a cancelled worker must stay poisoned");
+    assert_eq!(again.code(), "worker_exited");
+    assert_eq!(
+        assert_one_ready_and_requests(&lifecycle_events(&cancel_log), &["warm-1", "warm-2"]),
+        pid,
+        "the call after cancellation must not spawn or reload a replacement worker"
+    );
+    drop(worker);
+    let _ = std::fs::remove_file(&cancel_log);
+
+    // Two successes, then a malformed third response. The protocol failure
+    // poisons the same instance; no retry, respawn or reload is observable.
+    let error_log = unique_temp_path("hr-local-ocr-warm-error");
+    let config = fake_extra(
+        fake_config("ok", 0),
+        &[
+            "--lifecycle-log",
+            error_log.to_str().unwrap(),
+            "--anomaly",
+            "invalid_json",
+            "--anomaly-after",
+            "3",
+        ],
+    );
+    let mut worker =
+        OcrWorker::spawn(config, None).expect("fake warm worker with a late anomaly must start");
+    let pid = assert_one_ready_and_requests(&lifecycle_events(&error_log), &[]);
+
+    let first = OcrRequest {
+        request_id: "reuse-1",
+        generation: 21,
+        expires_at_ms: wall_clock_ms() + 60_000,
+        frame: OcrFrame {
+            width: 64,
+            height: 48,
+            rgba: &pixels_small,
+        },
+    };
+    assert_recognized(worker.recognize(&first, None), "reuse-1", 21, 64, 48);
+    let second = OcrRequest {
+        request_id: "reuse-2",
+        generation: 22,
+        expires_at_ms: wall_clock_ms() + 60_000,
+        frame: OcrFrame {
+            width: 80,
+            height: 40,
+            rgba: &pixels_wide,
+        },
+    };
+    assert_recognized(worker.recognize(&second, None), "reuse-2", 22, 80, 40);
+    assert_eq!(
+        assert_one_ready_and_requests(&lifecycle_events(&error_log), &["reuse-1", "reuse-2"]),
+        pid,
+        "both successful responses came from the same process and it never re-announced ready"
+    );
+
+    let third = OcrRequest {
+        request_id: "reuse-3",
+        generation: 23,
+        expires_at_ms: wall_clock_ms() + 60_000,
+        frame: OcrFrame {
+            width: 64,
+            height: 48,
+            rgba: &pixels_small,
+        },
+    };
+    let error = worker
+        .recognize(&third, None)
+        .expect_err("the third, malformed response must fail");
+    assert_eq!(error.code(), "invalid_worker_response");
+    assert_eq!(
+        assert_one_ready_and_requests(
+            &lifecycle_events(&error_log),
+            &["reuse-1", "reuse-2", "reuse-3"]
+        ),
+        pid,
+        "the failing request was served once by the same process; no retry was issued"
+    );
+    let again = worker
+        .recognize(&third, None)
+        .expect_err("a malformed result must stay poisonous after warm reuse");
+    assert_eq!(again.code(), "worker_exited");
+    assert_eq!(
+        assert_one_ready_and_requests(
+            &lifecycle_events(&error_log),
+            &["reuse-1", "reuse-2", "reuse-3"]
+        ),
+        pid,
+        "the call after a malformed result must not spawn or reload a replacement worker"
+    );
+    drop(worker);
+    let _ = std::fs::remove_file(&error_log);
 }
 #[test]
 fn bridge_bounds_a_hanging_worker_recognize_wait_by_timeout_and_cancel() {
