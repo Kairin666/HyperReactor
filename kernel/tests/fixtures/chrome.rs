@@ -6,12 +6,32 @@ use super::*;
 // HRT_TEST_CHANNEL=msedge, HRT_TEST_VIEWPORT=WxH|native and
 // HRT_TEST_DEVICE_SCALE_FACTOR=<n> run the same cases with another installed
 // channel, viewport or display scaling instead of the defaults.
-fn test_channel(config: &mut Value) {
-    if let Ok(channel) = std::env::var("HRT_TEST_CHANNEL") {
-        if !channel.is_empty() {
-            config["device"]["channel"] = json!(channel);
-        }
+fn apply_test_channel(config: &mut Value, channel: Option<&str>) {
+    if let Some(channel) = channel.filter(|s| !s.is_empty()) {
+        config["device"]["channel"] = json!(channel);
     }
+}
+
+fn requested_channel(config: &Value) -> &str {
+    config["device"]["channel"].as_str().unwrap_or("chrome")
+}
+
+#[test]
+fn ring2_requested_channel_follows_the_final_device_config() {
+    let mut config = json!({"device":{}});
+    assert_eq!(requested_channel(&config), "chrome");
+    config["device"]["channel"] = Value::Null;
+    assert_eq!(requested_channel(&config), "chrome");
+    config["device"]["channel"] = json!("msedge");
+    for channel in [None, Some("")] {
+        apply_test_channel(&mut config, channel);
+        assert_eq!(requested_channel(&config), "msedge");
+    }
+    apply_test_channel(&mut config, Some("custom-channel"));
+    assert_eq!(requested_channel(&config), "custom-channel");
+}
+
+fn test_display(config: &mut Value) {
     if let Ok(viewport) = std::env::var("HRT_TEST_VIEWPORT") {
         if !viewport.is_empty() {
             config["device"]["viewport"] = json!(viewport);
@@ -33,7 +53,8 @@ fn write_chrome_config(evidence: &Evidence, config: &mut Value) -> PathBuf {
         let start_us: u64 = raw.parse().expect("unsigned Chrome test clock offset");
         config["clock"] = json!({"start_us": start_us});
     }
-    test_channel(config);
+    apply_test_channel(config, std::env::var("HRT_TEST_CHANNEL").ok().as_deref());
+    test_display(config);
     write_config(evidence, config)
 }
 
@@ -160,8 +181,7 @@ fn ring2_first_symbol_precedes_stream_end() {
         let summary = finished.summary();
         assert_eq!(summary["drained"], true);
         let engine = &summary["device"]["engine"];
-        let requested = std::env::var("HRT_TEST_CHANNEL")
-            .ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "chrome".into());
+        let requested = requested_channel(&config);
         assert_eq!(engine["channel"], requested);
         for field in ["product", "version"] {
             assert!(engine[field].as_str().is_some_and(|s| !s.trim().is_empty()), "{engine}");

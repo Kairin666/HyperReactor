@@ -15,7 +15,7 @@
 
 随附浏览器适配器的默认倍率仅适用于固定视口。`--viewport native` 使用浏览器报告的实际尺寸和倍率，与 `--device-scale-factor` 同时指定时会在启动浏览器前报错退出。
 
-浏览器适配器的启动参数：`--url <url>`（必填）、`--headless`、`--user-data-dir <dir>`（持久化 profile）、`--viewport <WxH|native>`（默认 1280x720）、`--device-scale-factor <n>`（默认 1）、`--channel <name>`（默认 `chrome`；`msedge` 使用已安装的 Microsoft Edge）。实际启动的引擎见 `hello` 的 `caps.engine`。
+浏览器适配器的启动参数：`--url <url>`（必填）、`--headless`、`--user-data-dir <dir>`（持久化 profile）、`--viewport <WxH|native>`（默认 1280x720）、`--device-scale-factor <n>`（默认 1）、`--channel <name>`（默认 `chrome`；`msedge` 使用已安装的 Microsoft Edge）。省略 `--user-data-dir` 使用临时配置。显式传入 `--channel` 或 `--user-data-dir` 时，空字符串和纯空白值会在启动浏览器前被拒绝。实际启动的引擎见 `hello` 的 `caps.engine`。
 
 Linux 上可显式指定 `--channel system-chromium`，或在宿主配置中设置 `"device": {"channel": "system-chromium"}`，使用系统安装的 `/usr/bin/chromium`。临时和持久化 profile 都支持该选项。其他通道仍由 Playwright 解析。`chromium` 指 Playwright 管理的浏览器。启动失败时不会自动切换浏览器。
 

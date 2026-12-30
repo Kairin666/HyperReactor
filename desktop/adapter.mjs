@@ -7,6 +7,8 @@ const buttons = ["left", "middle", "right"];
 const keys = new Set([
   ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "Shift", "Control", "Alt", "Meta",
   "Enter", "Escape", "Space", "Tab", "Backspace", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
+  "CapsLock", "PageUp", "PageDown", "End", "Home", "Insert", "Delete",
+  ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
 ]);
 const origin = process.hrtime.bigint();
 const now = () => Number(process.hrtime.bigint() - origin);

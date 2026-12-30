@@ -5093,8 +5093,54 @@ pub mod perf {
 
     // ---- the real adapter boundary ----------------------------------------
 
-    /// The cross-process boundary: a real `node browser/adapter.mjs` against
-    /// headless Chrome and the fixture page, driven by the same host.
+    fn browser_channel<'a>(args: &mut Vec<String>, channel: Option<&'a std::ffi::OsStr>) -> Option<&'a str> {
+        let Some(channel) = channel.filter(|s| !s.is_empty()) else {
+            // Keep the default invocation compatible with older adapters.
+            return Some("chrome");
+        };
+        let name = channel.to_str().filter(|s| !s.trim().is_empty())?;
+        args.extend(["--channel".to_owned(), name.to_owned()]);
+        Some(name)
+    }
+
+    fn browser_note(requested: &str, caps: &Caps) -> String {
+        // Only include short identifiers in the table, never arbitrary hello data.
+        fn label(value: Option<&str>) -> &str {
+            value.filter(|s| {
+                !s.is_empty() && s.len() <= 128
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/+".contains(&b))
+            }).unwrap_or("?")
+        }
+        let engine = &caps.raw["engine"];
+        format!(
+            "requested={} channel={} product={} version={}",
+            label(Some(requested)), label(engine["channel"].as_str()),
+            label(engine["product"].as_str()), label(engine["version"].as_str()),
+        )
+    }
+
+    #[test]
+    fn cross_process_browser_channel_and_report_stay_distinct() {
+        let mut args = vec!["--headless".to_owned()];
+        assert_eq!(browser_channel(&mut args, None), Some("chrome"));
+        assert_eq!(browser_channel(&mut args, Some("".as_ref())), Some("chrome"));
+        assert_eq!(browser_channel(&mut args, Some("  ".as_ref())), None);
+        assert_eq!(args, ["--headless"]);
+        let requested = browser_channel(&mut args, Some("msedge".as_ref())).unwrap();
+        assert_eq!(args, ["--headless", "--channel", "msedge"]);
+        let mut caps = Caps::default();
+        assert_eq!(browser_note(requested, &caps), "requested=msedge channel=? product=? version=?");
+        caps.raw = serde_json::json!({"engine":{
+            "channel":"other", "product":"Example/123.4", "version":"123.4"
+        }});
+        assert_eq!(browser_note(requested, &caps),
+            "requested=msedge channel=other product=Example/123.4 version=123.4");
+        caps.raw["engine"] = serde_json::json!({"channel":42,"product":"row|break\n","version":""});
+        assert_eq!(browser_note(requested, &caps), "requested=msedge channel=? product=? version=?");
+    }
+
+    /// The cross-process boundary uses the selected headless Chromium channel
+    /// and the fixture page, driven by the same host.
     pub fn cross_process(opts: &Options) -> Section {
         let mut section = Section {
             load: load_samples(opts, "cross-process", 0),
@@ -5131,12 +5177,17 @@ pub mod perf {
                 return section;
             }
         };
-        let args = vec![
+        let mut args = vec![
             adapter.to_string_lossy().into_owned(),
             "--url".to_owned(),
             url,
             "--headless".to_owned(),
         ];
+        let channel = std::env::var_os("HRT_TEST_CHANNEL");
+        let Some(requested) = browser_channel(&mut args, channel.as_deref()) else {
+            section.untested("跨进程边界", "HRT_TEST_CHANNEL 必须是非空白的 Unicode 通道名");
+            return section;
+        };
         let spawned = crate::adapter::StdioAdapter::spawn_with(
             "node",
             &args,
@@ -5154,6 +5205,7 @@ pub mod perf {
                 return section;
             }
         };
+        let engine = browser_note(requested, &adapter.caps());
         let device = Arc::new(TimedDevice::wrap(probe.clone(), adapter.clone()));
         let transport = TimedTransport::repeating(
             probe.clone(),
@@ -5248,27 +5300,30 @@ pub mod perf {
         }
         if let Some(row) = Row::new(
             "M4 完整流式指令 → 动作派发（跨进程）",
-            "跨进程（真实 node browser/adapter.mjs + headless Chrome + adapter-fixture.html）",
+            "跨进程（node + headless browser + adapter-fixture.html）",
             "封口事件发出 → Device::send（写入适配器管道之前）",
             &spans(&analysis.rounds, |r| r.span(r.seal_us, r.send_us)),
         ) {
-            section.rows.push(row);
+            section.rows.push(row.note(&engine));
         }
         if let Some(row) = Row::new(
             "设备提交 → 回执被泵取到（跨进程）",
-            "跨进程（node + headless Chrome）",
+            "跨进程（node + headless browser）",
             "Device::send → 设备泵的 poll 取到该 act 的回执",
             &spans(&analysis.rounds, |r| r.span(r.send_us, r.ack_poll_us)),
         ) {
-            section.rows.push(row);
+            section.rows.push(row.note(&engine));
         }
         if let Some(row) = Row::new(
             "设备提交 → effect.applied（跨进程）",
-            "跨进程（node + headless Chrome）",
+            "跨进程（node + headless browser）",
             "Device::send → 宿主结算回执并发出 effect.applied",
             &spans(&analysis.rounds, |r| r.span(r.send_us, r.applied_us)),
         ) {
-            section.rows.push(row);
+            section.rows.push(row.note(&engine));
+        }
+        if section.rows.is_empty() {
+            section.note(engine);
         }
         section.slowest.extend(slowest(&analysis.rounds, 3));
         host.shutdown();

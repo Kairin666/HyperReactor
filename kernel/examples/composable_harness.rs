@@ -238,6 +238,7 @@ fn mount_unique(host: &mut Host, now: u64) -> Result<(Handle, Handle), MountErro
 enum Mode {
     DraftOnly,
     UnloadListener,
+    QueueDuringReply,
     UnloadLayer,
 }
 
@@ -363,6 +364,7 @@ fn run(mode: Mode, summary: Option<&'static str>) {
     });
     let gate = VoiceGate::local();
     let queries = if unload_layer { 3 } else { 2 };
+    let overlap = mode == Mode::QueueDuringReply;
     let mut forwarded = 0;
     for id in 1..=queries {
         if id == 3 {
@@ -381,18 +383,40 @@ fn run(mode: Mode, summary: Option<&'static str>) {
             gate.query(seq, id, EXCHANGE[id as usize - 1].0, None, now)
                 .unwrap()
         };
-        let ack = host.voice_indication(query(id * 2), now);
-        assert_eq!(ack.kind, VoiceAckKind::Accepted);
-        assert!(ack.round.is_some());
-        assert_eq!(
-            host.voice_indication(query(id * 2 + 1), now).kind,
-            VoiceAckKind::Duplicate
-        );
+        let round = if overlap && id == 2 {
+            // The queued query starts automatically. Never submit it again.
+            host.bus()
+                .snapshot(0)
+                .iter()
+                .find(|e| {
+                    e.trigger == Some(inbox)
+                        && e.kind.as_str() == "voice.query"
+                        && e.data["utterance_id"] == id
+                })
+                .and_then(|e| e.round)
+                .unwrap()
+        } else {
+            let ack = host.voice_indication(query(id * 2), now);
+            assert_eq!(ack.kind, VoiceAckKind::Accepted);
+            assert_eq!(
+                host.voice_indication(query(id * 2 + 1), now).kind,
+                VoiceAckKind::Duplicate
+            );
+            if overlap {
+                assert!(!seen(&host, inbox, EventKind::RoundCommitted));
+                let next = gate.query_final(4, 2, EXCHANGE[1].0, None, now).unwrap();
+                let queued = host.voice_indication(next, now);
+                assert_eq!(queued.kind, VoiceAckKind::Queued);
+                assert_eq!(queued.reason.as_deref(), Some("inflight_cap"));
+                assert!(queued.round.is_none());
+            }
+            ack.round.unwrap()
+        };
         until(&mut host, &|h| {
             h.bus().snapshot(0).iter().any(|e| {
                 e.kind == EventKind::RoundCommitted
                     && e.trigger == Some(inbox)
-                    && e.round == ack.round
+                    && e.round == Some(round)
                     && e.data["branch"] == true
             })
         });
@@ -476,6 +500,12 @@ fn run(mode: Mode, summary: Option<&'static str>) {
                 }
             }
         }
+        if overlap && id == 1 {
+            // The listener is gone before we route the second commit.
+            until(&mut host, &|h| {
+                h.kernel().state(inbox).unwrap().fires() == 2 && h.llm_rounds().len() == 1
+            });
+        }
         assert_eq!(host.llm_rounds().len(), 1);
         assert_eq!(host.llm_rounds()[0].source, draft);
         assert!(!host.llm_rounds()[0].cancel.is_cancelled());
@@ -529,6 +559,11 @@ fn draft_with_and_without_reactions() {
 #[test]
 fn edit_inbox_history_while_drafting() {
     run(Mode::UnloadListener, Some("The draft is in progress."));
+}
+
+#[test]
+fn queued_input_follows_the_first_reply_and_routes_after_listener_unload() {
+    run(Mode::QueueDuringReply, None);
 }
 
 #[test]

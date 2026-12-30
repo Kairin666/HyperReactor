@@ -189,6 +189,9 @@ try {
   usage(String(error.message ?? error));
 }
 if (!options.url) usage("--url is required");
+for (const name of ["channel", "user-data-dir"]) {
+  if (options[name] !== undefined && /^\p{White_Space}*$/u.test(options[name])) usage(`--${name} must not be blank`);
+}
 const headless = options.headless ?? false;
 const channel = options.channel ?? "chrome";
 // Playwright requires deviceScaleFactor to be unset for a native viewport
