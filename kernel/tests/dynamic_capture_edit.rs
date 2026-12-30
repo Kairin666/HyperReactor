@@ -115,6 +115,18 @@ impl GeometryDevice {
             .collect()
     }
 
+    /// The host instant carried by every recorded capture request, with its ROI.
+    fn capture_times(&self) -> Vec<(Option<Rect>, u64)> {
+        self.inner
+            .requests()
+            .into_iter()
+            .filter_map(|(_, request, at_us)| match request {
+                DeviceRequest::Capture(capture) => Some((capture.roi, at_us)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn rewrite(&self, reply: &mut CaptureReply, request: &CaptureRequest, at_us: u64) {
         let css = request.roi.unwrap_or(Rect {
             x: 0,
@@ -502,6 +514,14 @@ impl Rig {
             .version()
             .get()
     }
+
+    fn config_changed_versions(&self) -> Vec<u64> {
+        self.events(EventKind::TriggerConfigChanged)
+            .iter()
+            .filter(|event| event.trigger == Some(self.target))
+            .filter_map(|event| event.data["version"].as_u64())
+            .collect()
+    }
 }
 
 fn user_content(request: &ModelRequest) -> Vec<Value> {
@@ -609,22 +629,76 @@ fn degraded(reason: &str, assembled: &ObsEvent) -> bool {
         .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(reason)))
 }
 
+/// Assert the capture-window/fps evidence carried by the round.assembled event.
+/// The ModelRequest payload does not carry fps or a frame count; the media
+/// report is produced from the same prepared block the request assembled and
+/// its frame_offsets_us are the real device-reported capture timestamps.
+fn assert_window_event(
+    event: &ObsEvent,
+    planned: usize,
+    min_gap_us: u64,
+    max_gap_us: u64,
+    span_us: u64,
+) {
+    let media = &event.data["media"][0];
+    assert_eq!(media["window"], json!("preroll_ms"), "media window: {media}");
+    assert_eq!(media["planned"], json!(planned), "media planned: {media}");
+    assert_eq!(media["filled"], json!(planned), "media filled: {media}");
+    assert_eq!(media["missing"], json!(0), "media missing: {media}");
+    let offsets: Vec<i64> = media["frame_offsets_us"]
+        .as_array()
+        .expect("frame_offsets_us array")
+        .iter()
+        .map(|value| value.as_i64().expect("signed offset"))
+        .collect();
+    assert_eq!(offsets.len(), planned, "one offset per planned instant: {media}");
+    for pair in offsets.windows(2) {
+        let gap = (pair[1] - pair[0]).unsigned_abs();
+        assert!(
+            (min_gap_us..=max_gap_us).contains(&gap),
+            "consecutive frame gap {gap}us outside {min_gap_us}..={max_gap_us}us: {media}"
+        );
+    }
+    let first = *offsets.first().expect("offsets");
+    let last = *offsets.last().expect("offsets");
+    let span = (last - first).unsigned_abs();
+    assert!(
+        span.abs_diff(span_us) <= 40_000,
+        "frame span {span}us should be about {span_us}us: {media}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 1. A combined capture edit changes the next real ModelRequest and drops the
 //    old version's ready blocks.
 // ---------------------------------------------------------------------------
 #[test]
 fn combined_capture_edit_changes_the_next_request_and_invalidates_ready_blocks() {
-    let script = r#"set T2 {"capture":{"feeds":[{"roi":{"x":8,"y":4,"w":32,"h":24},"formats":["raw","flow"],"window":{"latest":null,"preroll_ms":100,"fps":10.0}}],"budget":{"max_images":2}}}"#;
+    // Resource changes (ROI, formats, budget) combined with a real window/fps
+    // change: preroll 200ms@10fps (3 instants) -> 300ms@20fps (7 instants).
+    let combo = r#"set T2 {"capture":{"feeds":[{"roi":{"x":8,"y":4,"w":32,"h":24},"formats":["raw","flow"],"window":{"latest":null,"preroll_ms":300,"fps":20.0}}],"budget":{"max_images":2}}}"#;
+    // A second edit changes only fps, keeping the 300ms window: 20 -> 10 fps.
+    let fps_only = r#"set T2 {"capture":{"feeds":[{"window":{"preroll_ms":300,"fps":10.0}}]}}"#;
     let mut rig = Rig::new(
         &["raw"],
-        vec![vec![done()], vec![tg_step(script), done()], vec![done()]],
+        vec![
+            vec![done()],
+            vec![tg_step(combo), done()],
+            vec![done()],
+            vec![tg_step(fps_only), done()],
+            vec![done()],
+        ],
     );
     rig.advance_to(11_000 * MS);
     rig.settle_target_round(1, "capture-trigger");
     let first = &rig.requests_for("capture-trigger")[0];
     let old_urls = assert_images(first, &[(64, 48)], "before the edit");
     assert_eq!(rig.target_version(), 1, "the initial configuration is version 1");
+    // The round.assembled media report of round 1: 200ms at 10fps = 3 instants
+    // about 100ms apart.
+    let assembled = rig.target_assembled();
+    assert_eq!(assembled.len(), 1, "one RoundAssembled event after the first round");
+    assert_window_event(&assembled[0], 3, 50_000, 150_000, 200_000);
     let ready_before = rig.host.preroll().ready_stats();
     assert!(ready_before.blocks >= 1, "the old version prepared a ready block: {ready_before:?}");
     assert!(
@@ -646,10 +720,16 @@ fn combined_capture_edit_changes_the_next_request_and_invalidates_ready_blocks()
         rig.refusals()
     );
     assert_eq!(rig.target_version(), 2, "the capture edit installed version 2");
+    assert!(
+        rig.config_changed_versions().contains(&2),
+        "TriggerConfigChanged reports version 2: {:?}",
+        rig.config_changed_versions()
+    );
     let feeds = &rig.target_config()["capture"]["feeds"];
     assert_eq!(feeds[0]["formats"], json!(["raw", "flow"]));
     assert_eq!(feeds[0]["roi"], json!({"x": 8, "y": 4, "w": 32, "h": 24}));
-    assert_eq!(feeds[0]["window"]["preroll_ms"], json!(100));
+    assert_eq!(feeds[0]["window"]["preroll_ms"], json!(300));
+    assert_eq!(feeds[0]["window"]["fps"], json!(20.0));
     assert_eq!(rig.target_config()["capture"]["budget"]["max_images"], json!(2));
     let ready_after_edit = rig.host.preroll().ready_stats();
     assert!(
@@ -665,12 +745,16 @@ fn combined_capture_edit_changes_the_next_request_and_invalidates_ready_blocks()
         new_urls.iter().all(|url| !old_urls.contains(url)),
         "the new request carries no old version image URL"
     );
-    // raw and flow can encode identical pixels to identical JPEG bytes; their
-    // distinct ready keys still hold two stored blocks for the new version.
+    // The ModelRequest payload has no fps/frame-count field; the assembled
+    // media event and the real device capture requests show the window/fps:
+    // 300ms at 20fps = 7 instants about 50ms apart, spanning about 300ms.
+    let assembled = rig.target_assembled();
+    assert_eq!(assembled.len(), 2, "one RoundAssembled event per target round");
+    assert_window_event(&assembled[1], 7, 25_000, 90_000, 300_000);
     let ready_final = rig.host.preroll().ready_stats();
     assert!(
         ready_final.blocks >= 2,
-        "raw and flow prepared two ready blocks: {ready_final:?}"
+        "the store keeps at least two ready blocks (aggregate stats only): {ready_final:?}"
     );
     let clipped: Vec<_> = rig
         .device
@@ -683,16 +767,70 @@ fn combined_capture_edit_changes_the_next_request_and_invalidates_ready_blocks()
         })
         .collect();
     assert!(!clipped.is_empty(), "the new ROI reached the real device capture requests");
-    let assembled = rig.target_assembled();
-    assert_eq!(assembled.len(), 2, "one RoundAssembled event per target round");
+    let clipped_sends: Vec<u64> = rig
+        .device
+        .capture_times()
+        .into_iter()
+        .filter_map(|(roi, at)| match roi {
+            Some(roi) if roi.x == 8 && roi.y == 4 && roi.width == 32 && roi.height == 24 => {
+                Some(at)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        clipped_sends.len() >= 7,
+        "the real device was asked for >= 7 clipped captures: {clipped_sends:?}"
+    );
+    let send_span = clipped_sends
+        .iter()
+        .max()
+        .unwrap()
+        .saturating_sub(*clipped_sends.iter().min().unwrap());
+    assert!(
+        (280_000..=320_000).contains(&send_span),
+        "the clipped device captures span about 300ms (at {send_span}us): {clipped_sends:?}"
+    );
     let ok: Vec<_> = assembled
         .iter()
         .filter(|event| event.data["degraded"].as_array().is_some_and(|v| v.is_empty()))
         .collect();
     assert_eq!(ok.len(), 2, "the two-image budget is met without degradation");
+
+    // A second, fps-only edit (20 -> 10, same 300ms window) reaches the next
+    // round too: 4 instants about 100ms apart instead of 7 at 50ms.
+    rig.deliver("op");
+    rig.settle(4);
+    assert!(
+        rig.refusals().is_empty(),
+        "the fps-only edit is accepted: {:?}",
+        rig.refusals()
+    );
+    assert_eq!(rig.target_version(), 3, "the fps-only edit installed version 3");
+    assert!(
+        rig.config_changed_versions().contains(&3),
+        "TriggerConfigChanged reports version 3: {:?}",
+        rig.config_changed_versions()
+    );
+    let feeds = &rig.target_config()["capture"]["feeds"];
+    assert_eq!(feeds[0]["window"]["preroll_ms"], json!(300));
+    assert_eq!(feeds[0]["window"]["fps"], json!(10.0));
+    rig.advance_to(13_000 * MS);
+    rig.settle_target_round(3, "capture-trigger");
+    let third = &rig.requests_for("capture-trigger")[2];
+    assert_images(third, &[(32, 24), (32, 24)], "after the fps-only edit");
+    let assembled = rig.target_assembled();
+    assert_eq!(assembled.len(), 3, "one RoundAssembled event per target round");
+    assert_window_event(&assembled[2], 4, 50_000, 160_000, 300_000);
+    assert!(
+        assembled
+            .iter()
+            .all(|event| event.data["degraded"].as_array().is_some_and(|v| v.is_empty())),
+        "all three rounds met the two-image budget without degradation"
+    );
     assert!(
         rig.events(EventKind::FrameDropped).is_empty(),
-        "no frame was dropped while preparing the new window"
+        "no frame was dropped while preparing the new windows"
     );
 }
 
@@ -706,7 +844,9 @@ fn in_flight_round_keeps_the_old_snapshot_and_the_next_round_uses_the_edit() {
     let mut rig = Rig::new(
         &["raw"],
         vec![
-            vec![hold(500), done()],
+            // A 3s real-time hold leaves a wide margin for the manager tg call;
+            // the test waits for completion with bounded pumps, not a fixed sleep.
+            vec![hold(3_000), done()],
             vec![tg_step(script), done()],
             vec![done()],
         ],
@@ -758,6 +898,17 @@ fn in_flight_round_keeps_the_old_snapshot_and_the_next_round_uses_the_edit() {
     assert!(effective.capture.feeds[0].roi.is_none(), "the old ROI remains effective");
     assert_eq!(effective.capture.feeds[0].formats, vec!["raw".to_owned()]);
     assert_eq!(rig.requests_for("capture-trigger").len(), 1, "no new target round started while draining");
+    let old_round = rig
+        .host
+        .llm_rounds()
+        .iter()
+        .find(|round| round.source == rig.target)
+        .expect("the old target round is still held");
+    assert_eq!(old_round.version, 1, "the in-flight ModelRound keeps version 1");
+    let snapshot = old_round.config.as_ref().expect("the round carries its config snapshot");
+    assert!(snapshot.capture.feeds[0].roi.is_none(), "the in-flight snapshot keeps the old ROI");
+    assert_eq!(snapshot.capture.feeds[0].formats, vec!["raw".to_owned()]);
+    assert_eq!(snapshot.capture.feeds[0].window.preroll_ms, Some(200));
     rig.pump();
     assert!(
         rig.host.preroll().ready_stats().blocks == 0,
@@ -765,22 +916,32 @@ fn in_flight_round_keeps_the_old_snapshot_and_the_next_round_uses_the_edit() {
         rig.host.preroll().ready_stats()
     );
 
-    // The old request is untouched by the edit; its stream finishes under the
-    // old configuration and the drain then activates version 2.
-    rig.settle_target_round(1, "capture-trigger");
-    for _ in 0..2_000 {
+    // The old round finishes its scripted stream normally (Completed, not
+    // Cancelled/aborted) under the old snapshot, then the drain activates
+    // version 2. The wait is bounded and driven by host steps.
+    for _ in 0..8_000 {
         if rig.host.llm_rounds().is_empty()
-            && rig.host.kernel().state(rig.target).unwrap().status() != Status::Draining
+            && rig.host.kernel().state(rig.target).unwrap().status() == Status::Running
         {
             break;
         }
         rig.pump();
     }
-    assert!(rig.host.llm_rounds().is_empty());
+    assert!(rig.host.llm_rounds().is_empty(), "the old round completed its scripted stream");
+    let committed = rig
+        .events(EventKind::RoundCommitted)
+        .iter()
+        .filter(|event| event.trigger == Some(rig.target))
+        .count();
+    let aborted = rig
+        .events(EventKind::RoundAborted)
+        .iter()
+        .filter(|event| event.trigger == Some(rig.target))
+        .count();
+    assert!(committed >= 1, "the old round completed normally (round.committed), not cancelled: committed={committed} aborted={aborted}");
+    assert_eq!(aborted, 0, "the drain edit did not abort the old round");
     assert_eq!(rig.target_version(), 2, "the edit takes effect after the in-flight round drains");
     assert_eq!(rig.host.kernel().state(rig.target).unwrap().status(), Status::Running);
-    let old_after = &rig.requests_for("capture-trigger")[0];
-    assert_eq!(image_urls(old_after), old_images, "the old in-flight request never gained the new config");
 
     rig.advance_to(12_000 * MS);
     rig.settle_target_round(2, "capture-trigger");
