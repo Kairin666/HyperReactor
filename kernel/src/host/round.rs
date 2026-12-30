@@ -543,11 +543,13 @@ impl RoundTable {
     }
 
     pub fn get(&self, id: RoundId) -> Option<&RoundState> {
-        self.rounds.iter().find(|r| r.id == id)
+        let index = self.rounds.binary_search_by_key(&id, |r| r.id).ok()?;
+        Some(&self.rounds[index])
     }
 
     pub fn get_mut(&mut self, id: RoundId) -> Option<&mut RoundState> {
-        self.rounds.iter_mut().find(|r| r.id == id)
+        let index = self.rounds.binary_search_by_key(&id, |r| r.id).ok()?;
+        Some(&mut self.rounds[index])
     }
 
     /// The round that opened this kernel stream.
@@ -562,12 +564,16 @@ impl RoundTable {
     /// including program local effect streams. Device policy uses `by_stream`.
     /// The program runner registers input ownership separately at submission.
     pub fn effect_round(&self, stream: Stream) -> Option<RoundId> {
-        self.by_stream(stream).or_else(|| {
-            self.rounds
-                .iter()
-                .find(|r| r.effect_streams.iter().any(|(known, _)| *known == stream))
-                .map(|r| r.id)
-        })
+        let mut fallback = None;
+        for r in &self.rounds {
+            if r.stream == Some(stream) {
+                return Some(r.id);
+            }
+            if fallback.is_none() && r.effect_streams.iter().any(|(known, _)| *known == stream) {
+                fallback = Some(r.id);
+            }
+        }
+        fallback
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &RoundState> {
@@ -605,7 +611,7 @@ impl RoundTable {
 
     /// Stop tracking a round and return its final state.
     pub fn remove(&mut self, id: RoundId) -> Option<RoundState> {
-        let index = self.rounds.iter().position(|r| r.id == id)?;
+        let index = self.rounds.binary_search_by_key(&id, |r| r.id).ok()?;
         Some(self.rounds.remove(index))
     }
 }
