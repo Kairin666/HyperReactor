@@ -1192,6 +1192,9 @@ impl Kernel {
         let Some(recipe) = turn.recipe.as_mut() else {
             return;
         };
+        if symbol_macro_blocks_match(&recipe.blocks, &fresh) {
+            return;
+        }
         let recipe = Arc::make_mut(recipe);
         recipe.blocks.retain(|block| {
             !matches!(block, Block::Tools(offers) if offers.iter().any(|offer| matches!(offer, Offer::SymbolMacro { .. })))
@@ -1213,6 +1216,9 @@ impl Kernel {
         let Some(recipe) = turn.recipe.as_mut() else {
             return;
         };
+        if recipe.core_allowed == allowed {
+            return;
+        }
         Arc::make_mut(recipe).core_allowed = allowed;
     }
     /// Copy the current caller-visible algorithm names into a turn that has
@@ -1221,11 +1227,23 @@ impl Kernel {
     /// see the live enabled registry.
     pub(crate) fn refresh_turn_track_algorithms(&self, turn: &mut Turn, names: Option<Arc<Vec<String>>>) {
         let Some(recipe) = turn.recipe.as_mut() else { return; };
+        if recipe.track_algorithms == names {
+            return;
+        }
         Arc::make_mut(recipe).track_algorithms = names;
     }
     /// Refresh the host-bound macro symbol offers of one Symbols Trigger.
     /// In-flight turns keep the recipe snapshot they were dispatched with.
     pub fn set_symbol_macro_offers(&mut self, h: Handle, offers: Vec<Offer>) -> bool {
+        if self.slots.get(h.slot).filter(|s| s.generation == h.generation)
+            .and_then(|s| s.recipe.as_ref())
+            .is_some_and(|recipe| {
+                recipe.protocol() == Protocol::Symbols
+                    && symbol_macro_tail_matches(&recipe.blocks, &offers)
+            })
+        {
+            return true;
+        }
         let Ok(blocks) = self.proposed_symbol_macro_blocks(h, &offers) else {
             return false;
         };
@@ -1254,6 +1272,9 @@ impl Kernel {
         else {
             return false;
         };
+        if recipe.core_allowed.as_deref() == Some(&*allowed) {
+            return true;
+        }
         Arc::make_mut(recipe).core_allowed = Some(allowed);
         true
     }
@@ -1996,12 +2017,14 @@ impl Kernel {
         if self.ring(h) != Some(Ring::Reactor) || ops.len() > 64 {
             return false;
         }
-        let mut seen: Vec<&str> = Vec::new();
-        for op in ops {
-            if op.is_empty() || op.len() > 256 || op.chars().any(char::is_control) || seen.contains(&op.as_str()) {
+        for (idx, op) in ops.iter().enumerate() {
+            if op.is_empty()
+                || op.len() > 256
+                || op.chars().any(char::is_control)
+                || ops[..idx].iter().any(|prev| prev == op)
+            {
                 return false;
             }
-            seen.push(op.as_str());
         }
         let Some(slot) = self.slots.get_mut(h.slot).filter(|s| s.generation == h.generation) else {
             return false;
@@ -2011,6 +2034,15 @@ impl Kernel {
         };
         if !recipe.macro_only || recipe.protocol() != Protocol::Functions {
             return false;
+        }
+        if recipe.routes.len() == ops.len()
+            && recipe
+                .routes
+                .iter()
+                .zip(ops.iter())
+                .all(|((cur, dest), op)| cur == op && *dest == h)
+        {
+            return true;
         }
         let recipe = Arc::make_mut(recipe);
         recipe.routes = ops.iter().map(|op| (op.clone(), h)).collect();
@@ -2252,6 +2284,76 @@ pub(crate) fn checkpoint_fresh_point(cp: &crate::checkpoint::RecipeCheckpoint) -
     CachePoint::committed(items, core, protocol).ok_or_else(|| "fresh recipe prefix cannot be rebuilt".to_owned())
 }
 
+fn symbol_macro_offer_eq(a: &Offer, b: &Offer) -> bool {
+    matches!(
+        (a, b),
+        (
+            Offer::SymbolMacro {
+                code: ca,
+                id: ia,
+                version: va,
+                label: la,
+                rights: ra,
+            },
+            Offer::SymbolMacro {
+                code: cb,
+                id: ib,
+                version: vb,
+                label: lb,
+                rights: rb,
+            },
+        ) if ca == cb && ia == ib && va == vb && la == lb && ra == rb
+    )
+}
+
+fn has_symbol_macro(offers: &[Offer]) -> bool {
+    offers.iter().any(|offer| matches!(offer, Offer::SymbolMacro { .. }))
+}
+
+fn symbol_macro_tail_matches(blocks: &[Block], offers: &[Offer]) -> bool {
+    if offers.is_empty() {
+        return !blocks.iter().any(|block| match block {
+            Block::Tools(existing) => has_symbol_macro(existing),
+            _ => false,
+        });
+    }
+    let Some((Block::Tools(last), prefix)) = blocks.split_last() else {
+        return false;
+    };
+    if prefix.iter().any(|block| match block {
+        Block::Tools(existing) => has_symbol_macro(existing),
+        _ => false,
+    }) {
+        return false;
+    }
+    last.len() == offers.len()
+        && last
+            .iter()
+            .zip(offers.iter())
+            .all(|(a, b)| symbol_macro_offer_eq(a, b))
+}
+
+fn symbol_macro_blocks_match(blocks: &[Block], fresh: &[Vec<Offer>]) -> bool {
+    let mut existing = blocks.iter().filter_map(|block| match block {
+        Block::Tools(offers) if has_symbol_macro(offers) => Some(offers.as_slice()),
+        _ => None,
+    });
+    for wanted in fresh {
+        let Some(cur) = existing.next() else {
+            return false;
+        };
+        if cur.len() != wanted.len()
+            || !cur
+                .iter()
+                .zip(wanted.iter())
+                .all(|(a, b)| symbol_macro_offer_eq(a, b))
+        {
+            return false;
+        }
+    }
+    existing.next().is_none()
+}
+
 #[cfg(test)]
 mod staged_commit_tests {
     use super::*;
@@ -2342,5 +2444,105 @@ mod staged_commit_tests {
             assert!(Arc::ptr_eq(&s.recipe.as_ref().unwrap().point, &point), "child binds only to the accepted point (sleep={sleep})");
             assert!(!Arc::ptr_eq(&s.recipe.as_ref().unwrap().point, &old));
         }
+    }
+
+    #[test]
+    fn unchanged_menu_and_core_allowed_updates_do_not_clone_shared_recipes() {
+        let mut k = Kernel::new(2);
+        let h = k.register(0, Rights::ALL).expect("slot");
+        let point = CachePoint::committed(vec![json!({"role":"user","content":"seed"})], vec![], Protocol::Functions).unwrap();
+        let initial_allowed: Arc<BTreeSet<String>> = Arc::new(["renew".to_owned(), "view".to_owned()].into_iter().collect());
+        let recipe = Arc::new(Recipe {
+            routes: vec![("macro_a@1".to_owned(), h)],
+            advanced_tg: false,
+            macro_only: true,
+            tg_grammar: TgGrammar::RenewOnly,
+            tg_base: TgGrammar::RenewOnly,
+            point,
+            search_enabled: false,
+            blocks: vec![],
+            core_tools: true,
+            core_allowed: Some(Arc::clone(&initial_allowed)),
+            track_algorithms: Some(Arc::new(vec!["yolo".to_owned()])),
+            menu_actions: vec![],
+            anchor_node: None,
+            pending_anchor: None,
+        });
+        k.slots[h.slot].ring = Ring::Reactor;
+        k.slots[h.slot].recipe = Some(Arc::clone(&recipe));
+
+        // Simulate an in-flight turn holding a shared Arc<Recipe> clone.
+        let mut inflight_turn = Turn {
+            fired_us: 0,
+            opportunity_us: 0,
+            evidence_us: None,
+            evidence_deadline_us: None,
+            evidence_generation: None,
+            recipe: Some(Arc::clone(&recipe)),
+            renew_requested: false,
+            collected: false,
+            staged: false,
+            macro_sent: false,
+            source: h,
+            ring: Ring::Reactor,
+            sequence: 1,
+            grace: false,
+            target: Target::Llm,
+            depth: 0,
+            grant: None,
+            signal: None,
+            cancellation: None,
+            carried: Arc::new(Carried { inference: Default::default(), config: None, caller: None }),
+        };
+
+        // Equivalent sets/ops/tracks must preserve Arc::ptr_eq without COW cloning.
+        let same_allowed = Arc::new(["renew".to_owned(), "view".to_owned()].into_iter().collect());
+        assert!(k.set_core_allowed(h, same_allowed));
+        assert!(k.set_macro_selector_ops(h, &["macro_a@1".to_owned()]));
+        assert!(!k.set_symbol_macro_offers(h, vec![]));
+        k.refresh_turn_track_algorithms(&mut inflight_turn, Some(Arc::new(vec!["yolo".to_owned()])));
+        let slot_recipe = k.slots[h.slot].recipe.as_ref().unwrap();
+        assert!(Arc::ptr_eq(slot_recipe, &recipe));
+        assert!(Arc::ptr_eq(slot_recipe.core_allowed.as_ref().unwrap(), &initial_allowed));
+        assert!(Arc::ptr_eq(inflight_turn.recipe.as_ref().unwrap(), &recipe));
+
+        // Same invariant for Symbols macro offers on a second slot.
+        let sym_h = k.register(1, Rights::ALL).expect("symbols slot");
+        let sym_point = CachePoint::committed(vec![json!({"role":"user","content":"seed"})], vec![], Protocol::Symbols).unwrap();
+        let offer = Offer::SymbolMacro {
+            code: 'a',
+            id: "tap".to_owned(),
+            version: 1,
+            label: "tap".to_owned(),
+            rights: Rights::FIRE,
+        };
+        let sym_recipe = Arc::new(Recipe {
+            routes: vec![],
+            advanced_tg: false,
+            macro_only: false,
+            tg_grammar: TgGrammar::RenewOnly,
+            tg_base: TgGrammar::RenewOnly,
+            point: sym_point,
+            search_enabled: false,
+            blocks: vec![Block::Tools(vec![offer.clone()])],
+            core_tools: true,
+            core_allowed: None,
+            track_algorithms: None,
+            menu_actions: vec![],
+            anchor_node: None,
+            pending_anchor: None,
+        });
+        k.slots[sym_h.slot].recipe = Some(Arc::clone(&sym_recipe));
+        assert!(k.set_symbol_macro_offers(sym_h, vec![offer]));
+        assert!(Arc::ptr_eq(k.slots[sym_h.slot].recipe.as_ref().unwrap(), &sym_recipe));
+        assert!(k.set_symbol_macro_offers(sym_h, vec![]));
+        assert!(!Arc::ptr_eq(k.slots[sym_h.slot].recipe.as_ref().unwrap(), &sym_recipe));
+
+        // An actual change COW-forks only the slot recipe, keeping the in-flight snapshot isolated.
+        let changed_allowed = Arc::new(["renew".to_owned()].into_iter().collect());
+        assert!(k.set_core_allowed(h, changed_allowed));
+        let updated_recipe = k.slots[h.slot].recipe.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(updated_recipe, &recipe));
+        assert!(Arc::ptr_eq(inflight_turn.recipe.as_ref().unwrap(), &recipe));
     }
 }
