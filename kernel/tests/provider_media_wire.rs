@@ -16,18 +16,19 @@ use hyperreactor_kernel::{
     },
     media::frame::Annotation,
     transport::{
-        CancelToken, HttpBackend, HttpFailure, HttpRequest, HttpTransport, ModelCapabilities, ModelRequest,
-        ModelRoute, ModelRouter, ModelTransport, ProviderConfig, TransportError, TransportEvent, Wire, WireAdapter, WireRequest,
+        CancelToken, HttpBackend, HttpFailure, HttpRequest, HttpTransport, MapStatus, ModelCapabilities, ModelRequest,
+        ModelRoute, ModelRouter, ModelTransport, ProviderConfig, SseFrame, TransportError, TransportEvent, Wire, WireAdapter, WireRequest,
         PreparedImages, build_body, testing::collect,
-        wire::{CHAT_COMPLETIONS_WIRE_ID, RESPONSES_WIRE_ID},
+        wire::{CHAT_COMPLETIONS_WIRE_ID, ChatStreamMapper, RESPONSES_WIRE_ID},
     },
     triggers::Event,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io::{Cursor, Read},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -69,6 +70,50 @@ fn transport(provider: ProviderConfig, reply: Vec<u8>) -> (HttpTransport, mpsc::
         Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
             Box::new(RecordedBackend { posts: posts.clone(), reply: reply.clone() })
+        }),
+    );
+    (http, received, opens)
+}
+
+/// Recording offline backend whose queued replies are consumed per request.
+struct ScriptedReplies {
+    posts: mpsc::Sender<HttpRequest>,
+    replies: Arc<Mutex<VecDeque<Vec<u8>>>>,
+}
+
+impl HttpBackend for ScriptedReplies {
+    fn open(&self, request: &HttpRequest) -> Result<Box<dyn Read + 'static>, HttpFailure> {
+        self.posts.send(request.clone()).expect("test receiver alive");
+        let reply = self
+            .replies
+            .lock()
+            .expect("replies lock")
+            .pop_front()
+            .expect("a scripted reply for each request");
+        Ok(Box::new(Cursor::new(reply)))
+    }
+
+    fn direct_connect_us(&self) -> Option<u64> {
+        Some(11)
+    }
+
+    fn interrupt(&self) {}
+}
+
+fn scripted_transport(
+    provider: ProviderConfig,
+    replies: Vec<Vec<u8>>,
+) -> (HttpTransport, mpsc::Receiver<HttpRequest>, Arc<AtomicUsize>) {
+    let (posts, received) = mpsc::channel();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let counter = opens.clone();
+    let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
+    let http = HttpTransport::with_backend(
+        provider,
+        "offline-fixture-key",
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::new(ScriptedReplies { posts: posts.clone(), replies: replies.clone() })
         }),
     );
     (http, received, opens)
@@ -245,7 +290,7 @@ fn chat_wire_accepts_an_inert_catalog_with_tool_choice_none_and_omits_it() {
     request.tools = Some(vec![json!({"type": "function", "name": "click", "parameters": {}})]);
     request.tool_choice = Some("none".into());
     let body = build_body(&provider, &request).expect("tool_choice=none makes the catalog inert");
-    assert!(body.get("tools").is_none(), "the Chat wire never transmits a tool menu");
+    assert!(body.get("tools").is_none(), "the Chat wire never transmits an inert tool_choice=none catalog");
     assert!(body.get("tool_choice").is_none());
     assert_eq!(body["messages"], json!([{"role": "user", "content": "hello"}]));
 
@@ -358,12 +403,33 @@ fn chat_stream_unsupported_or_malformed_shapes_fail_closed() {
             "finish_reason=content_filter",
         ),
         (
-            "finish_reason=tool_calls is refused",
+            "finish_reason=tool_calls without a tool call delta is invalid",
             sse(&[chunk(json!({}), Some("tool_calls"))], true),
-            "tool calls are not supported",
+            "without any tool call delta",
         ),
         (
-            "a tool_calls delta is refused even before stop",
+            "a legacy function_call finish_reason is still refused",
+            sse(&[chunk(json!({}), Some("function_call"))], true),
+            "legacy function_call finish_reason",
+        ),
+        (
+            "a legacy function_call delta is still refused",
+            sse(&[chunk(json!({"role": "assistant", "function_call": {"name": "click", "arguments": "{}"}}), None)], true),
+            "legacy function_call deltas",
+        ),
+        (
+            "EOF after a tool call delta but before finish_reason is an incomplete stream, not a completed call",
+            sse(
+                &[
+                    chunk(json!({"role": "assistant"}), None),
+                    chunk(json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": "{}"}}]}), None),
+                ],
+                false,
+            ),
+            "incomplete stream",
+        ),
+        (
+            "[DONE] after a tool call delta but before finish_reason is invalid",
             sse(
                 &[
                     chunk(json!({"role": "assistant"}), None),
@@ -371,7 +437,7 @@ fn chat_stream_unsupported_or_malformed_shapes_fail_closed() {
                 ],
                 true,
             ),
-            "tool calls are not supported",
+            "without finish_reason",
         ),
         (
             "a malformed JSON chunk after a chat frame fails",
@@ -517,38 +583,231 @@ fn assert_chat_rejected(request: ModelRequest, needle: &str) {
 }
 
 #[test]
-fn chat_wire_refuses_active_tool_menus_and_tool_choice_in_preflight() {
-    let mut tools = ModelRequest::text("qwen-vl", "local-chat", "hi");
-    tools.tools = Some(vec![json!({"type": "function", "name": "click", "description": "click", "parameters": {}})]);
-    assert_chat_rejected(tools, "does not support tools");
+fn chat_wire_maps_function_tools_and_tool_choice_into_chat_shape() {
+    let provider = chat_provider();
+    let click = json!({
+        "type": "function",
+        "name": "click",
+        "description": "Click a point.",
+        "parameters": {
+            "type": "object",
+            "properties": {"x": {"type": "integer"}},
+            "required": ["x"],
+            "additionalProperties": false
+        },
+        "strict": true
+    });
+    let tg = json!({"type": "function", "name": "tg"});
+    let expected_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "click",
+                "description": "Click a point.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"x": {"type": "integer"}},
+                    "required": ["x"],
+                    "additionalProperties": false
+                },
+                "strict": true
+            }
+        },
+        {"type": "function", "function": {"name": "tg"}}
+    ]);
 
-    let mut auto = ModelRequest::text("qwen-vl", "local-chat", "hi");
-    auto.tool_choice = Some("auto".into());
-    assert_chat_rejected(auto, "tool_choice");
+    let mut request = ModelRequest::text("qwen-vl", "local-chat", "do it");
+    request.tools = Some(vec![click.clone(), tg.clone()]);
+    let body = build_body(&provider, &request).expect("an active function menu is encoded");
+    assert_eq!(body["tools"], expected_tools);
+    assert!(body.get("tool_choice").is_none(), "an absent choice stays absent: {body}");
 
-    let mut required = ModelRequest::text("qwen-vl", "local-chat", "hi");
-    required.tools = Some(vec![json!({"type": "function", "name": "click", "parameters": {}})]);
-    required.tool_choice = Some("required".into());
-    assert_chat_rejected(required, "tool_choice");
+    for choice in ["auto", "required"] {
+        request.tool_choice = Some(choice.into());
+        let body = build_body(&provider, &request).expect("auto and required are passed through");
+        assert_eq!(body["tool_choice"], choice);
+        assert_eq!(body["tools"], expected_tools);
+    }
+    request.tool_choice = Some("auto".into());
+    let built = build_body(&provider, &request).unwrap();
+    let built_bytes = serde_json::to_string(&built).unwrap();
+    let (http, received, _) = transport(provider.clone(), simple_stop_sse());
+    let router = router_for(provider, ModelCapabilities::all(), &http);
+    router.check_request(&request).expect("preflight accepts a Chat function menu");
+    let events = collect(router.stream(request, CancelToken::new()));
+    assert_eq!(reply_of(&events), "completed", "{events:?}");
+    let post = received.recv_timeout(WAIT).unwrap();
+    assert_eq!(post.body.as_str(), built_bytes, "HTTP bytes equal build_body JSON text");
+    hostless_shutdown(&http);
 }
 
 #[test]
-fn chat_wire_refuses_tool_and_reasoning_history_in_preflight() {
-    let mut call = ModelRequest::text("qwen-vl", "local-chat", "hi");
-    call.input.push(json!({"type": "function_call", "call_id": "call_1", "name": "click", "arguments": "{}"}));
-    assert_chat_rejected(call, "tool-call");
+fn chat_wire_tool_choice_none_omits_even_a_well_formed_function_menu() {
+    let provider = chat_provider();
+    let mut request = ModelRequest::text("qwen-vl", "local-chat", "hello");
+    request.tools = Some(vec![json!({"type": "function", "name": "click", "description": "Click", "parameters": {"type": "object"}})]);
+    request.tool_choice = Some("none".into());
+    let body = build_body(&provider, &request).expect("tool_choice none keeps the catalog inert");
+    assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+    assert_eq!(body["messages"], json!([{"role": "user", "content": "hello"}]));
+}
 
-    let mut result = ModelRequest::text("qwen-vl", "local-chat", "hi");
-    result.input.push(json!({"type": "function_call_output", "call_id": "call_1", "output": "{}"}));
-    assert_chat_rejected(result, "tool-call");
+#[test]
+fn chat_wire_refuses_unsupported_tools_and_tool_choices_before_http() {
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("custom tool", json!({"type": "custom", "name": "x"}), "only supports function tool"),
+        ("tool_search", json!({"type": "tool_search", "execution": "client"}), "only supports function tool"),
+        ("web_search", json!({"type": "web_search"}), "only supports function tool"),
+        ("computer", json!({"type": "computer_use_preview"}), "only supports function tool"),
+        ("missing type", json!({"name": "click", "parameters": {}}), "only supports function tool"),
+        ("numeric type", json!({"type": 7, "name": "click"}), "only supports function tool"),
+        ("missing name", json!({"type": "function", "parameters": {}}), "non-empty name"),
+        ("empty name", json!({"type": "function", "name": ""}), "non-empty name"),
+        ("unknown field", json!({"type": "function", "name": "click", "extra": 1}), "may carry only type, name, description, parameters and strict"),
+        ("bad description type", json!({"type": "function", "name": "click", "description": 5}), "may carry only"),
+        ("array parameters", json!({"type": "function", "name": "click", "parameters": []}), "may carry only"),
+        ("bad strict type", json!({"type": "function", "name": "click", "strict": "yes"}), "may carry only"),
+        ("non-object tool", json!("click"), "only supports function tool"),
+    ];
+    for (name, tool, needle) in cases {
+        let mut request = ModelRequest::text("qwen-vl", "local-chat", "hi");
+        request.tools = Some(vec![tool]);
+        assert_chat_rejected(request, needle);
+        let _ = name;
+    }
 
-    let mut search = ModelRequest::text("qwen-vl", "local-chat", "hi");
-    search.input.push(json!({"type": "tool_search_call", "call_id": "s1", "execution": "client"}));
-    assert_chat_rejected(search, "tool-call");
+    for choice in ["any", "foo", ""] {
+        let mut request = ModelRequest::text("qwen-vl", "local-chat", "hi");
+        request.tools = Some(vec![json!({"type": "function", "name": "click"})]);
+        request.tool_choice = Some(choice.into());
+        assert_chat_rejected(request, "tool_choice must be auto, required or none");
+    }
+    for choice in ["auto", "required"] {
+        let mut request = ModelRequest::text("qwen-vl", "local-chat", "hi");
+        request.tool_choice = Some(choice.into());
+        assert_chat_rejected(request, "requires a non-empty function tool menu");
+    }
+    let mut empty = ModelRequest::text("qwen-vl", "local-chat", "hi");
+    empty.tools = Some(Vec::new());
+    let body = build_body(&chat_provider(), &empty).expect("an empty menu is omitted");
+    assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+}
 
-    let mut reasoning = ModelRequest::text("qwen-vl", "local-chat", "hi");
-    reasoning.input.push(json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "hidden"}]}));
-    assert_chat_rejected(reasoning, "reasoning");
+#[test]
+fn chat_wire_maps_parallel_function_calls_and_results_into_chat_history() {
+    let provider = chat_provider();
+    let mut request = ModelRequest::text("qwen-vl", "local-chat", "look");
+    request.input = vec![
+        json!({"role": "user", "content": [{"type": "input_text", "text": "look"}]}),
+        json!({"role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]}),
+        json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "click", "arguments": "{\"x\":10,\"y\":20}", "status": "completed"}),
+        json!({"type": "function_call", "call_id": "call_2", "name": "wait", "arguments": "{\"ms\":5}"}),
+        json!({"type": "function_call_output", "call_id": "call_2", "output": "{\"status\":\"applied\"}"}),
+        json!({"type": "function_call_output", "call_id": "call_1", "output": "{\"status\":\"applied\"}"}),
+        json!({"role": "user", "content": "continue"}),
+    ];
+    let body = build_body(&provider, &request).expect("function tool history maps");
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "user", "content": "look"},
+            {
+                "role": "assistant",
+                "content": "Checking.",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "click", "arguments": "{\"x\":10,\"y\":20}"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "wait", "arguments": "{\"ms\":5}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_2", "content": "{\"status\":\"applied\"}"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "{\"status\":\"applied\"}"},
+            {"role": "user", "content": "continue"}
+        ])
+    );
+    let built_bytes = serde_json::to_string(&body).unwrap();
+    let (http, received, _) = transport(provider.clone(), simple_stop_sse());
+    let router = router_for(provider, ModelCapabilities::all(), &http);
+    router.check_request(&request).expect("preflight accepts mapped history");
+    let events = collect(router.stream(request, CancelToken::new()));
+    assert_eq!(reply_of(&events), "completed", "{events:?}");
+    let post = received.recv_timeout(WAIT).unwrap();
+    assert_eq!(post.body.as_str(), built_bytes, "HTTP bytes equal build_body JSON text");
+    hostless_shutdown(&http);
+}
+
+#[test]
+fn chat_wire_maps_history_without_leading_text_and_merges_late_assistant_text() {
+    let provider = chat_provider();
+    let mut request = ModelRequest::text("qwen-vl", "local-chat", "go");
+    request.input = vec![
+        json!({"role": "user", "content": "go"}),
+        json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}),
+        json!({"role": "assistant", "content": [{"type": "output_text", "text": "after"}]}),
+        json!({"type": "function_call_output", "call_id": "c1", "output": "ok"}),
+        json!({"type": "function_call", "call_id": "c2", "name": "tg", "arguments": "{\"cmd\":\"list\"}"}),
+        json!({"type": "function_call_output", "call_id": "c2", "output": "[]"}),
+    ];
+    let body = build_body(&provider, &request).expect("host-style function history maps");
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "user", "content": "go"},
+            {
+                "role": "assistant",
+                "content": "after",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "click", "arguments": "{}"}}]
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "tg", "arguments": "{\"cmd\":\"list\"}"}}]
+            },
+            {"role": "tool", "tool_call_id": "c2", "content": "[]"}
+        ])
+    );
+}
+
+#[test]
+fn chat_wire_refuses_malformed_function_history_and_unsupported_history_kinds() {
+    let cases: Vec<(&str, Vec<Value>, &str)> = vec![
+        ("orphan function_call_output", vec![json!({"type": "function_call_output", "call_id": "c1", "output": "ok"})], "must pair"),
+        ("unclosed function_call", vec![json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"})], "must pair"),
+        ("duplicate call id", vec![json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}), json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}), json!({"type": "function_call_output", "call_id": "c1", "output": "ok"})], "must pair"),
+        ("message while a call is open", vec![json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}), json!({"role": "user", "content": "interrupt"})], "must pair"),
+        ("duplicate result", vec![json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}), json!({"type": "function_call_output", "call_id": "c1", "output": "ok"}), json!({"type": "function_call_output", "call_id": "c1", "output": "ok"})], "must pair"),
+        ("call missing name", vec![json!({"type": "function_call", "call_id": "c1", "arguments": "{}"})], "function_call history requires"),
+        ("call missing arguments", vec![json!({"type": "function_call", "call_id": "c1", "name": "click"})], "function_call history requires"),
+        ("call non-string arguments", vec![json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": {"x": 1}})], "function_call history requires"),
+        ("call empty call_id", vec![json!({"type": "function_call", "call_id": "", "name": "click", "arguments": "{}"})], "function_call history requires"),
+        ("call unknown field", vec![json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}", "extra": true})], "function_call history requires"),
+        ("call incomplete status", vec![json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}", "status": "in_progress"})], "function_call history requires"),
+        ("call non-string id", vec![json!({"type": "function_call", "id": 5, "call_id": "c1", "name": "click", "arguments": "{}"})], "function_call history requires"),
+        ("output missing call_id", vec![json!({"type": "function_call_output", "output": "ok"})], "function_call_output history requires"),
+        ("output array", vec![json!({"type": "function_call_output", "call_id": "c1", "output": [{"type": "output_text", "text": "ok"}]})], "function_call_output history requires"),
+        ("output missing value", vec![json!({"type": "function_call_output", "call_id": "c1"})], "function_call_output history requires"),
+        ("output unknown field", vec![json!({"type": "function_call_output", "call_id": "c1", "output": "ok", "extra": 1})], "function_call_output history requires"),
+    ];
+    for (name, items, needle) in cases {
+        let mut request = ModelRequest::text("qwen-vl", "local-chat", "hi");
+        request.input.extend(items);
+        assert_chat_rejected(request, needle);
+        let _ = name;
+    }
+
+    let unsupported: Vec<(&str, Value, &str)> = vec![
+        ("custom_tool_call", json!({"type": "custom_tool_call", "call_id": "c1", "name": "x"}), "tool-call"),
+        ("custom_tool_call_output", json!({"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"}), "tool-call"),
+        ("tool_search_call", json!({"type": "tool_search_call", "call_id": "s1", "execution": "client"}), "tool-call"),
+        ("tool_search_output", json!({"type": "tool_search_output", "call_id": "s1", "tools": []}), "tool-call"),
+        ("reasoning", json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "hidden"}]}), "reasoning"),
+    ];
+    for (name, item, needle) in unsupported {
+        let mut request = ModelRequest::text("qwen-vl", "local-chat", "hi");
+        request.input.push(item);
+        assert_chat_rejected(request, needle);
+        let _ = name;
+    }
 }
 
 #[test]
@@ -931,11 +1190,17 @@ fn preset_wires_and_shared_slot_and_tool_hooks_are_declared_truthfully() {
 
     let (chat_transport, _, _) = transport(chat_provider(), simple_stop_sse());
     assert!(!chat_transport.supports_shared_dispatch("local-chat", "qwen-vl"));
-    assert_eq!(chat_transport.sends_tools("local-chat", "qwen-vl"), Some(false));
+    assert_eq!(chat_transport.sends_tools("local-chat", "qwen-vl"), Some(true));
     assert_eq!(chat_transport.sends_tools("someone-else", "qwen-vl"), None);
     let router = router_for(chat_provider(), ModelCapabilities::all(), &chat_transport);
     assert!(!router.supports_shared_dispatch("local-chat", "qwen-vl"));
-    assert_eq!(router.sends_tools("local-chat", "qwen-vl"), Some(false));
+    assert_eq!(router.sends_tools("local-chat", "qwen-vl"), Some(true));
+    let disabled_chat = ProviderConfig { send_tools: false, ..chat_provider() };
+    let (disabled_transport, _, _) = transport(disabled_chat.clone(), simple_stop_sse());
+    assert_eq!(disabled_transport.sends_tools("local-chat", "qwen-vl"), Some(false));
+    let disabled_router = router_for(disabled_chat, ModelCapabilities::all(), &disabled_transport);
+    assert_eq!(disabled_router.sends_tools("local-chat", "qwen-vl"), Some(false));
+    hostless_shutdown(&disabled_transport);
     hostless_shutdown(&responses_transport);
     hostless_shutdown(&chat_transport);
 }
@@ -1120,7 +1385,12 @@ fn a_real_trigger_sends_a_chat_completions_image_request_through_the_offline_htt
 }
 
 #[test]
-fn a_real_functions_trigger_with_an_active_tool_menu_is_refused_before_chat_http() {
+fn a_real_host_functions_round_drives_chat_tool_calls_executes_click_and_replays_history_as_chat() {
+    use hyperreactor_kernel::{
+        adapter::ActOp,
+        security::{Mode, Policy, Rule},
+    };
+
     let (mut config, resolved) = HostConfig::check(
         r#"{
             "device": {"url": "page.html"},
@@ -1136,27 +1406,338 @@ fn a_real_functions_trigger_with_an_active_tool_menu_is_refused_before_chat_http
     let Some(ResolvedModel::Http { provider, model, .. }) = resolved.model else {
         panic!("expected an HTTP model");
     };
-    let (http, received, opens) = transport(provider.clone(), simple_stop_sse());
-    let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
-    deps.model = Some(Arc::new(http.clone()));
+    let tool_reply = sse(
+        &[
+            chunk(json!({"role": "assistant", "content": "I will click."}), None),
+            chunk(json!({"tool_calls": [{"index": 0, "id": "call_click_1", "type": "function", "function": {"name": "click", "arguments": "{\"x\":10,"}}]}), None),
+            chunk(json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"y\":20}"}}]}), None),
+            chunk(json!({}), Some("tool_calls")),
+            usage_chunk(),
+        ],
+        true,
+    );
+    let final_reply = sse(
+        &[
+            chunk(json!({"role": "assistant", "content": ""}), None),
+            chunk(json!({}), Some("stop")),
+        ],
+        true,
+    );
+    let (http, received, opens) = scripted_transport(provider.clone(), vec![tool_reply, final_reply]);
+    let router = ModelRouter::new(vec![ModelRoute::new(provider.clone(), ModelCapabilities::all(), Arc::new(http.clone()))]);
+    let device = Arc::new(RecordingDevice::default());
+    let mut deps = HostDeps::new(device.clone());
+    deps.model = Some(Arc::new(router));
     deps.clock = Arc::new(ManualClock::new(NOW));
     config.tools.enabled = false;
+    let mut policy = Policy::default();
+    for rule in [Rule::TargetIdentity, Rule::HitTestMissing, Rule::HitTestFailed, Rule::UnidentifiedTarget] {
+        policy.set(rule, Mode::Off);
+    }
+    config.security.policy = policy;
     let mut host = Host::new(config, deps);
     drive_until(&mut host, |h| h.scene().observed);
-    let trigger = perf::model_trigger(None, "screen", Protocol::Functions, &model, vec![], 1, "look");
+    let mut trigger = perf::model_trigger(None, "screen", Protocol::Functions, &model, vec![], 1, "look");
+    trigger.context.follow = true;
+    trigger.limits.max_fires = Some(2);
     let handle = host
         .register(0, Ring::Reactor, Rights::ALL, Arc::new(trigger), NOW)
         .expect("trigger registers");
+
+    let settle = |host: &mut Host, now: u64| {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            host.step(now);
+            if host.rounds().is_empty() && host.llm_rounds().is_empty() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "host did not settle at {now}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
     assert_eq!(host.deliver(Event::ExternalChannel { channel: "screen".into() }, NOW), 1);
-    drive_until(&mut host, |h| h.rounds().is_empty() && h.llm_rounds().is_empty());
+    settle(&mut host, NOW);
+    let first = received.recv_timeout(WAIT).expect("first Chat request");
+
+    // 1. The first Chat request carries the function catalog in Chat shape.
+    let first_body: Value = serde_json::from_str(&first.body).expect("JSON first request");
+    assert_eq!(first_body["model"], "qwen-vl");
+    let first_tools = first_body["tools"].as_array().expect("Chat function tools");
+    let click_tool = first_tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "click")
+        .expect("the click tool is advertised");
+    assert_eq!(click_tool["type"], "function");
+    assert!(click_tool["function"]["description"].is_string());
+    assert_eq!(click_tool["function"]["parameters"]["type"], "object");
+    assert!(first_tools.iter().all(|tool| tool["type"] == "function" && tool["function"]["name"].is_string()));
+    assert!(first_body.get("input").is_none(), "Responses input must not leak");
+    assert!(first_body.get("tool_choice").is_none());
+
+    // 2. The streamed tool call was consumed and the click reached the device.
+    let acts = device.acts();
+    assert_eq!(acts.len(), 1, "one click reached the device: {acts:?}");
+    assert_eq!(acts[0].op, ActOp::Click);
+    let at = acts[0].at.expect("the click has a point");
+    assert_eq!((at.x, at.y), (10.0, 20.0), "the streamed JSON arguments reached the device");
+    let settled = host.bus().snapshot(0);
+    assert_eq!(
+        settled.iter().filter(|event| event.kind == hyperreactor_kernel::obs::EventKind::RoundCommitted && event.trigger == Some(handle)).count(),
+        1,
+        "the first Functions round committed"
+    );
+
+    // 3. The tool result is committed; a second round replays it as Chat history.
+    assert_eq!(host.deliver(Event::ExternalChannel { channel: "screen".into() }, NOW + 1), 1);
+    settle(&mut host, NOW + 1);
+    let second = received.recv_timeout(WAIT).expect("second Chat request after the tool result");
+    let second_body: Value = serde_json::from_str(&second.body).expect("JSON second request");
+    let messages = second_body["messages"].as_array().expect("Chat messages");
+    let call_message = messages
+        .iter()
+        .find(|message| {
+            message["role"] == "assistant"
+                && message["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| calls.iter().any(|call| call["id"] == "call_click_1"))
+        })
+        .expect("assistant.tool_calls in the next Chat history");
+    let call = call_message["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call["id"] == "call_click_1")
+        .unwrap();
+    assert_eq!(call["type"], "function");
+    assert_eq!(call["function"]["name"], "click");
+    assert_eq!(call["function"]["arguments"], "{\"x\":10,\"y\":20}");
+    assert_eq!(call_message["content"], "I will click.");
+    let result = messages
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "call_click_1")
+        .expect("role:tool result message with its call id");
+    let receipt: Value = serde_json::from_str(result["content"].as_str().expect("string tool output")).expect("JSON receipt");
+    assert_eq!(receipt["status"], "applied");
+    assert!(second_body["tools"].as_array().is_some_and(|tools| !tools.is_empty()), "tools stay on the second request");
+
+    // 4. Both rounds committed cleanly and exactly two offline HTTP requests ran.
     let events = host.bus().snapshot(0);
     let aborted: Vec<_> = events.iter().filter(|event| event.kind == hyperreactor_kernel::obs::EventKind::RoundAborted).collect();
-    assert_eq!(aborted.len(), 1, "the Functions round is aborted explicitly: {events:?}");
-    let reason = aborted[0].data["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("does not support tools"), "the abort reason names the unsupported wire: {reason}");
-    assert_eq!(opens.load(Ordering::SeqCst), 0, "no HTTP lane is created for the refused tool request");
-    assert!(received.try_recv().is_err());
-    assert_eq!(http.stats().requests, 0);
-    let _ = handle;
+    assert!(aborted.is_empty(), "no round aborted: {:?}", aborted.iter().map(|event| event.data.clone()).collect::<Vec<_>>());
+    assert_eq!(
+        events.iter().filter(|event| event.kind == hyperreactor_kernel::obs::EventKind::RoundCommitted).count() >= 2,
+        true,
+        "both model rounds committed"
+    );
+    assert_eq!(http.stats().requests, 2);
+    assert_eq!(http.stats().completed, 2);
+    assert_eq!(opens.load(Ordering::SeqCst), 1, "one offline lane serves both requests");
+    assert!(http.wait_quiescent(WAIT));
+    assert!(received.try_recv().is_err(), "exactly two model requests");
     host.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 9. ChatStreamMapper: streaming tool calls (direct decoder matrix).
+// ---------------------------------------------------------------------------
+
+fn stream_frame(delta: Value, finish: Option<&str>) -> SseFrame {
+    SseFrame { event: "message".into(), data: chunk(delta, finish), id: None }
+}
+
+fn done_stream_frame() -> SseFrame {
+    SseFrame { event: "message".into(), data: "[DONE]".into(), id: None }
+}
+
+#[test]
+fn chat_stream_mapper_aggregates_parallel_split_tool_calls_with_text_and_usage() {
+    let mut mapper = ChatStreamMapper::new();
+    let mut events = Vec::new();
+    let frames = [
+        stream_frame(
+            json!({"role": "assistant", "content": "Let me check.", "tool_calls": [
+                {"index": 0, "id": "call_a", "type": "function", "function": {"name": "click", "arguments": r#"{"x":"#}}
+            ]}),
+            None,
+        ),
+        stream_frame(
+            json!({"tool_calls": [
+                {"index": 1, "id": "call_b", "type": "function", "function": {"name": "wait", "arguments": r#"{"ms":1}"#}},
+                {"index": 0, "function": {"arguments": "10}"}}
+            ]}),
+            None,
+        ),
+        stream_frame(json!({"tool_calls": [{"index": 2, "function": {"name": "cli", "arguments": r#"{"t":"#}}]}), None),
+        stream_frame(
+            json!({"tool_calls": [
+                {"index": 2, "id": "call_c", "type": "function"},
+                {"index": 2, "function": {"name": "ck", "arguments": "1}"}}
+            ]}),
+            None,
+        ),
+        stream_frame(json!({}), Some("tool_calls")),
+        SseFrame { event: "message".into(), data: usage_chunk(), id: None },
+        done_stream_frame(),
+    ];
+    for (index, frame) in frames.iter().enumerate() {
+        let expected = if index == frames.len() - 1 { MapStatus::Terminal } else { MapStatus::Event };
+        assert_eq!(mapper.map(frame, &mut events), expected, "frame {index}");
+    }
+    let expected_usage = json!({
+        "prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9,
+        "input_tokens": 7, "output_tokens": 2,
+        "prompt_tokens_details": {"cached_tokens": 5}
+    });
+    assert_eq!(
+        events,
+        vec![
+            TransportEvent::TextDelta("Let me check.".to_owned()),
+            TransportEvent::FunctionArgsDelta { call_id: "call_a".into(), delta: r#"{"x":"#.into() },
+            TransportEvent::FunctionArgsDelta { call_id: "call_b".into(), delta: r#"{"ms":1}"#.into() },
+            TransportEvent::FunctionArgsDelta { call_id: "call_a".into(), delta: "10}".into() },
+            TransportEvent::FunctionArgsDelta { call_id: "call_c".into(), delta: r#"{"t":"#.into() },
+            TransportEvent::FunctionArgsDelta { call_id: "call_c".into(), delta: "1}".into() },
+            TransportEvent::FunctionArgsDone { call_id: "call_a".into(), name: "click".into(), arguments: r#"{"x":10}"#.into() },
+            TransportEvent::FunctionArgsDone { call_id: "call_b".into(), name: "wait".into(), arguments: r#"{"ms":1}"#.into() },
+            TransportEvent::FunctionArgsDone { call_id: "call_c".into(), name: "click".into(), arguments: r#"{"t":1}"#.into() },
+            TransportEvent::Completed { usage: Some(expected_usage) },
+        ]
+    );
+    assert_eq!(events.iter().filter(|event| matches!(event, TransportEvent::FunctionArgsDone { .. })).count(), 3);
+    assert_eq!(events.iter().filter(|event| matches!(event, TransportEvent::Completed { .. })).count(), 1);
+}
+
+#[test]
+fn chat_stream_mapper_completes_tool_calls_once_at_eof_without_done_sentinel() {
+    let mut mapper = ChatStreamMapper::new();
+    let mut events = Vec::new();
+    assert_eq!(
+        mapper.map(
+            &stream_frame(
+                json!({"role": "assistant", "tool_calls": [
+                    {"index": 0, "id": "call_eof", "type": "function", "function": {"name": "click", "arguments": "{}"}}
+                ]}),
+                None,
+            ),
+            &mut events,
+        ),
+        MapStatus::Event
+    );
+    assert_eq!(mapper.map(&stream_frame(json!({}), Some("tool_calls")), &mut events), MapStatus::Event);
+    assert_eq!(mapper.eof(&mut events), MapStatus::Terminal);
+    assert_eq!(
+        events,
+        vec![
+            TransportEvent::FunctionArgsDelta { call_id: "call_eof".into(), delta: "{}".into() },
+            TransportEvent::FunctionArgsDone { call_id: "call_eof".into(), name: "click".into(), arguments: "{}".into() },
+            TransportEvent::Completed { usage: None },
+        ]
+    );
+    assert!(
+        matches!(mapper.map(&done_stream_frame(), &mut events), MapStatus::Invalid(_)),
+        "a decoder that completed refuses further frames instead of repeating FunctionArgsDone"
+    );
+}
+
+fn feed_invalid_tool_stream(frames: &[SseFrame], needle: &str) {
+    let mut mapper = ChatStreamMapper::new();
+    let mut events = Vec::new();
+    let mut status = MapStatus::Event;
+    for frame in frames {
+        status = mapper.map(frame, &mut events);
+        if matches!(status, MapStatus::Invalid(_)) {
+            break;
+        }
+        assert_eq!(status, MapStatus::Event, "unexpected status before the invalid frame: {events:?}");
+    }
+    match status {
+        MapStatus::Invalid(reason) => assert!(reason.contains(needle), "reason {reason:?} should contain {needle:?}"),
+        other => panic!("expected Invalid containing {needle:?}, got {other:?}; events {events:?}"),
+    }
+    assert!(
+        events.iter().all(|event| !matches!(event, TransportEvent::FunctionArgsDone { .. } | TransportEvent::Completed { .. })),
+        "an invalid stream must not emit a completed call or a Completed receipt: {events:?}"
+    );
+}
+
+#[test]
+fn chat_stream_mapper_refuses_incomplete_conflicting_and_malformed_tool_call_shapes() {
+    let tool = |entry: Value| stream_frame(json!({"tool_calls": [entry]}), None);
+    let finish = |reason: &str| stream_frame(json!({}), Some(reason));
+    let call = |id: &str, name: &str, args: &str| json!({"index": 0, "id": id, "type": "function", "function": {"name": name, "arguments": args}});
+    let cases: Vec<(&str, Vec<SseFrame>, &str)> = vec![
+        ("missing id at finish", vec![tool(json!({"index": 0, "type": "function", "function": {"name": "click", "arguments": "{}"}})), finish("tool_calls")], "missing an id"),
+        ("missing name at finish", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"arguments": "{}"}})), finish("tool_calls")], "missing a function name"),
+        ("missing arguments at finish", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click"}})), finish("tool_calls")], "arguments are missing or not valid JSON"),
+        ("empty arguments at finish", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": ""}})), finish("tool_calls")], "arguments are missing or not valid JSON"),
+        ("malformed JSON arguments", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": r#"{"x":"#}})), finish("tool_calls")], "arguments are missing or not valid JSON"),
+        ("unknown tool type", vec![tool(json!({"index": 0, "id": "call_1", "type": "custom", "function": {"name": "click", "arguments": "{}"}}))], "type is not function"),
+        ("non-string tool type", vec![tool(json!({"index": 0, "id": "call_1", "type": 5, "function": {"name": "click", "arguments": "{}"}}))], "type is not function"),
+        ("empty id", vec![tool(json!({"index": 0, "id": "", "type": "function", "function": {"name": "click", "arguments": "{}"}}))], "id is empty or not a string"),
+        ("non-string id", vec![tool(json!({"index": 0, "id": 5, "type": "function", "function": {"name": "click", "arguments": "{}"}}))], "id is empty or not a string"),
+        ("empty name", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "", "arguments": "{}"}}))], "function.name is empty or not a string"),
+        ("non-string name", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": 5, "arguments": "{}"}}))], "function.name is empty or not a string"),
+        ("missing index", vec![tool(json!({"id": "call_1", "type": "function", "function": {"name": "click", "arguments": "{}"}}))], "no non-negative integer index"),
+        ("negative index", vec![tool(json!({"index": -1, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": "{}"}}))], "no non-negative integer index"),
+        ("fractional index", vec![tool(json!({"index": 0.5, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": "{}"}}))], "no non-negative integer index"),
+        ("non-array tool_calls", vec![stream_frame(json!({"tool_calls": {"index": 0}}), None)], "tool_calls is not an array"),
+        ("non-object tool call entry", vec![stream_frame(json!({"tool_calls": ["x"]}), None)], "not an object"),
+        ("unknown tool call field", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "extra": 1, "function": {"name": "click", "arguments": "{}"}}))], "unsupported field"),
+        ("non-object function", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": "click"}))], "function is not an object"),
+        ("unknown function field", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": "{}", "extra": 1}}))], "function carries an unsupported field"),
+        ("non-string arguments", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": 5}}))], "arguments is not a string"),
+        ("conflicting id for the same index", vec![tool(call("call_1", "click", "{}")), tool(json!({"index": 0, "id": "call_2"}))], "conflicts with its earlier id"),
+        ("id repeated across indices", vec![stream_frame(json!({"tool_calls": [
+            call("call_1", "click", "{}"),
+            {"index": 1, "id": "call_1", "type": "function", "function": {"name": "wait", "arguments": "{}"}}
+        ]}), None)], "repeats an id used by another index"),
+        ("conflicting ids for one index in one chunk", vec![stream_frame(json!({"tool_calls": [
+            call("call_1", "click", "{}"),
+            {"index": 0, "id": "call_2", "type": "function", "function": {"name": "click", "arguments": "{}"}}
+        ]}), None)], "conflicts with its earlier id"),
+        ("tool delta after finish_reason stop", vec![finish("stop"), tool(call("call_1", "click", "{}"))], "tool_calls after finish_reason"),
+        ("tool delta after finish_reason tool_calls", vec![tool(call("call_1", "click", "{}")), finish("tool_calls"), tool(json!({"index": 0, "function": {"arguments": "1}"}}))], "tool_calls after finish_reason"),
+        ("finish_reason tool_calls without any tool call", vec![finish("tool_calls")], "without any tool call delta"),
+        ("empty call entry", vec![tool(json!({"index": 0})), finish("tool_calls")], "missing an id"),
+        ("legacy function_call delta", vec![stream_frame(json!({"role": "assistant", "function_call": {"name": "click", "arguments": "{}"}}), None)], "legacy function_call"),
+    ];
+    for (name, frames, needle) in cases {
+        let _ = name;
+        feed_invalid_tool_stream(&frames, needle);
+    }
+}
+
+#[test]
+fn chat_wire_send_tools_false_keeps_the_shared_active_menu_refusal() {
+    let mut provider = chat_provider();
+    provider.send_tools = false;
+    let (http, received, opens) = transport(provider.clone(), simple_stop_sse());
+    let router = router_for(provider.clone(), ModelCapabilities::all(), &http);
+    let mut active = ModelRequest::text("qwen-vl", "local-chat", "hi");
+    active.tools = Some(vec![json!({"type": "function", "name": "click", "parameters": {}})]);
+    let checked = router.check_request(&active).expect_err("an active menu cannot be silently dropped");
+    assert!(checked.contains("model.send_tools"), "{checked}");
+    let events = collect(router.stream(active, CancelToken::new()));
+    assert!(
+        matches!(events.last(), Some(TransportEvent::Failed { error }) if error.contains("model.send_tools")),
+        "{events:?}"
+    );
+    assert_eq!(opens.load(Ordering::SeqCst), 0, "the shared refusal happens before a lane is opened");
+    assert!(received.try_recv().is_err());
+
+    // An inert catalog with choice none is still accepted and omitted.
+    let mut inert = ModelRequest::text("qwen-vl", "local-chat", "hi");
+    inert.tools = Some(vec![json!({"type": "function", "name": "click"})]);
+    inert.tool_choice = Some("none".into());
+    let body = build_body(&provider, &inert).expect("the inert catalog is omitted");
+    assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+    router.check_request(&inert).expect("the inert catalog passes preflight");
+    let events = collect(router.stream(inert, CancelToken::new()));
+    assert_eq!(reply_of(&events), "completed", "{events:?}");
+    let post = received.recv_timeout(WAIT).unwrap();
+    let raw: Value = serde_json::from_str(&post.body).unwrap();
+    assert!(raw.get("tools").is_none() && raw.get("tool_choice").is_none());
+    assert_eq!(http.stats().requests, 1);
+    hostless_shutdown(&http);
 }

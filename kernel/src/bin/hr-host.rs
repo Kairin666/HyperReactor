@@ -3816,7 +3816,7 @@ mod model_capability_declarations {
             None,
             "no declaration keeps the original direct HttpTransport path (which reports no capabilities)"
         );
-        assert_eq!(prepared_default.sends_tools("local-chat", "qwen-vl"), Some(false));
+        assert_eq!(prepared_default.sends_tools("local-chat", "qwen-vl"), Some(true));
 
         let doc_empty = chat_document(9, &key_string, Some(json!({}))).to_string();
         let (_, resolved_empty) = HostConfig::check(&doc_empty, NOW).expect("empty declaration resolves");
@@ -3840,7 +3840,7 @@ mod model_capability_declarations {
             Some(ModelCapabilities::all()),
             "a non-legacy declaration without extra routes uses a one-route ModelRouter carrying the declaration"
         );
-        assert_eq!(prepared_audio.sends_tools("local-chat", "qwen-vl"), Some(false));
+        assert_eq!(prepared_audio.sends_tools("local-chat", "qwen-vl"), Some(true));
         assert!(!prepared_audio.supports_shared_dispatch("local-chat", "qwen-vl"));
 
         let restricted_caps = ModelCapabilities { text: true, image: false, video: true, audio: false };
