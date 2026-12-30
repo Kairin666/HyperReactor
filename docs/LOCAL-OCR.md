@@ -4,6 +4,8 @@
 
 **Post-review revision (2026-12-30):** the worker child now starts with a scrubbed allowlist environment (not the Host environment); the high-priority cancellation test waits for the ready line plus a fake-worker start marker written immediately before its 5 s sleep and checks the PID before/after; response lines are read with a real bounded reader; stdin writes are bounded by the request deadline and cancellation; and ready-field validation is stricter. Details and new deterministic bridge tests are below.
 
+**Polish pass (task-18, 2026-12-30):** the child-environment test moved to its own single-test integration target `local_ocr_env.rs`; process-wide env mutation no longer shares a process with the parallel bridge tests. Added recognize response-wait timeout/cancel coverage using fake `--mode hang`, and four more poisoned-result anomalies (`reserved_over_budget`, `nan_confidence`, `text_too_long`, `too_many_regions`). No change to `kernel/src/local_ocr.rs` or the real worker.
+
 A change-driven watcher can hand one changed-region frame to a local EasyOCR
 worker on CUDA and publish only the permitted structured result. This is the
 roadmap item "local OCR or object detector to a real downstream Trigger": the
@@ -25,7 +27,8 @@ only the sanitized schema below.
 | [make_fixture.py](../tools/local_ocr/make_fixture.py) | Draws the deterministic 960x540 synthetic UI screenshot (5 known lines, one Chinese) with Pillow. Not a user capture. |
 | [local_ocr.rs](../kernel/src/local_ocr.rs) | Independent Rust bridge: spawn, handshake, strict schema validation, expiry checks, child kill on cancel/timeout, typed errors. Additive `pub mod local_ocr;` in lib.rs only. |
 | [local_ocr_operator.rs](../kernel/tests/local_ocr_operator.rs) | Real Host + in-process Program tests for the shared semantics; two ignored real-GPU tests. |
-| [local_ocr_bridge.rs](../kernel/tests/local_ocr_bridge.rs) | Deterministic bridge boundary tests: env scrub in a real child, bad-ready/bad-result rejection, worker crash EOF, oversized line, stalled-stdin timeout and cancel. |
+| [local_ocr_bridge.rs](../kernel/tests/local_ocr_bridge.rs) | Deterministic bridge boundary tests (safe with default parallel threads): bad-ready/bad-result rejection, worker crash EOF, oversized line, stalled-stdin write timeout/cancel, hanging-worker recognize-wait timeout/cancel. |
+| [local_ocr_env.rs](../kernel/tests/local_ocr_env.rs) | Single-test integration target for the real-subprocess env-scrub canary test. The process-wide env mutation is confined to this binary's only test, so Cargo's default parallel threads are safe; `--test-threads=1` is not needed. |
 | [gpu-easyocr-2026-12-29.json](../tools/local_ocr/evidence/gpu-easyocr-2026-12-29.json) | Raw six-run real-GPU self-test evidence. |
 | [gpu-refusals-2026-12-29.json](../tools/local_ocr/evidence/gpu-refusals-2026-12-29.json) | Raw real-worker refusals for tiny budgets, oversized budget and hidden CUDA. |
 
@@ -178,7 +181,10 @@ untrusted input. The real subprocess test sets process-level canary names
 (HR_LOCAL_OCR_TEST_SECRET_CANARY, PYTHONPATH, PYTHONSTARTUP), starts the fake
 worker with --dump-env, and observes only the allowlist plus the two Python
 UTF-8 settings; PATH/SYSTEMROOT/TEMP/TMP are retained and no canary/secret
-name appears.
+name appears. That test lives in `local_ocr_env.rs`, a single-test
+integration target; process-level env mutation therefore cannot race another
+test in the same process, and `local_ocr_bridge.rs` no longer mutates process
+environment. Cargo's default parallel test execution is safe for both.
 
 ## CUDA-only and VRAM budget (fail closed)
 
@@ -251,20 +257,28 @@ are out of scope (no paid API was called).
 
 Run (deterministic, no GPU):
 
-    cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_operator -- --test-threads=1
-    cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_bridge -- --test-threads=1
+    cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_bridge
+    cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_env
+    cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_operator
     cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --lib local_ocr
 
-Observed after the review revision: local_ocr_operator 8 passed, 0 failed, 2
-ignored (the ignored ones are the real-GPU tests below); local_ocr_bridge 6
-passed, 0 failed; local_ocr lib unit tests 4 passed. The operator tests drive
-the real Host, RecordingDevice synthetic changed frames, ProgramCtx
-change_frame/signal and a real child process (the fake worker) over the same
-JSON protocol; the bridge tests drive OcrWorker directly with the fake
-worker's test-only hooks (start marker, env dump, anomalies, oversize line,
-no-read mode). The fake advertises engine "easyocr" with engine_version
-"fixture-fake" so the bridge's engine/strict ready checks are exercised; it
-never loads torch or a GPU.
+Observed on 2026-12-30 after the task-18 polish, using Cargo's normal default
+parallel test threads (no --test-threads flag): local_ocr_bridge 6 passed, 0
+failed (1.26-1.48 s, three consecutive runs); local_ocr_env 1 passed, 0 failed
+(0.11-0.12 s, two runs); local_ocr_operator 8 passed, 0 failed, 2 ignored
+(0.64 s; the ignored ones are the real-GPU tests below); local_ocr lib unit
+tests 4 passed. Total deterministic: 19 passed, 0 failed, 2 ignored. Running
+the whole bridge/env pair with --test-threads=1 is no longer required; only
+the two ignored real-GPU tests use --test-threads=1 so two CUDA model loads
+do not compete for the GPU. The operator tests drive the real Host,
+RecordingDevice synthetic changed frames, ProgramCtx change_frame/signal and
+a real child process (the fake worker) over the same JSON protocol; the
+bridge tests drive OcrWorker directly with the fake worker's test-only hooks
+(start marker, anomalies, oversize line, hang/no-read modes); the env test
+spawns the fake worker with --dump-env after setting process-level canaries.
+The fake advertises engine "easyocr" with engine_version "fixture-fake" so
+the bridge's engine/strict ready checks are exercised; it never loads torch
+or a GPU.
 
 | Scenario | What is exercised | Test | Observed |
 | --- | --- | --- | --- |
@@ -276,19 +290,21 @@ never loads torch or a GPU.
 | Explicit cloud fallback | local worker refuses with cuda_oom; explicit ocr.failed subscribed by LLM Trigger using ScriptedTransport; then repeat without fallback | local_ocr_failure_escalates_explicitly_to_a_cloud_fallback_only_when_configured | with fallback: delivered 1, exactly 1 recorded request containing cuda_oom/cpu_fallback:false/explicit_cloud_only, no image bytes; without fallback: delivered 0, 0 requests, no result |
 | Expiry before dispatch | bridge receives expires_at_ms already in the past | bridge_pre_rejects_expired_requests_before_touching_the_worker | Expired(expired_before_dispatch); no inference |
 | Startup refusals | fake worker emits cuda_unavailable, vram_insufficient, vram_budget_exceeded, cuda_oom, model_missing | bridge_maps_explicit_startup_refusals_to_typed_errors | each mapped to its typed code; resource classification true for the four resource codes. The test asserts mapping, not an observable retry count; the no-retry property here is from code review: spawn invokes the interpreter once and recognize has no retry branch. |
-| Child env scrubbed | parent test process sets a secret canary plus PYTHONPATH and PYTHONSTARTUP; fake worker dumps the actual child env names before ready | worker_child_environment_is_scrubbed_in_the_real_subprocess | canary, PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, PYTHONUSERBASE, known API-key/proxy names, CARGO_MANIFEST_DIR absent; PATH, Windows SYSTEMROOT/TEMP/TMP and bridge's PYTHONIOENCODING/PYTHONUTF8 present |
+| Child env scrubbed | single-test local_ocr_env target: parent test process sets a secret canary plus PYTHONPATH and PYTHONSTARTUP; fake worker dumps the actual child env names before ready | worker_child_environment_is_scrubbed_in_the_real_subprocess | canary, PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, PYTHONUSERBASE, known API-key/proxy names, CARGO_MANIFEST_DIR absent; PATH, Windows SYSTEMROOT/TEMP/TMP and bridge's PYTHONIOENCODING/PYTHONUTF8 present. Runs in its own process with no concurrent test, including under the default parallel command. |
 | Bad ready lines | fake worker tampers only the ready line (--bad-ready) | bridge_rejects_inconsistent_or_non_cuda_ready_lines_and_reaps_the_child | budget / engine / network / protocol / missing-vram -> invalid_worker_response; device "cudafake:0" -> cpu_fallback_refused; child reaped |
-| Bad result lines | fake worker tampers only the ok result (--anomaly) | bridge_rejects_malformed_or_inconsistent_results_and_poisons_the_worker | invalid_json, unknown_status, wrong_generation, wrong_request_id, wrong_expires, confidence 1.5, three-point bbox, peak memory over budget all -> invalid_worker_response; next recognize on same instance -> worker_exited |
+| Bad result lines (12 anomalies) | fake worker tampers only the ok result (--anomaly) | bridge_rejects_malformed_or_inconsistent_results_and_poisons_the_worker | invalid_json, unknown_status, wrong_generation, wrong_request_id, wrong_expires, confidence 1.5, three-point bbox, peak memory over budget, reserved memory over budget, NaN confidence token (rejected as non-JSON), region text of 2049 chars, 257 regions all -> invalid_worker_response; next recognize on same instance -> worker_exited |
 | Mid-request crash | fake worker writes a stderr marker and exits 7 after reading the request | bridge_reports_nonzero_worker_exit_and_bounded_stderr_tail | WorkerExited { code: Some(7), stderr_tail contains the marker and is bounded }; next call worker_exited |
 | Oversized response line | max_response_bytes=1024, fake emits a 5000-byte unterminated line and stops reading | bridge_rejects_an_oversized_unterminated_response_line_while_reading | rejected as invalid_worker_response naming max_response_bytes 1024 in <2 s (15 s request timeout untouched); next call worker_exited |
 | Stalled stdin write | fake worker --mode no-read; 1024x1024 RGBA8 request (~5.6 MiB line) blocks the pipe; first request_timeout 250 ms, then a 10 s timeout with cancel set at 150 ms | bridge_bounds_a_stalled_worker_stdin_write_by_timeout_and_cancel | timeout is Timeout { phase: "request_write", timeout_ms: 250 } and cancel returns Cancelled before the 10 s deadline; both <2 s; next call worker_exited |
+| Hanging worker response wait | fake worker --mode hang: emits ready, reads and validates the recognize request, then sleeps 30 s without answering. Case 1: request_timeout 250 ms. Case 2: 10 s timeout with cancel set at 150 ms | bridge_bounds_a_hanging_worker_recognize_wait_by_timeout_and_cancel | timeout is Timeout { phase: "recognize", timeout_ms: 250 }, returned after >=200 ms and <2 s; cancel returns Cancelled after >=100 ms and <2 s; both leave the worker poisoned and the next recognize returns worker_exited |
 | Real GPU happy path | real EasyOCR CUDA child over real ProgramCtx on synthetic 960x540 changed frame | real_gpu_ocr_delivers_structured_result_for_synthetic_change_frame (ignored) | passed; 5/5 expected lines exactly; payload 7 fields; generation/expiry echo; budget 1024; 0 cloud calls |
 | Real GPU refusal | real worker with 64 MiB budget and 1,000,000 MiB budget through the Rust bridge | real_gpu_worker_refuses_oom_and_insufficient_vram_explicitly_without_cpu_fallback (ignored) | cuda_oom (contains "out of memory") and vram_insufficient; both resource refusals; process reaped |
 
 The ignored real-GPU tests passed twice consecutively on 2026-12-29 after the
 healthy-path fixture validity was set to 60 s (see cold-start note below), and
 passed again on 2026-12-30 after the scrubbed-child-environment revision (2
-passed, 0 failed, 37.87 s):
+passed, 0 failed, 37.87 s) and again after the task-18 fake-only hooks polish
+(2 passed, 0 failed, 25.81 s):
 
     cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_operator -- --ignored --test-threads=1
 

@@ -6,14 +6,17 @@
 
 **2026-12-30 复核返修（第二轮）：** M1 取消测试改为等待 worker_ready + fake worker 写入 start marker（含 PID，写入于 5 s sleep 前）后才投递 control；实测 marker 存在时 stage=1、worker PID alive、5 s 未睡完，control 后 28.5 ms 落定、PID 已消失（tasklist 查询），cancel_phase=Some("recognize")。M2 改为 `env_clear` + 最小白名单（不继承 API key/代理/PYTHONPATH/PYTHONSTARTUP/PYTHONHOME）；同步修 S1 有界响应行、S2 stdin 写超时/取消、S3 ready 严格校验，并补 6 个 bridge 边界测试。
 
+**2026-12-30 第二轮完善（task-18）：** env 测试移出并行桥接 target，放入单测试的 `local_ocr_env.rs`（进程级 env 修改只在本二进制唯一测试内，Cargo 默认并行安全）；新增 fake `--mode hang` 的 recognize 读等待 timeout（phase=recognize, 250 ms）与 cancel（150 ms 后）回收测试；异常结果扩充 reserved_over_budget、nan_confidence、text_too_long、too_many_regions 至 12 种。未改 `kernel/src/local_ocr.rs` 或真实 worker。实测默认并行命令全绿：bridge 6 passed、env 1 passed、operator 8 passed/2 ignored、lib 4 passed（合计 19 passed, 0 failed, 2 ignored）。新测试文件通过 rustfmt；完整 `cargo fmt --check` 仍会报仓库既有无关文件（examples 等）的格式差异，未重排范围外文件。
+
 ## 交付
 
 - `tools/local_ocr/ocr_worker.py`：stdin/stdout 换行 JSON、CUDA-only、显式显存预算、过期拒收、结构化结果与自测证据。
-- `tools/local_ocr/fake_ocr_worker.py`：同协议无 GPU 的确定性替身，只用于 Rust 测试；新增仅测试用的 `--start-marker`、`--dump-env`、`--bad-ready`、`--anomaly`、`--oversize-bytes`、`--mode no-read` 钩子。
+- `tools/local_ocr/fake_ocr_worker.py`：同协议无 GPU 的确定性替身，只用于 Rust 测试；仅测试用的 `--start-marker`、`--dump-env`、`--bad-ready`、`--anomaly`、`--oversize-bytes`、`--mode no-read` / `--mode hang` 钩子（默认关闭不影响真实 worker）。`--anomaly` 现支持 13 种（含 crash）。
 - `tools/local_ocr/make_fixture.py`：合成 960x540 UI 图（5 行已知文本，含“保存更改”）；无用户截图。
 - `kernel/src/local_ocr.rs`：Rust 桥接（spawn / handshake / 严格字段校验 / 过期与预算复核 / 取消时杀子进程 / typed error）；子进程 `env_clear` + 白名单；`BufReader::fill_buf` 有界读行；写线程 + 总请求截止时间；ready 校验 engine/device/budget/network。仅在 `lib.rs` 增量声明 `pub mod local_ocr;`。
 - `kernel/tests/local_ocr_operator.rs`：8 个无 GPU 确定性测试 + 2 个 `#[ignore]` 真 GPU 测试。
-- `kernel/tests/local_ocr_bridge.rs`：6 个无 GPU 桥接边界测试（环境清理、ready/结果异常、崩溃 EOF、超长行、stdin 写超时/取消）。
+- `kernel/tests/local_ocr_bridge.rs`：6 个无 GPU 桥接边界测试（ready/结果异常、崩溃 EOF、超长行、stdin 写超时/取消、recognize 读等待超时/取消），无进程级 env 修改，适合默认并行。
+- `kernel/tests/local_ocr_env.rs`（新）：仅 1 个测试的独立 target，保留真实子进程 canary/PYTHONPATH/PYTHONSTARTUP/`--dump-env` 断言；进程级 `set_var` 仅发生在该唯一测试内。
 - `tools/local_ocr/evidence/gpu-easyocr-2026-12-29.json` 与 `gpu-refusals-2026-12-29.json`：原始实测数据。
 
 ## 权限与数据边界
@@ -35,10 +38,12 @@
 
 ## 验证矩阵（真实 Host + 真实子进程桥接 + 同协议 worker）
 
-命令（确定性，无 GPU，2026-12-30 返修后复跑）：
-- `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_operator -- --test-threads=1` → **8 passed, 0 failed, 2 ignored**。
-- `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_bridge -- --test-threads=1` → **6 passed, 0 failed**。
+命令（确定性，无 GPU，2026-12-30 task-18 完善后；**默认并行**，不传 `--test-threads`）：
+- `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_bridge` → **6 passed, 0 failed**（连续 3 轮：1.31 / 1.26 / 1.27 s）。
+- `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_env` → **1 passed, 0 failed**（2 轮：0.12 / 0.11 s）。
+- `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --test local_ocr_operator` → **8 passed, 0 failed, 2 ignored**（0.64 s）。
 - `cargo test --offline --locked --manifest-path kernel/Cargo.toml --all-features --lib local_ocr` → **4 passed, 0 failed**。
+- 确定性合计 19 passed, 0 failed, 2 ignored。仅 2 个真 GPU ignored 测试保留 `--ignored --test-threads=1`（避免两个 CUDA 模型加载互相抢显存）。完整 `cargo fmt --check` 在仓库其它既有文件（examples 等）上有大量差异；本次新改的 `local_ocr_bridge.rs` / `local_ocr_env.rs` 已 rustfmt 并通过 `rustfmt --edition 2024 --check`。
 
 | 场景 | 测试 | 结果 |
 | --- | --- | --- |
@@ -50,13 +55,14 @@
 | 显式云端回退 | local_ocr_failure_escalates_explicitly_to_a_cloud_fallback_only_when_configured | cuda_oom 后 `ocr.failed` delivered 1 → 仅一个 ScriptedTransport 请求，含失败码、`cpu_fallback:false`、`explicit_cloud_only`，无 image/base64；未注册 fallback 时 delivered 0 且 0 请求；message 经过去控制字符并截断 240 字符 |
 | 派发前过期 | bridge_pre_rejects_expired_requests_before_touching_the_worker | Expired(expired_before_dispatch)，未推理 |
 | 启动拒收映射 | bridge_maps_explicit_startup_refusals_to_typed_errors | 5 种 code 各自映射为 typed error；资源类拒收分类正确。该测试只断言映射；无重试来自代码审阅（spawn 只启动一次，recognize 无重试分支） |
-| 子进程环境清理 | worker_child_environment_is_scrubbed_in_the_real_subprocess | 父进程放入 secret canary、PYTHONPATH、PYTHONSTARTUP；fake worker `--dump-env` 导出真实子进程环境名：三者与 PYTHONHOME/PYTHONUSERBASE/常见 API key/代理变量/CARGO_MANIFEST_DIR 均不在；PATH、SYSTEMROOT、TEMP/TMP、PYTHONIOENCODING/PYTHONUTF8 在 |
+| 子进程环境清理（`local_ocr_env` 单测试 target） | worker_child_environment_is_scrubbed_in_the_real_subprocess | 父进程放入 secret canary、PYTHONPATH、PYTHONSTARTUP；fake worker `--dump-env` 导出真实子进程环境名：三者与 PYTHONHOME/PYTHONUSERBASE/常见 API key/代理变量/CARGO_MANIFEST_DIR 均不在；PATH、SYSTEMROOT、TEMP/TMP、PYTHONIOENCODING/PYTHONUTF8 在。env 修改不与任何其它测试共享进程，默认并行通过 |
 | ready 严格校验 | bridge_rejects_inconsistent_or_non_cuda_ready_lines_and_reaps_the_child | budget/engine/network/protocol/missing-vram → invalid_worker_response；device `cudafake:0` → cpu_fallback_refused |
-| 异常结果行 | bridge_rejects_malformed_or_inconsistent_results_and_poisons_the_worker | invalid_json、unknown_status、wrong_generation、wrong_request_id、wrong_expires、confidence 1.5、3 点 bbox、over-budget memory 均 → invalid_worker_response；再次 recognize → worker_exited |
+| 异常结果行（12 种 anomaly） | bridge_rejects_malformed_or_inconsistent_results_and_poisons_the_worker | invalid_json、unknown_status、wrong_generation、wrong_request_id、wrong_expires、confidence 1.5、3 点 bbox、peak over-budget、reserved over-budget、nan_confidence（非标准 JSON token）、text_too_long（2049 字符）、too_many_regions（257 个）均 → invalid_worker_response；再次 recognize → worker_exited |
 | 中途崩溃 / 超长行 | bridge_reports_nonzero_worker_exit_and_bounded_stderr_tail；bridge_rejects_an_oversized_unterminated_response_line_while_reading | 崩溃：WorkerExited{code:Some(7)}，stderr_tail 含 marker 且受限；max_response_bytes=1024 时 5000 字节无换行响应在读取阶段 <2 s 内被拒（不等待 15 s 超时），再次调用 worker_exited |
 | stdin 写阻塞 | bridge_bounds_a_stalled_worker_stdin_write_by_timeout_and_cancel | fake `--mode no-read` + 1024x1024 RGBA8 大请求（约 5.6 MiB 行）：250 ms 超时返回 Timeout{phase:"request_write"}；另一次 10 s 超时中 150 ms 后取消返回 Cancelled，两者 <2 s，随后 worker_exited |
+| recognize 读等待挂起 | bridge_bounds_a_hanging_worker_recognize_wait_by_timeout_and_cancel | fake `--mode hang` 已读入并校验请求后睡 30 s 不回应：250 ms 超时返回 Timeout{phase:"recognize", timeout_ms:250}（实测 >=200 ms 且 <2 s）；另一次 10 s 超时下 150 ms 后取消返回 Cancelled（>=100 ms 且 <2 s）；两者均回收子进程，随后 recognize → worker_exited |
 
-真 GPU 测试（`--ignored --test-threads=1`）：**2 passed**。2026-12-29 连续两次通过（约 19 s/次）；2026-12-30 改用清理后的子进程环境后再次 **2 passed**（37.87 s）：真实 EasyOCR CUDA 推理经真实 ProgramCtx 投递 5/5 行、预算/代次/expiry 回显正确、0 云端调用；64 MiB 与 1,000,000 MiB 预算分别经桥接收到 `cuda_oom` 与 `vram_insufficient`，子进程被回收。
+真 GPU 测试（`--ignored --test-threads=1`）：**2 passed**。2026-12-29 连续两次通过（约 19 s/次）；2026-12-30 改用清理后的子进程环境后再次 **2 passed**（37.87 s）；task-18 fake-only hooks 完善后再次 **2 passed**（25.81 s）：真实 EasyOCR CUDA 推理经真实 ProgramCtx 投递 5/5 行、预算/代次/expiry 回显正确、0 云端调用；64 MiB 与 1,000,000 MiB 预算分别经桥接收到 `cuda_oom` 与 `vram_insufficient`，子进程被回收。
 
 ## 已知限制与注意事项
 

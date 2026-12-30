@@ -1,21 +1,26 @@
 //! Deterministic boundary tests for the independent local OCR bridge.
 //!
 //! These use tools/local_ocr/fake_ocr_worker.py (same JSONL protocol, no torch
-//! or GPU) and cover environment scrubbing, strict ready/result validation,
-//! bounded response-line reads, worker crash diagnostics, and timeout/cancel
-//! for a blocked stdin write. Host/Trigger semantics live in
-//! local_ocr_operator.rs. Real-GPU tests are the ignored ones there.
+//! or GPU) and cover strict ready/result validation, bounded response-line
+//! reads, worker crash diagnostics, timeout/cancel for a blocked stdin write,
+//! and timeout/cancel while waiting for a hanging worker's response. Host and
+//! Trigger semantics live in local_ocr_operator.rs (which also holds the
+//! ignored real-GPU tests). Child-environment scrubbing lives in the separate
+//! single-test local_ocr_env target, so this binary contains no process-wide
+//! env mutation and is safe to run with Cargo's default parallel test threads.
 
 use hyperreactor_kernel::local_ocr::{
     OcrConfig, OcrError, OcrFrame, OcrRequest, OcrWorker, wall_clock_ms,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn repo_path(relative: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(relative)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(relative)
 }
 fn fake_worker() -> PathBuf {
     repo_path("tools/local_ocr/fake_ocr_worker.py")
@@ -38,82 +43,13 @@ fn fake_config(mode: &str, delay_ms: u64) -> OcrConfig {
         ])
 }
 fn fake_extra(mut config: OcrConfig, args: &[&str]) -> OcrConfig {
-    config.extra_args.extend(args.iter().map(|arg| (*arg).to_owned()));
+    config
+        .extra_args
+        .extend(args.iter().map(|arg| (*arg).to_owned()));
     config
 }
-fn unique_temp_path(tag: &str, ext: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!("{tag}-{}-{nanos}.{ext}", std::process::id()))
-}
-
 fn small_frame_pixels() -> Vec<u8> {
     vec![3u8; 64 * 48 * 4]
-}
-
-#[test]
-fn worker_child_environment_is_scrubbed_in_the_real_subprocess() {
-    let dump = unique_temp_path("hr-local-ocr-env-dump", "json");
-    let _ = std::fs::remove_file(&dump);
-    let canaries = [
-        ("HR_LOCAL_OCR_TEST_SECRET_CANARY", "should-never-reach-the-child"),
-        ("PYTHONPATH", "C:\\attacker-pythonpath"),
-        ("PYTHONSTARTUP", "C:\\attacker-startup.py"),
-    ];
-    let previous: Vec<(&str, Option<std::ffi::OsString>)> = canaries
-        .iter()
-        .map(|(key, _)| (*key, std::env::var_os(key)))
-        .collect();
-    // SAFETY: this integration test binary is run with --test-threads=1 by the
-    // documented commands. If another harness runs tests in parallel, only
-    // worker children are spawned, and the bridge drops these names anyway.
-    // Previous values are restored immediately after the child has started.
-    unsafe {
-        for (key, value) in canaries {
-            std::env::set_var(key, value);
-        }
-    }
-    let config = fake_extra(fake_config("ok", 0), &["--dump-env", dump.to_str().unwrap()]);
-    let spawned = OcrWorker::spawn(config, None);
-    unsafe {
-        for (key, value) in &previous {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-    let worker = match spawned {
-        Ok(worker) => worker,
-        Err(error) => panic!("fake worker with env dump did not start: {error:?}"),
-    };
-    let raw = std::fs::read(&dump).expect("fake worker wrote the env-name dump before ready");
-    let names: Vec<String> = serde_json::from_slice(&raw).expect("env dump is a JSON name list");
-    let has = |name: &str| names.iter().any(|listed| listed.eq_ignore_ascii_case(name));
-    assert!(has("PATH"), "PATH is kept for executable/DLL lookup: {names:?}");
-    if cfg!(windows) {
-        assert!(has("SYSTEMROOT"), "Windows SYSTEMROOT is kept: {names:?}");
-        assert!(has("TEMP") && has("TMP"), "Windows temp dirs are kept: {names:?}");
-    }
-    assert!(has("PYTHONIOENCODING") && has("PYTHONUTF8"), "fixed UTF-8 Python settings are present");
-    for forbidden in [
-        "HR_LOCAL_OCR_TEST_SECRET_CANARY",
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "PYTHONHOME",
-        "PYTHONUSERBASE",
-        "DEEPSEEK_API_KEY",
-        "OPENAI_API_KEY",
-        "HF_TOKEN",
-        "HTTP_PROXY",
-        "CARGO_MANIFEST_DIR",
-    ] {
-        assert!(!has(forbidden), "child environment must not contain {forbidden}: {names:?}");
-    }
-    drop(worker);
-    let _ = std::fs::remove_file(&dump);
 }
 
 #[test]
@@ -148,6 +84,10 @@ fn bridge_rejects_malformed_or_inconsistent_results_and_poisons_the_worker() {
         "bad_confidence",
         "bad_bbox",
         "over_budget_memory",
+        "reserved_over_budget",
+        "nan_confidence",
+        "text_too_long",
+        "too_many_regions",
     ] {
         let config = fake_extra(fake_config("ok", 0), &["--anomaly", anomaly]);
         let mut worker = match OcrWorker::spawn(config, None) {
@@ -158,18 +98,30 @@ fn bridge_rejects_malformed_or_inconsistent_results_and_poisons_the_worker() {
             request_id: "bad-result",
             generation: 77,
             expires_at_ms: wall_clock_ms() + 60_000,
-            frame: OcrFrame { width: 64, height: 48, rgba: &pixels },
+            frame: OcrFrame {
+                width: 64,
+                height: 48,
+                rgba: &pixels,
+            },
         };
         let error = match worker.recognize(&request, None) {
             Ok(outcome) => panic!("anomaly {anomaly} must not be accepted: {outcome:?}"),
             Err(error) => error,
         };
-        assert_eq!(error.code(), "invalid_worker_response", "anomaly {anomaly}: {error:?}");
+        assert_eq!(
+            error.code(),
+            "invalid_worker_response",
+            "anomaly {anomaly}: {error:?}"
+        );
         let again = match worker.recognize(&request, None) {
             Ok(outcome) => panic!("poisoned worker accepted a request: {outcome:?}"),
             Err(error) => error,
         };
-        assert_eq!(again.code(), "worker_exited", "anomaly {anomaly}: bridge must kill the bad worker");
+        assert_eq!(
+            again.code(),
+            "worker_exited",
+            "anomaly {anomaly}: bridge must kill the bad worker"
+        );
     }
 }
 
@@ -185,7 +137,11 @@ fn bridge_reports_nonzero_worker_exit_and_bounded_stderr_tail() {
         request_id: "crash-check",
         generation: 5,
         expires_at_ms: wall_clock_ms() + 60_000,
-        frame: OcrFrame { width: 64, height: 48, rgba: &pixels },
+        frame: OcrFrame {
+            width: 64,
+            height: 48,
+            rgba: &pixels,
+        },
     };
     let error = match worker.recognize(&request, None) {
         Ok(outcome) => panic!("crashing worker must not yield an outcome: {outcome:?}"),
@@ -193,9 +149,19 @@ fn bridge_reports_nonzero_worker_exit_and_bounded_stderr_tail() {
     };
     match &error {
         OcrError::WorkerExited { code, stderr_tail } => {
-            assert_eq!(*code, Some(7), "exit status from the mid-request crash: {error:?}");
-            assert!(stderr_tail.contains("fake-stderr-marker"), "stderr diagnostic was captured: {stderr_tail:?}");
-            assert!(stderr_tail.len() < 1_000, "stderr tail is bounded: {stderr_tail:?}");
+            assert_eq!(
+                *code,
+                Some(7),
+                "exit status from the mid-request crash: {error:?}"
+            );
+            assert!(
+                stderr_tail.contains("fake-stderr-marker"),
+                "stderr diagnostic was captured: {stderr_tail:?}"
+            );
+            assert!(
+                stderr_tail.len() < 1_000,
+                "stderr tail is bounded: {stderr_tail:?}"
+            );
         }
         other => panic!("expected WorkerExited, got {other:?}"),
     }
@@ -205,6 +171,117 @@ fn bridge_reports_nonzero_worker_exit_and_bounded_stderr_tail() {
         Err(error) => error,
     };
     assert_eq!(again.code(), "worker_exited");
+}
+#[test]
+fn bridge_bounds_a_hanging_worker_recognize_wait_by_timeout_and_cancel() {
+    // --mode hang: the fake worker emits ready, reads and validates the
+    // recognize request, then sleeps 30 s without answering. The request line
+    // was written completely; the timeout/cancel must bound the response wait.
+    let pixels = small_frame_pixels();
+
+    let mut timed = fake_config("hang", 0);
+    timed.request_timeout_ms = 250;
+    let mut worker = match OcrWorker::spawn(timed, None) {
+        Ok(worker) => worker,
+        Err(error) => panic!("fake hang worker did not start: {error:?}"),
+    };
+    let request = OcrRequest {
+        request_id: "hang-timeout",
+        generation: 1,
+        expires_at_ms: wall_clock_ms() + 60_000,
+        frame: OcrFrame {
+            width: 64,
+            height: 48,
+            rgba: &pixels,
+        },
+    };
+    let started = Instant::now();
+    let error = match worker.recognize(&request, None) {
+        Ok(outcome) => panic!("hanging worker must time out, got {outcome:?}"),
+        Err(error) => error,
+    };
+    let elapsed = started.elapsed();
+    match &error {
+        OcrError::Timeout { phase, timeout_ms } => {
+            assert_eq!(
+                *phase, "recognize",
+                "timeout must be attributed to waiting for the result: {error:?}"
+            );
+            assert_eq!(*timeout_ms, 250);
+        }
+        other => panic!("expected recognize-phase Timeout, got {other:?}"),
+    }
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "the recognize wait should consume the 250 ms request budget before timing out, returned after {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "recognize wait timeout must settle well under 2 s (the worker would sleep 30 s), took {elapsed:?}"
+    );
+    let again = match worker.recognize(&request, None) {
+        Ok(outcome) => panic!("timed-out hanging worker accepted a request: {outcome:?}"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        again.code(),
+        "worker_exited",
+        "a recognize timeout must reap/poison the child"
+    );
+    drop(worker);
+
+    let mut cancellable = fake_config("hang", 0);
+    cancellable.request_timeout_ms = 10_000;
+    let mut worker = match OcrWorker::spawn(cancellable, None) {
+        Ok(worker) => worker,
+        Err(error) => panic!("fake hang worker did not start: {error:?}"),
+    };
+    let cancel_flag = Arc::new(AtomicUsize::new(0));
+    let setter = cancel_flag.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        setter.store(1, Ordering::SeqCst);
+    });
+    let probe = || cancel_flag.load(Ordering::SeqCst) != 0;
+    let request = OcrRequest {
+        request_id: "hang-cancel",
+        generation: 2,
+        expires_at_ms: wall_clock_ms() + 60_000,
+        frame: OcrFrame {
+            width: 64,
+            height: 48,
+            rgba: &pixels,
+        },
+    };
+    let started = Instant::now();
+    let error = match worker.recognize(&request, Some(&probe)) {
+        Ok(outcome) => panic!("hanging worker must be cancellable, got {outcome:?}"),
+        Err(error) => error,
+    };
+    let elapsed = started.elapsed();
+    canceller.join().unwrap();
+    assert_eq!(
+        error.code(),
+        "cancelled",
+        "cancel must interrupt the recognize response wait: {error:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "cancel is requested at 150 ms, so recognize must not return earlier, returned after {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "recognize wait cancel must settle well under 2 s (10 s request timeout, 30 s worker hang), took {elapsed:?}"
+    );
+    let again = match worker.recognize(&request, None) {
+        Ok(outcome) => panic!("cancelled hanging worker accepted a request: {outcome:?}"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        again.code(),
+        "worker_exited",
+        "a recognize cancellation must reap/poison the child"
+    );
 }
 
 #[test]
@@ -220,7 +297,11 @@ fn bridge_rejects_an_oversized_unterminated_response_line_while_reading() {
         request_id: "oversize-line",
         generation: 5,
         expires_at_ms: wall_clock_ms() + 60_000,
-        frame: OcrFrame { width: 64, height: 48, rgba: &pixels },
+        frame: OcrFrame {
+            width: 64,
+            height: 48,
+            rgba: &pixels,
+        },
     };
     let started = Instant::now();
     let error = match worker.recognize(&request, None) {
@@ -262,7 +343,11 @@ fn bridge_bounds_a_stalled_worker_stdin_write_by_timeout_and_cancel() {
         request_id: "stall-timeout",
         generation: 1,
         expires_at_ms: wall_clock_ms() + 60_000,
-        frame: OcrFrame { width: 1024, height: 1024, rgba: &big },
+        frame: OcrFrame {
+            width: 1024,
+            height: 1024,
+            rgba: &big,
+        },
     };
     let started = Instant::now();
     let error = match worker.recognize(&request, None) {
@@ -272,12 +357,18 @@ fn bridge_bounds_a_stalled_worker_stdin_write_by_timeout_and_cancel() {
     let elapsed = started.elapsed();
     match &error {
         OcrError::Timeout { phase, timeout_ms } => {
-            assert_eq!(*phase, "request_write", "timeout must be attributed to the blocked request write: {error:?}");
+            assert_eq!(
+                *phase, "request_write",
+                "timeout must be attributed to the blocked request write: {error:?}"
+            );
             assert_eq!(*timeout_ms, 250);
         }
         other => panic!("expected request_write timeout, got {other:?}"),
     }
-    assert!(elapsed < Duration::from_secs(2), "request timeout must bound the blocked write, took {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "request timeout must bound the blocked write, took {elapsed:?}"
+    );
     let again = match worker.recognize(&request, None) {
         Ok(outcome) => panic!("timed-out worker accepted a request: {outcome:?}"),
         Err(error) => error,
@@ -302,7 +393,11 @@ fn bridge_bounds_a_stalled_worker_stdin_write_by_timeout_and_cancel() {
         request_id: "stall-cancel",
         generation: 2,
         expires_at_ms: wall_clock_ms() + 60_000,
-        frame: OcrFrame { width: 1024, height: 1024, rgba: &big },
+        frame: OcrFrame {
+            width: 1024,
+            height: 1024,
+            rgba: &big,
+        },
     };
     let started = Instant::now();
     let error = match worker.recognize(&request, Some(&probe)) {
@@ -311,8 +406,15 @@ fn bridge_bounds_a_stalled_worker_stdin_write_by_timeout_and_cancel() {
     };
     let elapsed = started.elapsed();
     canceller.join().unwrap();
-    assert_eq!(error.code(), "cancelled", "cancellation must interrupt a blocked stdin write: {error:?}");
-    assert!(elapsed < Duration::from_secs(2), "cancel must interrupt the blocked write before its 10 s timeout, took {elapsed:?}");
+    assert_eq!(
+        error.code(),
+        "cancelled",
+        "cancellation must interrupt a blocked stdin write: {error:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancel must interrupt the blocked write before its 10 s timeout, took {elapsed:?}"
+    );
     let again = match worker.recognize(&request, None) {
         Ok(outcome) => panic!("cancelled worker accepted a request: {outcome:?}"),
         Err(error) => error,
