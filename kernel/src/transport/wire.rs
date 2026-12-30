@@ -775,8 +775,10 @@ fn plan_content<'a>(
 ///
 /// * message items -> Chat messages (system/developer/user/assistant).
 /// * consecutive function_call items -> one assistant message with
-///   `tool_calls`; an assistant text message directly before them and any
-///   assistant text emitted after them merge into that same message.
+///   `tool_calls`; adjacent assistant text before the calls, or after them
+///   while no result has been emitted yet, merges into that same message.
+///   A new call or assistant text after part of the group was answered is
+///   an unrepresentable Chat order and is refused.
 /// * function_call_output items -> `role:"tool"` messages carrying
 ///   `tool_call_id` and the output string.
 /// * custom tools, tool search and reasoning history remain refused.
@@ -1138,9 +1140,10 @@ struct ChatToolCallState {
 ///   FunctionArgsDone events and one Completed carrying the usage receipt.
 /// * Every other finish_reason (length, content_filter, function_call,
 ///   unknown) -> Failed (terminal).
-/// * Malformed or incomplete tool calls, conflicting or duplicate
-///   indices/ids, unknown types, refusals, audio deltas, non-assistant roles
-///   or non-zero choice indexes are protocol failures, never dropped content.
+/// * Malformed or incomplete tool calls, conflicting or duplicate indices,
+///   ids or function names, unknown types, refusals, audio deltas,
+///   non-assistant roles or non-zero choice indexes are protocol failures,
+///   never dropped content.
 /// * Any non-empty content, reasoning or tool delta after finish_reason is a
 ///   protocol failure, not extra output appended to a completed answer.
 /// * Empty message lists and empty content arrays are refused in preflight;
