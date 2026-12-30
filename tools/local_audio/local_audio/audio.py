@@ -172,6 +172,9 @@ def probe_microphone(
         "hostapi": None,
         "requested_sample_rate_hz": sample_rate_hz,
         "error": None,
+        # Explicit on the opened=False/error path too: no samples are ever
+        # written, returned or logged by this function.
+        "raw_audio_saved": False,
     }
     try:
         import sounddevice as sd  # imported lazily; optional outside capture

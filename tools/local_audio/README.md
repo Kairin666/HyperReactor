@@ -20,12 +20,12 @@ document are added.
 | Piece | State in this prototype |
 | --- | --- |
 | Real WAV input | `run-wav` decodes 16 kHz PCM16 WAV and feeds real chunks (paced replay optional). Evidence uses synthetic local SAPI TTS and hash-manifested samples; no audio binary is committed. |
-| Real Windows microphone | `probe-microphone` opened the default laptop microphone array and captured 0.5 s (8000 frames) returning only RMS/peak statistics; **no raw microphone audio was written, returned or used as ASR evidence**. See [evidence/microphone-probe.json](evidence/microphone-probe.json). `microphone_chunks()` exists for live capture, but live microphone -> VAD -> ASR accuracy is **not verified**. |
+| Real Windows microphone | `probe-microphone` opened the default laptop microphone array once during manual evidence capture and reported 0.5 s (8000 frames) of RMS/peak statistics only; **no raw microphone audio was written, returned or used as ASR evidence**. See [evidence/microphone-probe.json](evidence/microphone-probe.json). Default pytest uses an injected fake `sounddevice` module and never opens real hardware (`test_microphone.py`, 5 tests); `raw_audio_saved` is explicitly `false` on success and failure paths, results are JSON stats-only and no files are written. `microphone_chunks()` exists for live capture, but live microphone -> VAD -> ASR accuracy is **not verified**. |
 | Loopback | Not verified. Attempting the candidate "Input (Senary Audio output)" WDM-KS device returned `Blocking API not supported yet`; recorded in the probe evidence. |
 | Local VAD | **Real Silero VAD ONNX** through sherpa-onnx `VoiceActivityDetector`, CPU, 512-sample frames (masked public release model, no weights in repo). Deterministic RMS `EnergyVad` is test-only and labelled `energy_rms`, never presented as a learned VAD. |
 | Streaming ASR (GPU) | **Real faster-whisper 1.2.1 + CTranslate2 4.9.5**, `Systran/faster-whisper-tiny` float16 on RTX 4060 Laptop 8 GB, explicit `--device cuda --gpu-budget-mib 3072`. Growing-buffer re-decoding gives revised partials; not internal token streaming. |
 | Streaming ASR (CPU) | **Real sherpa-onnx 2.0.4** streaming zipformer small bilingual zh-en int8, explicitly `--device cpu`; true per-utterance incremental decoder state. sherpa's PyPI wheel is CPU-only here and `device=cuda` is refused, never switched to CPU silently. |
-| VoiceGate mapping | Pure checked construction and pending/final/dedupe state are compared field-by-field with compiled Rust `VoiceGate`/`VoiceState` (125 commands, 0 mismatches). Host ack/admission effects are exercised through a small Python host mirror pinned to documented Rust semantics; the existing Rust `voice_control` suite (25 tests) passes unchanged on this worktree. **No full Rust Host + live ASR integration was performed.** |
+| VoiceGate mapping | Pure checked construction and pending/final/dedupe state are compared field-by-field with compiled Rust `VoiceGate`/`VoiceState` (125 commands, 0 mismatches). Host ack/admission effects are exercised through a small Python host mirror pinned to documented Rust semantics; the existing Rust `voice_control` suite passes unchanged on this merged worktree: **27 tests on HEAD `de82c09c`** (25 on pre-merge repair commit `1bd88797`; merging main added the two queued-recipient tests in `kernel/tests/voice_control.rs`). **No full Rust Host + live ASR integration was performed.** |
 | OCR co-residency | Not yet run. The worker exposes `stats()` and the JSONL `serve-jsonl` protocol for a later joint VRAM/CPU/RSS run; GPU budget refusal is explicit. |
 
 ## Layout
@@ -108,6 +108,18 @@ only the pure gate/state without this extension. A product integration must add
 an equivalent guard in Rust (the bridge-only check is insufficient once text is
 queued). The docs and tests do not claim Rust Host TTL equivalence.
 
+**ControlEvent TTL** uses the same half-open window and is checked before any
+gate seq allocation or host call. Expired Redirect/Stop (including exactly
+`now == valid_until_us`) returns `expired/stale_event` with no indication, ack,
+seq consumption, host event, round cancellation or estop. At
+`valid_until_us - 1` a Stop executes once (`Stopped`, one estop, one
+`voice.stopped`); replaying the same still-valid event returns `AlreadyStopped`
+with no second estop, and replaying it at `valid_until_us` is expired/no seq.
+Pinned by `test_expired_control_ttl_is_half_open_and_never_executes_redirect_or_stop`
+and `test_valid_control_at_boundary_runs_once_and_replay_never_repeats_effects`;
+a worker audio -> final -> post-run admission TTL counterexample is pinned by
+`test_worker_final_event_expires_before_post_run_admission_and_never_dispatches`.
+
 ## VoiceGate mapping (pinned by tests)
 
 | Local event | Existing gate call | Mirrored Host outcome (Python mirror, not live Host) |
@@ -156,10 +168,14 @@ Important existing-semantics limits that the prototype **does not hide**:
 - `test_host_missing_inference_or_commit_right_is_rejected`: missing
   `INFERENCE`/`COMMIT` → `Rejected(no_inference)`/`Rejected(no_commit)`,
   zero dispatch. Rights are read live at admission; the bridge holds no grant.
-- Upstream Rust evidence on this worktree: `cargo test --lib
-  --test voice_control -- --test-threads=1` → **25 passed**, including
-  `voice_final_new_rejected_by_queue_full_or_no_fire_never_marks_closure`
-  and `voice_pending_queue_merges_partials_once_and_enforces_bounds_and_dedupe`.
+- Upstream Rust evidence on this merged worktree (`de82c09c`): `cargo test --quiet
+  --locked --offline --manifest-path kernel/Cargo.toml --test voice_control --
+  --test-threads=1` → **27 passed; 0 failed** (1.68 s), including
+  `voice_final_new_rejected_by_queue_full_or_no_fire_never_marks_closure`,
+  `voice_pending_queue_merges_partials_once_and_enforces_bounds_and_dedupe`, and
+  the two queued-recipient tests added by merging main. The pre-merge repair
+  commit `1bd88797` had 25 tests (1.47 s); the earlier docs count of 25 was
+  accurate for that commit but stale after the main merge.
 
 ## Queue backlog bound and expiry
 
@@ -382,6 +398,21 @@ downloads listed above). The three environment variables are:
   `export HR_AUDIO_GATE_PROBE="$HR_LOCAL_AUDIO_CACHE/cargo-target/debug/examples/local_audio_voice_probe.exe"`;
   PowerShell: `$env:HR_AUDIO_GATE_PROBE = "$env:HR_LOCAL_AUDIO_CACHE\cargo-target\debug\examples\local_audio_voice_probe.exe"`.
 
+### Test matrix (pytest collection at HEAD `de82c09c`)
+
+| File / group | Tests | Coverage |
+| --- | ---: | --- |
+| `test_events.py` | 18 | Transcript/ControlEvent schema, JSON round-trip, frozen types, TTL fields, invalid input boundaries. |
+| `test_gate.py` | 15 | Checked gate construction, VoiceState merge/bound/final closure, Host mirror acks, Redirect/Stop, revocation, queue_full. |
+| `test_audio.py` | 6 | WAV decode/resample/bounds, chunking/pacing, deterministic EnergyVad. |
+| `test_pipeline.py` | 23 | Partial revisions, Host-mirror TTL at admission, queue peak/bound, paused consumer, barge-in, permission withdrawal, **control TTL expiry/boundary/replay**, **worker final TTL before admission**. |
+| `test_serve_jsonl.py` | 2 | Resident JSONL transport: two transcribes succeed with equal results and fresh sessions; missing file error does not poison next request. |
+| `test_microphone.py` | 5 | **Fake sounddevice only**: default + explicit device, 0.5 s/8000 frames, RMS/peak stats, JSON stats-only, no files/raw samples, failure paths query/enter/read typed `opened=false` and still `raw_audio_saved=false`. No real hardware opens. |
+| **unit subtotal (no env/models)** | **69** | Offline, fast, no microphone permissions. |
+| `test_real_models.py` | 7 | Optional real models (skip without `HR_LOCAL_AUDIO_CACHE`/CUDA libs): GPU tiny en/zh, CPU sherpa, budget refusal/explicit device, CPU+GPU serve-jsonl two-request reuse. |
+| `test_rust_conformance.py` | 1 | Optional compiled Rust probe via `HR_AUDIO_GATE_PROBE`: 125 commands, 18 gate + 107 state checks, 0 mismatches. |
+| **full pytest total** | **77** | 69 unit + 7 real + 1 probe, all env set; **77 passed in 22.04 s** on the polish pass. Existing Rust `voice_control` is separate: 27 passed on `de82c09c` (25 on pre-merge `1bd88797`). |
+
 Example setup (POSIX shell; substitute your own external directories):
 
 ```sh
@@ -389,14 +420,14 @@ export HR_LOCAL_AUDIO_CACHE=/path/to/external/local-audio-cache
 export HR_AUDIO_CUDA_LIBS_DIR=/path/to/cuda12-libs   # cuBLAS 12 + cuDNN 9 DLL dir
 export HR_AUDIO_GATE_PROBE="$HR_LOCAL_AUDIO_CACHE/cargo-target/debug/examples/local_audio_voice_probe.exe"
 
-# unit tests, no models/hardware/env required: 61 passed
+# unit tests, no models/hardware/env required: 69 passed
 python -m pytest -q tools/local_audio/tests/test_events.py tools/local_audio/tests/test_gate.py \
   tools/local_audio/tests/test_audio.py tools/local_audio/tests/test_pipeline.py \
-  tools/local_audio/tests/test_serve_jsonl.py
+  tools/local_audio/tests/test_serve_jsonl.py tools/local_audio/tests/test_microphone.py
 
-# all tests with the three env variables set: 69 passed (61 unit + 7 real + 1 Rust probe)
+# all tests with the three env variables set: 77 passed (69 unit + 7 real + 1 Rust probe)
 python -m pytest -q tools/local_audio/tests
-# without optional env/files the real-model and Rust-probe tests skip
+# without optional env/files the real-model and Rust-probe tests skip; unit tests never open real hardware
 
 # GPU merge demo then post-finish admission (simulated full voice lane)
 python -m local_audio run-wav "$HR_LOCAL_AUDIO_CACHE/audio/sapi-en-open-settings.wav" \
@@ -484,9 +515,11 @@ CARGO_TARGET_DIR="$HR_LOCAL_AUDIO_CACHE/cargo-target" cargo test --quiet --locke
   --manifest-path kernel/Cargo.toml --test voice_control -- --test-threads=1
 ```
 
-Observed: conformance `125 commands_sent, 18 gate_checks, 107 state_checks,
-0 mismatches` ([evidence/rust-conformance.json](evidence/rust-conformance.json));
-`voice_control`: `25 passed; 0 failed` in 1.47 s. Build warnings are
+Observed on merged HEAD `de82c09c`: conformance `125 commands_sent, 18 gate_checks,
+107 state_checks, 0 mismatches` ([evidence/rust-conformance.json](evidence/rust-conformance.json));
+`voice_control`: **27 passed; 0 failed** in 1.68 s. The pre-merge repair
+commit `1bd88797` had `25 passed; 0 failed` in 1.47 s; merging main added two
+queued-recipient tests to `kernel/tests/voice_control.rs`. Build warnings are
 pre-existing in untouched kernel files; our example compiled clean.
 
 ## Handoff / next steps

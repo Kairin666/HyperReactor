@@ -544,3 +544,117 @@ def test_worker_auto_drain_false_queue_full_propagates_and_counts_refusals():
     assert worker.queue.stats()["current_len"] == 1 and worker.queue.stats()["max_len_observed"] == 1
     assert [e.utterance_id for e in worker.queue.items()] == [50]
     assert worker.host.dispatched == []
+
+
+def test_expired_control_ttl_is_half_open_and_never_executes_redirect_or_stop():
+    """Reviewer follow-up: expired control events must have zero host effect."""
+    clock = ManualClock(1_000_000)
+    host = VoiceHostMirror(admission_open=True)
+    bridge = VoiceBridge(VoiceGateMirror(), host, clock, control_ttl_us=100_000)
+    active = make_event(
+        "partial", utterance_id=10, revision=1, text="first active",
+        created_at_us=clock(), ttl_us=10_000_000,
+    )
+    initial = bridge.handle(active, clock())
+    assert initial.ack.kind == "Accepted" and initial.ack.round == 1
+    stop = bridge.make_stop_event(11, reason="barge_in_stop")
+    assert (stop.created_at_us, stop.valid_until_us) == (1_000_000, 1_100_000)
+    clock.now_us = stop.valid_until_us  # half-open: exact boundary is expired
+    seq_before = bridge._next_seq
+    events_before = len(host.events)
+    expired_stop = bridge.handle(stop, clock())
+    assert (expired_stop.status, expired_stop.reason) == ("expired", "stale_event")
+    assert expired_stop.event_kind == "barge_in_stop"
+    assert expired_stop.ack is None and expired_stop.indication is None
+    assert bridge._next_seq == seq_before
+    assert len(host.events) == events_before
+    assert host.estopped is None and host.active_voice_ids() == [10]
+    assert host.rounds[1]["status"] == "active"
+    assert host.events_named("estop") == [] and host.events_named("voice.stopped") == []
+    assert [d.utterance_id for d in host.dispatched] == [10]
+    # Redirect is also refused at its exact valid_until without touching the round.
+    redirect = bridge.make_redirect_event(12, [10], reason="late redirect")
+    assert (redirect.created_at_us, redirect.valid_until_us) == (1_100_000, 1_200_000)
+    clock.now_us = redirect.valid_until_us
+    seq_before = bridge._next_seq
+    events_before = len(host.events)
+    expired_redirect = bridge.handle(redirect, clock())
+    assert (expired_redirect.status, expired_redirect.reason) == ("expired", "stale_event")
+    assert expired_redirect.event_kind == "barge_in_redirect"
+    assert expired_redirect.ack is None and expired_redirect.indication is None
+    assert bridge._next_seq == seq_before and len(host.events) == events_before
+    assert host.active_voice_ids() == [10]
+    assert host.rounds[1]["status"] == "active" and host.rounds[1].get("outcome") is None
+    assert host.events_named("voice.redirected") == []
+    assert host.events_named("voice.stopped") == []
+
+
+def test_valid_control_at_boundary_runs_once_and_replay_never_repeats_effects():
+    clock = ManualClock(2_000_000)
+    host = VoiceHostMirror(admission_open=True)
+    bridge = VoiceBridge(VoiceGateMirror(), host, clock, control_ttl_us=100_000)
+    active = make_event(
+        "partial", utterance_id=20, revision=1, text="first active",
+        created_at_us=clock(), ttl_us=10_000_000,
+    )
+    assert bridge.handle(active, clock()).ack.kind == "Accepted"
+    stop = bridge.make_stop_event(21, reason="barge_in_stop")
+    assert (stop.created_at_us, stop.valid_until_us) == (2_000_000, 2_100_000)
+    clock.now_us = stop.valid_until_us - 1  # last valid microsecond
+    first = bridge.handle(stop, clock())
+    assert first.status == "submitted"
+    assert first.ack.kind == "Stopped" and first.ack.reason == "voice_stop"
+    assert first.indication.kind == "stop" and first.indication.reason == "barge_in_stop"
+    assert host.estopped == "voice_stop"
+    assert host.rounds[1]["outcome"] == "voice_stop"
+    assert len(host.events_named("estop")) == 1
+    assert len(host.events_named("voice.stopped")) == 1
+    assert len(host.dispatched) == 1
+    # Replaying the same still-valid control yields AlreadyStopped, not a second estop.
+    seq_before = bridge._next_seq
+    replay = bridge.handle(stop, clock())
+    assert replay.status == "submitted"
+    assert replay.ack.kind == "AlreadyStopped" and replay.ack.reason == "voice_stop"
+    assert bridge._next_seq == seq_before + 1
+    assert len(host.events_named("estop")) == 1
+    assert len(host.events_named("voice.stopped")) == 1
+    assert len(host.dispatched) == 1
+    # At exact valid_until the replay is expired: no seq, ack, indication or event.
+    clock.now_us = stop.valid_until_us
+    seq_before = bridge._next_seq
+    events_before = len(host.events)
+    expired_replay = bridge.handle(stop, clock())
+    assert (expired_replay.status, expired_replay.reason) == ("expired", "stale_event")
+    assert expired_replay.ack is None and expired_replay.indication is None
+    assert bridge._next_seq == seq_before and len(host.events) == events_before
+    assert len(host.events_named("estop")) == 1
+
+
+def test_worker_final_event_expires_before_post_run_admission_and_never_dispatches():
+    clock = ManualClock(1_000_000)
+    worker = make_worker(
+        clock, admission_open=False, max_pending=2,
+        ttl_partial_us=1_500_000, ttl_final_us=1_000_000,
+    )
+    audio = np.concatenate([tone(800), silence(600)])
+    events, results = collect(worker, audio, clock=clock, step_us=25_000)
+    finals = [e for e in events if e.kind == "final"]
+    assert len(finals) == 1 and results[-1].ack.kind == "Finalized"
+    assert finals[0].valid_until_us - finals[0].created_at_us == 1_000_000
+    assert worker.host.pending_ids() == [finals[0].utterance_id]
+    assert worker.host.dispatched == [] and worker.host.expired_pending == 0
+    # Post-run simulated capacity release happens after the final event expired.
+    clock.now_us = finals[0].valid_until_us
+    try:
+        admitted = worker.host.try_admit_all(clock())
+    except Exception as error:  # pragma: no cover - failure clarity only
+        raise AssertionError(f"admission raised instead of typed expired: {error!r}") from error
+    assert admitted == [("expired", "stale_event")]
+    assert worker.host.dispatched == [] and worker.host.pending_ids() == []
+    assert worker.host.expired_pending == 1
+    assert worker.host.events_named("voice.query") == []
+    assert worker.host.events_named("voice.rejected")[-1]["reason"] == "stale_event"
+    stats = worker.stats()
+    assert stats["host"]["expired_pending"] == 1
+    assert stats["host"]["pending_ids"] == [] and stats["host"]["dispatched_requests"] == 0
+    assert stats["pipeline"]["final_events"] == 1
