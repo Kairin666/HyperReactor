@@ -35,7 +35,7 @@ use crate::{
 use crate::media::frame::Annotation;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// One image a feed prepared for a round.
 #[derive(Debug, Clone, PartialEq)]
@@ -627,6 +627,132 @@ impl CommitSuffix {
         }
         cache.entries.push(CachedSuffix { key, value: Arc::clone(&value) });
         Some(value)
+    }
+}
+
+/// Bounded host-local cache of immutable history-segment and tool-catalog
+/// budget scores. Every segment entry is validated by `Weak<CachePoint>` +
+/// `Arc::ptr_eq` and `ModelLimits` equality; tool entries are verified by exact
+/// `&[Value]` structural equality + `TextRule` equality.
+#[derive(Debug, Default)]
+pub(crate) struct BudgetEstimateCache {
+    inner: Mutex<BudgetCacheState>,
+}
+
+#[derive(Debug, Default)]
+struct BudgetCacheState {
+    segments: HashMap<usize, Vec<CachedSegmentEntry>>,
+    tools: Vec<CachedToolCatalog>,
+    segment_entries: usize,
+}
+
+#[derive(Debug)]
+struct CachedSegmentEntry {
+    point: Weak<CachePoint>,
+    limits: ModelLimits,
+    cost: Arc<budget::CachedSegmentCost>,
+}
+
+#[derive(Debug)]
+struct CachedToolCatalog {
+    rule: budget::TextRule,
+    tools: Vec<Value>,
+    costs: Arc<Vec<budget::ToolCost>>,
+    tool_tokens: u64,
+}
+
+impl BudgetEstimateCache {
+    const MAX_SEGMENTS: usize = 512;
+    const MAX_TOOL_CATALOGS: usize = 8;
+
+    fn get_or_build_segments(
+        &self,
+        chain: &[&Arc<CachePoint>],
+        sanitized: &ModelLimits,
+    ) -> Vec<Arc<budget::CachedSegmentCost>> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut resolved = Vec::with_capacity(chain.len());
+        let mut dirty = false;
+        for point in chain.iter().copied() {
+            let key = Arc::as_ptr(point) as usize;
+            let hit = guard.segments.get(&key).and_then(|bucket| {
+                bucket.iter().find(|entry| {
+                    entry.limits == *sanitized
+                        && entry
+                            .point
+                            .upgrade()
+                            .is_some_and(|live| Arc::ptr_eq(&live, point))
+                })
+            });
+            if let Some(entry) = hit {
+                resolved.push(Arc::clone(&entry.cost));
+                continue;
+            }
+            let items: Vec<Item> = point.delta.iter().map(|v| item_of(v.as_ref())).collect();
+            let cost = Arc::new(budget::score_segment_items(&items, sanitized));
+            let BudgetCacheState {
+                segments,
+                segment_entries,
+                ..
+            } = &mut *guard;
+            let bucket = segments.entry(key).or_default();
+            let before = bucket.len();
+            bucket.retain(|entry| entry.point.strong_count() > 0);
+            *segment_entries = segment_entries.saturating_sub(before - bucket.len());
+            bucket.push(CachedSegmentEntry {
+                point: Arc::downgrade(point),
+                limits: sanitized.clone(),
+                cost: Arc::clone(&cost),
+            });
+            *segment_entries += 1;
+            dirty = true;
+            resolved.push(cost);
+        }
+        if dirty && guard.segment_entries > Self::MAX_SEGMENTS {
+            guard.segments.retain(|_, bucket| {
+                bucket.retain(|entry| entry.point.strong_count() > 0);
+                !bucket.is_empty()
+            });
+            guard.segment_entries = guard.segments.values().map(Vec::len).sum();
+            if guard.segment_entries > Self::MAX_SEGMENTS {
+                guard.segments.clear();
+                guard.segment_entries = 0;
+            }
+        }
+        resolved
+    }
+
+    fn get_or_build_tools(
+        &self,
+        tool_defs: &[Value],
+        rule: &budget::TextRule,
+    ) -> (Arc<Vec<budget::ToolCost>>, u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = guard
+            .tools
+            .iter()
+            .position(|entry| entry.rule == *rule && entry.tools.as_slice() == tool_defs)
+        {
+            let costs = Arc::clone(&guard.tools[pos].costs);
+            let tokens = guard.tools[pos].tool_tokens;
+            if pos + 1 < guard.tools.len() {
+                let entry = guard.tools.remove(pos);
+                guard.tools.push(entry);
+            }
+            return (costs, tokens);
+        }
+        let (costs_vec, tool_tokens) = budget::score_tool_values(tool_defs, rule);
+        let costs = Arc::new(costs_vec);
+        if guard.tools.len() >= Self::MAX_TOOL_CATALOGS {
+            guard.tools.remove(0);
+        }
+        guard.tools.push(CachedToolCatalog {
+            rule: *rule,
+            tools: tool_defs.to_vec(),
+            costs: Arc::clone(&costs),
+            tool_tokens,
+        });
+        (costs, tool_tokens)
     }
 }
 
@@ -1365,7 +1491,6 @@ fn assemble_with<R>(
         .model
         .clone()
         .unwrap_or_else(|| model_limits(&model));
-    let path = history_shape(recipe);
 
     // Timing statistics come from the bucket of the route and the image load
     // the emitted request actually carries after the capture budget and suffix
@@ -1691,9 +1816,11 @@ fn assemble_with<R>(
         // estimate; `host/llm.rs` appends the same text to the final request
         // after assembly, and the placeholder never enters committed history.
         parts.push(SuffixPart::Notice { text: super::notices::round_notice(host, round, now) });
-        let mut report = estimate(&path, &parts, tool_defs, max_output, &limits);
+        let mut report = estimate_cached(host, recipe, &parts, tool_defs, max_output, &limits);
+        let mut lazy_path: Option<HistoryShape> = None;
         if !report.fits {
-            let plan = budget::plan_compaction(&report, &path, &CompactionPolicy::default());
+            let path = lazy_path.get_or_insert_with(|| history_shape(recipe));
+            let plan = budget::plan_compaction(&report, path, &CompactionPolicy::default());
             let deferred = plan
                 .steps
                 .iter()
@@ -1708,7 +1835,7 @@ fn assemble_with<R>(
                 });
             }
             let dropped =
-                degrade_suffix(&mut parts, &path, tool_defs, max_output, &limits, &mut report);
+                degrade_suffix(host, recipe, &mut parts, tool_defs, max_output, &limits, &mut report);
             if view_active && dropped > 0 {
                 return Err(AssemblyError::ViewUnavailable {
                     reason: format!(
@@ -1727,7 +1854,8 @@ fn assemble_with<R>(
             }
         }
         if !report.fits {
-            let plan = budget::plan_compaction(&report, &path, &CompactionPolicy::default());
+            let path = lazy_path.get_or_insert_with(|| history_shape(recipe));
+            let plan = budget::plan_compaction(&report, path, &CompactionPolicy::default());
             // A plan that fits is handed to the host: the round needs the
             // history-edit authorization to execute its steps against the
             // archive. The host reports the plan when unauthorized and, once
@@ -1812,7 +1940,8 @@ fn assemble_with<R>(
             // The volatile round notice is not in `parts` (it was removed above)
             // and is appended by host::llm after assembly, so it is in neither side.
             if host.request_cache_shadow_enabled() {
-                let plain_report = estimate(&path, &parts, tool_defs, max_output, &limits);
+                let shadow_path = lazy_path.get_or_insert_with(|| history_shape(recipe));
+                let plain_report = estimate(shadow_path, &parts, tool_defs, max_output, &limits);
                 let (suffix_for_shadow, suffix_ineligible) = match shadow_suffix_blocks(&parts) {
                     Ok(blocks) => (Some(blocks), None),
                     Err(reason) => (None, Some(reason)),
@@ -2287,18 +2416,11 @@ impl SuffixPart {
 /// Take the trailing message's content for budgeting. Only the local request
 /// is modified, never the committed prefix or the prepared frame store.
 fn suffix_parts(item: &mut Value, prepared: &RoundInputs<'_>, resolved_origins: &mut HashMap<usize, ImageOrigin>) -> Vec<SuffixPart> {
-    // Each known image also carries a cheap Arc snapshot of its immutable
-    // prepared block. Matching is by URL/nth occurrence exactly as before.
-    let mut known: Vec<(&PreparedImage, Arc<PreparedBlock>, usize, ImageEvidenceKey)> = Vec::new();
-    for entry in prepared.shared_blocks() {
-        if let PreparedSample::Images(images) = &entry.block.sample {
-            for (index, image) in images.iter().enumerate() {
-                let evidence_key = entry.key(index).expect("installed prepared image has an evidence key");
-                known.push((image, Arc::clone(&entry.block), index, evidence_key));
-            }
-        }
-    }
-    known.reverse();
+    // Only materialize the fallback literal-image lookup list if an
+    // `"input_image"` fails `resolved_origins` lookup. Normal prepared-image
+    // rounds take zero Arc clones here.
+    let mut known: Option<Vec<(&PreparedImage, Arc<PreparedBlock>, usize, ImageEvidenceKey)>> =
+        None;
     let Value::Array(content) = item["content"].take() else {
         return Vec::new();
     };
@@ -2330,12 +2452,32 @@ fn suffix_parts(item: &mut Value, prepared: &RoundInputs<'_>, resolved_origins: 
                 let found = if let Some(values) = ptr_origin {
                     Some(values)
                 } else {
-                    let index = if known.last().is_some_and(|(image, _, _, _)| image.url == url) {
-                        Some(known.len() - 1)
+                    let known_list = known.get_or_insert_with(|| {
+                        let mut items = Vec::new();
+                        for entry in prepared.shared_blocks() {
+                            if let PreparedSample::Images(images) = &entry.block.sample {
+                                for (index, image) in images.iter().enumerate() {
+                                    let evidence_key = entry
+                                        .key(index)
+                                        .expect("installed prepared image has an evidence key");
+                                    items.push((
+                                        image,
+                                        Arc::clone(&entry.block),
+                                        index,
+                                        evidence_key,
+                                    ));
+                                }
+                            }
+                        }
+                        items.reverse();
+                        items
+                    });
+                    let index = if known_list.last().is_some_and(|(image, _, _, _)| image.url == url) {
+                        Some(known_list.len() - 1)
                     } else {
-                        known.iter().rposition(|(image, _, _, _)| image.url == url)
+                        known_list.iter().rposition(|(image, _, _, _)| image.url == url)
                     };
-                    index.map(|i| { let (image, source, image_index, evidence_key) = known.remove(i); (image.width, image.height, image.pinned, image.captured_us, image.annotations.clone(), ImageOrigin { source, image_index, detail: None, evidence_key }) })
+                    index.map(|i| { let (image, source, image_index, evidence_key) = known_list.remove(i); (image.width, image.height, image.pinned, image.captured_us, image.annotations.clone(), ImageOrigin { source, image_index, detail: None, evidence_key }) })
                 };
                 let (width, height, pinned, captured_us, annotations, origin) = match found {
                     Some((w, h, p, c, a, o)) => (w, h, p, c, a, Some(o)),
@@ -2506,6 +2648,50 @@ fn item_of(value: &Value) -> Item {
     item
 }
 
+fn cache_point_chain(recipe: &Recipe) -> Vec<&Arc<CachePoint>> {
+    let mut chain: Vec<&Arc<CachePoint>> = Vec::new();
+    let mut current = Some(&recipe.point);
+    while let Some(point) = current {
+        chain.push(point);
+        current = point.parent.as_ref();
+    }
+    chain.reverse();
+    chain
+}
+
+fn estimate_cached(
+    host: &Host,
+    recipe: &Recipe,
+    parts: &[SuffixPart],
+    tools: &[Value],
+    max_output: Option<u32>,
+    limits: &ModelLimits,
+) -> BudgetReport {
+    let (sanitized, notes) = limits.sanitized();
+    let chain = cache_point_chain(recipe);
+    let segments = host.budget_cache.get_or_build_segments(&chain, &sanitized);
+    let segment_refs: Vec<(u64, &budget::CachedSegmentCost)> = segments
+        .iter()
+        .enumerate()
+        .map(|(index, seg)| (index as u64, seg.as_ref()))
+        .collect();
+    let (tool_costs, tool_tokens) = host
+        .budget_cache
+        .get_or_build_tools(tools, &sanitized.text);
+    let suffix: Vec<Part> = parts.iter().flat_map(SuffixPart::budget_parts).collect();
+    budget::assemble_report(
+        sanitized,
+        notes,
+        &segment_refs,
+        segments.len().checked_sub(1),
+        &suffix,
+        tool_costs.as_ref().clone(),
+        tool_tokens,
+        max_output.map(u64::from),
+    )
+}
+
+#[allow(dead_code)]
 fn estimate(
     path: &HistoryShape,
     parts: &[SuffixPart],
@@ -2617,8 +2803,9 @@ fn trim_images(
 /// Cut the suffix until the request fits: images first, then the oldest
 /// blocks by cumulative cost. Returns how many blocks were dropped.
 fn degrade_suffix(
+    host: &Host,
+    recipe: &Recipe,
     parts: &mut Vec<SuffixPart>,
-    path: &HistoryShape,
     tools: &[Value],
     max_output: Option<u32>,
     limits: &ModelLimits,
@@ -2645,7 +2832,7 @@ fn degrade_suffix(
             })
             .unwrap_or(0);
         parts.remove(index);
-        *report = estimate(path, parts, tools, max_output, limits);
+        *report = estimate_cached(host, recipe, parts, tools, max_output, limits);
     }
     before - parts.len()
 }
@@ -3185,5 +3372,86 @@ mod tests {
             assert_eq!(*key, image_evidence_key(url), "surviving suffix origin key must match its final sample URL");
         }
         assert!(!remaining.iter().any(|(_, _, key)| *key == image_evidence_key(urls[0])), "the dropped image's key is no longer present");
+    }
+
+    #[test]
+    fn cached_budget_estimate_matches_full_recompute_across_history_tools_and_models() {
+        let host = Host::new(
+            super::super::config::HostConfig::default(),
+            super::super::HostDeps::new(Arc::new(super::super::testing::RecordingDevice::new(
+                super::super::testing::scene("https://example.com", 1, 1),
+            ))),
+        );
+        let root = CachePoint::committed(
+            vec![json!({"role": "system", "content": [{"type": "input_text", "text": "sys prompt"}]})],
+            Vec::new(),
+            Protocol::Functions,
+        )
+        .unwrap();
+        let child = CachePoint::for_test_branch(
+            &root,
+            vec![
+                Arc::new(json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "look"},
+                        {"type": "input_image", "image_url": "data:img", "detail": "low", "pinned": true}
+                    ]
+                })),
+                Arc::new(json!({"role": "user", "content": "plain edit_as string"})),
+                Arc::new(json!({"type": "function_call", "call_id": "c1", "arguments": "{\"x\":1}"})),
+                Arc::new(json!({"type": "function_call_output", "call_id": "c1", "output": "ok"})),
+            ],
+        );
+        let recipe = Recipe::for_test(child);
+        let parts = vec![
+            SuffixPart::Text { text: "hello 中文".into(), pinned: false },
+            SuffixPart::Notice { text: "[HR_CLOCK] now_ms=10".into() },
+            SuffixPart::Image {
+                url: "data:img2".into(),
+                origin: None,
+                width: 640,
+                height: 480,
+                pinned: true,
+                captured_us: 10,
+                annotations: Vec::new(),
+                ephemeral: false,
+            },
+        ];
+        let tools_a = vec![
+            json!({"type": "function", "name": "click", "description": "Click", "parameters": {"type": "object"}}),
+            json!({"type": "function", "name": "move", "description": "Move pointer", "parameters": {"type": "object"}}),
+        ];
+        let tools_b = vec![
+            json!({"type": "function", "name": "click", "description": "Click edited", "parameters": {"type": "object"}}),
+        ];
+        let path = history_shape(&recipe);
+        for (tools, limits, max_out) in [
+            (&tools_a, ModelLimits::deepseek(), Some(256)),
+            (&tools_a, ModelLimits::deepseek(), Some(256)),
+            (&tools_a, ModelLimits { context: 128, ..ModelLimits::deepseek() }, Some(64)),
+            (&tools_b, ModelLimits::deepseek(), None),
+            (&Vec::new(), ModelLimits::deepseek(), None),
+        ] {
+            let cached = estimate_cached(&host, &recipe, &parts, tools, max_out, &limits);
+            let plain = estimate(&path, &parts, tools, max_out, &limits);
+            assert_eq!(cached, plain);
+        }
+
+        // Replaced CachePoint branches never alias old cache entries, and
+        // degrade_suffix produces identical reports through estimate_cached.
+        drop(recipe);
+        let alt = CachePoint::for_test_branch(
+            &root,
+            vec![Arc::new(json!({"role": "user", "content": "much longer replacement content that adds extra tokens"}))],
+        );
+        let alt_recipe = Recipe::for_test(alt);
+        let alt_path = history_shape(&alt_recipe);
+        let tight = ModelLimits { context: 200, ..ModelLimits::deepseek() };
+        let mut degradable = parts.clone();
+        let mut report = estimate_cached(&host, &alt_recipe, &degradable, &tools_a, None, &tight);
+        let dropped = degrade_suffix(&host, &alt_recipe, &mut degradable, &tools_a, None, &tight, &mut report);
+        assert_eq!(dropped, 1, "unpinned text part is dropped to try to fit tight context");
+        assert_eq!(report, estimate(&alt_path, &degradable, &tools_a, None, &tight));
     }
 }

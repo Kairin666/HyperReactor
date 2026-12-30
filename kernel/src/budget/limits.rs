@@ -60,6 +60,9 @@ impl TextRule {
 
     /// ASCII bytes and non-ASCII scalars of a string.
     pub fn split(text: &str) -> (u64, u64) {
+        if text.is_ascii() {
+            return (text.len() as u64, 0);
+        }
         text.chars().fold((0, 0), |(ascii, wide), c| {
             if c.is_ascii() {
                 (ascii.saturating_add(1), wide)

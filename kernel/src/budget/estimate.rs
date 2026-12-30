@@ -1,10 +1,11 @@
 //! Estimation of one request against one model. Pure: no request is sent.
 
 use super::{
-    limits::ModelLimits,
-    shape::{Detail, Part, RequestShape},
+    limits::{ModelLimits, TextRule},
+    shape::{Detail, Item, Part, RequestShape, ToolShape},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Cost of one Responses item of the expanded path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,61 +158,172 @@ impl BudgetReport {
     }
 }
 
-/// Estimate the cost of `request` under `model`.
-pub fn estimate(request: &RequestShape, model: &ModelLimits) -> BudgetReport {
-    let (model, mut notes) = model.sanitized();
+/// Precomputed cost of one history item within a sanitized [`ModelLimits`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedItemCost {
+    pub parts: usize,
+    pub text_tokens: u64,
+    pub image_tokens: u64,
+    pub tokens: u64,
+}
+
+/// Precomputed cost of one immutable history checkpoint segment within a
+/// sanitized [`ModelLimits`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedSegmentCost {
+    pub items: Vec<CachedItemCost>,
+    pub text_tokens: u64,
+    pub image_tokens: u64,
+    pub overhead_tokens: u64,
+    pub total_tokens: u64,
+}
+
+/// Score the items of one checkpoint delta under an already-sanitized model limit.
+pub(crate) fn score_segment_items(items: &[Item], model: &ModelLimits) -> CachedSegmentCost {
     let rule = model.text;
-    let mut items = Vec::new();
-    let mut segments = Vec::with_capacity(request.path.len());
+    let mut cached = Vec::with_capacity(items.len());
+    let mut text_tokens = 0u64;
+    let mut image_tokens = 0u64;
+    let mut overhead_tokens = 0u64;
+    let mut total_tokens = 0u64;
+    for item in items {
+        let mut text = 0u64;
+        let mut image = 0u64;
+        for part in &item.parts {
+            match part {
+                Part::Text(t) => text = text.saturating_add(rule.text_tokens(t)),
+                Part::Image(i) => image = image.saturating_add(model.image_tokens(i)),
+            }
+        }
+        let envelope = rule
+            .per_item
+            .saturating_add(rule.per_block.saturating_mul(item.parts.len() as u64));
+        let tokens = text.saturating_add(image).saturating_add(envelope);
+        text_tokens = text_tokens.saturating_add(text);
+        image_tokens = image_tokens.saturating_add(image);
+        overhead_tokens = overhead_tokens.saturating_add(envelope);
+        total_tokens = total_tokens.saturating_add(tokens);
+        cached.push(CachedItemCost {
+            parts: item.parts.len(),
+            text_tokens: text,
+            image_tokens: image,
+            tokens,
+        });
+    }
+    CachedSegmentCost {
+        items: cached,
+        text_tokens,
+        image_tokens,
+        overhead_tokens,
+        total_tokens,
+    }
+}
+
+fn score_tool_value(
+    value: &Value,
+    name: Option<&str>,
+    rule: &TextRule,
+    scratch: &mut Vec<u8>,
+) -> ToolCost {
+    scratch.clear();
+    let (bytes, tokens) = if serde_json::to_writer(&mut *scratch, value).is_ok()
+        && let Ok(wire) = std::str::from_utf8(scratch)
+    {
+        let text = rule.text_tokens(wire);
+        (wire.len() as u64, rule.per_tool.saturating_add(text))
+    } else {
+        let wire = value.to_string();
+        let text = rule.text_tokens(&wire);
+        (wire.len() as u64, rule.per_tool.saturating_add(text))
+    };
+    let resolved_name = name
+        .or_else(|| value["name"].as_str())
+        .or_else(|| value["function"]["name"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    ToolCost {
+        name: resolved_name,
+        bytes,
+        tokens,
+    }
+}
+
+/// Score a raw slice of tool definitions without cloning their JSON trees.
+pub(crate) fn score_tool_values(tools: &[Value], rule: &TextRule) -> (Vec<ToolCost>, u64) {
+    let mut out = Vec::with_capacity(tools.len());
+    let mut tool_tokens = 0u64;
+    let mut scratch = Vec::with_capacity(512);
+    for value in tools {
+        let cost = score_tool_value(value, None, rule, &mut scratch);
+        tool_tokens = tool_tokens.saturating_add(cost.tokens);
+        out.push(cost);
+    }
+    (out, tool_tokens)
+}
+
+fn score_tool_shapes(tools: &[ToolShape], rule: &TextRule) -> (Vec<ToolCost>, u64) {
+    let mut out = Vec::with_capacity(tools.len());
+    let mut tool_tokens = 0u64;
+    let mut scratch = Vec::with_capacity(512);
+    for tool in tools {
+        let cost = score_tool_value(&tool.definition, tool.name(), rule, &mut scratch);
+        tool_tokens = tool_tokens.saturating_add(cost.tokens);
+        out.push(cost);
+    }
+    (out, tool_tokens)
+}
+
+/// Assemble a [`BudgetReport`] from pre-scored path segments, suffix parts and tools.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_report(
+    model: ModelLimits,
+    mut notes: Vec<String>,
+    path_segments: &[(u64, &CachedSegmentCost)],
+    anchor: Option<usize>,
+    suffix_parts: &[Part],
+    tools: Vec<ToolCost>,
+    tool_tokens: u64,
+    max_output: Option<u64>,
+) -> BudgetReport {
+    let rule = model.text;
+    let total_items: usize = path_segments.iter().map(|(_, s)| s.items.len()).sum();
+    let mut items = Vec::with_capacity(total_items);
+    let mut segments = Vec::with_capacity(path_segments.len());
     let mut text_tokens = 0u64;
     let mut image_tokens = 0u64;
     let mut overhead_tokens = rule.per_request;
 
-    for (index, segment) in request.path.iter().enumerate() {
+    for (index, &(segment_id, seg)) in path_segments.iter().enumerate() {
         let first_item = items.len();
-        let mut segment_tokens = 0u64;
-        for item in &segment.items {
-            let mut text = 0u64;
-            let mut image = 0u64;
-            for part in &item.parts {
-                match part {
-                    Part::Text(t) => text = text.saturating_add(rule.text_tokens(t)),
-                    Part::Image(i) => image = image.saturating_add(model.image_tokens(i)),
-                }
-            }
-            let envelope = rule
-                .per_item
-                .saturating_add(rule.per_block.saturating_mul(item.parts.len() as u64));
-            let tokens = text.saturating_add(image).saturating_add(envelope);
-            text_tokens = text_tokens.saturating_add(text);
-            image_tokens = image_tokens.saturating_add(image);
-            overhead_tokens = overhead_tokens.saturating_add(envelope);
-            segment_tokens = segment_tokens.saturating_add(tokens);
+        text_tokens = text_tokens.saturating_add(seg.text_tokens);
+        image_tokens = image_tokens.saturating_add(seg.image_tokens);
+        overhead_tokens = overhead_tokens.saturating_add(seg.overhead_tokens);
+        for item in &seg.items {
             items.push(ItemCost {
                 segment: index,
-                parts: item.parts.len(),
-                text_tokens: text,
-                image_tokens: image,
-                tokens,
+                parts: item.parts,
+                text_tokens: item.text_tokens,
+                image_tokens: item.image_tokens,
+                tokens: item.tokens,
             });
         }
         segments.push(SegmentCost {
-            id: segment.id,
+            id: segment_id,
             first_item,
             items: items.len() - first_item,
-            tokens: segment_tokens,
+            tokens: seg.total_tokens,
         });
     }
 
     // The injected blocks become one trailing user message. With no block at
     // all no message is appended, so no message envelope is charged.
-    let mut suffix = Vec::with_capacity(request.suffix.len());
+    let mut suffix = Vec::with_capacity(suffix_parts.len());
     let mut suffix_tokens = 0u64;
-    if !request.suffix.is_empty() {
+    if !suffix_parts.is_empty() {
         suffix_tokens = rule.per_item;
         overhead_tokens = overhead_tokens.saturating_add(rule.per_item);
     }
-    for part in &request.suffix {
+    for part in suffix_parts {
         let (text, image, cost) = match part {
             Part::Text(t) => (rule.text_tokens(t), 0, None),
             Part::Image(i) => {
@@ -241,21 +353,7 @@ pub fn estimate(request: &RequestShape, model: &ModelLimits) -> BudgetReport {
         });
     }
 
-    let mut tools = Vec::with_capacity(request.tools.len());
-    let mut tool_tokens = 0u64;
-    for tool in &request.tools {
-        let wire = tool.wire_json();
-        let text = rule.text_tokens(&wire);
-        let tokens = rule.per_tool.saturating_add(text);
-        tool_tokens = tool_tokens.saturating_add(tokens);
-        tools.push(ToolCost {
-            name: tool.name().unwrap_or_default().to_owned(),
-            bytes: wire.len() as u64,
-            tokens,
-        });
-    }
-
-    let anchor = match request.anchor {
+    let anchor = match anchor {
         Some(a) if segments.is_empty() => {
             notes.push(format!("anchor {a} ignored: the path is empty"));
             None
@@ -283,7 +381,7 @@ pub fn estimate(request: &RequestShape, model: &ModelLimits) -> BudgetReport {
         .saturating_add(text_tokens)
         .saturating_add(image_tokens)
         .saturating_add(tool_tokens);
-    let reserved_output = model.reserved_output(request.max_output);
+    let reserved_output = model.reserved_output(max_output);
     let total_tokens = input_tokens.saturating_add(reserved_output);
     let limit = model.context;
 
@@ -312,12 +410,12 @@ pub fn estimate(request: &RequestShape, model: &ModelLimits) -> BudgetReport {
             Section {
                 kind: SectionKind::Suffix,
                 tokens: suffix_tokens,
-                units: request.suffix.len(),
+                units: suffix_parts.len(),
             },
             Section {
                 kind: SectionKind::Tools,
                 tokens: tool_tokens,
-                units: request.tools.len(),
+                units: tools.len(),
             },
             Section {
                 kind: SectionKind::OutputReserve,
@@ -342,4 +440,31 @@ pub fn estimate(request: &RequestShape, model: &ModelLimits) -> BudgetReport {
         notes,
         model,
     }
+}
+
+/// Estimate the cost of `request` under `model`.
+pub fn estimate(request: &RequestShape, model: &ModelLimits) -> BudgetReport {
+    let (model, notes) = model.sanitized();
+    let scored: Vec<CachedSegmentCost> = request
+        .path
+        .iter()
+        .map(|segment| score_segment_items(&segment.items, &model))
+        .collect();
+    let refs: Vec<(u64, &CachedSegmentCost)> = request
+        .path
+        .iter()
+        .zip(&scored)
+        .map(|(segment, cost)| (segment.id, cost))
+        .collect();
+    let (tools, tool_tokens) = score_tool_shapes(&request.tools, &model.text);
+    assemble_report(
+        model,
+        notes,
+        &refs,
+        request.anchor,
+        &request.suffix,
+        tools,
+        tool_tokens,
+        request.max_output,
+    )
 }
