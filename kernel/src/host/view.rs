@@ -491,58 +491,73 @@ impl Host {
     /// Drop every armed view that expired, was revoked, or crossed a version /
     /// scene generation boundary. Called before scheduling and capture planning.
     pub(crate) fn expire_views(&mut self, now: u64) {
+        if self.views.pending.is_empty() {
+            return;
+        }
         let handles: Vec<Handle> = self.views.pending.keys().copied().collect();
         for handle in handles {
-            let Some(armed) = self.views.pending.get(&handle).cloned() else { continue };
-            let reason = match self.view_invalid_reason(handle, &armed, armed.version, now) {
-                Some(reason) => Some(reason),
-                None if armed.spec.feed.window.preroll_ms.is_some()
-                    && self.kernel().next_due_us(handle).is_none() =>
-                {
-                    Some("no scheduled next round for the preroll window")
+            let reason = {
+                let Some(armed) = self.views.pending.get(&handle) else { continue };
+                match self.view_invalid_reason(handle, armed, armed.version, now) {
+                    Some(reason) => Some(reason),
+                    None if armed.spec.feed.window.preroll_ms.is_some()
+                        && self.kernel().next_due_us(handle).is_none() =>
+                    {
+                        Some("no scheduled next round for the preroll window")
+                    }
+                    None => None,
                 }
-                None => None,
             };
-            if let Some(reason) = reason {
-                self.views.pending.remove(&handle);
-                self.decay_view(handle, Some(armed.clone()), armed.spec.mode.name(), reason, now);
+            if let Some(reason) = reason
+                && let Some(armed) = self.views.pending.remove(&handle)
+            {
+                let mode = armed.spec.mode.name();
+                self.decay_view(handle, Some(armed), mode, reason, now);
             }
         }
     }
 
     /// Take the Trigger's pending view for one round it is dispatching now.
     pub(crate) fn take_view_for_round(&mut self, source: Handle, version: u64, round: RoundId, now: u64) -> Option<RoundView> {
-        let armed = self.views.pending.get(&source).cloned()?;
-        if let Some(reason) = self.view_invalid_reason(source, &armed, version, now) {
-            self.views.pending.remove(&source);
-            self.decay_view(source, Some(armed.clone()), armed.spec.mode.name(), reason, now);
+        let invalid = self
+            .views
+            .pending
+            .get(&source)
+            .and_then(|armed| self.view_invalid_reason(source, armed, version, now));
+        if let Some(reason) = invalid {
+            let armed = self.views.pending.remove(&source)?;
+            let mode = armed.spec.mode.name();
+            self.decay_view(source, Some(armed), mode, reason, now);
             return None;
         }
-        let remaining = armed.remaining_turns.saturating_sub(1);
+        let remaining = self.views.pending.get(&source)?.remaining_turns.saturating_sub(1);
+        let mut armed = if remaining == 0 {
+            self.views.pending.remove(&source)?
+        } else {
+            let pending = self.views.pending.get_mut(&source)?;
+            pending.remaining_turns = remaining;
+            pending.clone()
+        };
         let mut served_event = armed.event_json(remaining);
         served_event["round"] = json!(round.get());
-        if remaining == 0 {
-            self.views.pending.remove(&source);
-        } else if let Some(pending) = self.views.pending.get_mut(&source) {
-            pending.remaining_turns = remaining;
-        }
         self.bus.emit(now, EventKind::Other("view.served".to_owned()), Some(source), Some(round.get()), served_event);
+        let mode = armed.spec.mode.name();
+        let out = RoundView {
+            token: armed.token,
+            version: armed.version,
+            armed_at_us: armed.armed_at_us,
+            expires_at_us: armed.expires_at_us,
+            spec: armed.spec.clone(),
+        };
         if remaining == 0 {
             // The reservation is spent after serving this one round; say so
             // in the audit stream exactly as for any other decay. The decay
             // snapshot is the spent reservation: remaining_turns is 0 exactly
             // like the served event that preceded it.
-            let mut spent = armed.clone();
-            spent.remaining_turns = 0;
-            self.decay_view(source, Some(spent), armed.spec.mode.name(), "turn budget spent", now);
+            armed.remaining_turns = 0;
+            self.decay_view(source, Some(armed), mode, "turn budget spent", now);
         }
-        Some(RoundView {
-            token: armed.token,
-            version: armed.version,
-            armed_at_us: armed.armed_at_us,
-            expires_at_us: armed.expires_at_us,
-            spec: armed.spec,
-        })
+        Some(out)
     }
 
     /// Record a committed round against the pure-observation streak.
@@ -562,9 +577,13 @@ impl Host {
 
     /// Emergency stop: no armed view survives.
     pub(crate) fn clear_views(&mut self, now: u64, reason: &str) {
+        if self.views.pending.is_empty() {
+            return;
+        }
         let pending: Vec<(Handle, ArmedView)> = self.views.pending.drain().collect();
         for (handle, armed) in pending {
-            self.decay_view(handle, Some(armed.clone()), armed.spec.mode.name(), reason, now);
+            let mode = armed.spec.mode.name();
+            self.decay_view(handle, Some(armed), mode, reason, now);
         }
     }
 
