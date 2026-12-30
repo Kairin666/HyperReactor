@@ -221,7 +221,11 @@ impl Registry {
         now: u64,
     ) -> Result<(), Reject> {
         let (principal, _) = principal_of(caller);
-        let Some(entry) = self.get(id, version) else {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.def.id == id && entry.def.version == version)
+        else {
             return Err(Reject::UnknownMacro {
                 id: id.to_string(),
                 version,
@@ -241,16 +245,6 @@ impl Registry {
                 version,
             });
         }
-        let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.def.id == id && entry.def.version == version)
-        else {
-            return Err(Reject::UnknownMacro {
-                id: id.to_string(),
-                version,
-            });
-        };
         entry.retired_at_us = Some(now);
         entry.token.cancel();
         Ok(())
