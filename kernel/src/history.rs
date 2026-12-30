@@ -76,12 +76,44 @@ fn splice<T: Clone>(src: &[T], ops: &[Op], replacement: impl Fn(&str) -> Vec<T>)
     out.extend_from_slice(rest);
     Ok(out)
 }
+fn advance_chars(s: &str, n: usize) -> Result<(&str, &str)> {
+    if n == 0 {
+        return Err(Error::Invalid);
+    }
+    if s.is_ascii() {
+        if n > s.len() {
+            return Err(Error::Invalid);
+        }
+        return Ok(s.split_at(n));
+    }
+    let mut chars = s.chars();
+    for _ in 0..n {
+        chars.next().ok_or(Error::Invalid)?;
+    }
+    let split = s.len() - chars.as_str().len();
+    Ok(s.split_at(split))
+}
+
 pub fn edit_text(text: &str, ops: &[Op]) -> Result<String> {
-    Ok(splice(&text.chars().collect::<Vec<_>>(), ops, |s| {
-        s.chars().collect()
-    })?
-    .into_iter()
-    .collect())
+    if ops.is_empty() {
+        return Ok(text.to_owned());
+    }
+    let mut rest = text;
+    let mut out = String::with_capacity(text.len());
+    for op in ops {
+        let &n = match op {
+            Op::Keep(n) | Op::Delete(n) | Op::Edit(n, _) => n,
+        };
+        let (part, tail) = advance_chars(rest, n)?;
+        match op {
+            Op::Keep(_) => out.push_str(part),
+            Op::Delete(_) => {}
+            Op::Edit(_, replacement) => out.push_str(replacement),
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 /// The union of explicit item labels on a node view. Missing rows mean zero.
 /// PHASE49: bump the single durable item-label revision once inside the
@@ -95,7 +127,7 @@ fn bump_item_label_revision(db: &Connection) -> Result<()> {
 }
 
 fn item_label_union(db: &Connection, node: i64) -> Result<i64> {
-    let mut stmt = db.prepare("SELECT content_classes FROM item_content_labels WHERE node=?")?;
+    let mut stmt = db.prepare_cached("SELECT content_classes FROM item_content_labels WHERE node=?")?;
     let mut rows = stmt.query([node])?;
     let mut union = 0i64;
     while let Some(row) = rows.next()? {
@@ -1458,16 +1490,18 @@ impl Archive {
                 // too; if rows were lost on rollback the view fails closed.
                 if let Some(pid) = parent {
                     let inherited_rows: Vec<(i64, i64)> = {
-                        let mut stmt = tx.prepare("SELECT pos,content_classes FROM item_content_labels WHERE node=?")?;
+                        let mut stmt = tx.prepare_cached("SELECT pos,content_classes FROM item_content_labels WHERE node=?")?;
                         let rows = stmt.query_map([pid], |r| Ok((r.get(0)?, r.get(1)?)))?;
                         rows.collect::<rusqlite::Result<_>>()?
                     };
                     let inherited_len = i64::try_from(inherited_rows.len()).map_err(|_| Error::Limit)?;
-                    for (pos, classes) in inherited_rows {
-                        tx.execute(
+                    if !inherited_rows.is_empty() {
+                        let mut insert_label = tx.prepare_cached(
                             "INSERT INTO item_content_labels(node,pos,content_classes) VALUES(?,?,?)",
-                            params![id, pos, classes],
                         )?;
+                        for (pos, classes) in inherited_rows {
+                            insert_label.execute(params![id, pos, classes])?;
+                        }
                     }
                     // New delta items appended by this commit are public by default
                     // but still get explicit zero rows so every logical position of
@@ -2167,7 +2201,7 @@ impl Archive {
         // interchangeable source: a fresh grant must get a new id and must
         // not inherit, or revive, the revoked row.
         let blocked = self.pending_reads.ids();
-        let mut same = tx.prepare(
+        let mut same = tx.prepare_cached(
             "SELECT id FROM grants WHERE holder=?1 AND verb=?2 AND scope=?3 AND node=?4 AND fields IS ?5
                AND NOT EXISTS (SELECT 1 FROM grant_revocations r WHERE r.grant_id = grants.id)
              ORDER BY id",
@@ -4915,5 +4949,22 @@ mod encode_memo_tests {
         assert_eq!(rows_after, rows_before, "reopened memo reuse adds no payload row");
         drop(reopened);
         cleanup(&path);
+    }
+
+    #[test]
+    fn edit_text_handles_ascii_unicode_and_invalid_ranges() {
+        use super::{Error, Op, edit_text};
+        assert_eq!(edit_text("hello", &[]).unwrap(), "hello");
+        assert_eq!(
+            edit_text("abcdef", &[Op::Keep(2), Op::Delete(2), Op::Edit(1, "XYZ".into())]).unwrap(),
+            "abXYZf"
+        );
+        assert_eq!(
+            edit_text("A🦀BCD", &[Op::Keep(1), Op::Delete(1), Op::Edit(2, "x".into())]).unwrap(),
+            "AxD"
+        );
+        assert!(matches!(edit_text("abc", &[Op::Keep(0)]), Err(Error::Invalid)));
+        assert!(matches!(edit_text("abc", &[Op::Keep(4)]), Err(Error::Invalid)));
+        assert!(matches!(edit_text("A🦀", &[Op::Delete(3)]), Err(Error::Invalid)));
     }
 }
