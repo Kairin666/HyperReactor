@@ -93,6 +93,7 @@ struct Writer {
     size: u64,
     pending: usize,
     counters: Arc<Counters>,
+    buf: Vec<u8>,
 }
 
 impl Writer {
@@ -104,6 +105,7 @@ impl Writer {
             size: 0,
             pending: 0,
             counters,
+            buf: Vec::with_capacity(512),
         };
         match OpenOptions::new().create(true).append(true).open(&writer.path) {
             Ok(file) => {
@@ -131,15 +133,17 @@ impl Writer {
     }
 
     fn event(&mut self, event: &ObsEvent) {
-        let Ok(line) = serde_json::to_string(event) else {
-            self.counters.errors.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let len = line.len() as u64 + 1;
         if self.out.is_none() {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        self.buf.clear();
+        if serde_json::to_writer(&mut self.buf, event).is_err() {
+            self.counters.errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.buf.push(b'\n');
+        let len = self.buf.len() as u64;
         if self.size > 0 && self.size + len > self.config.max_file_bytes {
             self.rotate();
         }
@@ -147,10 +151,7 @@ impl Writer {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        match out
-            .write_all(line.as_bytes())
-            .and_then(|()| out.write_all(b"\n"))
-        {
+        match out.write_all(&self.buf) {
             Ok(()) => {
                 self.size += len;
                 self.pending += 1;
