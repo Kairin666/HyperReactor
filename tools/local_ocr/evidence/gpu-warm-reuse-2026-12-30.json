@@ -1,0 +1,262 @@
+{
+  "build_profile": "release",
+  "environment": {
+    "cuda_runtime": "12.6",
+    "device_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "easyocr": "1.7.2",
+    "os": "Windows-11-10.0.26200-SP0",
+    "python": "3.14.4",
+    "torch": "2.14.0.dev20260613+cu126"
+  },
+  "evidence": "local_ocr_rust_bridge_warm_reuse_gpu",
+  "fixture": "synthetic deterministic Pillow UI 960x540; no user capture; raw pixels kept in memory only",
+  "generated_at_utc": "2026-12-30T06:35:13Z",
+  "ground_truth": [
+    "Account Settings",
+    "Display name: Alice Example",
+    "Save Changes",
+    "Progress 87%",
+    "保存更改"
+  ],
+  "protocol": 1,
+  "runs": [
+    {
+      "all_exact": true,
+      "generation": 1,
+      "inference_ms": 451.173,
+      "memory": {
+        "allocated_mib": 110.96,
+        "budget_mib": 1024,
+        "free_mib": 6646.0,
+        "peak_allocated_mib": 392.86,
+        "reserved_mib": 436.0
+      },
+      "region_count": 5,
+      "request_id": "warm-0",
+      "run": 0,
+      "texts": [
+        "Account Settings",
+        "Display name: Alice Example",
+        "Save Changes",
+        "Progress 87%",
+        "保存更改"
+      ],
+      "wall_ms": 469.566
+    },
+    {
+      "all_exact": true,
+      "generation": 2,
+      "inference_ms": 178.292,
+      "memory": {
+        "allocated_mib": 110.96,
+        "budget_mib": 1024,
+        "free_mib": 6646.0,
+        "peak_allocated_mib": 400.96,
+        "reserved_mib": 436.0
+      },
+      "region_count": 5,
+      "request_id": "warm-1",
+      "run": 1,
+      "texts": [
+        "Account Settings",
+        "Display name: Alice Example",
+        "Save Changes",
+        "Progress 87%",
+        "保存更改"
+      ],
+      "wall_ms": 201.621
+    },
+    {
+      "all_exact": true,
+      "generation": 3,
+      "inference_ms": 159.494,
+      "memory": {
+        "allocated_mib": 110.96,
+        "budget_mib": 1024,
+        "free_mib": 6646.0,
+        "peak_allocated_mib": 400.99,
+        "reserved_mib": 436.0
+      },
+      "region_count": 5,
+      "request_id": "warm-2",
+      "run": 2,
+      "texts": [
+        "Account Settings",
+        "Display name: Alice Example",
+        "Save Changes",
+        "Progress 87%",
+        "保存更改"
+      ],
+      "wall_ms": 178.108
+    },
+    {
+      "all_exact": true,
+      "generation": 4,
+      "inference_ms": 167.649,
+      "memory": {
+        "allocated_mib": 110.96,
+        "budget_mib": 1024,
+        "free_mib": 6646.0,
+        "peak_allocated_mib": 400.99,
+        "reserved_mib": 436.0
+      },
+      "region_count": 5,
+      "request_id": "warm-3",
+      "run": 3,
+      "texts": [
+        "Account Settings",
+        "Display name: Alice Example",
+        "Save Changes",
+        "Progress 87%",
+        "保存更改"
+      ],
+      "wall_ms": 188.388
+    },
+    {
+      "all_exact": true,
+      "generation": 5,
+      "inference_ms": 164.133,
+      "memory": {
+        "allocated_mib": 110.96,
+        "budget_mib": 1024,
+        "free_mib": 6646.0,
+        "peak_allocated_mib": 400.96,
+        "reserved_mib": 436.0
+      },
+      "region_count": 5,
+      "request_id": "warm-4",
+      "run": 4,
+      "texts": [
+        "Account Settings",
+        "Display name: Alice Example",
+        "Save Changes",
+        "Progress 87%",
+        "保存更改"
+      ],
+      "wall_ms": 183.534
+    },
+    {
+      "all_exact": true,
+      "generation": 6,
+      "inference_ms": 166.752,
+      "memory": {
+        "allocated_mib": 110.96,
+        "budget_mib": 1024,
+        "free_mib": 6646.0,
+        "peak_allocated_mib": 400.99,
+        "reserved_mib": 436.0
+      },
+      "region_count": 5,
+      "request_id": "warm-5",
+      "run": 5,
+      "texts": [
+        "Account Settings",
+        "Display name: Alice Example",
+        "Save Changes",
+        "Progress 87%",
+        "保存更改"
+      ],
+      "wall_ms": 187.861
+    }
+  ],
+  "summary": {
+    "all_runs_exact": true,
+    "all_wall_stats_ms": {
+      "max": 469.566,
+      "mean": 234.846,
+      "min": 178.108,
+      "p50": 187.861,
+      "p95": 469.566
+    },
+    "first_run_wall_ms": 469.566,
+    "load_ms": 1886.81,
+    "memory_mib": {
+      "allocated": {
+        "first": 110.96,
+        "last": 110.96,
+        "warm_max": 110.96,
+        "warm_min": 110.96
+      },
+      "free": {
+        "first": 6646.0,
+        "last": 6646.0,
+        "warm_max": 6646.0,
+        "warm_min": 6646.0
+      },
+      "peak_allocated": {
+        "first": 392.86,
+        "last": 400.99,
+        "warm_max": 400.99,
+        "warm_min": 400.96
+      },
+      "reserved": {
+        "first": 436.0,
+        "last": 436.0,
+        "warm_max": 436.0,
+        "warm_min": 436.0
+      }
+    },
+    "region_counts": [
+      5,
+      5,
+      5,
+      5,
+      5,
+      5
+    ],
+    "respawn_between_requests": false,
+    "runs": 6,
+    "spawn_count": 1,
+    "spawn_wall_ms": 6531.118,
+    "warm_inference_stats_ms": {
+      "max": 178.292,
+      "mean": 167.264,
+      "min": 159.494,
+      "p50": 166.752,
+      "p95": 178.292
+    },
+    "warm_wall_ms": [
+      201.621,
+      178.108,
+      188.388,
+      183.534,
+      187.861
+    ],
+    "warm_wall_stats_ms": {
+      "max": 201.621,
+      "mean": 187.902,
+      "min": 178.108,
+      "p50": 187.861,
+      "p95": 201.621
+    }
+  },
+  "worker": {
+    "cuda_version": "12.6",
+    "device": "cuda:0",
+    "device_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "engine": "easyocr",
+    "engine_version": "1.7.2",
+    "languages": [
+      "ch_sim",
+      "en"
+    ],
+    "load_ms": 1886.81,
+    "model_dir": "~/.EasyOCR/model",
+    "models": {
+      "detector": "craft_mlt_25k.pth",
+      "quantize": true,
+      "recognizer": "zh_sim_g2.pth"
+    },
+    "network": "offline_downloads_disabled",
+    "protocol": 1,
+    "torch_version": "2.14.0.dev20260613+cu126",
+    "type": "ready",
+    "vram": {
+      "allocated_mib": 102.84,
+      "budget_mib": 1024,
+      "free_mib_before_load": 7106.0,
+      "reserved_mib": 148.0,
+      "total_mib": 8187.5
+    }
+  }
+}

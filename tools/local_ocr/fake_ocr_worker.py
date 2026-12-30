@@ -21,6 +21,11 @@ Test-only hooks (all off by default, so normal protocol behavior is unchanged):
   --mode hang           emit ready, read the request, then sleep 30 s before
                         answering (recognize response-wait timeout/cancel test)
   --mode no-read        emit ready, then never read stdin (write-block test)
+  --lifecycle-log PATH  append one JSON line per process/request lifecycle event:
+                        ready (once per child, with pid) and request (one per
+                        fully validated recognize line); append-only test hook
+  --anomaly-after N     apply --anomaly only from the Nth recognize request
+                        onward (1-based; 0 keeps the existing every-request mode)
 """
 from __future__ import annotations
 
@@ -50,6 +55,15 @@ def write_json_file(path: str, obj: dict) -> None:
     os.replace(tmp, path)
 
 
+def append_lifecycle(path: str | None, event: str, **fields) -> None:
+    """Append-only lifecycle observation for the warm-reuse bridge test."""
+    if not path:
+        return
+    entry = {"event": event, "pid": os.getpid(), **fields}
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -68,7 +82,9 @@ def main() -> int:
     ap.add_argument("--dump-env", default=None)
     ap.add_argument("--oversize-bytes", type=int, default=0)
     ap.add_argument("--anomaly", default=None)
+    ap.add_argument("--anomaly-after", type=int, default=0)
     ap.add_argument("--bad-ready", default=None)
+    ap.add_argument("--lifecycle-log", default=None)
     args, _unknown = ap.parse_known_args()
     budget = int(args.vram_budget_mib)
     if args.dump_env:
@@ -102,10 +118,12 @@ def main() -> int:
         ready["protocol"] = 2
     elif args.bad_ready == "missing-vram":
         ready.pop("vram", None)
+    append_lifecycle(args.lifecycle_log, "ready", engine_version=ready.get("engine_version"))
     emit(ready)
     if args.mode == "no-read":
         while True:
             time.sleep(30.0)
+    request_index = 0
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -117,6 +135,7 @@ def main() -> int:
             continue
         if req.get("type") == "shutdown":
             break
+        request_index += 1
         request_id = str(req.get("request_id", ""))[:64]
         gen = req.get("generation")
         exp = req.get("expires_at_ms")
@@ -149,6 +168,7 @@ def main() -> int:
         if len(raw) > args.max_frame_bytes:
             emit({**base, "status": "refused", "code": "frame_too_large", "message": "frame exceeds max_frame_bytes"})
             continue
+        append_lifecycle(args.lifecycle_log, "request", request_id=request_id, generation=gen)
         if args.oversize_bytes > 0:
             sys.stdout.write("{" + "x" * args.oversize_bytes)
             sys.stdout.flush()
@@ -185,7 +205,7 @@ def main() -> int:
             ],
             "memory": {"budget_mib": budget, "peak_allocated_mib": 0.0, "allocated_mib": 0.0, "reserved_mib": 0.0, "free_mib": 0.0},
         }
-        anomaly = args.anomaly
+        anomaly = args.anomaly if (args.anomaly and (args.anomaly_after <= 0 or request_index >= args.anomaly_after)) else None
         if anomaly == "invalid_json":
             sys.stdout.write("this is not json\n")
             sys.stdout.flush()
