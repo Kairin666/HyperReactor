@@ -454,3 +454,15 @@ mod combined_model_applied_possible;
 mod combined_program_applied_possible;
 #[path = "recovery_process/combined_program_rejected_possible.rs"]
 mod combined_program_rejected_possible;
+#[path = "recovery_process/combined_program_uncertain_possible.rs"]
+mod combined_program_uncertain_possible;
+#[path = "recovery_process/combined_model_rejected_possible.rs"]
+mod combined_model_rejected_possible;
+#[path = "recovery_process/combined_model_uncertain_possible.rs"]
+mod combined_model_uncertain_possible;
+#[path = "recovery_process/combined_macro_completed_applied_rejected.rs"]
+mod combined_macro_completed_applied_rejected;
+#[path = "recovery_process/combined_macro_completed_rejected.rs"]
+mod combined_macro_completed_rejected;
+#[path = "recovery_process/combined_macro_completed_returned.rs"]
+mod combined_macro_completed_returned;
