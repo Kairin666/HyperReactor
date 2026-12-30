@@ -667,37 +667,8 @@ impl Timeline {
 
         // Frames of this feed's geometry and scale, split into the current
         // scene and earlier scenes. Both lists are chronological.
-        let geometry = feed.roi.or(self.viewport.map(|v| v.geometry));
-        let ratio = self.device_pixel_ratio();
-        let unresolved = (feed.roi.is_none() && geometry.is_none())
-            || (feed.scale == Scale::Css && ratio.is_none());
-        let mut matching = Vec::new();
-        let mut foreign = Vec::new();
-        if let Some(geometry) = geometry {
-            for (index, slot) in self.slots.iter().enumerate() {
-                let frame = &slot.frame;
-                if frame.geometry != geometry || frame.captured_us > bound_us || !scale_fits(feed.scale, frame, ratio) {
-                    continue;
-                }
-                if Some(frame.scene) == self.scene {
-                    matching.push(index);
-                } else {
-                    foreign.push(index);
-                }
-            }
-        }
-        let split = matching.partition_point(|&i| !within_retention(self.frame(i).captured_us, self.retention_us, now_us));
-        let eligible = &matching[split..];
-        let foreign_split =
-            foreign.partition_point(|&i| !within_retention(self.frame(i).captured_us, self.retention_us, now_us));
-        let foreign_kept = &foreign[foreign_split..];
-        let fallback = if unresolved {
-            MissingReason::ViewportUnknown
-        } else if foreign.is_empty() {
-            MissingReason::NoFrame
-        } else {
-            MissingReason::SceneChanged
-        };
+        let (eligible, foreign_kept, out_of_retention, fallback) =
+            self.partition_window_slots(feed, bound_us, now_us);
 
         match window {
             Window::Latest { count, max_age_ms } => {
@@ -719,7 +690,7 @@ impl Timeline {
                 if take < count {
                     let reason = if take < eligible.len() {
                         MissingReason::TooOld
-                    } else if split > 0 {
+                    } else if out_of_retention {
                         MissingReason::OutOfRetention
                     } else {
                         fallback
@@ -742,8 +713,8 @@ impl Timeline {
                         // The nearest frame decides which scene the instant
                         // belongs to; an earlier scene's frame is not borrowed.
                         let at = target as u64;
-                        let mine = self.nearest_of(eligible, at);
-                        let theirs = self.nearest_of(foreign_kept, at);
+                        let mine = self.nearest_of(&eligible, at);
+                        let theirs = self.nearest_of(&foreign_kept, at);
                         let earlier_scene = match (mine, theirs) {
                             (Some(m), Some(t)) => (t.0, t.1) <= (m.0, m.1),
                             (None, Some(_)) => true,
@@ -765,11 +736,11 @@ impl Timeline {
             Window::RangeMs { range_ms, fps } => {
                 let start = i128::from(range_ms[0]) * 1000;
                 let end = i128::from(range_ms[1]) * 1000;
-                self.sample_grid(&mut out, &mut samples, start, end, fps, false, eligible, foreign_kept, fallback);
+                self.sample_grid(&mut out, &mut samples, start, end, fps, false, &eligible, &foreign_kept, fallback);
             }
             Window::PrerollMs { preroll_ms, fps } => {
                 let start = -i128::from(preroll_ms) * 1000;
-                self.sample_grid(&mut out, &mut samples, start, 0, fps, true, eligible, foreign_kept, fallback);
+                self.sample_grid(&mut out, &mut samples, start, 0, fps, true, &eligible, &foreign_kept, fallback);
             }
         }
 
@@ -807,7 +778,7 @@ impl Timeline {
         };
         out.truncated = grid.dropped();
         let half = step / 2;
-        let mut used = vec![false; self.slots.len()];
+        let mut used = vec![false; eligible.len()];
         for index in 0..grid.count {
             let target = i128::from(out.anchor_us) + grid.offset_us(index);
             let position = Position::Instant {
@@ -817,9 +788,9 @@ impl Timeline {
             let reason = match classify(target, out.bound_us, out.now_us, self.retention_us) {
                 Some(reason) => Some(reason),
                 None => match self.nearest_in_cell(eligible, target as u64, half, &used) {
-                    Some(i) => {
-                        used[i] = true;
-                        samples.push(self.sample(position, i, target));
+                    Some((pos, slot_idx)) => {
+                        used[pos] = true;
+                        samples.push(self.sample(position, slot_idx, target));
                         None
                     }
                     None if self.any_in_cell(foreign, target as u64, half) => Some(MissingReason::SceneChanged),
@@ -831,6 +802,76 @@ impl Timeline {
                 out.missing.push(Missing { position, reason });
             }
         }
+    }
+
+    fn partition_window_slots(
+        &self,
+        feed: &FeedSpec,
+        bound_us: u64,
+        now_us: u64,
+    ) -> (Vec<usize>, Vec<usize>, bool, MissingReason) {
+        let geometry = feed.roi.or(self.viewport.map(|v| v.geometry));
+        let ratio = self.device_pixel_ratio();
+        let unresolved = (feed.roi.is_none() && geometry.is_none())
+            || (feed.scale == Scale::Css && ratio.is_none());
+        let mut eligible = Vec::new();
+        let mut foreign_kept = Vec::new();
+        let mut out_of_retention = false;
+        let mut had_foreign = false;
+        if let Some(geometry) = geometry {
+            let upper = self
+                .slots
+                .partition_point(|slot| slot.frame.captured_us <= bound_us);
+            let mut first_kept = 0usize;
+            let mut hi = upper;
+            while first_kept < hi {
+                let mid = first_kept + (hi - first_kept) / 2;
+                if !within_retention(
+                    self.slots[mid].frame.captured_us,
+                    self.retention_us,
+                    now_us,
+                ) {
+                    first_kept = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            for slot in self.slots.range(..first_kept) {
+                let frame = &slot.frame;
+                if frame.geometry != geometry || !scale_fits(feed.scale, frame, ratio) {
+                    continue;
+                }
+                if Some(frame.scene) == self.scene {
+                    out_of_retention = true;
+                } else {
+                    had_foreign = true;
+                }
+            }
+            let track_foreign = !matches!(feed.window, Window::Latest { .. });
+            for (rel, slot) in self.slots.range(first_kept..upper).enumerate() {
+                let index = first_kept + rel;
+                let frame = &slot.frame;
+                if frame.geometry != geometry || !scale_fits(feed.scale, frame, ratio) {
+                    continue;
+                }
+                if Some(frame.scene) == self.scene {
+                    eligible.push(index);
+                } else {
+                    had_foreign = true;
+                    if track_foreign {
+                        foreign_kept.push(index);
+                    }
+                }
+            }
+        }
+        let fallback = if unresolved {
+            MissingReason::ViewportUnknown
+        } else if !had_foreign {
+            MissingReason::NoFrame
+        } else {
+            MissingReason::SceneChanged
+        };
+        (eligible, foreign_kept, out_of_retention, fallback)
     }
 
     fn frame(&self, index: usize) -> &StoredFrame {
@@ -864,23 +905,26 @@ impl Timeline {
         }
     }
 
-    /// Nearest unused frame within `half` microseconds of `target`; a tie goes
-    /// to the earlier frame.
-    fn nearest_in_cell(&self, pool: &[usize], target: u64, half: u64, used: &[bool]) -> Option<usize> {
+    /// Nearest unused frame within `half` microseconds of `target`; returns
+    /// `(pool_pos, slot_index)` with ties broken in favour of the earlier frame.
+    fn nearest_in_cell(&self, pool: &[usize], target: u64, half: u64, used: &[bool]) -> Option<(usize, usize)> {
         let (lo, hi) = cell(target, half);
         let from = pool.partition_point(|&i| self.frame(i).captured_us < lo);
-        let to = pool.partition_point(|&i| self.frame(i).captured_us <= hi);
+        let to = from + pool[from..].partition_point(|&i| self.frame(i).captured_us <= hi);
         pool[from..to]
             .iter()
-            .copied()
-            .filter(|&i| !used[i])
-            .min_by_key(|&i| (self.frame(i).captured_us.abs_diff(target), self.frame(i).captured_us))
+            .enumerate()
+            .filter_map(|(rel, &slot_idx)| {
+                let pos = from + rel;
+                (!used[pos]).then_some((pos, slot_idx))
+            })
+            .min_by_key(|&(_, i)| (self.frame(i).captured_us.abs_diff(target), self.frame(i).captured_us))
     }
 
     fn any_in_cell(&self, pool: &[usize], target: u64, half: u64) -> bool {
         let (lo, hi) = cell(target, half);
-        let from = pool.partition_point(|&i| self.frame(i).captured_us < lo);
-        pool[from..].iter().any(|&i| self.frame(i).captured_us <= hi)
+        let at = pool.partition_point(|&i| self.frame(i).captured_us < lo);
+        pool.get(at).is_some_and(|&i| self.frame(i).captured_us <= hi)
     }
 
     /// Samples a feed for a request due at `anchor_us` while its block is
@@ -923,37 +967,8 @@ impl Timeline {
 
         // Frames of this feed's geometry and scale, split into the current
         // scene and earlier scenes. Both lists are chronological.
-        let geometry = feed.roi.or(self.viewport.map(|v| v.geometry));
-        let ratio = self.device_pixel_ratio();
-        let unresolved = (feed.roi.is_none() && geometry.is_none())
-            || (feed.scale == Scale::Css && ratio.is_none());
-        let mut matching = Vec::new();
-        let mut foreign = Vec::new();
-        if let Some(geometry) = geometry {
-            for (index, slot) in self.slots.iter().enumerate() {
-                let frame = &slot.frame;
-                if frame.geometry != geometry || frame.captured_us > bound_us || !scale_fits(feed.scale, frame, ratio) {
-                    continue;
-                }
-                if Some(frame.scene) == self.scene {
-                    matching.push(index);
-                } else {
-                    foreign.push(index);
-                }
-            }
-        }
-        let split = matching.partition_point(|&i| !within_retention(self.frame(i).captured_us, self.retention_us, now_us));
-        let eligible = &matching[split..];
-        let foreign_split =
-            foreign.partition_point(|&i| !within_retention(self.frame(i).captured_us, self.retention_us, now_us));
-        let foreign_kept = &foreign[foreign_split..];
-        let fallback = if unresolved {
-            MissingReason::ViewportUnknown
-        } else if foreign.is_empty() {
-            MissingReason::NoFrame
-        } else {
-            MissingReason::SceneChanged
-        };
+        let (eligible, foreign_kept, out_of_retention, fallback) =
+            self.partition_window_slots(feed, bound_us, now_us);
 
         match window {
             Window::Latest { count, max_age_ms } => {
@@ -975,7 +990,7 @@ impl Timeline {
                 if take < count {
                     let reason = if take < eligible.len() {
                         MissingReason::TooOld
-                    } else if split > 0 {
+                    } else if out_of_retention {
                         MissingReason::OutOfRetention
                     } else {
                         fallback
@@ -998,8 +1013,8 @@ impl Timeline {
                         // The nearest frame decides which scene the instant
                         // belongs to; an earlier scene's frame is not borrowed.
                         let at = target as u64;
-                        let mine = self.nearest_of(eligible, at);
-                        let theirs = self.nearest_of(foreign_kept, at);
+                        let mine = self.nearest_of(&eligible, at);
+                        let theirs = self.nearest_of(&foreign_kept, at);
                         let earlier_scene = match (mine, theirs) {
                             (Some(m), Some(t)) => (t.0, t.1) <= (m.0, m.1),
                             (None, Some(_)) => true,
@@ -1028,11 +1043,11 @@ impl Timeline {
             Window::RangeMs { range_ms, fps } => {
                 let start = i128::from(range_ms[0]) * 1000;
                 let end = i128::from(range_ms[1]) * 1000;
-                self.sample_grid_prepared(&mut out, &mut samples, start, end, fps, false, eligible, foreign_kept, fallback);
+                self.sample_grid_prepared(&mut out, &mut samples, start, end, fps, false, &eligible, &foreign_kept, fallback);
             }
             Window::PrerollMs { preroll_ms, fps } => {
                 let start = -i128::from(preroll_ms) * 1000;
-                self.sample_grid_prepared(&mut out, &mut samples, start, 0, fps, true, eligible, foreign_kept, fallback);
+                self.sample_grid_prepared(&mut out, &mut samples, start, 0, fps, true, &eligible, &foreign_kept, fallback);
             }
         }
 
@@ -1069,7 +1084,7 @@ impl Timeline {
         };
         out.truncated = grid.dropped();
         let half = step / 2;
-        let mut used = vec![false; self.slots.len()];
+        let mut used = vec![false; eligible.len()];
         for index in 0..grid.count {
             let target = i128::from(out.anchor_us) + grid.offset_us(index);
             let position = Position::Instant {
@@ -1079,9 +1094,9 @@ impl Timeline {
             let reason = match prepared_reason(target, out.anchor_us, out.now_us, self.retention_us) {
                 Some(reason) => Some(reason),
                 None => match self.nearest_in_cell(eligible, target as u64, half, &used) {
-                    Some(i) => {
-                        used[i] = true;
-                        samples.push(self.sample(position, i, target));
+                    Some((pos, slot_idx)) => {
+                        used[pos] = true;
+                        samples.push(self.sample(position, slot_idx, target));
                         None
                     }
                     None if target > i128::from(out.bound_us) => Some(MissingReason::NotYet),
