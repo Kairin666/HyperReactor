@@ -426,3 +426,5 @@ mod combined_model_uncertain_applied;
 mod combined_model_uncertain_rejected;
 #[path = "recovery_process/combined_program_uncertain_rejected_end.rs"]
 mod combined_program_uncertain_rejected_end;
+#[path = "recovery_process/combined_program_rejected_uncertain_end.rs"]
+mod combined_program_rejected_uncertain_end;
