@@ -462,3 +462,5 @@ mod combined_model_rejected_possible;
 mod combined_model_uncertain_possible;
 #[path = "recovery_process/combined_macro_completed_applied_rejected.rs"]
 mod combined_macro_completed_applied_rejected;
+#[path = "recovery_process/combined_macro_completed_rejected.rs"]
+mod combined_macro_completed_rejected;
