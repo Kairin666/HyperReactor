@@ -384,3 +384,15 @@ mod combined_program_rejected_end;
 mod combined_model_uncertain;
 #[path = "recovery_process/combined_program_uncertain_end.rs"]
 mod combined_program_uncertain_end;
+#[path = "recovery_process/combined_macro_uncertain.rs"]
+mod combined_macro_uncertain;
+#[path = "recovery_process/combined_model_possible.rs"]
+mod combined_model_possible;
+#[path = "recovery_process/combined_model_rejected_pending.rs"]
+mod combined_model_rejected_pending;
+#[path = "recovery_process/combined_model_applied_rejected.rs"]
+mod combined_model_applied_rejected;
+#[path = "recovery_process/combined_program_applied_rejected_end.rs"]
+mod combined_program_applied_rejected_end;
+#[path = "recovery_process/combined_program_applied_uncertain_end.rs"]
+mod combined_program_applied_uncertain_end;

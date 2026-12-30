@@ -5783,7 +5783,10 @@ impl Host {
             offer(at);
         }
         if let Some(at) = self.harness.kernel().next_pending_event_deadline_us() {
-            offer(at);
+            // A refund can still admit an event at its exact deadline. If
+            // it stayed pending, the next microsecond is the first instant
+            // ready_skipping can expire it even while its slot is blocked.
+            offer(if at == now { at.saturating_add(1) } else { at });
         }
         // `step` consumes what is due and can start. An item that became
         // startable outside a step (`deliver`, `register`, `dispatch`,
