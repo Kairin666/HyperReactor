@@ -6157,6 +6157,58 @@ fn model_device_timeline_pairs_the_first_dispatch_with_its_own_late_receipt() {
 }
 
 #[test]
+fn committed_usage_keeps_prompt_and_completion_counts_with_their_cache_receipt() {
+    use hyperreactor_kernel::transport::{MapStatus, ResponseMapper, SseFrame};
+
+    let (mut fixture, transport) = manual_fixture();
+    let mut config = model(Protocol::Functions);
+    config.lifecycle.renew_mode = RenewMode::Auto;
+    fixture.register(0, Ring::Reactor, config);
+    let cases = [
+        (
+            json!({"prompt_tokens": 100, "completion_tokens": 3, "prompt_cache_hit_tokens": 80}),
+            json!([100, 3, 80]),
+        ),
+        (
+            json!({"input_tokens": 11, "output_tokens": 0, "prompt_tokens": 99,
+                   "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 0}}),
+            json!([11, 0, 0]),
+        ),
+        (
+            json!({"prompt_tokens": -1, "completion_tokens": "3", "prompt_cache_hit_tokens": 8}),
+            json!([null, null, 8]),
+        ),
+        (
+            json!({"input_tokens": null, "prompt_tokens": 20, "prompt_cache_hit_tokens": 5}),
+            json!([null, null, 5]),
+        ),
+    ];
+    for (index, (usage, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(fire(&mut fixture.host, fixture.now), 1);
+        let sink = transport.sink(index);
+        let frame = SseFrame {
+            event: "response.completed".into(),
+            data: json!({"response": {"status": "completed", "usage": usage}}).to_string(),
+            id: None,
+        };
+        let mut events = Vec::new();
+        assert_eq!(ResponseMapper::new().map(&frame, &mut events), MapStatus::Terminal);
+        assert!(sink.send(TransportEvent::TextDelta("ok".into())));
+        assert!(sink.send(events.pop().unwrap()));
+        fixture.host.step(fixture.now);
+        let commits = fixture.events(&EventKind::RoundCommitted);
+        assert_eq!(commits.len(), index + 1);
+        let data = &commits[index].data;
+        assert_eq!(data["cache_receipt"], true);
+        assert_eq!(
+            json!([data["input_tokens"], data["output_tokens"], data["cache_hit_tokens"]]),
+            expected
+        );
+        fixture.now += 1_000_000;
+    }
+}
+
+#[test]
 fn a_clean_round_drains_collects_and_commits_inside_one_step() {
     let (mut fixture, transport) = manual_fixture();
     let mut config = model(Protocol::Functions);
