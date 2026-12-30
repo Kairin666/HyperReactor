@@ -225,8 +225,29 @@ impl Serialize for EventKind {
 
 impl<'de> Deserialize<'de> for EventKind {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let name = String::deserialize(deserializer)?;
-        Ok(Self::from_name(&name))
+        struct EventKindVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EventKindVisitor {
+            type Value = EventKind;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("event kind string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(EventKind::from_name(value))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                let kind = EventKind::from_name(&value);
+                Ok(match kind {
+                    EventKind::Other(_) => EventKind::Other(value),
+                    known => known,
+                })
+            }
+        }
+
+        deserializer.deserialize_str(EventKindVisitor)
     }
 }
 
