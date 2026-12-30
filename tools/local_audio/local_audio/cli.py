@@ -276,12 +276,20 @@ def _microphone_source_id(input_device: Optional[int]) -> str:
     return "microphone:default" if input_device is None else f"microphone:input-device={input_device}"
 
 
-def _microphone_source_info(args: argparse.Namespace, capture: dict[str, Any], source_id: str) -> dict[str, Any]:
+def _microphone_source_info(
+    args: argparse.Namespace, capture: dict[str, Any], source_id: str, *, input_source: str = "microphone"
+) -> dict[str, Any]:
     frames = int(capture["frames"])
+    loopback = input_source == "loopback"
+    default_provenance = (
+        "soundcard WASAPI loopback of default system output; raw samples processed in memory only and never saved or printed; acoustic provenance not independently verified"
+        if loopback
+        else "sounddevice InputStream microphone_chunks; raw samples processed in memory only and never saved or printed; acoustic provenance not independently verified"
+    )
     return {
         "id": source_id,
-        "kind": "microphone_chunks",
-        "device": getattr(args, "input_device", None),
+        "kind": "wasapi_loopback" if loopback else "microphone_chunks",
+        "device": None if loopback else getattr(args, "input_device", None),
         "source_rate_hz": TARGET_RATE,
         "source_channels": 1,
         "source_frames": frames,
@@ -292,8 +300,7 @@ def _microphone_source_info(args: argparse.Namespace, capture: dict[str, Any], s
         "requested_seconds": float(capture["requested_seconds"]),
         "capture_seconds": round(frames / TARGET_RATE, 4),
         "raw_audio_saved": False,
-        "provenance": getattr(args, "provenance", None)
-        or "sounddevice InputStream microphone_chunks; raw samples processed in memory only and never saved or printed; acoustic provenance not independently verified",
+        "provenance": getattr(args, "provenance", None) or default_provenance,
     }
 
 
@@ -338,19 +345,42 @@ def run_microphone(
     seconds: float = 5.0,
     chunk_ms: int = 100,
     chunk_source: Optional[Iterable[Any]] = None,
+    input_source: str = "microphone",
+    play_wav: Optional[str] = None,
 ) -> tuple[list[TranscriptEvent], list[BridgeResult], float, dict[str, Any]]:
-    """Timed microphone / injected chunk source -> existing worker pipeline.
+    """Timed input source -> existing worker pipeline.
 
-    With chunk_source=None this calls audio.microphone_chunks (real sounddevice
-    InputStream, no WAV/synthetic fallback). Tests may pass an explicit
-    chunk_source or inject a fake sounddevice module; raw samples are never
-    saved or included in the returned capture metadata.
+    input_source="microphone" (default) calls audio.microphone_chunks (real
+    sounddevice InputStream, no fallback). input_source="loopback" lazily calls
+    loopback.loopback_chunks (optional soundcard WASAPI loopback of the default
+    speaker; play_wav optionally plays a synthetic/public WAV via winsound after
+    the recorder opens; never an ASR fallback). Tests inject fake modules or
+    an explicit chunk_source; raw samples are never saved or included in the
+    returned capture metadata.
     """
     started = time.perf_counter()
     if chunk_source is None:
-        chunks: Iterable[Any] = microphone_chunks(
-            device=device, sample_rate_hz=TARGET_RATE, chunk_ms=chunk_ms, seconds=seconds
-        )
+        if input_source == "microphone":
+            if play_wav is not None:
+                raise MicrophoneError(
+                    "invalid_microphone_option",
+                    "--play-wav requires loopback input; microphone input never uses playback audio as a fallback",
+                    {"input_source": input_source},
+                )
+            chunks: Iterable[Any] = microphone_chunks(
+                device=device, sample_rate_hz=TARGET_RATE, chunk_ms=chunk_ms, seconds=seconds
+            )
+        elif input_source == "loopback":
+            if device is not None:
+                raise MicrophoneError(
+                    "invalid_loopback_option",
+                    "--input-device applies only to microphone input; loopback captures the default speaker endpoint",
+                    {"input_source": input_source, "device": device},
+                )
+            from .loopback import loopback_chunks
+            chunks = loopback_chunks(seconds=seconds, chunk_ms=chunk_ms, play_wav=play_wav)
+        else:
+            raise MicrophoneError("invalid_input_source", "input_source must be microphone or loopback", {"input_source": input_source})
     else:
         chunks = chunk_source
     events, results, wall_ms, frames, chunk_count = _stream_worker_chunks(worker, chunks, started=started)
@@ -436,20 +466,39 @@ def _cmd_run_wav(args: argparse.Namespace) -> int:
 
 
 def _cmd_run_microphone(args: argparse.Namespace) -> int:
+    loopback = args.input_source == "loopback"
+    if loopback and args.input_device is not None:
+        raise MicrophoneError(
+            "invalid_loopback_option",
+            "--input-device applies only to microphone input; loopback captures the default speaker endpoint",
+            {"input_source": args.input_source, "device": args.input_device},
+        )
+    if not loopback and args.play_wav is not None:
+        raise MicrophoneError(
+            "invalid_microphone_option",
+            "--play-wav requires --input-source loopback; microphone input never uses WAV playback as a fallback",
+            {"input_source": args.input_source},
+        )
     worker = _build_worker(args)
-    source_id = _microphone_source_id(args.input_device)
-    source = SourceInfo("microphone_chunks", source_id, TARGET_RATE, 1, "monotonic_us", False)
+    source_id = "loopback:default-speaker" if loopback else _microphone_source_id(args.input_device)
+    source = SourceInfo("wasapi_loopback" if loopback else "microphone_chunks", source_id, TARGET_RATE, 1, "monotonic_us", False)
     worker.source = source
     worker.pipeline.source = source
     worker.bridge.source = source
     events, results, wall_ms, capture = run_microphone(
-        worker, device=args.input_device, seconds=args.seconds, chunk_ms=args.chunk_ms
+        worker, device=args.input_device, seconds=args.seconds, chunk_ms=args.chunk_ms,
+        input_source=args.input_source, play_wav=args.play_wav,
     )
     run_info = _run_info(args)
     run_info["seconds"] = float(args.seconds)
-    run_info["input"] = "sounddevice.InputStream microphone_chunks"
+    run_info["input"] = "soundcard WASAPI loopback default speaker" if loopback else "sounddevice.InputStream microphone_chunks"
     run_info["pace"] = False
-    _finish_run(args, worker, _microphone_source_info(args, capture, source_id), run_info, events, results, wall_ms)
+    if loopback:
+        run_info["playback"] = "winsound async synthetic/public WAV" if args.play_wav else "none"
+    _finish_run(
+        args, worker, _microphone_source_info(args, capture, source_id, input_source=args.input_source),
+        run_info, events, results, wall_ms,
+    )
     return 0
 
 
@@ -554,6 +603,12 @@ def _cmd_probe_microphone(args: argparse.Namespace) -> int:
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
+def _cmd_probe_loopback(args: argparse.Namespace) -> int:
+    from .loopback import probe_loopback
+    result = probe_loopback(seconds=args.seconds, chunk_ms=args.chunk_ms, play_wav=args.play_wav)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("opened") else 5
+
 
 def _cmd_probe_devices(args: argparse.Namespace) -> int:
     try:
@@ -619,10 +674,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="timed sounddevice microphone capture -> bounded VAD/ASR/VoiceGate run; raw audio is never saved or printed",
     )
     _add_worker_args(p_mic_run)
+    p_mic_run.add_argument("--input-source", choices=["microphone", "loopback"], default="microphone",
+                           help="microphone = sounddevice InputStream (default); loopback = optional soundcard WASAPI default-speaker capture")
     p_mic_run.add_argument("--input-device", type=int, default=None,
-                           help="sounddevice input device index; default None uses the OS default input")
+                           help="sounddevice input device index; default None uses the OS default input; microphone source only")
     p_mic_run.add_argument("--seconds", type=float, default=5.0,
                            help="capture duration in seconds; must be > 0 and <= 60")
+    p_mic_run.add_argument("--play-wav", default=None,
+                           help="synthetic/public WAV played by winsound to default output during loopback capture; requires --input-source loopback; never an ASR fallback")
     p_mic_run.add_argument("--jsonl-out", default=None)
     p_mic_run.add_argument("--stats-out", default=None)
     p_mic_run.add_argument("--summary-out", default=None)
@@ -640,6 +699,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_mic.add_argument("--sample-rate", type=int, default=TARGET_RATE)
     p_mic.add_argument("--seconds", type=float, default=0.5)
     p_mic.set_defaults(func=_cmd_probe_microphone)
+
+    p_loop = sub.add_parser("probe-loopback", help="optional: soundcard WASAPI loopback capture, stats only; may play a synthetic/public WAV to default output")
+    p_loop.add_argument("--seconds", type=float, default=1.0)
+    p_loop.add_argument("--chunk-ms", type=int, default=100)
+    p_loop.add_argument("--play-wav", default=None,
+                        help="optional synthetic/public WAV played by winsound after recorder opens (never an ASR fallback)")
+    p_loop.set_defaults(func=_cmd_probe_loopback)
 
     p_dev = sub.add_parser("probe-devices", help="list sounddevice audio devices")
     p_dev.set_defaults(func=_cmd_probe_devices)

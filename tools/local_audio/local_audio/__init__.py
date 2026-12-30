@@ -18,6 +18,7 @@ from .asr import (
 )
 from .bridge import BridgeResult, VoiceBridge
 from .events import BackendInfo, ControlEvent, SourceInfo, TranscriptEvent
+from .loopback import LoopbackError, loopback_chunks, probe_loopback
 from .gate import (
     VoiceAck,
     VoiceGateError,
@@ -43,6 +44,7 @@ __all__ = [
     "GpuBudgetExceeded",
     "LocalAudioPipeline",
     "LocalAudioWorker",
+    "LoopbackError",
     "MicrophoneError",
     "PipelineClosedError",
     "QueueFullError",
@@ -59,7 +61,9 @@ __all__ = [
     "VoiceStateMirror",
     "WavAudio",
     "check_gpu_budget",
+    "loopback_chunks",
     "microphone_chunks",
+    "probe_loopback",
     "paced_chunks",
     "probe_microphone",
     "query_gpu_memory_mib",
