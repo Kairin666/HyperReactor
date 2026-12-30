@@ -5,7 +5,7 @@ HyperReactor's Rust host, wire protocol, model routes or grants.  See
 tools/local_audio/README.md for verified scope and limitations.
 """
 
-from .audio import WavAudio, paced_chunks, probe_microphone, read_wav_pcm16
+from .audio import MicrophoneError, WavAudio, microphone_chunks, paced_chunks, probe_microphone, read_wav_pcm16
 from .asr import (
     AsrError,
     AsrHypothesis,
@@ -43,6 +43,7 @@ __all__ = [
     "GpuBudgetExceeded",
     "LocalAudioPipeline",
     "LocalAudioWorker",
+    "MicrophoneError",
     "PipelineClosedError",
     "QueueFullError",
     "SherpaOnlineBackend",
@@ -58,6 +59,7 @@ __all__ = [
     "VoiceStateMirror",
     "WavAudio",
     "check_gpu_budget",
+    "microphone_chunks",
     "paced_chunks",
     "probe_microphone",
     "query_gpu_memory_mib",

@@ -20,7 +20,7 @@ document are added.
 | Piece | State in this prototype |
 | --- | --- |
 | Real WAV input | `run-wav` decodes 16 kHz PCM16 WAV and feeds real chunks (paced replay optional). Evidence uses synthetic local SAPI TTS and hash-manifested samples; no audio binary is committed. |
-| Real Windows microphone | `probe-microphone` opened the default laptop microphone array once during manual evidence capture and reported 0.5 s (8000 frames) of RMS/peak statistics only; **no raw microphone audio was written, returned or used as ASR evidence**. See [evidence/microphone-probe.json](evidence/microphone-probe.json). Default pytest uses an injected fake `sounddevice` module and never opens real hardware (`test_microphone.py`, 5 tests); `raw_audio_saved` is explicitly `false` on success and failure paths, results are JSON stats-only and no files are written. `microphone_chunks()` exists for live capture, but live microphone -> VAD -> ASR accuracy is **not verified**. |
+| Real Windows microphone | `probe-microphone` opened the default laptop microphone array once during manual evidence capture and reported 0.5 s (8000 frames) of RMS/peak statistics only; **no raw microphone audio was written, returned or used as ASR evidence**. See [evidence/microphone-probe.json](evidence/microphone-probe.json). `run-microphone` now wires the existing `audio.microphone_chunks` real-sounddevice iterator into the timed worker path (blocking InputStream, `--seconds`, `--chunk-ms`, `--input-device`); its 10 unit tests inject a fake `sounddevice` module and never open real hardware. `raw_audio_saved: false` is explicit on probe and microphone-run success/failure paths; `run-microphone` outputs only transcript/event/ack/stats JSON, never raw samples or files. Real microphone -> VAD -> ASR acoustic accuracy is **still not verified** (this pass used fake sounddevice PCM with real sherpa CPU only in the optional cache test). |
 | Loopback | Not verified. Attempting the candidate "Input (Senary Audio output)" WDM-KS device returned `Blocking API not supported yet`; recorded in the probe evidence. |
 | Local VAD | **Real Silero VAD ONNX** through sherpa-onnx `VoiceActivityDetector`, CPU, 512-sample frames (masked public release model, no weights in repo). Deterministic RMS `EnergyVad` is test-only and labelled `energy_rms`, never presented as a learned VAD. |
 | Streaming ASR (GPU) | **Real faster-whisper 1.2.1 + CTranslate2 4.9.5**, `Systran/faster-whisper-tiny` float16 on RTX 4060 Laptop 8 GB, explicit `--device cuda --gpu-budget-mib 3072`. Growing-buffer re-decoding gives revised partials; not internal token streaming. |
@@ -41,7 +41,7 @@ tools/local_audio/
     bridge.py      typed events -> gate indications -> host ack; TTL + revision guards
     pipeline.py    LocalAudioPipeline (frames -> VAD -> ASR -> events) + BoundedTranscriptQueue
     worker.py      LocalAudioWorker: pipeline + queue + bridge, barge-in at speech onset, stats()
-    cli.py         python -m local_audio run-wav | serve-jsonl | probe-*
+    cli.py         python -m local_audio run-wav | run-microphone | serve-jsonl | probe-*
   rust_conformance.py        Python-vs-Rust VoiceGate/VoiceState comparison runner
   tests/                      pytest suites (unit; optional real-model and Rust probe)
   evidence/                   sanitised, path-free run summaries + manifest + probe stats
@@ -381,6 +381,81 @@ PyTorch CUDA 12 DLLs.
   limited to 16 kHz target / 60 s / 64 MiB WAV, utterances capped at 20 s
   worth of fed speech (stats count the cap; not validated against attacks).
 
+## Timed microphone capture (`run-microphone`)
+
+`python -m local_audio run-microphone` now connects the previously caller-less
+`audio.microphone_chunks` (real `sounddevice.InputStream`, blocking reads) to
+the same `LocalAudioWorker` pipeline as `run-wav`:
+
+```
+run-microphone:
+  args.input_device --(microphone_chunks, in-memory float32 mono chunks only)-->
+    worker.submit_chunk(chunk) per chunk ... worker.finish()
+      -> LocalAudioPipeline (Silero/Energy VAD -> ASR backend -> typed partial/final)
+      -> BoundedTranscriptQueue -> VoiceBridge -> VoiceGateMirror -> VoiceHostMirror
+  -> same event/ack/stats summary builder and JSONL/stats/summary outputs as run-wav
+```
+
+Shared worker options are the same as `run-wav` (`--asr`, explicit `--device
+cuda|cpu`, `--model`, `--gpu-budget-mib`, `--cache-dir`, `--vad`, `--language`,
+`--chunk-ms`, partial/ttl/queue/pending/utterance limits, `--admission` open|closed,
+`--barge-in` none|redirect|stop, `--first-utterance-id`, `--compute-type`,
+`--num-threads`, `--beam-size`, `--partial-beam-size`, `--local-files-only`).
+Unqualified `--device` remains the **compute** device (cuda/cpu); the sounddevice
+input index is the separate `--input-device` option (default `None` = OS default
+input). `--seconds` defaults to **5.0** and must be finite, > 0 and <= 60
+(`MAX_MICROPHONE_SECONDS`); `--chunk-ms` must be a positive integer (100 ms
+default gives 1600-frame float32 mono chunks at 16 kHz). `--provenance` is an
+optional caller assertion, never validated from audio.
+
+Outputs: `--summary-out` (same schema `hyperreactor.local_audio.run_summary/1`),
+`--stats-out`, `--jsonl-out`, plus the summary JSON on stdout. `run_wav` and
+`run_microphone` share `_stream_worker_chunks`, `_summarize`, `_finish_run` and
+output writing, so partial/final events, bridge acks, admission-after-run,
+dispatched requests and statistics are serialized by the same code. The
+microphone summary source is honest: `kind: "microphone_chunks"`, `id:
+"microphone:default"` or `"microphone:input-device=N"`, `device` is the
+requested input index or null, `source_rate_hz: 16000`, `source_channels: 1`,
+`source_frames == processed_samples == captured frames`, `duration_us`,
+`chunks`, `requested_seconds`, `capture_seconds`, `raw_audio_saved: false`; it
+has **no** `sha256`/`bytes` keys because no audio bytes are saved. The run
+block has `seconds`, `input: "sounddevice.InputStream microphone_chunks"` and
+`pace: false` in addition to the shared options. No raw sample array is
+printed, logged, included in any return/output artifact, or written to disk.
+
+**Typed failures, no fallback, nonzero exit.** `microphone_chunks` validates
+arguments before importing sounddevice, then raises `MicrophoneError` with
+`to_dict() = {"event":"error","error":"microphone_error","code":...,"message":...,"details":...}`:
+`invalid_capture_duration`, `capture_duration_too_long` (>60 s),
+`invalid_chunk_ms`, `invalid_sample_rate`, `sounddevice_unavailable`,
+`microphone_open_failed` (construction/enter), `microphone_read_failed` (read
+or invalid block) and `microphone_read_empty` (stops instead of looping or
+substituting audio). The CLI catches it, prints only that typed JSON error and
+exits **5** (ASR errors remain exit 4); no summary/stats/JSONL files are written,
+no final is synthesized, and `read_wav_pcm16`/WAV/synthetic fallback is never
+invoked. On a mid-stream failure, partial audio already yielded stays only in
+worker memory and is not persisted or included in the error. A real InputStream
+that is unavailable/denied/muted for permission raises the typed error and
+never reports `ok: true`.
+
+**Testing split.** Default `test_microphone.py` (10 tests) uses an injected fake
+`sounddevice` module and `tmp_path` cwd only: 5 `probe_microphone` tests plus 5
+`run-microphone` tests (fake synthetic tone PCM → `microphone_chunks` → fake
+`LengthBackend` + EnergyVad worker → partial/final/gate acks; CLI JSON/JSONL/stats
+files only; entry/read failure parametrized typed exit-5/no-output/no-fallback;
+duration/chunk/empty-read validation). The optional real-model test
+`test_real_sherpa_cpu_run_microphone_fake_sounddevice_synthetic_tts_to_final`
+(in `test_real_models.py`, requires `HR_LOCAL_AUDIO_CACHE`) injects the synthetic
+SAPI TTS float PCM through the same fake sounddevice module and runs real Silero
+VAD + real sherpa CPU + gate; it got the exact final sentence and wrote only the
+three requested JSON/JSONL/stats files. It is not a physical-microphone claim.
+**Real microphone end-to-end remains hardware/acoustics-limited:** the real
+`microphone_chunks` path had already opened a microphone only in the earlier
+probe (statistics only), no physical speech/microphone run was recorded in this
+pass, and live-mic speech accuracy, echo, sensitivity and OS permission UX still
+need a safe real-hardware manual run. `run-microphone` never falls back to WAV
+or synthesized audio, so a failed device cannot masquerade as a successful run.
+
 ## Reproduce
 
 Use an external cache (no secrets, no paid APIs; network only for the model
@@ -393,12 +468,12 @@ downloads listed above). The three environment variables are:
   for pure CPU tests). In this environment it was the existing PyTorch cu126
   `torch/lib`.
 - `HR_AUDIO_GATE_PROBE`: path to the compiled Rust JSONL probe executable
-  (required for `test_rust_conformance.py` / a green 69-test count; without it
+  (required for `test_rust_conformance.py` / a green 83-test count; without it
   that test is skipped). After the Cargo build below, on POSIX shells set
   `export HR_AUDIO_GATE_PROBE="$HR_LOCAL_AUDIO_CACHE/cargo-target/debug/examples/local_audio_voice_probe.exe"`;
   PowerShell: `$env:HR_AUDIO_GATE_PROBE = "$env:HR_LOCAL_AUDIO_CACHE\cargo-target\debug\examples\local_audio_voice_probe.exe"`.
 
-### Test matrix (pytest collection at HEAD `de82c09c`)
+### Test matrix (pytest collection after run-microphone addition)
 
 | File / group | Tests | Coverage |
 | --- | ---: | --- |
@@ -407,11 +482,11 @@ downloads listed above). The three environment variables are:
 | `test_audio.py` | 6 | WAV decode/resample/bounds, chunking/pacing, deterministic EnergyVad. |
 | `test_pipeline.py` | 23 | Partial revisions, Host-mirror TTL at admission, queue peak/bound, paused consumer, barge-in, permission withdrawal, **control TTL expiry/boundary/replay**, **worker final TTL before admission**. |
 | `test_serve_jsonl.py` | 2 | Resident JSONL transport: two transcribes succeed with equal results and fresh sessions; missing file error does not poison next request. |
-| `test_microphone.py` | 5 | **Fake sounddevice only**: default + explicit device, 0.5 s/8000 frames, RMS/peak stats, JSON stats-only, no files/raw samples, failure paths query/enter/read typed `opened=false` and still `raw_audio_saved=false`. No real hardware opens. |
-| **unit subtotal (no env/models)** | **69** | Offline, fast, no microphone permissions. |
-| `test_real_models.py` | 7 | Optional real models (skip without `HR_LOCAL_AUDIO_CACHE`/CUDA libs): GPU tiny en/zh, CPU sherpa, budget refusal/explicit device, CPU+GPU serve-jsonl two-request reuse. |
+| `test_microphone.py` | 10 | **Fake sounddevice only, never real hardware**: 5 probe tests (default + explicit device, 0.5 s/8000 frames, RMS/peak stats, JSON stats-only, no files/raw samples, query/enter/read typed `opened=false` and `raw_audio_saved=false`) + 5 run-microphone tests (fake-device PCM → fake LengthBackend/EnergyVad worker → partials/final/gate acks; CLI outputs JSONL/stats/summary only; typed nonzero device enter/read failures with no fallback/output files; duration/chunk/empty-read validation). |
+| **unit subtotal (no env/models)** | **74** | Offline, fast, no microphone permissions. |
+| `test_real_models.py` | 8 | Optional real models (skip without `HR_LOCAL_AUDIO_CACHE`/CUDA libs): GPU tiny en/zh, CPU sherpa, budget refusal/explicit device, CPU+GPU serve-jsonl two-request reuse, **real CPU sherpa + Silero fed by fake sounddevice synthetic TTS PCM through `run-microphone`**. |
 | `test_rust_conformance.py` | 1 | Optional compiled Rust probe via `HR_AUDIO_GATE_PROBE`: 125 commands, 18 gate + 107 state checks, 0 mismatches. |
-| **full pytest total** | **77** | 69 unit + 7 real + 1 probe, all env set; **77 passed in 22.04 s** on the polish pass. Existing Rust `voice_control` is separate: 27 passed on `de82c09c` (25 on pre-merge `1bd88797`). |
+| **full pytest total** | **83** | 74 unit + 8 real + 1 probe, all env set; **83 passed in 17.64 s** on the run-microphone pass. Existing Rust `voice_control` is separate: 27 passed on `de82c09c` (25 on pre-merge `1bd88797`). |
 
 Example setup (POSIX shell; substitute your own external directories):
 
@@ -420,12 +495,12 @@ export HR_LOCAL_AUDIO_CACHE=/path/to/external/local-audio-cache
 export HR_AUDIO_CUDA_LIBS_DIR=/path/to/cuda12-libs   # cuBLAS 12 + cuDNN 9 DLL dir
 export HR_AUDIO_GATE_PROBE="$HR_LOCAL_AUDIO_CACHE/cargo-target/debug/examples/local_audio_voice_probe.exe"
 
-# unit tests, no models/hardware/env required: 69 passed
+# unit tests, no models/hardware/env required: 74 passed
 python -m pytest -q tools/local_audio/tests/test_events.py tools/local_audio/tests/test_gate.py \
   tools/local_audio/tests/test_audio.py tools/local_audio/tests/test_pipeline.py \
   tools/local_audio/tests/test_serve_jsonl.py tools/local_audio/tests/test_microphone.py
 
-# all tests with the three env variables set: 77 passed (69 unit + 7 real + 1 Rust probe)
+# all tests with the three env variables set: 83 passed (74 unit + 8 real + 1 Rust probe)
 python -m pytest -q tools/local_audio/tests
 # without optional env/files the real-model and Rust-probe tests skip; unit tests never open real hardware
 
@@ -448,6 +523,18 @@ python -m local_audio run-wav "$HR_LOCAL_AUDIO_CACHE/audio/sapi-en-open-settings
   --asr sherpa --device cpu --cache-dir "$HR_LOCAL_AUDIO_CACHE" --language en \
   --partial-interval-ms 300 --partial-min-audio-ms 300 --admission closed \
   --summary-out sherpa.json
+
+# timed microphone capture -> worker (real InputStream; no raw audio saved/printed)
+# --input-device is the sounddevice input index; --device above is compute cuda|cpu.
+# Run on a quiet synthetic/public source if you plan to keep output; real mic
+# transcripts are not to be committed as evidence. 0 < seconds <= 60, default 5 s.
+python -m local_audio run-microphone --asr sherpa --device cpu \
+  --cache-dir "$HR_LOCAL_AUDIO_CACHE" --language en --input-device 1 \
+  --seconds 5 --chunk-ms 100 --partial-interval-ms 300 --partial-min-audio-ms 300 \
+  --admission closed --provenance "manual real microphone run (caller assertion)" \
+  --summary-out mic-summary.json --stats-out mic-stats.json --jsonl-out mic-events.jsonl
+# success prints the same run summary shape; device failure -> exit 5 typed JSON error,
+# no summary files written, no WAV/synthetic fallback
 
 # microphone stats only (no raw audio saved); returns opened/error JSON
 python -m local_audio probe-microphone --seconds 0.5

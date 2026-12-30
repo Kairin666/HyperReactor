@@ -21,6 +21,28 @@ TARGET_RATE = 16000
 # Keep local prototype inputs bounded; not a HyperReactor contract.
 MAX_WAV_FILE_BYTES = 64 * 1024 * 1024
 MAX_WAV_SECONDS = 60.0
+MAX_MICROPHONE_SECONDS = 60.0
+
+
+class MicrophoneError(RuntimeError):
+    """Typed timed-microphone capture failure (no fallback, no raw samples)."""
+
+    error_kind = "microphone_error"
+
+    def __init__(self, code: str, message: str, details: Optional[dict[str, Any]] = None):
+        super().__init__(message)
+        self.code = str(code)
+        self.message = str(message)
+        self.details: dict[str, Any] = dict(details or {})
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event": "error",
+            "error": self.error_kind,
+            "code": self.code,
+            "message": self.message,
+            "details": dict(self.details),
+        }
 
 
 @dataclass(frozen=True)
@@ -222,26 +244,97 @@ def microphone_chunks(
     chunk_ms: int = 100,
     seconds: float = 2.0,
 ) -> Iterator[np.ndarray]:
-    """Yield real microphone chunks (float32 mono 16 kHz) for a bounded time.
+    """Yield bounded microphone chunks (float32 mono) or raise a typed error.
 
-    Requires a working sounddevice input stream.  Raises on failure; never
-    falls back to a file or synthetic samples.
+    Uses a real sounddevice InputStream; there is no fallback to WAV, files,
+    synthetic samples or silence. Raw chunks are only yielded in memory to
+    the caller (the run-microphone CLI sends them to the VAD/ASR worker and
+    never writes/prints/logs them). Failures raise MicrophoneError with code
+    invalid_capture_duration / capture_duration_too_long / invalid_chunk_ms /
+    invalid_sample_rate / sounddevice_unavailable / microphone_open_failed /
+    microphone_read_failed / microphone_read_empty; errors never carry samples.
     """
-    import sounddevice as sd
-
+    if (
+        isinstance(seconds, bool)
+        or not isinstance(seconds, (int, float))
+        or not math.isfinite(float(seconds))
+        or float(seconds) <= 0
+    ):
+        raise MicrophoneError("invalid_capture_duration", "seconds must be a positive finite number", {"seconds": seconds})
+    if float(seconds) > MAX_MICROPHONE_SECONDS:
+        raise MicrophoneError(
+            "capture_duration_too_long",
+            "timed microphone capture exceeds the local limit; pass a shorter seconds value",
+            {"seconds": float(seconds), "max_seconds": MAX_MICROPHONE_SECONDS},
+        )
+    if isinstance(chunk_ms, bool) or not isinstance(chunk_ms, int) or chunk_ms <= 0:
+        raise MicrophoneError("invalid_chunk_ms", "chunk_ms must be a positive integer", {"chunk_ms": chunk_ms})
+    if isinstance(sample_rate_hz, bool) or not isinstance(sample_rate_hz, int) or sample_rate_hz <= 0:
+        raise MicrophoneError("invalid_sample_rate", "sample_rate_hz must be a positive integer", {"sample_rate_hz": sample_rate_hz})
     blocksize = max(1, int(sample_rate_hz * chunk_ms // 1000))
-    total = int(sample_rate_hz * seconds)
-    emitted = 0
-    with sd.InputStream(
-        device=device,
-        samplerate=sample_rate_hz,
-        channels=1,
-        dtype="float32",
-        blocksize=blocksize,
-    ) as stream:
-        while emitted < total:
-            count = min(blocksize, total - emitted)
-            data, _ = stream.read(count)
-            flat = np.asarray(data, dtype=np.float32).reshape(-1)[:count]
-            emitted += len(flat)
-            yield flat
+    total = int(round(sample_rate_hz * float(seconds)))
+    if total <= 0:
+        raise MicrophoneError("invalid_capture_duration", "seconds yields zero capture frames", {"seconds": float(seconds)})
+    try:
+        import sounddevice as sd
+    except Exception as error:  # optional dependency; never pretend a device opened
+        raise MicrophoneError(
+            "sounddevice_unavailable",
+            "sounddevice could not be imported; no fallback input is attempted",
+            {"error": type(error).__name__ + ": " + str(error)[:200]},
+        ) from error
+    try:
+        with sd.InputStream(
+            device=device,
+            samplerate=sample_rate_hz,
+            channels=1,
+            dtype="float32",
+            blocksize=blocksize,
+        ) as stream:
+            emitted = 0
+            while emitted < total:
+                count = min(blocksize, total - emitted)
+                try:
+                    data, _ = stream.read(count)
+                except Exception as error:
+                    raise MicrophoneError(
+                        "microphone_read_failed",
+                        "microphone InputStream.read failed; partial audio is discarded and no fallback is attempted",
+                        {
+                            "frames_requested": count,
+                            "frames_emitted_before_failure": emitted,
+                            "error": type(error).__name__ + ": " + str(error)[:200],
+                        },
+                    ) from error
+                try:
+                    flat = np.asarray(data, dtype=np.float32).reshape(-1)[:count]
+                except Exception as error:
+                    raise MicrophoneError(
+                        "microphone_read_failed",
+                        "microphone read returned an invalid sample block",
+                        {
+                            "frames_requested": count,
+                            "frames_emitted_before_failure": emitted,
+                            "error": type(error).__name__ + ": " + str(error)[:200],
+                        },
+                    ) from error
+                if len(flat) == 0:
+                    raise MicrophoneError(
+                        "microphone_read_empty",
+                        "microphone InputStream.read returned no frames; stopping instead of looping or falling back",
+                        {"frames_requested": count, "frames_emitted_before_failure": emitted},
+                    )
+                emitted += len(flat)
+                yield flat
+    except MicrophoneError:
+        raise
+    except Exception as error:
+        raise MicrophoneError(
+            "microphone_open_failed",
+            "microphone InputStream could not be opened; no fallback input is attempted",
+            {
+                "device": device,
+                "requested_sample_rate_hz": sample_rate_hz,
+                "error": type(error).__name__ + ": " + str(error)[:240],
+            },
+        ) from error
