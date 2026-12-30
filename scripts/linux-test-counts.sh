@@ -31,3 +31,36 @@ check_node_result() {
   fi
   echo "COUNT: [$label] $passed/$tests passed, 0 failed, 0 skipped."
 }
+
+# Each selected harness must run tests. Check ignored separately so an
+# additional ignored test cannot hide behind an unchanged pass count.
+check_cargo_result() {
+  local label=$1
+  local expected_lines=$2
+  local expected_passed=$3
+  local expected_ignored=$4
+  local log=$5
+  local counts lines passed failed ignored
+  if ! counts=$(awk '
+    /^test result: / {
+      if ($0 !~ /^test result: ok\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored;/ || $4 == 0) bad = 1
+      lines++
+      passed += $4
+      failed += $6
+      ignored += $8
+    }
+    END {
+      if (bad || !lines) exit 1
+      printf "%d %d %d %d", lines, passed, failed, ignored
+    }
+  ' "$log"); then
+    echo "FAIL: [$label] expected complete, nonempty libtest results for each harness." >&2
+    return 1
+  fi
+  read -r lines passed failed ignored <<<"$counts"
+  if (( lines != expected_lines || passed != expected_passed || failed != 0 || ignored != expected_ignored )); then
+    echo "FAIL: [$label] expected $expected_lines libtest result line(s) with $expected_passed passed, 0 failed, $expected_ignored ignored; saw $lines line(s): $passed passed, $failed failed, $ignored ignored." >&2
+    return 1
+  fi
+  echo "COUNT: [$label] $passed passed, $failed failed, $ignored ignored ($lines libtest result line(s))."
+}

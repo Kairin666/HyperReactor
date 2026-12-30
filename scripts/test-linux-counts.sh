@@ -35,3 +35,18 @@ expect_rejection "invalid count" check_node_result invalid 1 1 <(sed 's/ todo 0$
 expect_rejection "missing summary" check_node_result empty 1 1 /dev/null
 expect_rejection "empty suite" check_node_result zero 0 0 <(sed -E 's/ (tests|pass) 1$/ \1 0/' "$work/tap.log")
 echo "Node result checks passed."
+
+# Exercise the npm aggregate and the single-harness case with filtered tests.
+one='test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s'
+two='test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+printf '%s\n' "$one" "$two" >"$work/cargo.log"
+check_cargo_result filtered 1 1 0 <(echo "$one")
+check_cargo_result aggregate 2 3 1 "$work/cargo.log"
+expect_rejection "extra ignored" check_cargo_result cargo 2 3 0 "$work/cargo.log"
+expect_rejection "missing ignored" check_cargo_result cargo 2 3 2 "$work/cargo.log"
+expect_rejection "wrong harness count" check_cargo_result cargo 1 3 1 "$work/cargo.log"
+expect_rejection "wrong pass count" check_cargo_result cargo 2 4 1 "$work/cargo.log"
+expect_rejection "failed test" check_cargo_result cargo 1 1 0 <(echo "${one/0 failed/1 failed}")
+expect_rejection "missing ignored field" check_cargo_result cargo 1 1 0 <(echo "${one/0 ignored;/}")
+expect_rejection "empty harness in aggregate" check_cargo_result cargo 2 2 1 <(echo "${one/1 passed/0 passed}"; echo "$two")
+echo "Cargo result checks passed."
