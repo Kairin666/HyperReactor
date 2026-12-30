@@ -304,7 +304,7 @@ bash scripts/verify-linux-portability.sh
 
 - `test:resident` 的 15 ignored 正是浏览器用例；`test:browser` 随后把这 15 个 ignored 用例全部跑过，因此 `acceptance_strict` 的 **27 个用例（12 active + 15 ignored）到此全覆盖通过**。`test:browser` 必须用 `HRT_TEST_CHANNEL=system-chromium` 明确选择 `device.channel` 才会在 Linux 上用 CfT 的 `/usr/bin/chromium`；否则默认 `chrome` 会尝试本机未安装的 Google Chrome channel。测试仍由同一 `npm run test:browser` 命令执行。`ring2_first_symbol_precedes_stream_end` 是这 15 个之一（随 `test:browser` 实跑通过，没有另外单独跑 `test:ring2`）。
 - **未发现 Linux 产品 bug。** 实际失败仅是本轮我们自己的 Node24 spec-reporter 解析兼容性（已修并由此日志回归验证）和上游新增测试造成的预期数漂移（已审核后更新）。未改产品代码/断言/超时/tests。
-- **仍成立的小差异：** `docs/TESTING.md` 表仍写 `test:resident | … 11 active cases. Browser cases are marked ignored`，而本树 cargo 实测是 12 active + 15 ignored（以实测为准）。本轮不修改 `docs/TESTING.md`（开放 PR #337 正在改该文件），仅记录。
+- **合并 #337 前的小差异（已在 §13 随 #337 合并后修正）：** 当时代码树实测 12 active + 15 ignored，而旧 `docs/TESTING.md` 表写 11 active cases；开放 PR #337 正在改该文件，当时仅记录。
 
 **剩余边界（不再包括 Node24 / acceptance_strict / acceptance_wave2 / resident / test:browser）：** 仍只有 WSL2 Ubuntu 22.04.5 用户态证据，不是 Debian 真机；Windows 回归未跑；未验证 Edge channel 或 Google Chrome channel（仅实测 system-chromium CfT159）；CI 只对轮前 `ec097335` 成功，本轮新 HEAD 未 push/无 Actions 结果；`npm test` 里 1 个既存 ignored `phase12_microbench_materialize_owned_vs_shared` 仍 non-pass；未纳入的非默认 ignored（如 Windows 受管 host_process 用例）未跑。
 
@@ -321,7 +321,7 @@ bash scripts/verify-linux-portability.sh
 二跑 **`SCRIPT_EXIT=0`**，无 SKIPPED/FAIL：
 
 - 45 个 libtest 结果行合计 **1423 passed / 0 failed / 1 ignored**（较 r4 1403 的 +20 同因）；`npm test` 34 行 **1384 passed / 1 ignored**；desktop-adapter **12/12**、adapter-launch **2/2**、adapter:linux **60/60**、host-process:linux **7 passed**（6 + 1）；
-- 针对被 #337 影响的浏览器通道，`HRT_TEST_CHANNEL=system-chromium` 下的全部 step9 摘要为 0 fail/cancel/skip/todo；`docs/TESTING.md` 的 `npm run test:resident` 行同步从 11 改为 **12 process scenarios plus offline checks**（实测 13 active incl. offline check + 15 ignored = 28；main #337 新增 1 项）。
+- 针对被 #337 影响的浏览器通道，`HRT_TEST_CHANNEL=system-chromium` 下的全部 step9 摘要为 0 fail/cancel/skip/todo；`docs/TESTING.md` 的 `npm run test:resident` 行在 #337 中先从 "11 active cases" 改为 "12 process scenarios plus offline checks"，但实测 **13 active = 11 个 w9 process scenarios + 2 个 offline checks**（`chrome_wave2::vision_grid_uses_the_scene_and_bounds_fractional_clip_rounding`、`chrome::ring2_requested_channel_follows_the_final_device_config`），加 15 ignored 共 28。随后 docs-only 提交把该行写实为 "11 process scenarios plus 2 offline checks (13 active cases). Cases that launch a browser are marked ignored"。
 
 **重型 release 套件（同一 `2274fb6c` archive / Node24 / CfT159 / CARGO_TARGET_DIR 缓存）。**
 
@@ -331,4 +331,12 @@ bash scripts/verify-linux-portability.sh
 | `cargo test --release --locked --manifest-path kernel/Cargo.toml --all-features --test acceptance_wave2 -- --test-threads=1` | 0 | **7 passed; 0 failed**（25.63s） |
 | `HRT_TEST_CHANNEL=system-chromium npm run test:browser` | 0 | **15 passed; 0 failed; 13 filtered out**（161.38s；覆盖全部 15 ignored 浏览器用例） |
 
-acceptance_strict 的 13 active + 15 ignored（`test:browser` 独立跑完 15 ignored）共 28 项已全覆盖；Wave2 7 项；ring2 用例仍随 browser 的 15 项覆盖，未单跑 `test:ring2`。**边界不变**：这是 WSL2 Ubuntu 22.04.5 + 官方 CfT159 + 临时 Node24，不是 Debian 真机/GHA；Edge/默认 Google Chrome 通道、Windows 回归、真实 CI/GitHub Actions 仍未测；open PR 持续前进时合并性以 GitHub 为准。
+**linux-impl 独立复跑（同一 `2274fb6c` archive 重新解包，Node24/CfT159；与上表为两次独立运行）：** `npm run test:resident` exit0，**13 passed / 0 failed / 15 ignored**，77.63s，05:03:01Z→05:05:21Z（新的 `chrome::ring2_requested_channel_follows_the_final_device_config ... ok`）；`acceptance_wave2` exit0，**7 passed / 0 failed / 0 ignored**，25.77s，05:06:52Z→05:07:22Z；`HRT_TEST_CHANNEL=system-chromium npm run test:browser` exit0，**15 passed / 0 failed / 0 ignored / 13 filtered out**，160.42s，05:11:19Z→05:13:58Z。
+
+**补充实跑（#337/#336 影响面，Node24）：** `HRT_TEST_CHANNEL=system-chromium npm run test:ring2` exit0，**1 passed / 0 failed / 27 filtered out**，17.72s，BROWSER 行是 `{"channel":"system-chromium","product":"Chrome/159.0.8154.112","version":"159.0.8154.112"}`；`node --test browser/adapter-scene.test.mjs browser/adapter-capture.test.mjs` exit0，**34/34 passed**，fail/cancel/skip/todo 全 0；`cargo test --locked --all-features --test voice_control -- --test-threads=1`（main #336 的新测试，不在 `npm test` 列表内）exit0，**33 passed / 0 failed / 0 ignored**，2.85s，05:22:59Z→05:23:06Z。没有产品失败；除计数漂移外无新增验证脚本改动。
+
+acceptance_strict 的 13 active + 15 ignored（`test:browser` 独立跑完 15 ignored）共 28 项已全覆盖；Wave2 7 项；ring2 用例随 browser 的 15 项覆盖，并已通过上面的单独 `npm run test:ring2` 复跑。
+
+**Windows 回归抽查（lead）。** 在 `2c42c257`（与 `19a16e35` 代码同一树）上以默认 Windows 工具链执行五组离线门禁：10 条 test result 合计 **103 passed / 0 failed / 0 ignored**，5 组全部 exit0（日志 `r3-linux-windows-gates.log`）。这覆盖 change_watch、trigger_wiring、actions/ring/w7、active_vision/docs/http_image/media 与 audio formal CLI；**未跑** Windows 侧完整浏览器/验收重型套件。
+
+**边界不变**：这是 WSL2 Ubuntu 22.04.5 + 官方 CfT159 + 临时 Node24，不是 Debian 真机/GHA；Edge/默认 Google Chrome 通道、完整 Windows 浏览器/验收套件、真实 CI/GitHub Actions 仍未测；open PR 持续前进时合并性以 GitHub 为准。
