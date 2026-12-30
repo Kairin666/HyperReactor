@@ -454,3 +454,5 @@ mod combined_model_applied_possible;
 mod combined_program_applied_possible;
 #[path = "recovery_process/combined_program_rejected_possible.rs"]
 mod combined_program_rejected_possible;
+#[path = "recovery_process/combined_program_uncertain_possible.rs"]
+mod combined_program_uncertain_possible;
