@@ -93,6 +93,28 @@ impl Host {
     /// registration and immediately before every device dispatch, after the
     /// step's config events and policy changes have been applied.
     pub(crate) fn sync_guards(&mut self, now: u64) {
+        let kernel = self.harness.kernel();
+        let has_guards = kernel.slots.iter().enumerate().any(|(slot_idx, slot)| {
+            if slot.state == crate::State::Vacant || slot.config.is_none() {
+                return false;
+            }
+            let h = Handle {
+                kernel: kernel.id,
+                slot: slot_idx,
+                generation: slot.generation,
+            };
+            !kernel.guard_bindings(h).is_empty() || !kernel.declared_guards_current(h)
+        });
+        if !has_guards {
+            let mut live = self.guard_runtime.lock();
+            if !live.bindings.is_empty() || !live.windows.is_empty() || live.candidates.is_some() {
+                live.bindings.clear();
+                live.windows.clear();
+                live.candidates = None;
+                live.now = now;
+            }
+            return;
+        }
         let handles = self.live_handles();
         let scene = self.scene.clone();
         let candidates = self.tools.candidates();
