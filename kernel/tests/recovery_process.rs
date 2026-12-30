@@ -440,3 +440,5 @@ mod combined_model_uncertain_uncertain;
 mod combined_macro_twice_first_uncertain;
 #[path = "recovery_process/combined_macro_twice_first_rejected.rs"]
 mod combined_macro_twice_first_rejected;
+#[path = "recovery_process/combined_conflict_commit_applied_applied.rs"]
+mod combined_conflict_commit_applied_applied;
