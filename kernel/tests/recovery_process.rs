@@ -392,3 +392,5 @@ mod combined_model_possible;
 mod combined_model_rejected_pending;
 #[path = "recovery_process/combined_model_applied_rejected.rs"]
 mod combined_model_applied_rejected;
+#[path = "recovery_process/combined_program_applied_rejected_end.rs"]
+mod combined_program_applied_rejected_end;
