@@ -316,7 +316,7 @@ bash scripts/verify-linux-portability.sh
 - 分支 Linux 修复 `crate::adapter::local_file_url(&fixture)` 处理 fixture 路径（身为合法 URL 转义，Windows/Unix 规则由 `kernel/src/adapter/file_url.rs` 及两单测守卫），删除 main 同名冲突区里较简单的私有 `file_url` 拷贝，保留 `local_file_url` 的百分号转义；
 - 两侧其余 hunk（main 的 `chrome.rs` channel、desktop 场景/测试、recovery_process 等）均自动合并。手工改动仅此一文件，worktree clean。
 
-**Node24 verify（`2274fb6c` archive，`/opt/node24/bin` PATH，node v24.24.0/npm 11.21.3，`/usr/bin/chromium`=CfT159）。** 首跑在 step8 被守卫按预期停止：脚本预期 npm 1364，实测 **1384 passed / 0 failed / 1 ignored（34 行）**，非测试失败。逐 suite 归因 main 新增 20：`src/lib.rs` 296→297（+1）、`recovery_process` 93→111（+18）、`composable_harness` 7→8（+1）；Node desktop 摘要 11→12（+1，main 新增 launch 参数测试）。只更新脚本预期 npm **1364→1384**、desktop **11→12**（不改断言/timeout/tests），记录于 `2274fb6c`。
+**Node24 verify（`2274fb6c` archive，`/opt/node24/bin` PATH，node v24.24.0/npm 11.21.3，`/usr/bin/chromium`=CfT159）。** 首跑在 step8 被守卫按预期停止：脚本预期 npm 1364，实测 **1384 passed / 0 failed / 1 ignored（34 行）**，非测试失败。逐 suite 归因 main 新增 20：`src/lib.rs` 296→297（+1）、`recovery_process` 93→111（+18）、`composable_harness` 7→8（+1）；Node desktop 摘要 11→12（唯一新增是 `canonical Host key names preserve pointer position and release by exact name`，来自 main `2c7a1e5b` / #332，而非 #337）。只更新脚本预期 npm **1364→1384**、desktop **11→12**（不改断言/timeout/tests），记录于 `2274fb6c`。
 
 二跑 **`SCRIPT_EXIT=0`**，无 SKIPPED/FAIL：
 
