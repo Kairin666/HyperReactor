@@ -2068,6 +2068,38 @@ fn audio_history_never_reaches_a_text_only_route_after_an_edit() {
 }
 
 #[test]
+fn required_audio_is_not_satisfied_by_an_omission_note() {
+    use hyperreactor_kernel::{media::audio::CapturedAudio, triggers::Event};
+
+    for (capabilities, stale) in [(ModelCapabilities::text_only(), false), (ModelCapabilities::all(), true)] {
+        let transport = ManualTransport::default();
+        let router = ModelRouter::new(vec![ModelRoute::new(
+            provider_rule("local", "decision", &["high"], None),
+            capabilities,
+            Arc::new(transport.clone()),
+        )]);
+        let (mut host, now) = bare_host(Arc::new(router));
+        let mut config = external_route("decide", "local", "decision", Protocol::Functions);
+        config.input.blocks.push(serde_json::from_value(serde_json::json!({
+            "kind":"audio", "source":"program:17.filter", "max_age_ms":20,
+            "params":{"min_media_items":1}
+        })).unwrap());
+        let owner = host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), now).unwrap();
+        let pcm = CapturedAudio::from_pcm16(16_000, 1, vec![1, -1, 2, -2]).unwrap();
+        assert!(host.stage_captured_audio(&pcm, 1, now) > 0);
+        let when = if stale { now + 20_001 } else { now };
+        assert_eq!(host.deliver(Event::ExternalChannel { channel: "decide".into() }, when), 1);
+        assert!(transport.requests().is_empty());
+        assert!(host.rounds().is_empty());
+        assert!(host.bus().snapshot(0).iter().any(|event| {
+            event.kind == EventKind::FrameMissing && event.trigger == Some(owner)
+                && event.data["block"] == 1 && event.data["available"] == 0
+        }));
+        host.shutdown();
+    }
+}
+
+#[test]
 fn audio_deadline_follows_the_request_sent_to_the_model() {
     use hyperreactor_kernel::{media::audio::CapturedAudio, triggers::Event};
 
@@ -2125,8 +2157,7 @@ fn audio_deadline_follows_the_request_sent_to_the_model() {
     }
 }
 
-#[test]
-fn audio_deadline_tracks_the_surviving_clip_after_budget_trimming() {
+fn trimmed_audio_round(required: Option<usize>) -> (Host, ManualTransport, Handle, u64, String) {
     use hyperreactor_kernel::{
         budget::ModelLimits,
         host::assembly::{PreparedBlock, PreparedSample},
@@ -2160,6 +2191,9 @@ fn audio_deadline_tracks_the_surviving_clip_after_budget_trimming() {
             ..Default::default()
         });
     }
+    if let Some(block) = required {
+        config.input.blocks[block].params.insert("min_media_items".into(), serde_json::json!(1));
+    }
     let owner = host.register(0, Ring::Reactor, Rights::ALL, Arc::new(config), now).unwrap();
     // The first and last clips have identical bytes but different capture times.
     // Fitting the window requires removing both clips of the first feed.
@@ -2172,11 +2206,45 @@ fn audio_deadline_tracks_the_surviving_clip_after_budget_trimming() {
     });
     host.staged_for_mut(owner).unwrap().install(small.prepared_block(2, generation, now));
     assert_eq!(host.deliver(Event::ExternalChannel { channel: "decide".into() }, now), 1);
+    (host, transport, owner, now, small.data_url())
+}
+
+#[test]
+fn required_audio_must_survive_the_budget_in_its_own_block() {
+    use hyperreactor_kernel::triggers::Event;
+    for block in [1, 2] {
+        let (mut host, transport, owner, now, _) = trimmed_audio_round(Some(block));
+        if block == 2 {
+            let sink = transport.sink(0);
+            assert!(sink.send(TransportEvent::TextDelta("ok".into())));
+            assert!(sink.send(TransportEvent::Completed { usage: None }));
+            settle_bare(&mut host, now + 1);
+            assert!(host.bus().snapshot(0).iter().any(|e| e.kind == EventKind::RoundCommitted));
+            // The second clip is now in the selected history and still fresh.
+            // An absent current clip must stop the next request anyway.
+            host.staged_for_mut(owner).unwrap().clear();
+            assert_eq!(host.deliver(Event::ExternalChannel { channel: "decide".into() }, now + 10_000), 1);
+        }
+        assert_eq!(transport.requests().len(), usize::from(block == 2));
+        assert!(host.rounds().is_empty());
+        assert!(host.bus().snapshot(0).iter().any(|event| {
+            event.kind == EventKind::FrameMissing && event.trigger == Some(owner)
+                && event.data["block"] == block && event.data["available"] == 0
+                && event.data["required"] == 1 && event.data["count"] == 1
+        }));
+        host.shutdown();
+    }
+}
+
+#[test]
+fn audio_deadline_tracks_the_surviving_clip_after_budget_trimming() {
+    use hyperreactor_kernel::triggers::Event;
+    let (mut host, transport, owner, now, small_url) = trimmed_audio_round(None);
     let sink = transport.sink(0);
     let content = content_of(&serde_json::to_value(&transport.requests()[0].input).unwrap());
     let clips: Vec<_> = content.iter().filter_map(|part| part["audio_url"].as_str()).collect();
     assert_eq!(clips.len(), 1);
-    assert_eq!(clips[0], small.data_url());
+    assert_eq!(clips[0], small_url);
     let round = host.rounds().iter().find(|round| round.source == owner).unwrap();
     assert_eq!(round.evidence_us, Some(now));
     assert_eq!(round.evidence_deadline_us, Some(now + 100_000));

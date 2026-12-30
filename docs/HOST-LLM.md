@@ -120,6 +120,21 @@ p50/p95 TTFT=a/bms TTFA=c/dms response=e/fms scope=[provider/model/effort=…/fu
   - 支持：帧与视频编码帧作为 `input_image` 发送，视频块前加一条 `[host] video block N: k pre-rolled frame(s)` 说明；音频片段作为 `{"type":"input_audio","audio_url":…}` 发送。
   - 不支持：默认在该块位置写 `[host] block N: <modality> is not supported by route provider/model; omitted` 并记入 `round.assembled.degraded`（`Degradation::UnsupportedModality`）。块配置 `params.on_unsupported = "reject"` 时直接以 `AssemblyError::UnsupportedModality` 在发请求前拒绝。若整轮没有任何可用观察（仅剩不支持的内容），同样以 `UnsupportedModality` 失败，绝不把缺失内容当成功。
 
+### 要求当轮提供足够的媒体
+
+需要画面和声音共同决策时，在启用的 `image`、`video` 或 `audio` 块上设置 `params.min_media_items`。例如，以下两个输入块要求来自采集源 11 的至少两帧画面，以及本轮第 1 号块的至少一段声音。采集源和音频生产者需另行配置。
+
+```json
+[
+  {"kind":"video","source":"feed:11","params":{"min_media_items":2}},
+  {"kind":"audio","source":"program:17.cue","max_age_ms":160,"params":{"min_media_items":1}}
+]
+```
+
+该值为正的 32 位无符号整数。省略时保留原有降级行为。宿主在模型能力、有效期和预算处理后核对当轮实际保留的内容。重复引用一个采集源时，同一个帧槽只计一次。静止画面的两个独立采样仍算两帧。声音按块位置分别计数，每段音频计一项。历史、临时视图和缺失提示不能补足数量。
+
+最终检查发现不足时，宿主发出 `FrameMissing`，记录 `block`（从零开始）、`feed`、`required`、`available` 和缺口 `count`，然后中止该轮。不会请求模型。整轮无观察、权限不足、明确拒绝不支持的模态等情况仍可能在更早的检查中结束。此选项只约束输入数量。需要限制采样年龄时同时设置有效期，需要识别静音或配对音画时由输入生产者或专用程序检查。
+
 ### 预算
 
 采集源的 `capture.feeds[].detail` 随每张图像写入 Responses 的 `input_image.detail`，也保留在已提交的历史中。同一 URL 来自不同采集源时各自计费估算。采集预算、上下文估算与历史回放都使用该提示，旧历史缺少提示时按 high 保守估算。low 和 high 由供应商解释，宿主保留原始编码和坐标，不保证远端实际分辨率或计费。
