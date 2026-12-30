@@ -8,7 +8,7 @@ Run these commands from the repository root. Use a recent Rust toolchain, a C/C+
 | `cargo check --locked --manifest-path kernel/Cargo.toml --all-targets --all-features` | Compile all targets | Successful exit |
 | `npm test` | Library, contract, model rounds, streaming, input, transport, concurrent archive selection and checkpoint recovery | Each active suite passes |
 | `npm run test:infra` | Part of `npm test`. Runs the `composable_harness`, `evaluate_program_routes` and `compare_context_policies` example tests with the infrastructure suites | Check reaction remounts, program rollback and the actual model inputs after context edits |
-| `npm run test:resident` | Release host processes with local model and device fixtures | 11 process scenarios plus offline checks. Cases that launch a browser are marked ignored |
+| `npm run test:resident` | Release host processes with local model and device fixtures | 12 process scenarios plus offline checks. Cases that launch a browser are marked ignored |
 | `npm run test:ring2` | One streaming action on the local page in the selected browser | Check the `BROWSER` line for channel, product and version, then `panel_applied_before_completion=true` |
 | `npm run test:browser` | Ignored browser cases in the selected channel | Check pixel-only canvas changes, physical edge mapping and active vision |
 

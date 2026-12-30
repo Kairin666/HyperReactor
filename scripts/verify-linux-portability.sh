@@ -23,8 +23,9 @@
 # size, review it and update the expected count; never widen a timeout or weaken
 # an assertion to make the guard pass.
 #
-# The branch's evidence was gathered on WSL2 Ubuntu 22.04.5 (Node 22.23.1;
-# browser leg with Chrome for Testing 159.0.8154.112 at /usr/bin/chromium).
+# The branch's evidence was gathered on WSL2 Ubuntu 22.04.5 (Node v24.24.0 via
+# /opt/node24; system default v22.23.1; browser leg with Chrome for Testing
+# 159.0.8154.112 at /usr/bin/chromium).
 # This script is the handoff for a clean Debian run; read its SKIPPED lines.
 
 set -euo pipefail
