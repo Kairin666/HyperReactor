@@ -54,6 +54,7 @@ match q.kind() { VoiceKind::Query => {}, _ => unreachable!() }
 **结果与队列：**
 
 - `Accepted`：轮次已由 `Kernel::deliver_external_to` 针对唯一 voice owner 生成并通过 `dispatch_turn` 启动；`ack.round` 给出 RoundId。voice 预留槽满/RPM 满时返回 `Queued{reason:"voice_slots"|"voice_rpm"|..., queue_len}`。
+- 接收者自身的 `schedule.max_inflight` 已满时，即使还有全局语音槽，新的 Query 也会以 `inflight_cap` 排队。等待期间可以把片段更新到终稿，不重复计费。短暂暂停不会撤回已排队的输入。容量释放时重新核验，仍暂停则以 `owner_not_fireable` 拒绝。接收者换代或失去必要权限时停止等待。
 - 若上一 voice 轮次已离开流式阶段但仍在 `Draining`/`Committing`（例如等待设备回执或异步归档提交），下一个 pending Query 会等到该轮提交/结束后的下一步再启动（此时 ack 可为 `Queued{reason:"voice_commit_pending"}`），避免用陈旧分支基点启动后继轮次；这只是等待，不占新额度。
 - `max_pending` 只计算尚未被准入的 utterance。队列满后的新 utterance 返回 `Rejected("queue_full")`；重复 `utterance_id` 或 partial 修订不占新槽。
 - **排队期间换绑。** 宿主把已进入待发队列的转写绑定到当时接收 Trigger 的完整 `Handle`，包括代次。处理新 Query、修订或重试前，若语音通道已解绑或接收者改变，宿主为旧队列中的每条话语发出一次 `voice.rejected`，原因是 `voice_owner_changed`。事件不含转写正文。原有去重和终稿标记仍然有效，新接收者可以接收新话语。同一接收者的正常配置更新仍需通过派发时的权限检查。跨线程邮箱中尚未由宿主处理的输入在处理时确定接收者。

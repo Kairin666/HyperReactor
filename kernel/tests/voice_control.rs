@@ -518,6 +518,198 @@ fn voice_query_uses_reserved_voice_lane_and_sends_bounded_transcript_data_only()
     booted.host.shutdown();
 }
 
+// Match the composable harness: one long draft and a serial voice inbox.
+// The other voice tests allow four turns on the recipient itself.
+fn streaming_inbox(gate: &VoiceGate, voice_slots: u32) -> Booted {
+    let mut inbox = voice_trigger(json!({"rpm_class": "voice"}), ALL_RIGHTS, "reactor");
+    inbox["schedule"] = json!({});
+    inbox["context"] = json!({"follow": true});
+    inbox["output"] = json!({"free_text": true});
+    let mut b = boot_doc(doc(
+        Some(voice_on()),
+        admission(10, 20, voice_slots, voice_slots + 1),
+        vec![
+            trigger("draft", json!({"rpm_class": "shared"}), NORMAL_RIGHTS, "reactor"),
+            inbox,
+        ],
+    ));
+    let owner = b.handles[1];
+    assert_eq!(b.host.kernel().config(owner).unwrap().effective_max_inflight(), 1);
+    assert_eq!(b.host.deliver(Event::ExternalChannel { channel: "draft".into() }, NOW), 1);
+    let first = gate.query(1, 1, "first", None, NOW).unwrap();
+    assert_eq!(b.host.voice_indication(first, NOW).kind, VoiceAckKind::Accepted);
+    b.transport.send_event(1, TransportEvent::TextDelta("working".into()));
+    b.host.step(NOW + 1);
+    b
+}
+
+#[test]
+fn serial_inbox_queues_a_query_during_the_previous_reply() {
+    let gate = VoiceGate::local();
+    let mut b = streaming_inbox(&gate, 1);
+    let query = gate.query_final(2, 2, "second", None, NOW + 2).unwrap();
+    let ack = b.host.voice_indication(query, NOW + 2);
+    assert_eq!(ack.kind, VoiceAckKind::Queued, "{ack:?}");
+    assert_eq!(ack.reason.as_deref(), Some("inflight_cap"));
+    assert_eq!(ack.queue_len, 1);
+    assert_eq!(b.transport.len(), 2);
+
+    let charges = b.host.kernel().admission_charges();
+    for at in [NOW + 2, NOW + 2, NOW + 3] {
+        b.host.step(at);
+        assert_ne!(b.host.next_wake_us(), Some(at + 1));
+    }
+    assert_eq!(b.host.kernel().admission_charges(), charges);
+    assert_eq!(other_events(&b.host, "voice.queued").len(), 1);
+    b.transport.complete(1);
+    let mut now = NOW + 3;
+    pump_until(&mut b.host, &mut now, |_| b.transport.len() >= 3);
+    assert_eq!(b.transport.len(), 3);
+    assert_eq!(b.transport.payload(2)["voice_query"]["text"], "second");
+    assert!(!b.transport.is_cancelled(0));
+    b.host.shutdown();
+}
+
+#[test]
+fn serial_inbox_dispatches_only_the_final_revision_after_release() {
+    let gate = VoiceGate::local();
+    // Even a spare voice lane cannot override this recipient's own cap.
+    let mut b = streaming_inbox(&gate, 2);
+    let partial = gate.query(2, 2, "unfinished", None, NOW + 2).unwrap();
+    assert_eq!(b.host.voice_indication(partial, NOW + 2).kind, VoiceAckKind::Queued);
+    b.host.step(NOW + 3);
+    let revised = gate.query_final(3, 2, "revised", None, NOW + 4).unwrap();
+    let ack = b.host.voice_indication(revised, NOW + 4);
+    assert_eq!(ack.kind, VoiceAckKind::Finalized);
+    assert_eq!(ack.queue_len, 1);
+    assert_eq!(b.transport.len(), 2);
+    b.transport.complete(1);
+    let mut now = NOW + 5;
+    pump_until(&mut b.host, &mut now, |_| b.transport.len() >= 3);
+    let payload = b.transport.payload(2);
+    assert_eq!(payload["voice_query"]["seq"], 3);
+    assert_eq!(payload["voice_query"]["text"], "revised");
+    b.transport.complete(2);
+    pump_until(&mut b.host, &mut now, |h| h.llm_rounds().len() == 1);
+    assert_eq!(b.transport.len(), 3);
+    assert!(!b.transport.is_cancelled(0));
+    b.host.shutdown();
+}
+
+#[test]
+fn serial_inbox_redirect_withdraws_only_the_waiting_query() {
+    let gate = VoiceGate::local();
+    let mut b = streaming_inbox(&gate, 1);
+    let query = gate.query_final(2, 2, "withdrawn", None, NOW + 2).unwrap();
+    assert_eq!(b.host.voice_indication(query, NOW + 2).kind, VoiceAckKind::Queued);
+    let redirect = gate.redirect(3, 100, &[2], NOW + 3).unwrap();
+    assert_eq!(b.host.voice_indication(redirect, NOW + 3).superseded, vec![2]);
+    b.transport.complete(1);
+    let mut now = NOW + 4;
+    pump_until(&mut b.host, &mut now, |h| count_kind(h, &EventKind::RoundCommitted) == 1);
+    let fresh = gate.query_final(4, 3, "fresh", None, now).unwrap();
+    assert_eq!(b.host.voice_indication(fresh, now).kind, VoiceAckKind::Accepted);
+    assert_eq!(b.transport.len(), 3);
+    assert_eq!(b.transport.payload(2)["voice_query"]["text"], "fresh");
+    assert!(!b.transport.is_cancelled(0));
+    b.host.shutdown();
+}
+
+#[test]
+fn serial_inbox_unload_does_not_pass_a_waiting_query_to_the_next_generation() {
+    let gate = VoiceGate::local();
+    let mut b = streaming_inbox(&gate, 1);
+    let old = b.handles[1];
+    let config = b.host.kernel().config(old).unwrap().clone();
+    let rights = b.host.kernel().rights(old).unwrap();
+    let ring = b.host.kernel().ring(old).unwrap();
+    let query = gate.query_final(2, 2, "old transcript", None, NOW + 2).unwrap();
+    assert_eq!(b.host.voice_indication(query, NOW + 2).kind, VoiceAckKind::Queued);
+    assert!(b.host.kernel_mut().revoke(None, old, Rights::ALL, |_, _, _| true));
+    let mut now = NOW + 3;
+    pump_until(&mut b.host, &mut now, |h| {
+        h.kernel().voice_binding().is_none() && h.llm_rounds().len() == 1
+    });
+    let new = b.host.register(old.slot(), ring, rights, config, now).unwrap();
+    assert_ne!(new, old);
+    b.transport.complete(1);
+    let fresh = gate.query_final(3, 3, "new transcript", None, now).unwrap();
+    assert_eq!(b.host.voice_indication(fresh, now).kind, VoiceAckKind::Accepted);
+    assert_eq!(b.transport.len(), 3);
+    assert_eq!(b.transport.payload(2)["voice_query"]["text"], "new transcript");
+    let rejected = other_events(&b.host, "voice.rejected");
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].data["utterance_id"], 2);
+    assert_eq!(rejected[0].data["reason"], "voice_owner_changed");
+    assert!(!rejected[0].data.to_string().contains("old transcript"));
+    assert!(!b.transport.is_cancelled(0));
+    b.host.shutdown();
+}
+
+#[test]
+fn serial_inbox_rechecks_a_temporary_pause_when_capacity_returns() {
+    use hyperreactor_kernel::contract::ConfigVersion;
+
+    for resume in [true, false] {
+        let gate = VoiceGate::local();
+        let mut b = streaming_inbox(&gate, 2);
+        let owner = b.handles[1];
+        let query = gate.query_final(2, 2, "waiting", None, NOW + 2).unwrap();
+        assert_eq!(b.host.voice_indication(query, NOW + 2).kind, VoiceAckKind::Queued);
+        let mut config = (**b.host.kernel().config(owner).unwrap()).clone();
+        config.lifecycle.enabled = false;
+        b.host.kernel_mut().replace_config(
+            owner, Arc::new(config.clone()), ConfigVersion::new(2).unwrap(), NOW + 3,
+        ).unwrap();
+        b.host.step(NOW + 4);
+        assert!(other_events(&b.host, "voice.rejected").is_empty());
+        assert_ne!(b.host.next_wake_us(), Some(NOW + 5));
+        if resume {
+            config.lifecycle.enabled = true;
+            b.host.kernel_mut().replace_config(
+                owner, Arc::new(config), ConfigVersion::new(3).unwrap(), NOW + 5,
+            ).unwrap();
+        }
+        b.transport.complete(1);
+        let mut now = NOW + 6;
+        pump_until(&mut b.host, &mut now, |h| {
+            b.transport.len() >= 3 || !other_events(h, "voice.rejected").is_empty()
+        });
+        let rejected = other_events(&b.host, "voice.rejected");
+        if resume {
+            assert!(rejected.is_empty());
+            assert_eq!(b.transport.payload(2)["voice_query"]["text"], "waiting");
+        } else {
+            assert_eq!(b.transport.len(), 2);
+            assert_eq!(rejected.len(), 1);
+            assert_eq!(rejected[0].data["reason"], "owner_not_fireable");
+        }
+        assert!(!b.transport.is_cancelled(0));
+        b.host.shutdown();
+    }
+}
+
+#[test]
+fn serial_inbox_stops_waiting_when_the_recipient_loses_a_required_right() {
+    for (right, reason) in [(Rights::INFERENCE, "no_inference"), (Rights::COMMIT, "no_commit")] {
+        let gate = VoiceGate::local();
+        let mut b = streaming_inbox(&gate, 2);
+        let owner = b.handles[1];
+        let query = gate.query_final(2, 2, "private", None, NOW + 2).unwrap();
+        assert_eq!(b.host.voice_indication(query, NOW + 2).kind, VoiceAckKind::Queued);
+        assert!(b.host.kernel_mut().revoke(None, owner, right, |_, _, _| true));
+        b.host.step(NOW + 3);
+        b.host.step(NOW + 4);
+        let denied = other_events(&b.host, "voice.rejected");
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].data["reason"], reason);
+        assert_eq!(denied[0].data["utterance_id"], 2);
+        assert_eq!(b.transport.len(), 2);
+        assert!(!b.transport.is_cancelled(0));
+        b.host.shutdown();
+    }
+}
+
 #[test]
 fn voice_pending_queue_merges_partials_once_and_enforces_bounds_and_dedupe() {
     let mut booted = boot_doc(doc(
