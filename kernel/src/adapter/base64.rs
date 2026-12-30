@@ -47,31 +47,60 @@ fn encode_scalar(input: &[u8]) -> String {
     out
 }
 
+const DECODE_LUT: [i8; 256] = {
+    let mut lut = [-1i8; 256];
+    let mut b = b'A';
+    while b <= b'Z' {
+        lut[b as usize] = (b - b'A') as i8;
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'z' {
+        lut[b as usize] = (b - b'a' + 26) as i8;
+        b += 1;
+    }
+    let mut b = b'0';
+    while b <= b'9' {
+        lut[b as usize] = (b - b'0' + 52) as i8;
+        b += 1;
+    }
+    lut[b'+' as usize] = 62;
+    lut[b'/' as usize] = 63;
+    lut
+};
+
 /// Decodes padded or unpadded standard base64. Whitespace, URL-safe symbols
 /// and data after padding are rejected rather than skipped.
 pub fn decode(input: &str) -> Result<Vec<u8>, InvalidBase64> {
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(4) * 3);
+    let mut offset = 0usize;
+    while offset + 4 <= bytes.len() {
+        let v0 = DECODE_LUT[bytes[offset] as usize];
+        let v1 = DECODE_LUT[bytes[offset + 1] as usize];
+        let v2 = DECODE_LUT[bytes[offset + 2] as usize];
+        let v3 = DECODE_LUT[bytes[offset + 3] as usize];
+        if (v0 | v1 | v2 | v3) < 0 {
+            break;
+        }
+        let n = ((v0 as u32) << 18) | ((v1 as u32) << 12) | ((v2 as u32) << 6) | (v3 as u32);
+        out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]);
+        offset += 4;
+    }
     let mut accumulator: u32 = 0;
     let mut bits: u32 = 0;
     let mut padding = 0usize;
-    for (offset, &byte) in bytes.iter().enumerate() {
+    for (idx, &byte) in bytes[offset..].iter().enumerate() {
+        let pos = offset + idx;
         if byte == b'=' {
             padding += 1;
             continue;
         }
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err(InvalidBase64 { offset }),
-        };
-        if padding > 0 {
-            return Err(InvalidBase64 { offset });
+        let value = DECODE_LUT[byte as usize];
+        if value < 0 || padding > 0 {
+            return Err(InvalidBase64 { offset: pos });
         }
-        accumulator = (accumulator << 6) | u32::from(value);
+        accumulator = (accumulator << 6) | value as u32;
         bits += 6;
         if bits >= 8 {
             bits -= 8;

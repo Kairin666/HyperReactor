@@ -22,7 +22,7 @@ use crate::{
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fmt,
+    fmt::{self, Write as _},
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
         Arc, Condvar, Mutex, PoisonError,
@@ -786,17 +786,28 @@ fn denied(message: &str) -> bool {
 /// The whole text stays within `limits.max_bytes`: rows beyond `max_rows` are
 /// dropped, and the line that would cross the byte limit is cut at a character
 /// boundary.
+fn decimal_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
 fn render(rows: &[Vec<Value>], limits: TextLimits) -> (String, bool) {
     let total = rows.len();
-    let longest = format!("[sql] rows: {total} of {total} (truncated)\n");
-    let budget = limits.max_bytes.saturating_sub(longest.len());
+    let longest_len = "[sql] rows:  of  (truncated)\n".len() + decimal_len(total) * 2;
+    let budget = limits.max_bytes.saturating_sub(longest_len);
     let (body, shown, truncated) = render_bounded(rows, limits.max_rows, budget);
-    let header = if truncated {
-        format!("[sql] rows: {shown} of {total} (truncated)\n")
+    let mut out = String::with_capacity(longest_len + body.len());
+    if truncated {
+        let _ = writeln!(out, "[sql] rows: {shown} of {total} (truncated)");
     } else {
-        format!("[sql] rows: {total}\n")
-    };
-    (header + &body, truncated)
+        let _ = writeln!(out, "[sql] rows: {total}");
+    }
+    out.push_str(&body);
+    (out, truncated)
 }
 
 /// The rows as JSON lines, at most `max_rows` of them, within `budget` bytes
@@ -806,6 +817,7 @@ fn render(rows: &[Vec<Value>], limits: TextLimits) -> (String, bool) {
 /// written and not counted.
 fn render_bounded(rows: &[Vec<Value>], max_rows: usize, budget: usize) -> (String, usize, bool) {
     let mut body = String::new();
+    let mut line_buf = Vec::new();
     let mut shown = 0;
     let mut truncated = false;
     for row in rows {
@@ -813,7 +825,11 @@ fn render_bounded(rows: &[Vec<Value>], max_rows: usize, budget: usize) -> (Strin
             truncated = true;
             break;
         }
-        let line = serde_json::to_string(row).unwrap_or_else(|_| "[]".to_owned());
+        line_buf.clear();
+        let line = match serde_json::to_writer(&mut line_buf, row) {
+            Ok(()) => std::str::from_utf8(&line_buf).unwrap_or("[]"),
+            Err(_) => "[]",
+        };
         // One byte of what is left ends the line.
         let Some(room) = budget
             .checked_sub(body.len())
@@ -823,14 +839,14 @@ fn render_bounded(rows: &[Vec<Value>], max_rows: usize, budget: usize) -> (Strin
             break;
         };
         if line.len() <= room {
-            body.push_str(&line);
+            body.push_str(line);
             body.push('\n');
             shown += 1;
             continue;
         }
         truncated = true;
         if room > 0 {
-            body.push_str(&line[..floor_boundary(&line, room)]);
+            body.push_str(&line[..floor_boundary(line, room)]);
             body.push('\n');
             shown += 1;
         }
