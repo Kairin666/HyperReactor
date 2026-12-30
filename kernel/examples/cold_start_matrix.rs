@@ -1,11 +1,14 @@
 //! Reproducible cold-start and missed-deadline matrix on the real Host.
 //!
-//! The runner constructs a fresh Host per sample with an injected ManualClock,
-//! a RecordingDevice (optionally wrapped to delay capture delivery) and a
-//! ScriptedTransport. It never sleeps, opens a network socket, uses a browser
-//! or calls a real model. Host event times are virtual microseconds on the
-//! injected clock; wall_us is the runner's own Instant duration and is only a
-//! diagnostic, not an online latency claim. See docs/COLD-START-MATRIX.md.
+//! The runner constructs a fresh Host per sample with an injected ManualClock
+//! and a RecordingDevice (optionally wrapped to delay capture delivery).
+//! Model rounds use the real ScriptedTransport; the three view-publication
+//! cases configure no model transport. It never sleeps, opens a network socket,
+//! uses a browser or calls a real model. Host event times are virtual
+//! microseconds on the injected clock; wall_us is the runner's own Instant
+//! duration and is only a diagnostic, not an online latency claim. See
+//! docs/COLD-START-MATRIX.md. Rows are streamed to the JSONL output and the
+//! summary is aggregated incrementally under a hard per-case iteration cap.
 //!
 //! cargo run --locked --offline --all-features --manifest-path kernel/Cargo.toml \
 //!   --example cold_start_matrix -- --samples 200 --warmup 5 \
@@ -38,7 +41,10 @@ use hyperreactor_kernel::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -47,8 +53,13 @@ pub const ROW_SCHEMA: &str = "cold-start-matrix-row-v1";
 pub const SUMMARY_SCHEMA: &str = "cold-start-matrix-summary-v1";
 pub const DEFAULT_SAMPLES: usize = 200;
 pub const DEFAULT_WARMUP: usize = 5;
-pub const MAX_SAMPLES: usize = 1_000_000;
-pub const MAX_WARMUP: usize = 1_000_000;
+/// Hard per-case iteration cap. Every sample drives a fresh real Host (whose
+/// ephemeral archive and worker threads dominate the cost), so unbounded
+/// `--samples`/`--warmup` would turn into an hours-long run and a multi-GB
+/// JSONL file. 2000 iterations per case x 11 cases = 22000 rows (~20 MB of
+/// JSONL at the measured ~922 bytes/row).
+pub const MAX_ITERATIONS_PER_CASE: usize = 2_000;
+pub const MAX_TOTAL_ROWS: usize = MAX_ITERATIONS_PER_CASE * 11;
 pub const COLD_CLOCK_START_US: u64 = 6_000_000;
 
 const MAX_PUMP_STEPS: usize = 400_000;
@@ -242,12 +253,20 @@ pub struct Options {
 
 pub fn usage() -> &'static str {
     "cold_start_matrix [--samples N] [--warmup M] [--jsonl PATH] [--summary PATH]\n\
-     \x20 --samples N  measured warm samples per case, 1..=1000000 (default 200)\n\
-     \x20 --warmup M   cold pre-warmup iterations per case, 0..=1000000 (default 5)\n\
-     \x20 --jsonl PATH write raw JSONL rows to PATH\n\
+     \x20 --samples N  measured warm samples per case, 1..=2000 (default 200)\n\
+     \x20 --warmup M   cold pre-warmup iterations per case, 0..=2000 (default 5)\n\
+     \x20              --warmup + --samples must be <= 2000 per case\n\
+     \x20              hard cap: 11 cases x 2000 = 22000 rows (~20 MB JSONL)\n\
+     \x20 --jsonl PATH write raw JSONL rows to PATH (streamed)\n\
      \x20 --summary PATH write the summary JSON to PATH (default: stdout)\n\
-     Runs every case on a fresh real Host with ManualClock, RecordingDevice and\n\
-     ScriptedTransport. No sleep, browser, network or real model is used."
+     \x20 --jsonl and --summary must resolve to different paths; each output parent\n\
+     \x20 directory must exist and be writable, and the target must not be a\n\
+     \x20 directory. Outputs are written to sibling temp files and atomically renamed.\n\
+     \x20 Exits: 0 ok; 2 invalid arguments/output paths/limits before the matrix;\n\
+     \x20 1 expectation failure or runtime output failure.\n\
+     Runs every case on a fresh real Host with ManualClock and RecordingDevice;\n\
+     model cases use ScriptedTransport (publication cases configure no model\n\
+     transport). No sleep, browser, network or real model is used."
 }
 
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -268,14 +287,18 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 let text = take(arg)?;
                 let value: usize = text.parse().map_err(|_| "--samples must be an integer".to_owned())?;
                 if value == 0 { return Err("--samples must be at least 1".into()); }
-                if value > MAX_SAMPLES { return Err(format!("--samples exceeds {MAX_SAMPLES}")); }
+                if value > MAX_ITERATIONS_PER_CASE {
+                    return Err(format!("--samples {value} exceeds the hard limit of {MAX_ITERATIONS_PER_CASE} measured samples per case ({MAX_TOTAL_ROWS} total rows)"));
+                }
                 samples = Some(value);
             }
             "--warmup" => {
                 if warmup.is_some() { return Err("duplicate --warmup".into()); }
                 let text = take(arg)?;
                 let value: usize = text.parse().map_err(|_| "--warmup must be a non-negative integer".to_owned())?;
-                if value > MAX_WARMUP { return Err(format!("--warmup exceeds {MAX_WARMUP}")); }
+                if value > MAX_ITERATIONS_PER_CASE {
+                    return Err(format!("--warmup {value} exceeds the hard limit of {MAX_ITERATIONS_PER_CASE} cold iterations per case ({MAX_TOTAL_ROWS} total rows)"));
+                }
                 warmup = Some(value);
             }
             "--jsonl" => {
@@ -299,10 +322,192 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let total = warmup
         .checked_add(samples)
         .ok_or("warmup + samples overflows")?;
-    if total > MAX_SAMPLES.max(MAX_WARMUP) {
-        return Err("warmup + samples exceeds the supported iteration limit".into());
+    if total > MAX_ITERATIONS_PER_CASE {
+        return Err(format!(
+            "warmup + samples = {total} exceeds the per-case iteration limit of {MAX_ITERATIONS_PER_CASE} ({MAX_TOTAL_ROWS} total rows across 11 cases)"
+        ));
     }
     Ok(Options { samples, warmup, jsonl, summary })
+}
+
+// ---------------------------------------------------------------------------
+// Output path validation, preflight and atomic sibling-temp writes
+// ---------------------------------------------------------------------------
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Make an output path absolute and collapse `.`/`..` lexically. The target
+/// need not exist yet; parent existence is checked separately.
+pub fn normalize_output_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("output path must not be empty".into());
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("cannot resolve current directory for output path {}: {error}", path.display()))?
+            .join(path)
+    };
+    let mut prefix: Option<OsString> = None;
+    let mut rooted = false;
+    let mut stack: Vec<OsString> = Vec::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix_part) => prefix = Some(prefix_part.as_os_str().to_os_string()),
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop();
+            }
+            Component::Normal(part) => stack.push(part.to_os_string()),
+        }
+    }
+    if stack.is_empty() {
+        return Err(format!("output path {} does not name a file", path.display()));
+    }
+    if !rooted {
+        return Err(format!("output path {} cannot be normalized to an absolute path", path.display()));
+    }
+    let mut out = PathBuf::new();
+    if let Some(prefix) = prefix {
+        out.push(prefix);
+    }
+    out.push(std::path::MAIN_SEPARATOR.to_string());
+    for part in stack {
+        out.push(part);
+    }
+    Ok(out)
+}
+
+pub fn output_paths_equivalent(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn validate_output_target(label: &str, path: &Path) -> Result<PathBuf, String> {
+    if path.is_dir() {
+        return Err(format!("{label} output path {} is a directory", path.display()));
+    }
+    if path.file_name().is_none() {
+        return Err(format!("{label} output path {} does not name a file", path.display()));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{label} output path {} has no parent directory", path.display()))?;
+    if !parent.is_dir() {
+        return Err(format!("{label} output parent directory {} does not exist or is not a directory", parent.display()));
+    }
+    Ok(parent.to_path_buf())
+}
+
+/// One output reserved in its target's parent directory. The temp file is
+/// created during preflight (proving the parent is writable), data is written
+/// and synced there, and only then atomically renamed onto the target. Drop
+/// removes an uncommitted temp file, so failed writes leave no half file and
+/// do not disturb an existing target.
+#[derive(Debug)]
+pub struct PreparedOutput {
+    target: PathBuf,
+    temp: PathBuf,
+    committed: bool,
+}
+
+impl PreparedOutput {
+    fn prepare(label: &str, target: PathBuf) -> Result<Self, String> {
+        let parent = validate_output_target(label, &target)?;
+        for _ in 0..1000 {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temp = parent.join(format!(".hrt-cold-start-{}-{id}.tmp", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(file) => {
+                    drop(file);
+                    return Ok(Self { target, temp, committed: false });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "{label} output parent directory {} is not writable: cannot create a temporary file: {error}",
+                        parent.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "{label} output parent directory {} is not writable: cannot allocate a unique temporary file",
+            parent.display()
+        ))
+    }
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+    pub fn temp(&self) -> &Path {
+        &self.temp
+    }
+    pub fn open_temp(&self) -> Result<File, String> {
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&self.temp)
+            .map_err(|error| format!("cannot open temporary output {} for {}: {error}", self.temp.display(), self.target.display()))
+    }
+    pub fn write_temp(&self, bytes: &[u8]) -> Result<(), String> {
+        let mut file = self.open_temp()?;
+        file.write_all(bytes)
+            .map_err(|error| format!("cannot write {}: {error}", self.target.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot sync {}: {error}", self.target.display()))?;
+        Ok(())
+    }
+    pub fn commit(mut self) -> Result<(), String> {
+        fs::rename(&self.temp, &self.target)
+            .map_err(|error| format!("cannot atomically replace {}: {error}", self.target.display()))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PreparedOutput {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.temp);
+        }
+    }
+}
+
+/// Validate both output paths and reserve sibling temp files before any sample runs.
+pub fn prepare_outputs(options: &Options) -> Result<(Option<PreparedOutput>, Option<PreparedOutput>), String> {
+    let jsonl = options.jsonl.as_deref().map(normalize_output_path).transpose()?;
+    let summary = options.summary.as_deref().map(normalize_output_path).transpose()?;
+    if let (Some(a), Some(b)) = (&jsonl, &summary)
+        && output_paths_equivalent(a, b)
+    {
+        return Err(format!(
+            "--jsonl and --summary resolve to the same output path {}; choose two different files",
+            a.display()
+        ));
+    }
+    if let Some(path) = &jsonl {
+        validate_output_target("--jsonl", path)?;
+    }
+    if let Some(path) = &summary {
+        validate_output_target("--summary", path)?;
+    }
+    let jsonl = match jsonl {
+        Some(path) => Some(PreparedOutput::prepare("--jsonl", path)?),
+        None => None,
+    };
+    let summary = match summary {
+        Some(path) => Some(PreparedOutput::prepare("--summary", path)?),
+        None => None,
+    };
+    Ok((jsonl, summary))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -391,6 +596,8 @@ pub struct Summary {
     pub schema: String,
     pub samples: usize,
     pub warmup: usize,
+    pub max_iterations_per_case: usize,
+    pub max_total_rows: usize,
     pub total_rows: usize,
     pub wall_elapsed_us: u64,
     pub quantile_rule: String,
@@ -402,87 +609,165 @@ pub struct Summary {
     pub failure_reasons: Vec<String>,
 }
 
-fn class_summary(case: Case, class: Class, rows: &[Row]) -> ClassSummary {
-    let mut out = ClassSummary::default();
-    let mut wall = Vec::new();
-    let mut steps = Vec::new();
-    let mut frame_age = Vec::new();
-    let mut virtual_values = Vec::new();
-    let mut virtual_metric = None;
-    for row in rows.iter().filter(|row| row.case == case.id() && row.class == class) {
-        out.rows += 1;
-        if row.measured { out.measured_rows += 1; }
-        if row.completed { out.completed += 1; }
-        if row.aborted { out.aborted += 1; }
-        if row.failed { out.failed += 1; }
-        if row.rejected > 0 { out.rejected_runs += 1; }
-        out.rounds_started += row.rounds_started;
-        out.rounds_completed += row.rounds_completed;
-        out.rounds_aborted += row.rounds_aborted;
-        out.effect_rejected += row.effect_rejected;
-        out.frame_missing += row.frame_missing;
-        out.vision_rejected += row.vision_rejected;
-        out.candidate_rejected += row.candidate_rejected;
-        out.rejected_events += row.rejected;
-        *out.outcomes.entry(row.outcome.clone()).or_insert(0) += 1;
-        wall.push(row.wall_us);
-        steps.push(row.steps);
-        if let Some(age) = row.frame_age_us { frame_age.push(age); }
+#[derive(Debug, Default)]
+struct ClassAccumulator {
+    rows: usize,
+    measured_rows: usize,
+    completed: usize,
+    aborted: usize,
+    failed: usize,
+    rejected_runs: u64,
+    rounds_started: u64,
+    rounds_completed: u64,
+    rounds_aborted: u64,
+    effect_rejected: u64,
+    frame_missing: u64,
+    vision_rejected: u64,
+    candidate_rejected: u64,
+    rejected_events: u64,
+    outcomes: BTreeMap<String, usize>,
+    virtual_metric: Option<String>,
+    wall: Vec<u64>,
+    steps: Vec<u64>,
+    frame_age: Vec<u64>,
+    virtual_values: Vec<u64>,
+}
+
+impl ClassAccumulator {
+    fn add(&mut self, row: &Row) {
+        self.rows += 1;
+        if row.measured { self.measured_rows += 1; }
+        if row.completed { self.completed += 1; }
+        if row.aborted { self.aborted += 1; }
+        if row.failed { self.failed += 1; }
+        if row.rejected > 0 { self.rejected_runs += 1; }
+        self.rounds_started += row.rounds_started;
+        self.rounds_completed += row.rounds_completed;
+        self.rounds_aborted += row.rounds_aborted;
+        self.effect_rejected += row.effect_rejected;
+        self.frame_missing += row.frame_missing;
+        self.vision_rejected += row.vision_rejected;
+        self.candidate_rejected += row.candidate_rejected;
+        self.rejected_events += row.rejected;
+        *self.outcomes.entry(row.outcome.clone()).or_insert(0) += 1;
+        self.wall.push(row.wall_us);
+        self.steps.push(row.steps);
+        if let Some(age) = row.frame_age_us { self.frame_age.push(age); }
         if let Some(value) = row.virtual_us {
-            virtual_values.push(value);
-            virtual_metric.get_or_insert_with(|| row.virtual_metric.clone());
+            self.virtual_values.push(value);
+            self.virtual_metric.get_or_insert_with(|| row.virtual_metric.clone());
         }
     }
-    out.metrics.insert("wall_us".into(), quantiles(&wall, "microseconds on std::time::Instant", "rows in class"));
-    out.metrics.insert("steps".into(), quantiles(&steps, "host step calls (operation count)", "rows in class"));
-    out.metrics.insert("frame_age_us".into(), quantiles(&frame_age, "microseconds on host ManualClock", "rows in class with frame_age_us present"));
-    let metric_name = virtual_metric.as_deref().unwrap_or("none");
-    out.metrics.insert("virtual_us".into(), quantiles(&virtual_values, &format!("microseconds on host ManualClock ({metric_name})"), "rows in class with virtual_us present"));
-    out.virtual_metric = virtual_metric;
-    out
+
+    fn finish(self) -> ClassSummary {
+        let mut metrics = BTreeMap::new();
+        metrics.insert("wall_us".into(), quantiles(&self.wall, "microseconds on std::time::Instant", "rows in class"));
+        metrics.insert("steps".into(), quantiles(&self.steps, "host step calls (operation count)", "rows in class"));
+        metrics.insert("frame_age_us".into(), quantiles(&self.frame_age, "microseconds on host ManualClock", "rows in class with frame_age_us present"));
+        let metric_name = self.virtual_metric.as_deref().unwrap_or("none");
+        metrics.insert("virtual_us".into(), quantiles(&self.virtual_values, &format!("microseconds on host ManualClock ({metric_name})"), "rows in class with virtual_us present"));
+        ClassSummary {
+            rows: self.rows,
+            measured_rows: self.measured_rows,
+            completed: self.completed,
+            aborted: self.aborted,
+            failed: self.failed,
+            rejected_runs: self.rejected_runs,
+            rounds_started: self.rounds_started,
+            rounds_completed: self.rounds_completed,
+            rounds_aborted: self.rounds_aborted,
+            effect_rejected: self.effect_rejected,
+            frame_missing: self.frame_missing,
+            vision_rejected: self.vision_rejected,
+            candidate_rejected: self.candidate_rejected,
+            rejected_events: self.rejected_events,
+            outcomes: self.outcomes,
+            virtual_metric: self.virtual_metric,
+            metrics,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct CaseAccumulator {
+    cold: ClassAccumulator,
+    warm: ClassAccumulator,
+}
+
+/// Incremental summary aggregation. Rows are never retained: each class keeps
+/// only small count maps and the per-metric u64 vectors needed for quantiles.
+pub struct Aggregator {
+    cases: Vec<CaseAccumulator>,
+}
+
+impl Aggregator {
+    pub fn new() -> Self {
+        Self { cases: Case::ALL.iter().map(|_| CaseAccumulator::default()).collect() }
+    }
+
+    pub fn add(&mut self, row: &Row) {
+        if let Some(index) = Case::ALL.iter().position(|case| case.id() == row.case) {
+            match row.class {
+                Class::Cold => self.cases[index].cold.add(row),
+                Class::Warm => self.cases[index].warm.add(row),
+            }
+        }
+    }
+
+    pub fn finish(self, samples: usize, warmup: usize, wall_elapsed_us: u64) -> Summary {
+        let mut cases = Vec::with_capacity(Case::ALL.len());
+        let mut totals = Totals::default();
+        let mut failed = false;
+        let mut failure_reasons = Vec::new();
+        for (case, accumulator) in Case::ALL.into_iter().zip(self.cases.into_iter()) {
+            let cold = accumulator.cold.finish();
+            let warm = accumulator.warm.finish();
+            totals.rows += cold.rows + warm.rows;
+            totals.cold_rows += cold.rows;
+            totals.warm_rows += warm.rows;
+            totals.failed += cold.failed + warm.failed;
+            totals.completed += cold.completed + warm.completed;
+            totals.aborted += cold.aborted + warm.aborted;
+            totals.rejected_runs += cold.rejected_runs + warm.rejected_runs;
+            totals.rejected_events += cold.rejected_events + warm.rejected_events;
+            if cold.failed + warm.failed > 0 {
+                failed = true;
+                failure_reasons.push(format!("{}: failed={}", case.id(), cold.failed + warm.failed));
+            }
+            cases.push(CaseSummary { case: case.id().to_owned(), axis: case.axis().to_owned(), cold, warm });
+        }
+        Summary {
+            schema: SUMMARY_SCHEMA.to_owned(),
+            samples,
+            warmup,
+            max_iterations_per_case: MAX_ITERATIONS_PER_CASE,
+            max_total_rows: MAX_TOTAL_ROWS,
+            total_rows: totals.rows,
+            wall_elapsed_us,
+            quantile_rule: "nearest-rank: sorted[ceil(p*n)-1], p50=50/100, p95=95/100, p99=99/100, p99.9=999/1000; n is the metric's explicit denominator; failed rows stay in denominators, no filtering or winsorizing".to_owned(),
+            clock_source: "host::ManualClock (virtual microseconds); wall_us uses std::time::Instant and is a diagnostic only".to_owned(),
+            notes: vec![
+                "Every sample constructs a fresh Host, ManualClock and RecordingDevice; model rounds use the real ScriptedTransport, while the three view-publication cases configure no model transport. There is no browser, network, provider or sleep.".to_owned(),
+                "cold = the first --warmup iterations of each case in this process (reported separately, not silently dropped); warm = the --samples measured iterations after warmup. Both classes replay the full fresh-Host cold-start scenario.".to_owned(),
+                "Rows are streamed one at a time to the JSONL temp file and dropped; the summary aggregates incrementally and keeps only small per-class metric vectors. Hard limits: warmup+samples <= 2000 per case, 11 cases <= 22000 rows (~20 MB raw JSONL at the measured ~922 bytes/row).".to_owned(),
+                "This matrix is a deterministic single-step/controllable-clock diagnostic. Host-clock quantiles are fixed boundaries, steps are operation counts and wall_us is offline harness timing, not an online performance promise.".to_owned(),
+            ],
+            cases,
+            totals,
+            failed,
+            failure_reasons,
+        }
+    }
 }
 
 pub fn summarize(rows: &[Row], samples: usize, warmup: usize) -> Summary {
-    let mut cases = Vec::new();
-    let mut totals = Totals::default();
-    let mut failed = false;
-    let mut failure_reasons = Vec::new();
-    for case in Case::ALL {
-        let cold = class_summary(case, Class::Cold, rows);
-        let warm = class_summary(case, Class::Warm, rows);
-        totals.rows += cold.rows + warm.rows;
-        totals.cold_rows += cold.rows;
-        totals.warm_rows += warm.rows;
-        totals.failed += cold.failed + warm.failed;
-        totals.completed += cold.completed + warm.completed;
-        totals.aborted += cold.aborted + warm.aborted;
-        totals.rejected_runs += cold.rejected_runs + warm.rejected_runs;
-        totals.rejected_events += cold.rejected_events + warm.rejected_events;
-        if cold.failed + warm.failed > 0 {
-            failed = true;
-            failure_reasons.push(format!("{}: failed={}", case.id(), cold.failed + warm.failed));
-        }
-        cases.push(CaseSummary { case: case.id().to_owned(), axis: case.axis().to_owned(), cold, warm });
+    let mut aggregator = Aggregator::new();
+    let mut wall_elapsed_us = 0u64;
+    for row in rows {
+        wall_elapsed_us = wall_elapsed_us.saturating_add(row.wall_us);
+        aggregator.add(row);
     }
-    let wall_elapsed_us = rows.iter().map(|row| row.wall_us).sum();
-    Summary {
-        schema: SUMMARY_SCHEMA.to_owned(),
-        samples,
-        warmup,
-        total_rows: rows.len(),
-        wall_elapsed_us,
-        quantile_rule: "nearest-rank: sorted[ceil(p*n)-1], p50=50/100, p95=95/100, p99=99/100, p99.9=999/1000; n is the metric's explicit denominator; failed rows stay in denominators, no filtering or winsorizing".to_owned(),
-        clock_source: "host::ManualClock (virtual microseconds); wall_us uses std::time::Instant and is a diagnostic only".to_owned(),
-        notes: vec![
-            "Every sample constructs a fresh Host, ManualClock, RecordingDevice and ScriptedTransport; there is no browser, network, provider or sleep.".to_owned(),
-            "cold = the first --warmup iterations of each case in this process (reported separately, not silently dropped); warm = the --samples measured iterations after warmup. Both classes replay the full fresh-Host cold-start scenario.".to_owned(),
-            "This matrix is a deterministic single-step/controllable-clock diagnostic. Host-clock quantiles are fixed boundaries, steps are operation counts and wall_us is offline harness timing, not an online performance promise.".to_owned(),
-        ],
-        cases,
-        totals,
-        failed,
-        failure_reasons,
-    }
+    aggregator.finish(samples, warmup, wall_elapsed_us)
 }
 
 fn events(host: &Host) -> Vec<ObsEvent> {
@@ -1580,64 +1865,100 @@ pub fn run_case(case: Case, class: Class, iteration: u64, run: u64) -> Row {
 }
 
 
-pub fn run_matrix(options: &Options) -> (Vec<Row>, Summary) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliError {
+    pub code: i32,
+    pub message: String,
+}
+
+fn runtime_error(message: String) -> CliError {
+    CliError { code: 1, message }
+}
+
+/// Run the CLI: validate arguments and preflight outputs (exit 2 on failure),
+/// stream rows to the JSONL temp file while aggregating the summary, write the
+/// summary temp file, and atomically rename both outputs. Row-expectation or
+/// runtime output failures return exit code 1; existing targets and temp-file
+/// cleanup are preserved by `PreparedOutput`.
+pub fn run_cli(args: &[String]) -> Result<(), CliError> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{}", usage());
+        return Ok(());
+    }
+    let options = parse_args(args).map_err(|message| CliError { code: 2, message })?;
+    let (mut jsonl, mut summary) = prepare_outputs(&options).map_err(|message| CliError { code: 2, message })?;
     let total_wall = Instant::now();
-    let mut rows = Vec::new();
+    let mut aggregator = Aggregator::new();
+    let mut jsonl_writer: Option<BufWriter<File>> = match jsonl.as_ref() {
+        Some(output) => Some(BufWriter::new(output.open_temp().map_err(runtime_error)?)),
+        None => None,
+    };
+    let total_iterations = options.warmup + options.samples;
     for case in Case::ALL {
-        let total = options.warmup + options.samples;
-        for iteration in 0..total {
+        for iteration in 0..total_iterations {
             let (class, run) = if iteration < options.warmup {
                 (Class::Cold, iteration)
             } else {
                 (Class::Warm, iteration - options.warmup)
             };
-            rows.push(run_case(case, class, iteration as u64, run as u64));
+            let row = run_case(case, class, iteration as u64, run as u64);
+            aggregator.add(&row);
+            if let Some(writer) = jsonl_writer.as_mut() {
+                serde_json::to_writer(&mut *writer, &row)
+                    .map_err(|error| runtime_error(format!("cannot serialize JSONL row: {error}")))?;
+                writer
+                    .write_all(b"\n")
+                    .map_err(|error| runtime_error(format!("cannot write JSONL output: {error}")))?;
+            }
         }
     }
-    let mut summary = summarize(&rows, options.samples, options.warmup);
-    summary.wall_elapsed_us = total_wall.elapsed().as_micros().min(u64::MAX as u128) as u64;
-    (rows, summary)
+    if let Some(mut writer) = jsonl_writer {
+        writer
+            .flush()
+            .map_err(|error| runtime_error(format!("cannot flush JSONL output: {error}")))?;
+        let file = writer
+            .into_inner()
+            .map_err(|error| runtime_error(format!("cannot flush JSONL output: {}", error.error())))?;
+        file.sync_all()
+            .map_err(|error| runtime_error(format!("cannot sync JSONL output: {error}")))?;
+    }
+    let summary_json = aggregator.finish(
+        options.samples,
+        options.warmup,
+        total_wall.elapsed().as_micros().min(u64::MAX as u128) as u64,
+    );
+    let summary_text = serde_json::to_string_pretty(&summary_json)
+        .map_err(|error| runtime_error(format!("cannot serialize summary: {error}")))?;
+    let summary_bytes = format!("{summary_text}\n");
+    if let Some(output) = summary.as_ref() {
+        output.write_temp(summary_bytes.as_bytes()).map_err(runtime_error)?;
+    }
+    if let Some(output) = jsonl.take() {
+        output.commit().map_err(runtime_error)?;
+    }
+    if let Some(output) = summary.take() {
+        output.commit().map_err(runtime_error)?;
+    }
+    if options.summary.is_none() {
+        print!("{summary_bytes}");
+    }
+    if summary_json.failed {
+        return Err(CliError {
+            code: 1,
+            message: format!("matrix expectations failed: {:?}", summary_json.failure_reasons),
+        });
+    }
+    Ok(())
 }
 
 #[allow(dead_code)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("{}", usage());
-        return;
-    }
-    let options = match parse_args(&args) {
-        Ok(options) => options,
-        Err(error) => {
-            eprintln!("cold_start_matrix: {error}");
+    if let Err(error) = run_cli(&args) {
+        eprintln!("cold_start_matrix: {}", error.message);
+        if error.code == 2 {
             eprintln!("{}", usage());
-            std::process::exit(2);
         }
-    };
-    let (rows, summary) = run_matrix(&options);
-    if let Some(path) = &options.jsonl {
-        let mut text = String::new();
-        for row in &rows {
-            text.push_str(&serde_json::to_string(row).expect("row serializes"));
-            text.push('\n');
-        }
-        if let Err(error) = std::fs::write(path, text) {
-            eprintln!("cold_start_matrix: cannot write jsonl {}: {error}", path.display());
-            std::process::exit(1);
-        }
-    }
-    let summary_text = serde_json::to_string_pretty(&summary).expect("summary serializes");
-    match &options.summary {
-        Some(path) => {
-            if let Err(error) = std::fs::write(path, format!("{summary_text}\n")) {
-                eprintln!("cold_start_matrix: cannot write summary {}: {error}", path.display());
-                std::process::exit(1);
-            }
-        }
-        None => println!("{summary_text}"),
-    }
-    if summary.failed {
-        eprintln!("cold_start_matrix: failures: {:?}", summary.failure_reasons);
-        std::process::exit(1);
+        std::process::exit(error.code);
     }
 }

@@ -2,12 +2,12 @@
 
 [基准文档](../COLD-START-MATRIX.md) · [测试入口](../TESTING.md#cold-start-matrix) · [路线图](../../ROADMAP.md#portability-and-performance) · [贡献者入门](../../CONTRIBUTING.md#starter-tasks)
 
-本次为 ROADMAP “Characterize cold start” 和贡献者 starter task 增加一个可离线实跑的统一矩阵。基线为 `24e3dfe`，分支 `bench/cold-start-matrix-20261230`，只新增四个文件，不修改既有测试、生产源码、Cargo 配置或任何开放 PR 文件。
+本次为 ROADMAP “Characterize cold start” 和贡献者 starter task 增加一个可离线实跑的统一矩阵。复核修复后分支基于 `08b34f8`（rebase 后父提交），分支 `bench/cold-start-matrix-20261230`，只新增四个文件，不修改既有测试、生产源码、Cargo 配置或任何开放 PR 文件。
 
 ## 交付内容
 
-- [`kernel/examples/cold_start_matrix.rs`](../../kernel/examples/cold_start_matrix.rs)：11 个工况的统一运行器。每个样本新建真实 `Host`，注入 `ManualClock`，使用 `RecordingDevice`（薄包装只用于脚本化采集时间/暂存回执）与真实 `ScriptedTransport`；通过 `Host::step`、`Host::deliver`、`Host::poll_device`、`Host::next_wake_us` 驱动。参数为 `--samples N --warmup M --jsonl PATH --summary PATH`，拒绝 0、非法值、溢出、重复/未知参数。输出行 schema `cold-start-matrix-row-v1`，汇总 schema `cold-start-matrix-summary-v1`，分位为最近秩并记录每个指标的 `n` 与 `unit/denominator`。
-- [`kernel/tests/cold_start_matrix.rs`](../../kernel/tests/cold_start_matrix.rs)：独立集成测试，直接断言 11 个工况的真实结果与边界，并回归参数解析（0/负数/溢出/重复/缺失）、最近秩分位（含 P99.9 与空集）以及行/汇总 JSON schema。
+- [`kernel/examples/cold_start_matrix.rs`](../../kernel/examples/cold_start_matrix.rs)：11 个工况的统一运行器。每个样本新建真实 `Host`，注入 `ManualClock`，使用 `RecordingDevice`（薄包装只用于脚本化采集时间/暂存回执）；模型轮使用真实 `ScriptedTransport`，三个视图发布工况不配置 model transport。通过 `Host::step`、`Host::deliver`、`Host::poll_device`、`Host::next_wake_us` 驱动。参数为 `--samples N --warmup M --jsonl PATH --summary PATH`：每工况硬上限 2000 次（11 工况最多 22000 行，约 20.3 MB JSONL），拒绝 0、非法值、溢出、重复/未知参数；启动矩阵前规范化并预检两个输出路径，同路径冲突/父目录不存在/目标为目录/不可写返回 exit 2 且不运行；行以 `BufWriter` 流式写入唯一 sibling 临时文件并逐行丢弃，汇总增量聚合（仅保留各类指标 u64 向量），两个临时文件 flush+sync 后原子 rename，失败清理临时文件并保留既有目标。输出行 schema `cold-start-matrix-row-v1`，汇总 schema `cold-start-matrix-summary-v1`，分位为最近秩并记录每个指标的 `n` 与 `unit/denominator`。退出码：0 成功；2 参数/输出路径/上限预检失败；1 行断言失败或运行时写出失败。
+- [`kernel/tests/cold_start_matrix.rs`](../../kernel/tests/cold_start_matrix.rs)：11 项独立集成测试，直接断言 11 个工况的真实结果与边界，并回归参数解析（0/负数/溢出/重复/缺失）、上限边界（恰好 2000 接受、2001 或 total>2000 拒绝且不跑矩阵）、最近秩分位（含 P99.9 与空集）、行/汇总 JSON schema，以及输出路径规范化冲突、缺失父目录、目标为目录、已有目标在预检失败时保留、原子替换成功、rename 失败清理临时文件、CLI 小跑无临时残留。
 - [`docs/COLD-START-MATRIX.md`](../COLD-START-MATRIX.md)：命令、工况表、字段表、时钟源/负载/样本量、冷/热分位与失败数、测试诊断性质与未覆盖项。
 - 本 checkpoint：实现、反例/边界与证据。
 
@@ -39,19 +39,23 @@
 
 ## 实跑证据
 
-环境：Windows，`rustc 1.99.0` / `cargo 1.99.0`，worktree `public-cold-start`，`CARGO_TARGET_DIR` 指向 worktree 外专用构建目录，全部使用 `--locked --offline --all-features`。原始 JSONL/汇总只保存在本地构建目录，不纳入仓库。
+环境：Windows，`rustc 1.99.0` / `cargo 1.99.0`，worktree `public-cold-start`，`CARGO_TARGET_DIR` 指向 worktree 外专用构建目录，命令使用 `--locked --offline`。原始 JSONL/汇总只保存在本地构建目录，不纳入仓库。
 
-1. `cargo test --locked --offline --all-features --manifest-path kernel/Cargo.toml --test cold_start_matrix`：`5 passed; 0 failed; 0 ignored`，耗时约 2.18 s。
-2. `cargo run --locked --offline --all-features --manifest-path kernel/Cargo.toml --example cold_start_matrix -- --samples 200 --warmup 5 --jsonl ... --summary ...`：退出码 0；`rows=2255`（cold 55 / warm 2200），`failed=0`，`wall_elapsed_us=178238251`（178.5 s，外部秒表 178472 ms）；`completed=1435, aborted=615, rejected_runs=1435, rejected_events=3280`。逐工况计数、冷/热 P50/P95/P99/P99.9/max 与失败数见 [COLD-START-MATRIX.md](../COLD-START-MATRIX.md#recorded-200-sample-run)。
-3. `cargo check --locked --offline --all-features --all-targets --manifest-path kernel/Cargo.toml`：退出码 0（34.02 s）。
-4. `cargo check --locked --offline -p hyperreactor-kernel --no-default-features --manifest-path kernel/Cargo.toml`：退出码 0（13.89 s）。
-5. `git diff --check`（含四个新增文件）：退出码 0，无空白/冲突标记问题。
+1. `cargo test --locked --offline --all-features --manifest-path kernel/Cargo.toml --test cold_start_matrix`：`11 passed; 0 failed; 0 ignored`，1.75 s。
+2. `cargo test --locked --offline --no-default-features --manifest-path kernel/Cargo.toml --test cold_start_matrix`：`11 passed; 0 failed; 0 ignored`，2.16 s。
+3. `cargo run --locked --offline --all-features --manifest-path kernel/Cargo.toml --example cold_start_matrix -- --samples 10 --warmup 2 --jsonl ... --summary ...`：退出码 0，`rows=132`，`samples=10, warmup=2, failed=false, max_iterations_per_case=2000, max_total_rows=22000`，耗时 13.1 s。
+4. 实际 CLI 预检（直接运行同一示例二进制）：`--jsonl X --summary ./X` 同路径冲突 → exit 2 且 X 未创建；父目录不存在 → exit 2 且目录未创建；`--summary` 指向已有目录 → exit 2；`--samples 1000000 --warmup 0` 与 `--samples 2000 --warmup 1` → exit 2（上限拒绝）；均无 `.hrt-cold-start-*` 临时文件残留。
+5. 200 样本复核（修复后重跑）：退出码 0；`rows=2255`（cold 55 / warm 2200），`failed=0`，`wall_elapsed_us=163664551`（163.7 s，外部秒表 163887 ms）；`completed=1435, aborted=615, rejected_runs=1435, rejected_events=3280`，与修复前 200 样本的计数、outcome、Host 时钟指标逐项一致（仅 wall/steps 分位随机器与线程调度变化）。逐工况计数、冷/热 P50/P95/P99/P99.9/max 与失败数见 [COLD-START-MATRIX.md](../COLD-START-MATRIX.md#recorded-200-sample-run)。
+6. `cargo check --locked --offline --all-features --all-targets --manifest-path kernel/Cargo.toml`：退出码 0。
+7. `cargo check --locked --offline -p hyperreactor-kernel --no-default-features --manifest-path kernel/Cargo.toml`：退出码 0。
+8. `git diff --check`（含四个文件）：退出码 0，无空白/冲突标记问题。
 
 ## 未运行 / 未覆盖与残余风险
 
-- 未运行每工况 10,000 样本：200 样本/工况的实跑已用约 178.5 s（平均约 79 ms/行，含每样本新建真实 Host、临时 SQLite 归档、设备泵与编码线程的启停）；11 工况 × 10,000 测量行约需 2.4 小时，不满足轻量前提，故未执行，也不给出在线 P99 结论。
+- 每工况 10,000 样本被硬上限拒绝（每工况最多 2000 次迭代，11 工况最多 22000 行 ≈20.3 MB JSONL；按实测约 73–79 ms/行，200 样本运行需 163.7–178.5 s）。未执行上限规模的 22000 行（约 27–29 分钟）或更大运行；不给出在线 P99 结论。
 - 未覆盖真实浏览器/Chrome 启动、真实网络和 Provider TTFT、真实模型账号、真实桌面输入、OS 进程启动、持久归档恢复、轻重混跑持续负载、长稳/内存/CPU、请求组装吞吐。这些在基准文档中逐项列出。
 - `wall_us` 为墙钟诊断值，受机器负载与每样本临时归档/线程启停影响，偶有毫秒级离群；`steps` 是含同刻重试的操作计数，因真实工作线程调度会变化；Host 时钟量（`virtual_us`、`frame_age_us`）是固定边界常量，不是延迟分布。
+- 输出采用 sibling 临时文件 + rename：写/同步/rename 失败时清理临时文件并保留既有目标；若 JSONL 已 rename 成功而 summary rename 失败，两者并非跨文件事务（两个目标各自原子），已有目标在该次失败写入中不被破坏。参数与路径预检均在矩阵运行前执行。
 - 测试通过 `#[path = "../examples/cold_start_matrix.rs"]` 复用示例模块，因此示例中的工况断言与集成测试共享实现；独立测试另行断言每个工况的具体事件值/原因，防止只依赖 `failed` 字段。Linux/macOS 未在本机实跑，跨平台只依赖 Rust/Windows 兼容 API；Windows 上 `cargo check` 只有仓库原有告警，无新增编译告警。
 
 ## 受益者与不变语义

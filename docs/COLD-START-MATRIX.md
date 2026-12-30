@@ -18,11 +18,17 @@ cargo check --locked --offline -p hyperreactor-kernel --no-default-features --ma
 git diff --check
 ```
 
-`--jsonl PATH` writes one JSON object per sample; `--summary PATH` writes the summary JSON. With no output flags the summary is printed to stdout. `--samples` is the measured warm count per case (default 200, must be 1..=1000000); `--warmup` is the pre-warmup cold count per case (default 5, 0..=1000000). `--samples 0`, negative/non-integer values, overflow, duplicate flags, unknown flags, missing values and `warmup + samples > 1000000` are rejected with a non-zero exit. Use `--help` for usage. Raw rows and summaries are local run artifacts and are not committed; the tables below are copied from the recorded 200-sample run.
+`--jsonl PATH` writes one JSON object per sample, streamed as each sample finishes; `--summary PATH` writes the summary JSON. With no `--summary` the summary is printed to stdout. `--samples` is the measured warm count per case (default 200, must be 1..=2000); `--warmup` is the pre-warmup cold count per case (default 5, 0..=2000); `warmup + samples` must be at most 2000 per case. `--samples 0`, negative/non-integer values, overflow, duplicate flags, unknown flags, missing values and over-limit requests are rejected with exit code 2 before any sample runs. Use `--help` for usage. Raw rows and summaries are local run artifacts and are not committed; the tables below are copied from the recorded 200-sample run.
+
+## Output handling, resource bounds and exit codes
+
+Before any sample runs, both output paths are made absolute and lexically normalized (`.`, `..` collapsed), and compared case-insensitively on Windows; `--jsonl` and `--summary` resolving to the same target is rejected with exit code 2 and no output is touched. Each output's parent directory must already exist and be a directory, the target must not be a directory, and a unique sibling temp file (`.hrt-cold-start-<pid>-<n>.tmp`) is created in that parent as a writability preflight. Rows are written one at a time through a `BufWriter` to the JSONL temp file and dropped; the summary is aggregated incrementally (only small per-class count maps and metric-value vectors are kept) and then written to its temp file. Both temp files are flushed and `sync_all`ed before `rename` atomically replaces the targets. If preflight, write, sync or rename fails, the temp file is removed, an existing target is left untouched by that failed write, and no half-written target is left behind.
+
+Exit codes are explicit: `0` success; `2` invalid arguments, output path/conflict/preflight failure, or a request above the hard iteration cap (all before the matrix runs); `1` a row expectation failure or a runtime output write/sync/rename failure. The hard cap is 2000 iterations per case: 11 cases × 2000 = 22,000 rows maximum, about 20.3 MB of raw JSONL at the measured ~922 bytes/row, plus roughly 45 KB of summary; the streaming aggregator retains only the four per-class `u64` metric vectors (under ~1 MB at the cap). At the measured ~73–79 ms/row across the two 200-sample runs, a cap-sized run would still take roughly 27–29 minutes, so 10,000 samples per case (110,000 rows, far above the cap) is rejected rather than attempted.
 
 ## What runs
 
-Every row constructs a fresh real `Host` with a `ManualClock`, a `RecordingDevice` (wrapped only to script capture timestamps or hold released replies) and a `ScriptedTransport`. No browser, network, provider account, real model or real input is used. The runner itself calls no sleep; it drives `Host::step`, `Host::poll_device` at the same instant to drain synchronous device replies, and `thread::yield_now()` where real transport/encoder threads must finish. For the final-dispatch cases a thin `GatedTransport` wraps the real `ScriptedTransport`: it holds the scripted events until the chosen action instant so the freshness gate is tested at that virtual instant rather than racing the transport thread. The Host's own bounded readiness waits are unchanged.
+Every row constructs a fresh real `Host` with a `ManualClock` and a `RecordingDevice` (wrapped only to script capture timestamps or hold released replies). Model rounds use the real `ScriptedTransport`; the three view-publication cases configure no model transport (`deps.model` is left unset), so they exercise only the device/vision path. No browser, network, provider account, real model or real input is used. The runner itself calls no sleep; it drives `Host::step`, `Host::poll_device` at the same instant to drain synchronous device replies, and `thread::yield_now()` where real transport/encoder threads must finish. For the final-dispatch cases a thin `GatedTransport` wraps the real `ScriptedTransport`: it holds the scripted events until the chosen action instant so the freshness gate is tested at that virtual instant rather than racing the transport thread. The Host's own bounded readiness waits are unchanged.
 
 The matrix covers six axes and eleven explicit cases:
 
@@ -77,7 +83,7 @@ Each JSONL row has schema `cold-start-matrix-row-v1` and these fields:
 
 ## Summary schema and quantiles
 
-The summary JSON schema is `cold-start-matrix-summary-v1`. It contains top-level `samples`, `warmup`, `total_rows`, `wall_elapsed_us`, `quantile_rule`, `clock_source`, `notes`, per-case `cold`/`warm` blocks, `totals`, `failed` and `failure_reasons`. Each class block has `rows`, `measured_rows`, `completed`, `aborted`, `failed`, `rejected_runs`, `rounds_started/completed/aborted`, rejection breakdowns, `outcomes` and `metrics` keyed by `wall_us`, `steps`, `frame_age_us` and `virtual_us`. Every metric carries its `n`, `unit`, `denominator`, `min`, `p50`, `p95`, `p99`, `p99_9` and `max`.
+The summary JSON schema is `cold-start-matrix-summary-v1`. It contains top-level `samples`, `warmup`, `max_iterations_per_case`, `max_total_rows`, `total_rows`, `wall_elapsed_us`, `quantile_rule`, `clock_source`, `notes`, per-case `cold`/`warm` blocks, `totals`, `failed` and `failure_reasons`. Each class block has `rows`, `measured_rows`, `completed`, `aborted`, `failed`, `rejected_runs`, `rounds_started/completed/aborted`, rejection breakdowns, `outcomes` and `metrics` keyed by `wall_us`, `steps`, `frame_age_us` and `virtual_us`. Every metric carries its `n`, `unit`, `denominator`, `min`, `p50`, `p95`, `p99`, `p99_9` and `max`.
 
 Quantiles are nearest rank without filtering or winsorizing: `sorted[ceil(numerator * n / denominator) - 1]`, with `p50 = 50/100`, `p95 = 95/100`, `p99 = 99/100`, `p99.9 = 999/1000`. Each metric's `n` is its actual contributing-row denominator: all rows in the class for `wall_us` and `steps`; rows with a present value for `frame_age_us` and `virtual_us`. Failed rows stay in denominators. With `n=5` cold rows, `ceil(0.95*5)=5`, so P95, P99, P99.9 and max coincide by the nearest-rank rule; this is not missing data.
 
@@ -85,7 +91,7 @@ Quantiles are nearest rank without filtering or winsorizing: `sorted[ceil(numera
 
 Environment: Windows, Rust `rustc 1.99.0` / `cargo 1.99.0`, `--locked --offline --all-features`, branch `bench/cold-start-matrix-20261230`. Command: `cargo run --locked --offline --all-features --manifest-path kernel/Cargo.toml --example cold_start_matrix -- --samples 200 --warmup 5 --jsonl ... --summary ...`.
 
-Run totals: `samples=200`, `warmup=5`, `total_rows=2255` (`cold_rows=55`, `warm_rows=2200`), `failed=0`, summary `wall_elapsed_us=178238251` (178.5 s; external stopwatch 178472 ms). Row-level totals: `completed=1435`, `aborted=615`, `rejected_runs=1435`, `rejected_events=3280`. A row can count as both completed and aborted for `capture_started_after_deadline`/`late_capture_no_recapture_stopped` because the due round aborts while the late-capture block is still prepared with its `LateCapture` missing entry; the counts are not a partition of rows.
+Run totals (post-fix rerun): `samples=200`, `warmup=5`, `total_rows=2255` (`cold_rows=55`, `warm_rows=2200`), `failed=0`, summary `wall_elapsed_us=163664551` (163.7 s; external stopwatch 163887 ms). Row-level totals: `completed=1435`, `aborted=615`, `rejected_runs=1435`, `rejected_events=3280`. The pre-fix 200-sample run recorded 178.5 s with identical row counts, outcomes, rejected counts and host-clock values; only wall/steps quantiles varied with machine and thread scheduling, confirming the fixes did not change the measured semantics. A row can count as both completed and aborted for `capture_started_after_deadline`/`late_capture_no_recapture_stopped` because the due round aborts while the late-capture block is still prepared with its `LateCapture` missing entry; the counts are not a partition of rows.
 
 ### Counts and outcomes (actual)
 
@@ -107,33 +113,33 @@ Run totals: `samples=200`, `warmup=5`, `total_rows=2255` (`cold_rows=55`, `warm_
 
 | Case | n | wall_us P50 / P95 / P99 / P99.9 / max | steps P50 / P95 / P99 / P99.9 / max | host-clock metric (µs, constant) |
 | --- | ---: | --- | --- | --- |
-| `cold_overdue_hold_snapshot` | 5 | 56556 / 67108 / 67108 / 67108 / 67108 | 6 / 6 / 6 / 6 / 6 | hold_us=25000 |
-| `cold_overdue_timeout_no_snapshot` | 5 | 56900 / 59908 / 59908 / 59908 / 59908 | 4 / 5 / 5 / 5 / 5 | hold_us=200000 |
-| `capture_started_after_deadline` | 5 | 103871 / 129394 / 129394 / 129394 / 129394 | 109 / 110 / 110 / 110 / 110 | capture_start_late_us=5000 |
-| `capture_reply_late_same_tick` | 5 | 97928 / 127963 / 127963 / 127963 / 127963 | 98 / 98 / 98 / 98 / 98 | abort_after_due_us=235042 |
-| `late_capture_no_recapture_stopped` | 5 | 65667 / 66177 / 66177 / 66177 / 66177 | 108 / 109 / 109 / 109 / 109 | capture_start_late_us=5000 |
-| `dispatch_age_below` | 5 | 54217 / 59407 / 59407 / 59407 / 59407 | 6 / 6 / 6 / 6 / 6 | frame_age_us=399999 |
-| `dispatch_age_equal` | 5 | 54463 / 58770 / 58770 / 58770 / 58770 | 6 / 6 / 6 / 6 / 6 | frame_age_us=400000 |
-| `dispatch_age_above` | 5 | 79857 / 92071 / 92071 / 92071 / 92071 | 8 / 12 / 12 / 12 / 12 | frame_age_us=400001 |
-| `publish_age_below` | 5 | 49763 / 51959 / 51959 / 51959 / 51959 | 2 / 2 / 2 / 2 / 2 | frame_age_us=499999 |
-| `publish_age_equal` | 5 | 47838 / 51706 / 51706 / 51706 / 51706 | 2 / 2 / 2 / 2 / 2 | frame_age_us=500000 |
-| `publish_age_above` | 5 | 48124 / 50657 / 50657 / 50657 / 50657 | 2 / 2 / 2 / 2 / 2 | frame_age_us=300001 |
+| `cold_overdue_hold_snapshot` | 5 | 50270 / 55276 / 55276 / 55276 / 55276 | 5 / 5 / 5 / 5 / 5 | hold_us=25000 |
+| `cold_overdue_timeout_no_snapshot` | 5 | 76220 / 114660 / 114660 / 114660 / 114660 | 4 / 13 / 13 / 13 / 13 | hold_us=200000 |
+| `capture_started_after_deadline` | 5 | 75380 / 192554 / 192554 / 192554 / 192554 | 109 / 111 / 111 / 111 / 111 | capture_start_late_us=5000 |
+| `capture_reply_late_same_tick` | 5 | 69038 / 114509 / 114509 / 114509 / 114509 | 98 / 98 / 98 / 98 / 98 | abort_after_due_us=235042 |
+| `late_capture_no_recapture_stopped` | 5 | 63632 / 64097 / 64097 / 64097 / 64097 | 109 / 109 / 109 / 109 / 109 | capture_start_late_us=5000 |
+| `dispatch_age_below` | 5 | 50642 / 94628 / 94628 / 94628 / 94628 | 6 / 6 / 6 / 6 / 6 | frame_age_us=399999 |
+| `dispatch_age_equal` | 5 | 55861 / 74478 / 74478 / 74478 / 74478 | 6 / 6 / 6 / 6 / 6 | frame_age_us=400000 |
+| `dispatch_age_above` | 5 | 51518 / 58401 / 58401 / 58401 / 58401 | 6 / 6 / 6 / 6 / 6 | frame_age_us=400001 |
+| `publish_age_below` | 5 | 52764 / 87063 / 87063 / 87063 / 87063 | 2 / 2 / 2 / 2 / 2 | frame_age_us=499999 |
+| `publish_age_equal` | 5 | 50265 / 61942 / 61942 / 61942 / 61942 | 2 / 2 / 2 / 2 / 2 | frame_age_us=500000 |
+| `publish_age_above` | 5 | 54482 / 65654 / 65654 / 65654 / 65654 | 2 / 2 / 2 / 2 / 2 | frame_age_us=300001 |
 
 ### Warm quantiles (n=200 per case)
 
 | Case | n | wall_us P50 / P95 / P99 / P99.9 / max | steps P50 / P95 / P99 / P99.9 / max | host-clock metric (µs, constant) |
 | --- | ---: | --- | --- | --- |
-| `cold_overdue_hold_snapshot` | 200 | 53051 / 75347 / 85098 / 2064141 / 2064141 | 6 / 9 / 14 / 18 / 18 | hold_us=25000 |
-| `cold_overdue_timeout_no_snapshot` | 200 | 63527 / 116962 / 166919 / 210711 / 210711 | 5 / 14 / 20 / 20 / 20 | hold_us=200000 |
-| `capture_started_after_deadline` | 200 | 102304 / 264807 / 322846 / 419069 / 419069 | 109 / 110 / 111 / 112 / 112 | capture_start_late_us=5000 |
-| `capture_reply_late_same_tick` | 200 | 72473 / 129532 / 181342 / 281039 / 281039 | 98 / 98 / 98 / 98 / 98 | abort_after_due_us=235042 |
-| `late_capture_no_recapture_stopped` | 200 | 67259 / 101846 / 169096 / 191986 / 191986 | 108 / 109 / 110 / 114 / 114 | capture_start_late_us=5000 |
-| `dispatch_age_below` | 200 | 57119 / 93013 / 166425 / 185574 / 185574 | 6 / 11 / 14 / 21 / 21 | frame_age_us=399999 |
-| `dispatch_age_equal` | 200 | 72286 / 466297 / 603432 / 839245 / 839245 | 6 / 22 / 28 / 38 / 38 | frame_age_us=400000 |
-| `dispatch_age_above` | 200 | 61768 / 109342 / 196774 / 257448 / 257448 | 6 / 12 / 19 / 22 / 22 | frame_age_us=400001 |
-| `publish_age_below` | 200 | 51178 / 66292 / 88206 / 113561 / 113561 | 2 / 2 / 2 / 2 / 2 | frame_age_us=499999 |
-| `publish_age_equal` | 200 | 47511 / 55668 / 90193 / 105493 / 105493 | 2 / 2 / 2 / 2 / 2 | frame_age_us=500000 |
-| `publish_age_above` | 200 | 47470 / 62562 / 92749 / 2048370 / 2048370 | 2 / 2 / 2 / 2 / 2 | frame_age_us=300001 |
+| `cold_overdue_hold_snapshot` | 200 | 56281 / 88910 / 144456 / 2075606 / 2075606 | 6 / 13 / 17 / 20 / 20 | hold_us=25000 |
+| `cold_overdue_timeout_no_snapshot` | 200 | 76801 / 134438 / 165929 / 221490 / 221490 | 5 / 14 / 21 / 21 / 21 | hold_us=200000 |
+| `capture_started_after_deadline` | 200 | 80444 / 140025 / 174775 / 299423 / 299423 | 109 / 110 / 111 / 113 / 113 | capture_start_late_us=5000 |
+| `capture_reply_late_same_tick` | 200 | 65254 / 118961 / 205692 / 331960 / 331960 | 98 / 98 / 98 / 98 / 98 | abort_after_due_us=235042 |
+| `late_capture_no_recapture_stopped` | 200 | 63603 / 86051 / 138774 / 176835 / 176835 | 109 / 109 / 109 / 115 / 115 | capture_start_late_us=5000 |
+| `dispatch_age_below` | 200 | 54414 / 89791 / 144194 / 176710 / 176710 | 6 / 14 / 14 / 18 / 18 | frame_age_us=399999 |
+| `dispatch_age_equal` | 200 | 56772 / 343687 / 660990 / 2181648 / 2181648 | 6 / 22 / 22 / 28 / 28 | frame_age_us=400000 |
+| `dispatch_age_above` | 200 | 54631 / 83500 / 177879 / 190422 / 190422 | 6 / 11 / 12 / 18 / 18 | frame_age_us=400001 |
+| `publish_age_below` | 200 | 49782 / 60286 / 80950 / 94561 / 94561 | 2 / 2 / 2 / 2 / 2 | frame_age_us=499999 |
+| `publish_age_equal` | 200 | 49069 / 59700 / 71555 / 91148 / 91148 | 2 / 2 / 2 / 2 / 2 | frame_age_us=500000 |
+| `publish_age_above` | 200 | 51211 / 66062 / 93270 / 2055732 / 2055732 | 2 / 2 / 2 / 2 / 2 | frame_age_us=300001 |
 
 For `capture_started_after_deadline` and `late_capture_no_recapture_stopped` the `frame_age_us` summary metric has `n=200` and is constant at 250000 (the newest valid block frame is 250 ms before the due instant). For the two overdue-trigger cases and `capture_reply_late_same_tick` that metric has `n=0` and every quantile is `null` because the row leaves it absent; the dispatch and publication cases carry their boundary age in both `frame_age_us` and `virtual_us`. The host-clock `virtual_us` metric is present with `n=200` in every warm case.
 
@@ -143,4 +149,4 @@ This matrix is a deterministic, controllable-clock diagnostic. Host-clock values
 
 `cold` and `warm` here mean the first `--warmup` runs of each case in this process versus the measured `--samples` runs after warmup. Both classes still construct a fresh Host and replay the full cold-start scenario; this is a process-warm-up split, not a comparison against a warm Host.
 
-Not covered by this matrix: real browser launch or Chrome/adapter startup offsets, real network or provider time-to-first-token, real model accounts, real desktop or OS input, real process startup and OS scheduler behavior, durable archive recovery, sustained mixed light/heavy load, long stability runs, memory/CPU usage, or request-assembly throughput. The 10,000-observation-per-configuration performance protocol in the ROADMAP is not met by design here: the 200-sample run averaged about 79 ms per row (2255 rows in 178.5 s), so 11×10,000 warm rows would take roughly 2.4 hours in this configuration and still would not establish an online claim; that run was not performed. The regression test and the 200-sample run are the evidence for the documented boundaries.
+Not covered by this matrix: real browser launch or Chrome/adapter startup offsets, real network or provider time-to-first-token, real model accounts, real desktop or OS input, real process startup and OS scheduler behavior, durable archive recovery, sustained mixed light/heavy load, long stability runs, memory/CPU usage, or request-assembly throughput. The 10,000-observation-per-configuration performance protocol in the ROADMAP is not met by design here: 10,000 samples per case is rejected by the 2000-iteration cap because 11×10,000 rows would be about 10 GB of JSONL and, at the measured ~73–79 ms/row, roughly 2.2–2.4 hours; it would still not establish an online claim. The cap-sized 22,000-row configuration is ~20.3 MB of JSONL and roughly 27–29 minutes at the same measured rate; it is a bounded ceiling, not a required run. The regression test and the 200-sample run are the evidence for the documented boundaries.
