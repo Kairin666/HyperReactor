@@ -123,6 +123,12 @@ class MemoryBackend {
           this.cursor = { x: cmd.x, y: cmd.y };
           return this.replyOk({ generation: this.generation, cursor: clone(this.cursor), held: this.heldSnapshot() });
         }
+        if (action === "restore_move") {
+          const gate = this.gate(cmd.epoch);
+          if (gate) return this.replyError(gate, gate);
+          this.cursor = { x: cmd.x, y: cmd.y };
+          return this.replyOk({ generation: this.generation, cursor: clone(this.cursor), held: this.heldSnapshot() });
+        }
         if (action === "move_down") {
           const gate = this.gate(cmd.epoch);
           if (gate) return this.replyError(gate, gate);
@@ -579,7 +585,8 @@ test("move restores the previous pointer only while the scene is unchanged", asy
   assert.match(restored.detail, /pointer=40,60/);
   assert.match(restored.detail, /pointer restored to 120,120/);
   assert.deepEqual(h.backend.cursor, { x: 120, y: 120 });
-  assert.equal(h.backend.inputCalls("move").length, 3, "one move plus one restore after the first move");
+  assert.equal(h.backend.inputCalls("move").length, 2, "first move plus the main move of the restore act");
+  assert.equal(h.backend.inputCalls("restore_move").length, 1, "the return used the dedicated restore_move helper channel");
 
   // A scene change after the main move skips the optional return and still
   // reports applied because the requested move itself completed.
@@ -592,7 +599,8 @@ test("move restores the previous pointer only while the scene is unchanged", asy
   const skipped = await h.act({ op: "move", epoch: 1, at: { x: 30, y: 30 }, restore: true });
   assert.equal(skipped.status, "applied");
   assert.match(skipped.detail, /restore skipped/);
-  assert.equal(h.backend.inputCalls("move").length, 4, "no restore move after the scene changed");
+  assert.equal(h.backend.inputCalls("move").length, 3, "no main-move extra after the scene changed");
+  assert.equal(h.backend.inputCalls("restore_move").length, 1, "no restore_move is sent after the scene changed");
   h.backend.overrides.delete("sample");
 
   // No known previous pointer: the restore is skipped with the protocol note.
@@ -604,7 +612,78 @@ test("move restores the previous pointer only while the scene is unchanged", asy
   assert.equal(unknown.status, "applied");
   assert.match(unknown.detail, /restore: no known pointer position/);
   assert.equal(otherBackend.inputCalls("move").length, 1);
+  assert.equal(otherBackend.inputCalls("restore_move").length, 0);
   assert.deepEqual(initialCursor, { x: 150, y: 120 });
+});
+
+class TargetBoundsBackend extends MemoryBackend {
+  defaultCall(cmd) {
+    if (cmd.cmd === "input" && (cmd.action === "move" || cmd.action === "move_down")) {
+      const st = this.state;
+      if (cmd.x < st.originX || cmd.y < st.originY
+          || cmd.x >= st.originX + st.width || cmd.y >= st.originY + st.height) {
+        return this.replyError("out_of_viewport", "the requested point is not inside the configured target");
+      }
+    }
+    if (cmd.cmd === "input" && cmd.action === "restore_move") {
+      const gate = this.gate(cmd.epoch);
+      if (gate) return this.replyError(gate, gate);
+      this.cursor = { x: cmd.x, y: cmd.y };
+      return this.replyOk({ generation: this.generation, cursor: clone(this.cursor), held: this.heldSnapshot() });
+    }
+    return super.defaultCall(cmd);
+  }
+}
+
+test("move restore uses a dedicated helper channel for an outside-target previous pointer", async (t) => {
+  // The previous cursor starts outside the configured target rect
+  // (origin 100,80 + 1000x600); a normal move is still bounds-checked there.
+  const backend = new TargetBoundsBackend({ cursor: { x: 10, y: 10 } });
+  const h = createHarness({ backend });
+  t.after(() => h.cleanup());
+  await h.hello();
+  const restored = await h.act({ op: "move", epoch: 1, at: { x: 10, y: 10 }, restore: true });
+  assert.equal(restored.status, "applied", JSON.stringify(restored));
+  assert.match(restored.detail, /pointer=20,20/);
+  assert.match(restored.detail, /pointer restored to 10,10/);
+  assert.ok(!/restore skipped/.test(restored.detail));
+  assert.deepEqual(backend.cursor, { x: 10, y: 10 });
+  const mainMoves = backend.inputCalls("move");
+  assert.equal(mainMoves.length, 1);
+  assert.deepEqual({ x: mainMoves[0].x, y: mainMoves[0].y }, { x: 120, y: 100 });
+  assert.ok(!mainMoves[0].restore);
+  const restoreMoves = backend.inputCalls("restore_move");
+  assert.equal(restoreMoves.length, 1);
+  assert.deepEqual({ x: restoreMoves[0].x, y: restoreMoves[0].y }, { x: 10, y: 10 });
+  // The non-restore helper move to an outside-target point is still refused.
+  const outsideMove = await backend.call({ cmd: "input", action: "move", epoch: 1, x: 10, y: 10 });
+  assert.equal(outsideMove.ok, false);
+  assert.equal(outsideMove.code, "out_of_viewport");
+  assert.deepEqual(backend.cursor, { x: 10, y: 10 });
+  // The restore channel still checks foreground and epoch (and estop below).
+  backend.observe({ foreground: false });
+  const blocked = backend.defaultCall({ cmd: "input", action: "restore_move", epoch: 2, x: 10, y: 10 });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "not_foreground");
+  backend.observe({ foreground: true });
+  const stale = backend.defaultCall({ cmd: "input", action: "restore_move", epoch: 2, x: 10, y: 10 });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, "epoch_mismatch");
+  const allowed = backend.defaultCall({ cmd: "input", action: "restore_move", epoch: 3, x: 10, y: 10 });
+  assert.equal(allowed.ok, true);
+  // Wire non-restore move outside the viewport is rejected before the helper.
+  const inputCallsBefore = backend.inputCalls().length;
+  const rejected = await h.act({ op: "move", epoch: 3, at: { x: 500, y: 10 } });
+  assert.equal(rejected.status, "rejected");
+  assert.equal(rejected.code, "out_of_viewport");
+  assert.equal(backend.inputCalls().length, inputCallsBefore, "out-of-viewport move never reaches the helper input");
+  h.send({ type: "estop", reason: "restore gate test" });
+  await h.waitFor((m) => m.type === "log" && /^estop \(restore gate test\)/.test(m.msg));
+  const stopped = backend.defaultCall({ cmd: "input", action: "restore_move", epoch: 3, x: 10, y: 10 });
+  assert.equal(stopped.ok, false);
+  assert.equal(stopped.code, "estop");
+  assert.equal(encodeHelperCommand({ cmd: "input", action: "move", epoch: 3, x: 120, y: 100 }), "input move 3 120 100");
+  assert.equal(encodeHelperCommand({ cmd: "input", action: "restore_move", epoch: 3, x: 10, y: 10 }), "input restore 3 10 10");
 });
 
 test("press, key_down, key_up, hold_key, hold_button and selective release update held state", async (t) => {
@@ -1039,6 +1118,8 @@ test("tri-state receipts: SendInput failure, partial steps and timeouts are unce
   assert.equal(failedDown.status, "uncertain");
   assert.equal(failedDown.code, "sendinput_failed");
   assert.match(failedDown.detail, /SendInput returned 0/);
+  assert.match(failedDown.detail, /the button left was not pressed/);
+  assert.ok(!/the button left was released/.test(failedDown.detail), "a failed first press must not be reported as released");
   assert.equal(h.backend.inputCalls("button_up").length, 0);
   assert.deepEqual(h.backend.held, { keys: [], buttons: [] });
 
@@ -1285,6 +1366,7 @@ test("unexpected helper exit emits estop, settles requests and closes", async (t
 test("helper commands are encoded deterministically and CLI config validation is strict", () => {
   assert.equal(encodeHelperCommand({ cmd: "sample" }), "sample");
   assert.equal(encodeHelperCommand({ cmd: "input", action: "move", epoch: 3, x: 120, y: 80 }), "input move 3 120 80");
+  assert.equal(encodeHelperCommand({ cmd: "input", action: "restore_move", epoch: 3, x: 10, y: 20 }), "input restore 3 10 20");
   assert.equal(encodeHelperCommand({ cmd: "input", action: "button_down", epoch: 3, button: "left" }), "input down 3 left");
   assert.equal(encodeHelperCommand({ cmd: "input", action: "button_up", epoch: 3, button: "right" }), "input up 3 right");
   assert.equal(encodeHelperCommand({ cmd: "input", action: "key_down", epoch: 3, key: "Shift" }), "input keydown 3 Shift");

@@ -60,7 +60,7 @@ cannot change them over the wire.
 | `--process <name>` | Resolve exactly one visible top-level window whose owning process has that name (`.exe` optional, case-insensitive) at startup. Multiple visible windows of the process fail. |
 | `--owned-fixture` | The helper creates its own helper-owned, uniquely titled fixture window and never targets any other window. Intended for the opt-in native test and manual probing. |
 | `--fixture-log <path>` | With `--owned-fixture` only: write private JSONL observations (window events, helper input attempts, cursor, cleanup) to a local file for tests. Not sent on the wire. |
-| `--fixture-trigger <path>` | With `--owned-fixture` only: when the file contains `blur`, the helper shows its second helper-owned distractor window and focuses it, causing a real foreground loss. Used to test focus-loss cleanup without touching any user window. |
+| `--fixture-trigger <path>` | With `--owned-fixture` only: `blur` shows the helper's second helper-owned distractor window and focuses it (real foreground loss); `park` (after `blur`) moves the pointer to the centre of that distractor, which is outside the fixture target, for restore testing. Used only to test focus-loss/restore cleanup without touching any user window. |
 | `--fixture-step-delay-ms <0..2000>` | With `--owned-fixture` only: adapter-side pause between drag steps so a test can interrupt a drag deterministically. |
 
 `node desktop/native/adapter.mjs --help` is not implemented; invalid or
@@ -94,10 +94,18 @@ resolve the target, is ambiguous, or Windows PowerShell 5.1 is missing.
   the epoch, visibility and foreground. `hold_ms` waits after the destination
   is reached; the wait and every step are interruptible by release, estop and
   focus loss. The last step lands exactly on `at`.
-* `move` moves to `at`; with `restore:true` it moves the pointer back to the
-  helper-recorded previous screen position only if the scene is still the
-  same epoch and in the foreground. If the previous pointer is unknown or the
-  scene changed, the receipt is still `applied` and `detail` explains why the
+* `move` moves to `at` inside the configured target; the helper re-checks
+  that the requested point is inside the target rectangle before injecting.
+  With `restore:true` the adapter sends a second, dedicated helper
+  `input restore` command (internal action `restore_move`, never reachable
+  from the wire) back to the helper-recorded previous screen position. That
+  previous pointer may be outside the target window; the restore channel is
+  the only path allowed to move outside the target rectangle and still
+  requires the target to exist, be visible and be the foreground window, the
+  scene epoch to match, and the helper not to be estop-latched. Ordinary
+  `move`/`move_down`/`wheel` commands never use the exemption. If the
+  previous pointer is unknown or the scene/foreground changed before the
+  restore, the receipt is still `applied` and `detail` explains why the
   optional restore was skipped.
 * `press` sends key down, waits `hold_ms` and sends key up. `key_down`,
   `hold_key` and `hold_button` keep the input held until `key_up`, `release`
@@ -193,6 +201,10 @@ compatibility but the native adapter does not hide or alter the OS caret.
   unexpected helper failure, post-effect refusal, or interruption after a
   device command was issued is `uncertain` (codes include `sendinput_failed`,
   `internal`, `estop`, `epoch_mismatch`, `released`, `target_detached`).
+  If the helper explicitly rejects a first press command with
+  `sendinput_failed`, the receipt stays `uncertain` but its detail says the
+  key/button `was not pressed` (never `was released`), because the helper adds
+  a key/button to its held set only after `SendInput` accepted it.
   `applied` means the OS accepted every step and all foreground/epoch gates
   passed; it is not proof that the target application processed the event.
 * Drag interruptions return `uncertain` with a detail that names the epoch or
@@ -317,7 +329,8 @@ injecting into another window.
 The native test checks:
 
 * helper-owned window title is unique and it is the foreground window before
-  every injection;
+  every injection; a simulated live foreign lock owner makes the next session
+  fail fast without creating a temp directory or spawning the helper;
 * actual window DPI/DPR, client rectangle and CSS viewport, plus PNG/JPEG
   device and CSS captures with geometry and non-uniform pixels;
 * real pointer movement and coordinate mapping verified first from the
@@ -327,6 +340,11 @@ The native test checks:
   `hold_key`/`key_up` delivered to the fixture;
 * a real five-step drag delivered as button-down, intermediate moves and
   button-up;
+* `move {at, restore:true}` with the previous pointer parked at the helper
+  distractor outside the target rectangle: receipt `applied`, helper input log
+  has exactly two moves (in-target main move + `restore:true` return move),
+  the cursor returns to the parked point, and a non-restore out-of-viewport
+  wire move is still rejected `out_of_viewport` without reaching the helper;
 * foreground loss (caused by the helper's own distractor window through the
   private trigger file) lifting held Shift and left button, refusing an act
   while background, and `focus` restoring the fixture;
@@ -346,12 +364,14 @@ Physical screen 2944 × 1840, helper `monitorCount = 1`, `systemDpi = 192`
 (200%), fixture window DPI 192 (dpr 2.0), physical client 880 × 520 ->
 CSS viewport 440 × 260.
 
-* `node --test desktop/native.protocol.test.mjs`: 23/23 passed (in-memory
-  backend only; the original 19 cases plus 4 deterministic in-flight
-  estop/bye/EOF/disconnect regression cases added after independent review).
+* `node --test desktop/native.protocol.test.mjs`: 24/24 passed (in-memory
+  backend only; the original 19 cases + 4 deterministic in-flight
+  estop/bye/EOF/disconnect regression cases + 1 restore-channel/bounds case).
 * `HRT_TEST_NATIVE_DESKTOP=1 node --test desktop/native/native.test.mjs`
-  (exclusive idle desktop, after the tri-state fix): 4/4 passed, all mapping
-  attempts=1 and no retry needed. Key output is kept in
+  (exclusive idle desktop, after the tri-state and R2 fixes): 4/4 passed, all
+  mapping attempts=1 and no retry needed; test 2 now also exercises the
+  outside-target `move restore:true` path and test 1 verifies lock fail-fast
+  leaves no temp directory. Key output is kept in
   [`docs/checkpoints/2026-12-30-native-desktop.md`](../../docs/checkpoints/2026-12-30-native-desktop.md).
 * Independent review found a severe tri-state race (estop/bye while a helper
   input command was in flight reported `rejected` although the helper had
@@ -363,6 +383,18 @@ CSS viewport 440 × 260.
   records and disclosed in the checkpoint, not hidden; the post-fix
   exclusive rerun is 4/4. The lead's focused gate also saw 2/4 pass while
   concurrent with review.
+* Independent review round 2 (R2) failed only because a new medium regression
+  (M2): the L8 helper target-rectangle check on `move` also blocked the
+  `move restore:true` return when the previous pointer was outside the target
+  (common case). Fixed with the dedicated `input restore`/`restore_move`
+  channel described above; the reviewer's move-restore probe now shows
+  `applied` with `pointer restored to ...` and two helper input entries (main
+  move + `restore:true`). R2 also reported a temp-directory leak on lock
+  fail-fast (fixed: temp dir is created only after the lock is acquired and
+  start failures remove it), misleading `was released` wording after a first
+  `sendinput_failed` press (fixed: detail says `was not pressed`), and stale
+  snapshot held rollback (fixed: older-generation snapshots no longer touch
+  held/cursor).
 * `cargo check --locked --all-features --all-targets --manifest-path kernel/Cargo.toml`
   with the shared target directory: exit 0 (no Rust files changed by this
   work; pre-existing warnings only).
@@ -391,10 +423,11 @@ CSS viewport 440 × 260.
   40 CSS-pixel notches.
 * No touch/pen input, no multi-pointer, no Unicode text injection, no
   `dblclick`/`fill`/`hover`/`virtual_click`, no candidates/eval.
-* Real native runs exercised only `move`, left `click`, a five-step `drag`,
-  `press`/`key_down`/`key_up`/`hold_key`/`hold_button` with A/B/Shift, and
-  focus loss/estop interruption. `scroll`/wheel, right/middle buttons,
-  `focus restore:true`, and dynamic DPI/geometry/title/hide/destroy
+* Real native runs exercised `move`, `move restore:true` with an
+  outside-target previous pointer, left `click`, a five-step `drag`,
+  `press`/`key_down`/`key_up`/`hold_key`/`hold_button` with A/B/Shift, lock
+  fail-fast, and focus loss/estop interruption. `scroll`/wheel, right/middle
+  buttons, `focus restore:true`, and dynamic DPI/geometry/title/hide/destroy
   invalidation are covered by in-memory protocol tests but were not exercised
   against the real OS in this verification. Whether Add-Type/PowerShell can
   briefly flash a console is also unverified (`windowsHide:true` hides the

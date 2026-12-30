@@ -325,8 +325,8 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
     if (!snap || typeof snap !== "object" || !snap.state || typeof snap.state !== "object") return;
     const reported = Number.isSafeInteger(snap.generation) ? snap.generation : epoch;
     if (reported < epoch) {
-      if (snap.held) syncHeld(snap.held);
-      if (snap.cursor && isFiniteNumber(snap.cursor.x) && isFiniteNumber(snap.cursor.y)) cursor = { x: snap.cursor.x, y: snap.cursor.y };
+      // A stale snapshot (older generation, e.g. a delayed sample reply after
+      // a newer state event) must not roll back held/cursor evidence.
       return;
     }
     const next = normalizeState(snap.state);
@@ -466,6 +466,14 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
     if (reply.ok !== true) {
       const code = reply && reply.code ? reply.code : "internal";
       const preInjection = PRE_INJECTION_CODES.has(code);
+      if (code === "sendinput_failed") {
+        // The helper adds a key/button to its held set only after SendInput
+        // accepted it. An explicit failure reply therefore proves this press
+        // never happened; do not run a release or claim it "was released".
+        job.resource = null;
+        job.notPressedNote = "the " + resource.kind + " " + resource.name + " was not pressed (SendInput failed before the helper added it to held)";
+        throw new StepFailure("sendinput_failed", reply.message || "SendInput failed", { ambiguous: true });
+      }
       try { refuseOrFail(reply, job); }
       catch (error) {
         if (preInjection) job.resource = null;
@@ -702,7 +710,11 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
         }
         checkpoint(job);
         let reply;
-        try { reply = await backendStep(job, { cmd: "input", action: "move", epoch: planEpoch, x: previous.x, y: previous.y }); }
+        // Dedicated helper channel for the optional return: the previous
+        // cursor may be outside the configured target. Wire cannot request
+        // this action; only this restore branch emits it, and the helper still
+        // gates it on foreground/existence/visibility/epoch/estop.
+        try { reply = await backendStep(job, { cmd: "input", action: "restore_move", epoch: planEpoch, x: previous.x, y: previous.y }); }
         catch (error) {
           if (error instanceof ActAbort) throw error;
           return main + "; pointer moved; restore skipped: " + String(error && error.detail ? error.detail : "restore failed");
@@ -918,6 +930,8 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
         const timeout = short ? Math.min(callTimeoutMs, 800) : callTimeoutMs;
         const cleanup = await cleanupHeld(job, timeout);
         cleanupNote = "; the " + resource.kind + " " + resource.name + " was " + (cleanup && cleanup.confirmed ? "released" : "not confirmed released");
+      } else if (job.notPressedNote) {
+        cleanupNote = "; " + job.notPressedNote;
       }
       let progressNote = "";
       if (job.progress && job.touched) {
@@ -942,7 +956,7 @@ export function createNativeAdapter({ backend, write, now = defaultNow, options 
   function enqueueAct(id, msg) {
     const job = {
       id, msg, state: "queued", received: now(), abortInfo: null, wakeups: new Set(),
-      touched: false, confirmedEffect: false, abortedPending: null, resource: null, progress: null, startedAt: 0,
+      touched: false, confirmedEffect: false, abortedPending: null, notPressedNote: null, resource: null, progress: null, startedAt: 0,
     };
     jobs.set(id, job);
     deviceChain = deviceChain.then(async () => {
@@ -1310,6 +1324,7 @@ export function encodeHelperCommand(cmd) {
     case "input": {
       switch (cmd.action) {
         case "move": return "input move " + String(cmd.epoch) + " " + String(cmd.x) + " " + String(cmd.y);
+        case "restore_move": return "input restore " + String(cmd.epoch) + " " + String(cmd.x) + " " + String(cmd.y);
         case "move_down": return "input movedown " + String(cmd.epoch) + " " + String(cmd.x) + " " + String(cmd.y) + " " + String(cmd.button);
         case "button_down": return "input down " + String(cmd.epoch) + " " + String(cmd.button);
         case "button_up": return "input up " + String(cmd.epoch) + " " + String(cmd.button);

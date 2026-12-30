@@ -7,7 +7,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -65,9 +65,11 @@ function releaseDesktopLock() {
 class NativeSession {
   constructor({ stepDelayMs = 0 } = {}) {
     this.stepDelayMs = stepDelayMs;
-    this.tempDir = mkdtempSync(path.join(os.tmpdir(), "hrt-native-desktop-"));
-    this.logPath = path.join(this.tempDir, "fixture.jsonl");
-    this.triggerPath = path.join(this.tempDir, "trigger.txt");
+    // Created only after the exclusive desktop lock is acquired, so a lock
+    // fail-fast cannot leak an empty hrt-native-desktop-* directory.
+    this.tempDir = null;
+    this.logPath = null;
+    this.triggerPath = null;
     this.messages = [];
     this.pending = new Map();
     this.nextId = 1;
@@ -81,6 +83,9 @@ class NativeSession {
     acquireDesktopLock();
     this.lockHeld = true;
     try {
+      this.tempDir = mkdtempSync(path.join(os.tmpdir(), "hrt-native-desktop-"));
+      this.logPath = path.join(this.tempDir, "fixture.jsonl");
+      this.triggerPath = path.join(this.tempDir, "trigger.txt");
       const args = [ADAPTER, "--owned-fixture", "--fixture-log", this.logPath, "--fixture-trigger", this.triggerPath];
       if (this.stepDelayMs > 0) args.push("--fixture-step-delay-ms", String(this.stepDelayMs));
       this.child = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
@@ -108,6 +113,12 @@ class NativeSession {
         }
       });
     } catch (error) {
+      if (this.tempDir) {
+        try { rmSync(this.tempDir, { recursive: true, force: true }); } catch (removeError) { /* ignored */ }
+        this.tempDir = null;
+        this.logPath = null;
+        this.triggerPath = null;
+      }
       this.releaseLock();
       throw error;
     }
@@ -152,6 +163,7 @@ class NativeSession {
   }
 
   readLog() {
+    if (!this.logPath) return [];
     let text;
     try { text = readFileSync(this.logPath, "utf8"); } catch (error) { return []; }
     const entries = [];
@@ -210,7 +222,12 @@ class NativeSession {
   }
 
   clearTrigger() {
+    if (!this.triggerPath) return;
     try { rmSync(this.triggerPath, { force: true }); } catch (error) { /* ignored */ }
+  }
+
+  triggerPark() {
+    writeFileSync(this.triggerPath, "park");
   }
 
   releaseLock() {
@@ -236,7 +253,7 @@ class NativeSession {
       const init = this.readLog().find((e) => e.kind === "init");
       if (init && init.pid) await this.waitHelperGone(init.pid);
     } catch (error) { /* best effort */ }
-    if (process.env.HRT_KEEP_NATIVE_LOGS !== "1") {
+    if (process.env.HRT_KEEP_NATIVE_LOGS !== "1" && this.tempDir) {
       try { rmSync(this.tempDir, { recursive: true, force: true }); } catch (error) { /* ignored */ }
     }
     this.releaseLock();
@@ -474,6 +491,25 @@ async function dragMappingEvidence(session, spec) {
 }
 
 test("opt-in native: scene, actual DPI mapping, GDI capture and helper cleanup", { skip: SKIP }, async (t) => {
+  // Lock fail-fast must not leak a temp directory (R2). A live foreign owner
+  // pid makes acquireDesktopLock reject before any temp directory is created.
+  let existingLock = null;
+  try { existingLock = readFileSync(DESKTOP_LOCK, "utf8"); } catch (error) { /* no lock */ }
+  assert.equal(existingLock, null, "a native desktop test lock already exists; run exclusively on an idle desktop");
+  const beforeDirs = readdirSync(os.tmpdir()).filter((n) => n.startsWith("hrt-native-desktop-"));
+  writeFileSync(DESKTOP_LOCK, String(process.ppid));
+  const blocked = new NativeSession();
+  try {
+    await assert.rejects(() => blocked.start(), /another native desktop test is running/);
+    const afterDirs = readdirSync(os.tmpdir()).filter((n) => n.startsWith("hrt-native-desktop-"));
+    assert.deepEqual(afterDirs.filter((n) => !beforeDirs.includes(n)), [], "lock fail-fast must not create a temp directory");
+    assert.equal(blocked.tempDir, null);
+    assert.equal(blocked.child, undefined);
+  } finally {
+    await blocked.cleanup();
+    try { rmSync(DESKTOP_LOCK, { force: true }); } catch (error) { /* ignored */ }
+  }
+  console.log("[native] lock fail-fast verified: live foreign pid rejected start, no adapter/helper spawned, no temp directory left");
   const session = await openSession(t);
   const scene = await session.ownWindow();
   const init = await session.initInfo();
@@ -642,8 +678,61 @@ test("opt-in native: real pointer, click, drag and keyboard input reach the owne
   assert.deepEqual(releaseAfterDrag.released, []);
   console.log("[native] drag start=(" + dragStartDev.x + "," + dragStartDev.y + ") end=(" + dragEndDev.x + "," + dragEndDev.y + ") steps=5; helper requested steps=" + dragEvidence.stepLogs.length + "; fixture mousedown+step mousemoves+mouseup; attempts=" + dragEvidence.attempts);
 
+  const settled = await session.ownWindow();
+  assert.equal(settled.epoch, epoch, "normal input did not change the scene");
+
+  // 5) move restore:true returns the pointer to a previous position OUTSIDE
+  // the configured target. The helper has a dedicated `input restore` channel
+  // (logged with restore=true) used only by this adapter restore branch; normal
+  // moves remain restricted to the target rectangle.
+  session.triggerBlur();
+  await session.waitLogEntry((e) => e.kind === "distractor" && e.foreground === true, 4000);
+  await session.waitMessage((m) => m.type === "event" && m.kind === "scene" && m.foreground === false, 5000);
+  session.clearTrigger();
+  await delay(120);
+  session.triggerPark();
+  const parkLog = await session.waitLogEntry((e) => e.kind === "park", 4000);
+  const parked = parkLog.entry.cursor;
+  const insideTargetRect = (p) => p.x >= init.state.originX && p.y >= init.state.originY
+    && p.x < init.state.originX + init.state.width && p.y < init.state.originY + init.state.height;
+  assert.equal(insideTargetRect(parked), false, "parked previous pointer must be outside the configured target: " + JSON.stringify(parked));
+  session.clearTrigger();
+  await delay(120);
+  const background = await session.request({ type: "scene" });
+  assert.equal(background.foreground, false);
+  const focusBack = await session.request({ type: "act", op: "focus", epoch: background.epoch });
+  assert.equal(focusBack.status, "applied", "focus receipt: " + JSON.stringify(focusBack));
+  await session.waitMessage((m) => m.type === "event" && m.kind === "scene" && m.foreground === true && m.epoch > background.epoch, 5000);
+  const focusedScene = await session.ownWindow();
+  const restoreMark = session.readLog().length;
+  const restorePoint = { x: 120.5, y: 90.25 };
+  const restoreDev = { x: devX(restorePoint.x), y: devY(restorePoint.y) };
+  const restoreScreen = { x: screenX(restoreDev.x), y: screenY(restoreDev.y) };
+  const restoreReceipt = await session.request({ type: "act", op: "move", epoch: focusedScene.epoch, at: restorePoint, restore: true });
+  assert.equal(restoreReceipt.status, "applied", "restore receipt: " + JSON.stringify(restoreReceipt));
+  assert.match(restoreReceipt.detail, new RegExp("pointer=" + restoreDev.x + "," + restoreDev.y));
+  assert.match(restoreReceipt.detail, new RegExp("pointer restored to " + parked.x + "," + parked.y), "restore must move back to the parked outside-target cursor: " + restoreReceipt.detail);
+  assert.ok(!/restore skipped/.test(restoreReceipt.detail), "restore must not skip just because the previous cursor is outside the target");
+  const restoreInputs = session.readLog().filter((e, i) => i >= restoreMark && e.kind === "input" && e.action === "move");
+  const mainMove = restoreInputs.find((e) => !e.restore && e.requested && e.requested.x === restoreScreen.x && e.requested.y === restoreScreen.y);
+  const returnMove = restoreInputs.find((e) => e.restore === true && e.requested && e.requested.x === parked.x && e.requested.y === parked.y);
+  assert.ok(mainMove, "helper input log must contain the in-target main move: " + JSON.stringify(restoreInputs));
+  assert.ok(returnMove, "helper input log must contain the target-outside restore move with restore=true: " + JSON.stringify(restoreInputs));
+  assert.equal(restoreInputs.length, 2, "restore is exactly one in-target move plus one return move");
+  assert.ok(returnMove.cursor && near(returnMove.cursor.x, parked.x, 2) && near(returnMove.cursor.y, parked.y, 2), "actual cursor returned to the parked point: " + JSON.stringify(returnMove.cursor));
+  assert.equal(restoreInputs.map((e) => (e.restore ? "restore" : "main")).join(","), "main,restore");
+  await session.waitLogEntry((e, i) => i >= restoreMark && e.kind === "fixture" && e.event === "mousemove" && near(e.x, restoreDev.x, 2) && near(e.y, restoreDev.y, 2), 1500);
+  // Non-restore out-of-viewport move stays rejected and never reaches the helper.
+  const inputBeforeRejected = session.readLog().filter((e) => e.kind === "input").length;
+  const rejectedOutside = await session.request({ type: "act", op: "move", epoch: focusedScene.epoch, at: { x: focusedScene.viewport.w, y: 10 } });
+  assert.equal(rejectedOutside.status, "rejected", "out-of-viewport move must stay rejected: " + JSON.stringify(rejectedOutside));
+  assert.equal(rejectedOutside.code, "out_of_viewport");
+  await delay(80);
+  assert.equal(session.readLog().filter((e) => e.kind === "input").length, inputBeforeRejected, "rejected move must not be sent to the helper");
+  console.log("[native] move restore: parked outside-target cursor=(" + parked.x + "," + parked.y + "); helper input moves main requested=(" + mainMove.requested.x + "," + mainMove.requested.y + ") + restore=true requested=(" + returnMove.requested.x + "," + returnMove.requested.y + ") cursor=(" + returnMove.cursor.x + "," + returnMove.cursor.y + "); receipt detail=" + restoreReceipt.detail + "; non-restore out-of-viewport rejected without input");
+
   const finalScene = await session.ownWindow();
-  assert.equal(finalScene.epoch, epoch, "normal input did not change the scene");
+  assert.equal(finalScene.foreground, true);
   const { init: initAgain, exitLog } = await finishCleanly(session);
   assert.equal(exitLog.pid, initAgain.pid);
   assert.equal(exitLog.cursorRestored, true, "cursor restored after real pointer movement");

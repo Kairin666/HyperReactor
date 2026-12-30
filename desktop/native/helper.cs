@@ -132,6 +132,8 @@ public static class Helper {
   static volatile string uiError = null;
   static string ownedTitle = null;
   static string distractorTitle = null;
+  static int distractorCenterX = 0, distractorCenterY = 0;
+  static volatile bool distractorVisible = false;
   static string fixtureLogPath = null;
   static string fixtureTriggerPath = null;
   static StreamWriter fixtureLog = null;
@@ -578,6 +580,8 @@ public static class Helper {
         distractorForm.AutoScaleMode = AutoScaleMode.None;
         distractorForm.ClientSize = new Size(220, 90);
         distractorForm.Location = new Point(work.Right - 260, work.Bottom - 140);
+        distractorCenterX = distractorForm.Location.X + distractorForm.ClientSize.Width / 2;
+        distractorCenterY = distractorForm.Location.Y + distractorForm.ClientSize.Height / 2;
         distractorForm.BackColor = Color.FromArgb(140, 40, 60);
         distractorForm.ShowInTaskbar = false;
         // Create the hidden distractor handle on the UI thread now so the
@@ -618,6 +622,7 @@ public static class Helper {
         form.BeginInvoke(new Action(delegate() {
           try {
             if (!form.Visible) form.Show();
+            distractorVisible = true;
             form.Activate();
             ForceForeground(form.Handle);
             LogEvent("{\"kind\":\"distractor\",\"t\":" + clock.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture)
@@ -629,6 +634,24 @@ public static class Helper {
         posted = true;
       } catch { }
       if (!posted) triggerArmed = true;
+    }
+    if (content == "park" && triggerArmed) {
+      triggerArmed = false;
+      try {
+        if (!distractorVisible) {
+          LogEvent("{\"kind\":\"park-error\",\"message\":\"the helper distractor window is not visible\"}");
+        } else {
+          SetCursorPos(distractorCenterX, distractorCenterY);
+          POINT parkCursor;
+          GetCursorPos(out parkCursor);
+          LogEvent("{\"kind\":\"park\",\"t\":" + clock.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture)
+            + ",\"requested\":{\"x\":" + distractorCenterX.ToString(CultureInfo.InvariantCulture) + ",\"y\":" + distractorCenterY.ToString(CultureInfo.InvariantCulture) + "}"
+            + ",\"cursor\":{\"x\":" + parkCursor.X.ToString(CultureInfo.InvariantCulture) + ",\"y\":" + parkCursor.Y.ToString(CultureInfo.InvariantCulture) + "}"
+            + ",\"distractorVisible\":" + B(distractorVisible) + "}");
+        }
+      } catch (Exception ex) {
+        LogEvent("{\"kind\":\"park-error\",\"message\":\"" + JsonEscape(ex.Message) + "\"}");
+      }
     }
   }
 
@@ -736,6 +759,30 @@ public static class Helper {
       POINT cursor;
       GetCursorPos(out cursor);
       LogEvent("{\"kind\":\"input\",\"action\":\"move\",\"t\":" + clock.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture)
+        + ",\"requested\":{\"x\":" + x.ToString(CultureInfo.InvariantCulture) + ",\"y\":" + y.ToString(CultureInfo.InvariantCulture) + "}"
+        + ",\"cursor\":{\"x\":" + cursor.X.ToString(CultureInfo.InvariantCulture) + ",\"y\":" + cursor.Y.ToString(CultureInfo.InvariantCulture) + "}"
+        + ",\"epoch\":" + epoch.ToString(CultureInfo.InvariantCulture) + "}");
+      string fields = "\"generation\":" + generation.ToString(CultureInfo.InvariantCulture)
+        + ",\"cursor\":{\"x\":" + cursor.X.ToString(CultureInfo.InvariantCulture) + ",\"y\":" + cursor.Y.ToString(CultureInfo.InvariantCulture) + "}"
+        + ",\"held\":" + HeldJsonLocked();
+      return ReplyOk(seq, fields);
+    }
+  }
+
+  // Explicit restore channel: ONLY the adapter's move-restore branch sends
+  // `input restore`. The previous cursor may legitimately be outside the
+  // configured target; foreground/existence/visibility/epoch/estop are still
+  // enforced by GateLocked, and no ordinary move can reach this path.
+  static string HandleRestoreMove(int seq, int epoch, int x, int y) {
+    lock (inputLock) {
+      string gate = GateLocked(epoch);
+      if (gate != null) return ReplyErrHeld(seq, gate, gate);
+      int err;
+      bool ok = SendMouseMoveAbs(x, y, out err);
+      if (!ok) return ReplyErrHeld(seq, "sendinput_failed", "SendInput restore mouse move failed: " + err.ToString(CultureInfo.InvariantCulture));
+      POINT cursor;
+      GetCursorPos(out cursor);
+      LogEvent("{\"kind\":\"input\",\"action\":\"move\",\"restore\":true,\"t\":" + clock.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture)
         + ",\"requested\":{\"x\":" + x.ToString(CultureInfo.InvariantCulture) + ",\"y\":" + y.ToString(CultureInfo.InvariantCulture) + "}"
         + ",\"cursor\":{\"x\":" + cursor.X.ToString(CultureInfo.InvariantCulture) + ",\"y\":" + cursor.Y.ToString(CultureInfo.InvariantCulture) + "}"
         + ",\"epoch\":" + epoch.ToString(CultureInfo.InvariantCulture) + "}");
@@ -1266,6 +1313,9 @@ public static class Helper {
               if (action == "move") {
                 if (parts.Length != 6) reply = ReplyErrHeld(seq, "invalid_request", "input move epoch x y seq");
                 else reply = HandleMove(seq, int.Parse(parts[2], CultureInfo.InvariantCulture), int.Parse(parts[3], CultureInfo.InvariantCulture), int.Parse(parts[4], CultureInfo.InvariantCulture));
+              } else if (action == "restore") {
+                if (parts.Length != 6) reply = ReplyErrHeld(seq, "invalid_request", "input restore epoch x y seq");
+                else reply = HandleRestoreMove(seq, int.Parse(parts[2], CultureInfo.InvariantCulture), int.Parse(parts[3], CultureInfo.InvariantCulture), int.Parse(parts[4], CultureInfo.InvariantCulture));
               } else if (action == "movedown") {
                 if (parts.Length != 7) reply = ReplyErrHeld(seq, "invalid_request", "input movedown epoch x y button seq");
                 else reply = HandleMoveDown(seq, int.Parse(parts[2], CultureInfo.InvariantCulture), int.Parse(parts[3], CultureInfo.InvariantCulture), int.Parse(parts[4], CultureInfo.InvariantCulture), parts[5]);
