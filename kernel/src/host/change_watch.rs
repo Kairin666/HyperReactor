@@ -47,7 +47,7 @@ pub struct ChangeWatchStats {
     pub last_reject: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct WatchKey { feed: u32, roi: Option<(i32, i32, u32, u32)>, scale: u8 }
 impl WatchKey {
     fn of(feed: &ContractFeed) -> Self {
@@ -203,7 +203,7 @@ impl Host {
     /// revoked, stopped, paused, expired, exhausted or rewritten instances lose
     /// their detector and buffers at once; an empty watcher abandons its
     /// in-flight capture and is removed.
-    fn active_change_subscribers(&self, now: u64) -> Vec<(WatchKey, Handle, u64, ChangePolicy, ContractFeed)> {
+    fn active_change_subscribers(&self, now: u64) -> Vec<(WatchKey, Handle, u64, ChangePolicy)> {
         let mut desired = Vec::new();
         if !self.change_enabled() { return desired; }
         let kernel = self.harness.kernel();
@@ -212,46 +212,64 @@ impl Host {
             if config.source.kind != SourceKind::FrameChange { continue; }
             let Some(spec) = config.source.frame_change.as_ref() else { continue; };
             let Some(version) = Self::live_watch_version(kernel, handle, now) else { continue; };
-            let Some(feed) = config.capture.feeds.iter().find(|feed| feed.id == spec.feed).cloned() else { continue; };
-            desired.push((WatchKey::of(&feed), handle, version, policy_of(spec), feed));
+            let Some(feed) = config.capture.feeds.iter().find(|feed| feed.id == spec.feed) else { continue; };
+            desired.push((WatchKey::of(feed), handle, version, policy_of(spec)));
         }
         desired
     }
 
     pub(super) fn sync_change_watch(&mut self, now: u64) {
-        let desired = self.active_change_subscribers(now);
-        // Drop subscribers whose version/policy vanished or are no longer eligible.
-        for watcher in &mut self.change_watch.watchers {
-            watcher.subscribers.retain(|sub| desired.iter().any(|(key, handle, version, policy, _)| {
-                *key == watcher.key && *handle == sub.trigger && *version == sub.version && *policy == sub.policy
-            }));
+        if !self.change_enabled()
+            && self.change_watch.watchers.is_empty()
+            && self.change_watch.capped_waiters.is_empty()
+        {
+            return;
         }
+        let desired = self.active_change_subscribers(now);
+        if desired.is_empty()
+            && self.change_watch.watchers.is_empty()
+            && self.change_watch.capped_waiters.is_empty()
+        {
+            return;
+        }
+        // Drop subscribers whose version/policy vanished or are no longer eligible.
+        let mut i = 0;
         let mut dropped_tickets = Vec::new();
-        let mut kept = Vec::new();
-        for mut watcher in std::mem::take(&mut self.change_watch.watchers) {
-            if watcher.subscribers.is_empty() {
+        while i < self.change_watch.watchers.len() {
+            let key = self.change_watch.watchers[i].key;
+            self.change_watch.watchers[i].subscribers.retain(|sub| {
+                desired.iter().any(|(d_key, handle, version, policy)| {
+                    *d_key == key && *handle == sub.trigger && *version == sub.version && *policy == sub.policy
+                })
+            });
+            if self.change_watch.watchers[i].subscribers.is_empty() {
+                let mut watcher = self.change_watch.watchers.remove(i);
                 if let Some(pending) = watcher.pending.take() {
-                    if self.change_watch.forgotten.len() >= RECENT_FORGOTTEN { self.change_watch.forgotten.pop_front(); }
+                    if self.change_watch.forgotten.len() >= RECENT_FORGOTTEN {
+                        self.change_watch.forgotten.pop_front();
+                    }
                     self.change_watch.forgotten.push_back(pending.ticket);
                     dropped_tickets.push(pending.ticket);
                 }
-                watcher.last_frame = None; watcher.frame_report = None;
                 self.change_watch.stats.watchers_dropped += 1;
-            } else { kept.push(watcher); }
+            } else {
+                i += 1;
+            }
         }
-        self.change_watch.watchers = kept;
         for ticket in dropped_tickets { self.bridge.forget_capture_request(ticket); }
         let max_watchers = self.config.capture.change.max_watchers.max(1);
         // A capped waiter counts once per active (trigger, version, watcher-key)
         // episode. Repeated sync passes (early/tail, register) must not inflate
         // watchers_capped; leaving the desired set drops the record so a later
         // reactivation is a new episode.
-        let desired_waiters: Vec<CappedWaiter> = desired.iter().map(|(key, handle, version, _, _)| CappedWaiter {
-            trigger: *handle, version: *version, key: key.clone(),
-        }).collect();
-        self.change_watch.capped_waiters.retain(|waiter| desired_waiters.contains(waiter));
-        for (key, handle, version, policy, feed) in desired {
-            let waiter = CappedWaiter { trigger: handle, version, key: key.clone() };
+        if !self.change_watch.capped_waiters.is_empty() {
+            self.change_watch.capped_waiters.retain(|waiter| {
+                desired.iter().any(|(key, handle, version, _)| {
+                    waiter.trigger == *handle && waiter.version == *version && waiter.key == *key
+                })
+            });
+        }
+        for (key, handle, version, policy) in desired {
             if let Some(watcher) = self.change_watch.watchers.iter_mut().find(|watcher| watcher.key == key) {
                 if !watcher.subscribers.iter().any(|sub| sub.trigger == handle) {
                     let mut detector = ChangeDetector::new(policy.clone());
@@ -262,17 +280,38 @@ impl Host {
                     self.change_watch.stats.subscribers_added += 1;
                 }
                 // Same-key subscriber appended/updated: no new watcher slot used.
-                self.change_watch.capped_waiters.retain(|existing| existing != &waiter);
+                if !self.change_watch.capped_waiters.is_empty() {
+                    self.change_watch.capped_waiters.retain(|existing| {
+                        !(existing.trigger == handle && existing.version == version && existing.key == key)
+                    });
+                }
             } else if self.change_watch.watchers.len() < max_watchers {
+                let Some(feed) = self
+                    .harness
+                    .kernel()
+                    .config(handle)
+                    .and_then(|config| config.capture.feeds.iter().find(|f| f.id == key.feed).cloned())
+                else {
+                    continue;
+                };
                 let detector = ChangeDetector::new(policy.clone());
                 self.change_watch.watchers.push(Watcher {
                     key, feed, subscribers: vec![Subscriber { trigger: handle, version, policy, detector, anchor_pending: false }],
                     pending: None, next_due_us: now, last_frame: None, frame_report: None,
                 });
                 self.change_watch.stats.watchers_created += 1;
-                self.change_watch.capped_waiters.retain(|existing| existing != &waiter);
-            } else if !self.change_watch.capped_waiters.contains(&waiter) {
-                self.change_watch.capped_waiters.push(waiter);
+                if !self.change_watch.capped_waiters.is_empty() {
+                    self.change_watch.capped_waiters.retain(|existing| {
+                        !(existing.trigger == handle && existing.version == version && existing.key == key)
+                    });
+                }
+            } else if !self
+                .change_watch
+                .capped_waiters
+                .iter()
+                .any(|existing| existing.trigger == handle && existing.version == version && existing.key == key)
+            {
+                self.change_watch.capped_waiters.push(CappedWaiter { trigger: handle, version, key });
                 self.change_watch.stats.watchers_capped += 1;
             }
         }
@@ -430,13 +469,8 @@ impl Host {
         self.change_watch.watchers[index].frame_report = Some(report);
         let change_frame = change_frame_of(&frame, self.scene.epoch);
         let feed_id = self.change_watch.watchers[index].key.feed;
-        let live_subscribers: Vec<(Handle, u64)> = self.change_watch.watchers[index]
-            .subscribers
-            .iter()
-            .map(|sub| (sub.trigger, sub.version))
-            .collect();
-        for (trigger, version) in live_subscribers {
-            self.preroll.note_live_region(trigger, version, feed_id, report.region);
+        for sub in &self.change_watch.watchers[index].subscribers {
+            self.preroll.note_live_region(sub.trigger, sub.version, feed_id, report.region);
         }
         let mut emitted = Vec::new();
         for sub in &mut self.change_watch.watchers[index].subscribers {
@@ -549,6 +583,13 @@ impl Host {
     /// Drop every watcher, pending local capture, private frame and queued
     /// event. Used by estop and when capture.change.enabled turns off.
     pub(super) fn clear_change_watch(&mut self, _now: u64) {
+        if self.change_watch.watchers.is_empty()
+            && self.change_watch.pending_events.is_empty()
+            && self.change_watch.deferred_events.is_empty()
+            && self.change_watch.capped_waiters.is_empty()
+        {
+            return;
+        }
         let mut tickets = Vec::new();
         for watcher in &mut self.change_watch.watchers {
             if let Some(pending) = watcher.pending.take() {
@@ -573,6 +614,9 @@ impl Host {
     /// kept as one coalesced deferred item per Trigger (newer replaces older),
     /// never an unbounded queue. Ineligible/revoked/paused triggers are dropped.
     pub(super) fn flush_change_events(&mut self, now: u64) {
+        if self.change_watch.pending_events.is_empty() && self.change_watch.deferred_events.is_empty() {
+            return;
+        }
         let mut fresh = std::mem::take(&mut self.change_watch.pending_events);
         // Rank only new arrivals. A continuously changing high-priority
         // subscriber must not reclaim each release ahead of a parked peer.
@@ -765,13 +809,13 @@ impl Host {
         // Watchers that survive the next sync's stale-subscriber pruning.
         let mut surviving_keys: Vec<WatchKey> = Vec::new();
         for watcher in &self.change_watch.watchers {
-            let survives = watcher.subscribers.iter().any(|sub| desired.iter().any(|(key, handle, version, policy, _)| {
+            let survives = watcher.subscribers.iter().any(|sub| desired.iter().any(|(key, handle, version, policy)| {
                 *key == watcher.key && *handle == sub.trigger && *version == sub.version && *policy == sub.policy
             }));
-            if survives { surviving_keys.push(watcher.key.clone()); }
+            if survives { surviving_keys.push(watcher.key); }
         }
         let surviving_count = surviving_keys.len();
-        for (key, handle, version, policy, _) in &desired {
+        for (key, handle, version, policy) in &desired {
             let covered = self.change_watch.watchers.iter().any(|watcher| {
                 watcher.key == *key && watcher.subscribers.iter().any(|sub| {
                     sub.trigger == *handle && sub.version == *version && sub.policy == *policy
