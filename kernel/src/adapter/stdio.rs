@@ -266,15 +266,15 @@ fn local_ns(epoch: Instant) -> u64 {
 }
 
 enum Line {
-    Text(String),
+    Ready,
     TooLong,
     Eof,
 }
 
-/// Reads one line, dropping it when it exceeds `limit` bytes. A final line
-/// without a newline is returned as it is.
-fn read_line(reader: &mut impl BufRead, limit: usize) -> std::io::Result<Line> {
-    let mut buffer = Vec::new();
+/// Reads one line into `buffer`, dropping it when it exceeds `limit` bytes. A
+/// final line without a newline is kept as it is.
+fn read_line(reader: &mut impl BufRead, limit: usize, buffer: &mut Vec<u8>) -> std::io::Result<Line> {
+    buffer.clear();
     let mut overflow = false;
     loop {
         let available = match reader.fill_buf() {
@@ -286,7 +286,7 @@ fn read_line(reader: &mut impl BufRead, limit: usize) -> std::io::Result<Line> {
             return Ok(if buffer.is_empty() && !overflow {
                 Line::Eof
             } else {
-                Line::Text(String::from_utf8_lossy(&buffer).into_owned())
+                Line::Ready
             });
         }
         let (chunk, done) = match available.iter().position(|&byte| byte == b'\n') {
@@ -307,7 +307,7 @@ fn read_line(reader: &mut impl BufRead, limit: usize) -> std::io::Result<Line> {
             return Ok(if overflow {
                 Line::TooLong
             } else {
-                Line::Text(String::from_utf8_lossy(&buffer).into_owned())
+                Line::Ready
             });
         }
     }
@@ -402,10 +402,14 @@ fn dispatch(shared: &Shared, text: &str, epoch: Instant) {
 
 fn reader_loop(shared: &Shared, stdout: ChildStdout, epoch: Instant, child: &Mutex<Child>) {
     let mut reader = BufReader::new(stdout);
+    let mut buffer = Vec::new();
     let mut end = "the device closed its output".to_owned();
     loop {
-        match read_line(&mut reader, shared.options.max_line_bytes) {
-            Ok(Line::Text(text)) => dispatch(shared, &text, epoch),
+        match read_line(&mut reader, shared.options.max_line_bytes, &mut buffer) {
+            Ok(Line::Ready) => match std::str::from_utf8(&buffer) {
+                Ok(text) => dispatch(shared, text, epoch),
+                Err(_) => dispatch(shared, &String::from_utf8_lossy(&buffer), epoch),
+            },
             Ok(Line::TooLong) => {
                 let mut state = shared.lock();
                 shared.log(
@@ -447,6 +451,7 @@ fn reader_loop(shared: &Shared, stdout: ChildStdout, epoch: Instant, child: &Mut
 }
 
 fn writer_loop(shared: &Shared, mut stdin: ChildStdin) {
+    let mut line = Vec::new();
     loop {
         let outgoing = {
             let mut state = shared.lock();
@@ -484,13 +489,16 @@ fn writer_loop(shared: &Shared, mut stdin: ChildStdin) {
                 }
             };
             if let Some(id) = bye {
-                let mut line = protocol::encode_bye(id).into_bytes();
+                let encoded = protocol::encode_bye(id);
+                line.clear();
+                line.extend_from_slice(encoded.as_bytes());
                 line.push(b'\n');
                 let _ = stdin.write_all(&line);
             }
             break;
         };
-        let mut line = outgoing.line.into_bytes();
+        line.clear();
+        line.extend_from_slice(outgoing.line.as_bytes());
         line.push(b'\n');
         match stdin.write_all(&line) {
             Ok(()) => {
@@ -517,14 +525,15 @@ fn writer_loop(shared: &Shared, mut stdin: ChildStdin) {
     }
 }
 
-/// Reads one line as bytes. At most `limit` bytes are kept and the rest of
-/// the line is dropped; the flag says whether that happened. A final line
-/// without a newline is returned as it is, `None` marks the end of the stream.
+/// Reads one line into `buffer`. At most `limit` bytes are kept and the rest
+/// of the line is dropped; returns `Some(truncated)` for each line, or `None`
+/// at the end of the stream.
 fn read_stderr_line(
     reader: &mut impl BufRead,
     limit: usize,
-) -> std::io::Result<Option<(Vec<u8>, bool)>> {
-    let mut buffer = Vec::new();
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    buffer.clear();
     let mut truncated = false;
     loop {
         let available = match reader.fill_buf() {
@@ -536,7 +545,7 @@ fn read_stderr_line(
             return Ok(if buffer.is_empty() && !truncated {
                 None
             } else {
-                Some((buffer, truncated))
+                Some(truncated)
             });
         }
         let (chunk, done) = match available.iter().position(|&byte| byte == b'\n') {
@@ -553,7 +562,7 @@ fn read_stderr_line(
         let consumed = chunk.len();
         reader.consume(consumed);
         if done {
-            return Ok(Some((buffer, truncated)));
+            return Ok(Some(truncated));
         }
     }
 }
@@ -565,8 +574,11 @@ fn read_stderr_line(
 /// pipe nobody reads.
 fn stderr_loop(shared: &Shared, stderr: std::process::ChildStderr) {
     let mut reader = BufReader::new(stderr);
-    while let Ok(Some((bytes, truncated))) = read_stderr_line(&mut reader, MAX_STDERR_LINE_BYTES) {
-        let message = String::from_utf8_lossy(&bytes).trim_end().to_owned();
+    let mut bytes = Vec::new();
+    while let Ok(Some(truncated)) = read_stderr_line(&mut reader, MAX_STDERR_LINE_BYTES, &mut bytes)
+    {
+        let trimmed = String::from_utf8_lossy(&bytes);
+        let message = trimmed.trim_end();
         let mut state = shared.lock();
         if truncated {
             state.stderr_truncated += 1;
@@ -574,10 +586,10 @@ fn stderr_loop(shared: &Shared, stderr: std::process::ChildStderr) {
         if message.is_empty() {
             continue;
         }
+        let message = message.to_owned();
         if state.stderr_tail.len() == STDERR_TAIL {
             state.stderr_tail.pop_front();
         }
-        state.stderr_tail.push_back(message.clone());
         if state.closed.is_none() {
             let suffix = if truncated {
                 format!(" … [truncated to {MAX_STDERR_LINE_BYTES} bytes]")
@@ -590,6 +602,7 @@ fn stderr_loop(shared: &Shared, stderr: std::process::ChildStderr) {
                 message: format!("[stderr] {message}{suffix}"),
             }));
         }
+        state.stderr_tail.push_back(message);
     }
 }
 
