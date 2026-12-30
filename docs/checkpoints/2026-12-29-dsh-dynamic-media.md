@@ -2,7 +2,7 @@
 
 [编码说明](../ENCODINGS.md) · [主动观察](../ACTIVE-VISION.md) · [复现脚本与原始数据](../../kernel/benchmarks/dynamic-media/README.md) · [基准代码](../../kernel/examples/bench_dynamic_media.rs)
 
-**结论先行**：在 1280×720、16 Hz、六类合成动态 UI、9 种编码 × 采样窗口 {2,4,8,16} 帧 × 5 次重复的实测里，**最新帧保真的 raw / glyph / slit 的 EasyOCR 关键字段召回为 1.000**；**flow 0.972（近似 1.000）**；**rgb 0.685、trail 0.861、boxes 0.877、grid 0.901、rank 0.057**。但成本的最低点不是准确率的最优点：rank 字节最少而几乎不可读，grid 字节最多；raw / glyph 的端到端就绪耗时 P50 已约 8 ms，其中 **JPEG q90 占约九成**。此外，用真实 Host 对 raw/grid 的多图请求补测了 `capture.budget.max_images`（§2.6）：K=8、max_images=2 时实际请求体从 8 图裁成最后 2 图（raw 1,368,117→349,212 B，grid 2,342,664→593,154 B），真实 `degraded` 事件记明丢掉 6 张最老未 pinned 图。本报告据此给出 3 套推荐默认策略；**没有修改任何生产默认值，也没有调用 VLM 或付费 API**——识别准确率来自本机缓存 EasyOCR 对可见文字/状态的探针，不是模型任务成功率。
+**结论先行**：在 1280×720、16 Hz、六类合成动态 UI、9 种编码 × 采样窗口 {2,4,8,16} 帧 × 5 次重复的实测里，**最新帧保真的 raw / glyph / slit 的 EasyOCR 关键字段召回为 1.000**；**flow 0.972（近似 1.000）**；**rgb 0.685、trail 0.861、boxes 0.877、grid 0.901、rank 0.057**。但成本的最低点不是准确率的最优点：rank 字节最少而几乎不可读，grid 字节最多；raw / glyph 的端到端就绪耗时 P50 已约 8 ms，其中 **JPEG q90 占约九成**。此外，用真实 Host 对 raw/grid 的多图请求补测了 `capture.budget.max_images`（§2.6）：K=8、max_images=2 时实际请求体从 8 图裁成最后 2 图（raw 1,368,117→349,212 B，grid 2,342,664→593,154 B），真实 `degraded` 事件记明丢掉 6 张最老未 pinned 图。§2.7 又把预算边界扩到 `max_bytes`/`max_tokens`/pinned（K=8 raw/grid）：字节/视觉 token 阈值可精确裁到最后 m 张，但 pinned 会改变淘汰顺序——最老 pinned 图被保留（可排掉更新图），3 张 pinned 面对 `max_images=2` 时 Host 仍发出 3 张并报 “cannot be met: every remaining image is pinned”，是超发而不是拒绝。本报告据此给出 3 套推荐默认策略；**没有修改任何生产默认值，也没有调用 VLM 或付费 API**——识别准确率来自本机缓存 EasyOCR 对可见文字/状态的探针，不是模型任务成功率。
 
 ## 1. 测了什么、没有测什么
 
@@ -32,7 +32,7 @@
 3. `base64_data_url_ns`：`adapter::base64_encode` + `"data:image/jpeg;base64,"` 前缀（即 `host::image_url` 返回的 URL）。
 4. `json_ns`：构造一个 `input_image` 内容部件并 `serde_json::to_vec` 成 UTF-8 JSON：`{"type":"input_image","image_url":"data:image/jpeg;base64,..."}`。
 
-**`total_ns` = 四段之和，边界是“这一张编码图的 `input_image` 部件已可发送”**。**不包含**：采集/调度、prompt 文本、annotations 的文本序列化、整个请求信封（role/messages）、HTTP/TLS、模型推理。annotations 只做字节记账：用与 [`host::assembly::annotation_text`](../../kernel/src/host/assembly.rs) 同格式的复刻函数（示例代码内注释），字节数记在 `annotation_note_bytes` / `annotation_note_json_bytes`，不计时。以上四段是**单图部件级**主基准：每次条件只产出并序列化一张图，不覆盖完整请求信封、annotations 文本序列化或 `capture.budget.max_images` 的裁剪。**请求级补充见 §2.6**：走真实 Host 组装 + 离线 `HttpBackend` Recorder 读取完整 `req.body`，对 raw/grid 的 2/4/8 张候选图与 Trigger/Host `max_images`=2/4/8（以及两级 min 对照）实测；其边界与数据与本节分开，不混用计时口径。
+**`total_ns` = 四段之和，边界是“这一张编码图的 `input_image` 部件已可发送”**。**不包含**：采集/调度、prompt 文本、annotations 的文本序列化、整个请求信封（role/messages）、HTTP/TLS、模型推理。annotations 只做字节记账：用与 [`host::assembly::annotation_text`](../../kernel/src/host/assembly.rs) 同格式的复刻函数（示例代码内注释），字节数记在 `annotation_note_bytes` / `annotation_note_json_bytes`，不计时。以上四段是**单图部件级**主基准：每次条件只产出并序列化一张图，不覆盖完整请求信封、annotations 文本序列化或 `capture.budget.max_images` 的裁剪。**请求级补充见 §2.6**：走真实 Host 组装 + 离线 `HttpBackend` Recorder 读取完整 `req.body`，对 raw/grid 的 2/4/8 张候选图与 Trigger/Host `max_images`=2/4/8（以及两级 min 对照）实测；其边界与数据与本节分开，不混用计时口径；`max_bytes`/`max_tokens`/pinned 的补测见 §2.7。
 
 **载荷列**（`summary_conditions.csv` 每行都有）：`encoded_width/height`、`encoded_rgba_bytes`（JPEG 前像素）、`jpeg_bytes`、`base64_chars`、`data_url_bytes`（host 字节预算按 URL 长度计的口径）、`image_part_json_bytes`（**表中默认的“载荷”**：on-wire JSON 部件 UTF-8 字节）、`annotation_count`、`annotation_note_bytes`、`annotation_note_json_bytes`、`image_plus_annotation_json_bytes`。
 
@@ -230,7 +230,7 @@
 | grid | 4 | 1,178,602 (4/4) | 593,154 (2/4) | 1,178,602 (4/4) | 1,178,602 (4/4) |
 | grid | 8 | 2,342,664 (8/8) | 593,154 (2/8) | 1,178,602 (4/8) | 2,342,664 (8/8) |
 
-只有 `max_images < K` 的格发生裁剪（raw/grid：K=4 且 M=2；K=8 且 M=2、4），`max_images ≥ K` 或不设时没有降级、字节与同 K 不限相同。Host 级单独设置（`HostConfig.budget.max_images`）在 K=8 复现同样边界：Host=2 → raw 2/8、349,212 B，grid 2/8、593,154 B；Host=8 → raw 8/8、1,368,117 B，grid 8/8、2,342,664 B。裁剪把请求体降到约 1/4（raw 8→2 −74.5%，grid −74.7%）或约 1/2（4 图：raw −49.5%、grid −49.7%）；Host 自己的 token 估算亦降（`RoundAssembled`：raw K=8 `input_tokens` 6,339→2,362，grid 8,530→2,910；完整值在 raw JSON 与汇总 CSV）。**`body_bytes` 在本次提交的 `raw_request_budget.json` 里每个 condition 的 5 次实测完全相同（min=max）；唯一的 1 B 差出现在不同 raw 配置之间，是系统性的，不是 run-to-run 噪声**：2 图交付（结束帧 14,15）时 K=2 的 4 个预算条件及 K=4/M=2 为 349,211 B，而 K=8/M=2、K=8 Host=2、K=8 两级两种顺序为 349,212 B；4 图交付时 K=4 不限/4/8 为 691,373 B，K=8/M=4 为 691,374 B；grid 同样交付集分别稳定 593,154 / 1,178,602 / 2,342,664 B，raw/grid 8 图分别稳定 1,368,117 / 2,342,664 B。1 B 差的根因未定位/未隔离，不应把它当噪声或据此反推公式；预算以 raw JSON 逐次值为准并留 1–2 B 余量。计时受共享机器负载影响明显（grid K=8 不限的 dispatch 单次 1.37–1.93 ms），只看量级：本次 P50 点估计在裁剪后较小，但 5 次重复、顺序未随机化，且同交付像素的 max_images=8 与不限之间也有差异（raw dispatch 0.880 vs 0.794 ms、grid 1.710 vs 1.413 ms），因此只能当方向/量级线索，不是因果常数或已验证优化。
+只有 `max_images < K` 的格发生裁剪（raw/grid：K=4 且 M=2；K=8 且 M=2、4），`max_images ≥ K` 或不设时没有降级、字节与同 K 不限相同。Host 级单独设置（`HostConfig.budget.max_images`）在 K=8 复现同样边界：Host=2 → raw 2/8、349,212 B，grid 2/8、593,154 B；Host=8 → raw 8/8、1,368,117 B，grid 8/8、2,342,664 B。裁剪把请求体降到约 1/4（raw 8→2 −74.5%，grid −74.7%）或约 1/2（4 图：raw −49.5%、grid −49.7%）；Host 自己的 token 估算亦降（`RoundAssembled`：raw K=8 `input_tokens` 6,339→2,362，grid 8,530→2,910；完整值在 raw JSON 与汇总 CSV）。**`body_bytes` 在本次提交的 `raw_request_budget.json` 里每个 condition 的 5 次实测完全相同（min=max）；唯一的 1 B 差出现在不同 raw 配置之间，是系统性的，不是 run-to-run 噪声**：2 图交付（结束帧 14,15）时 K=2 的 4 个预算条件及 K=4/M=2 为 349,211 B，而 K=8/M=2、K=8 Host=2、K=8 两级两种顺序为 349,212 B；4 图交付时 K=4 不限/4/8 为 691,373 B，K=8/M=4 为 691,374 B；grid 同样交付集分别稳定 593,154 / 1,178,602 / 2,342,664 B，raw/grid 8 图分别稳定 1,368,117 / 2,342,664 B。1 B 差的根因未定位/未隔离，不应把它当噪声或据此反推公式；预算以 raw JSON 逐次值为准并留 1–2 B 余量。计时受共享机器负载影响明显（grid K=8 不限的 dispatch 单次 1.37–1.93 ms），只看量级：本次 P50 点估计在裁剪后较小，但 5 次重复、顺序未随机化，且同交付像素的 max_images=8 与不限之间也有差异（raw dispatch 0.880 vs 0.794 ms、grid 1.710 vs 1.413 ms），因此只能当方向/量级线索，不是因果常数或已验证优化。**1 B 差的新交叉证据：** §2.7 在更新后的 HEAD（8bda240e）上重测，同交付 raw/grid 的 2/4 图 `body_bytes` 均比本节 canonical raw 少 1 B（raw 349,211 vs 349,212、691,373 vs 691,374；grid 593,153 vs 593,154、1,178,601 vs 1,178,602）。原 raw 未改，两节各以自己 raw 为准，根因仍未定位。
 
 **帧龄：裁剪保住最新图，并不让保留下来的图更“新”；它丢掉旧证据。**
 
@@ -240,15 +240,94 @@
 
 **对三套推荐策略的直接影响**
 
-- **策略 A（保真锚点）**：多图请求里把 raw/glyph 主图放**最新/最后**（或 pin；pin 本次未测，源码的 `trim_images` 只删 `!pinned`）；不要把锚点放在序列最老端。若预算 `max_images` 小于候选数，Host 确实会按上面的顺序删图——本补充只测同编码多图且全 unpinned，mixed 编码/固定 pin 仍需补测，但从裁剪顺序可推出锚点排序的硬要求。若只需最终状态，策略 A 的单图请求不受本节裁剪影响。
-- **策略 B（过程/因果）**：`max_images` 会直接削掉过程证据。本补充用 grid 4 帧窗 × K=8：不限时最老实际采样帧龄 627.0 ms，`max_images=4` 时 377.0 ms，`max_images=2` 时只剩 251.8 ms——要保留更长的过程，不能一面只给 2 张预算一面指望它覆盖原来的约 0.63 s。预算紧时应少采但拉开窗口，或提高 `max_images`/pin（都未测）；并且过程图仍必须配最新 raw/glyph 锚点。
+- **策略 A（保真锚点）**：多图请求里把 raw/glyph 主图放**最新/最后**（或 `pinned=true`；§2.7 已测；源码的 `trim_images` 只删 `!pinned`，但 pinned 总是保留并可能保留旧图/超发）；不要把锚点放在序列最老端。若预算 `max_images` 小于候选数，Host 确实会按上面的顺序删图——§2.6 只测同编码多图且全 unpinned；§2.7 补了 K=8 raw/grid 的 pinned 反例，但 mixed 编码/其他 K/场景/分辨率仍待补测，但从裁剪顺序可推出锚点排序的硬要求。若只需最终状态，策略 A 的单图请求不受本节裁剪影响。
+- **策略 B（过程/因果）**：`max_images` 会直接削掉过程证据。本补充用 grid 4 帧窗 × K=8：不限时最老实际采样帧龄 627.0 ms，`max_images=4` 时 377.0 ms，`max_images=2` 时只剩 251.8 ms——要保留更长的过程，不能一面只给 2 张预算一面指望它覆盖原来的约 0.63 s。预算紧时应少采但拉开窗口，或提高预算；pin 行为见 §2.7——会优先保留 pinned 旧图且可能超发，不是无损保留过程；并且过程图仍必须配最新 raw/glyph 锚点。
 - **策略 C（低延迟/带宽）**：裁剪减少的是**最终请求体**与 Host 组装/序列化的量级（本次 P50：raw 8→2 图 `dispatch` 0.794→0.676 ms、`assembly_serialization` 0.321→0.142 ms；grid 1.413→0.947 ms、0.856→0.206 ms），不改编码成本。**本补充在 staging 前已经生成全部 K 张候选，预算裁剪发生在 Host 组装阶段，丢弃的图不回收 encode/JPEG/base64 成本**；因此 `max_images` 对本地延迟的帮助远小于对模型输入 token/带宽的帮助，它不能替代策略 C 的“只编码 1 张 raw/glyph”。
 
-**本节边界**：单场景 `multi_region`、两种编码 raw/grid、q90、K≤8、默认 grid 参数、全 `pinned:false`、只测 `max_images`（`max_bytes/max_tokens` 未测）；每次新 Host、没有长历史前缀或跨轮重复；Recorder 不联网且返回固定 completed，只验证请求体和 Host 状态，不测模型质量/OCR；计时是 5 次重复的共享开发机黑盒墙钟，不隔离负载、不拆分内部纯函数时间。原始 `raw_request_budget.json` 的 `meta` 保存了完整定义/边界文本，`conditions` 32 条、`runs` 160 条；以上数值都可由 `analyze_request.py` 重算。
+**本节边界**：单场景 `multi_region`、两种编码 raw/grid、q90、K≤8、默认 grid 参数、全 `pinned:false`、只测 `max_images`；`max_bytes`/`max_tokens`/pinned 已由 §2.7 在 K=8 raw/grid 补测；每次新 Host、没有长历史前缀或跨轮重复；Recorder 不联网且返回固定 completed，只验证请求体和 Host 状态，不测模型质量/OCR；计时是 5 次重复的共享开发机黑盒墙钟，不隔离负载、不拆分内部纯函数时间。原始 `raw_request_budget.json` 的 `meta` 保存了完整定义/边界文本，`conditions` 32 条、`runs` 160 条；以上数值都可由 `analyze_request.py` 重算。
+
+### 2.7 预算边界补充：`max_bytes`、`max_tokens` 与 `pinned` 图片（K=8，raw/grid）
+
+**为什么补这一节。** §2.6 只测 `max_images`，且全部 `pinned:false`、K=2/4/8；§5 当时把 `max_bytes`、`max_tokens`、pinned 列为未测。本节在**同一 `multi_region` 语料、同一 K=8 raw/grid 候选**上补测这三项及组合预算：仍是真实 Host + 离线 `HttpBackend` Recorder 读实际 `req.body`，不改 Host/默认，也不重跑或修改原 canonical raw。实现 [`bench_dynamic_media_budget.rs`](../../kernel/examples/bench_dynamic_media_budget.rs)，原始 [`raw_budget_modes.json`](../../kernel/benchmarks/dynamic-media/results/raw_budget_modes.json)（32 条件 × 5 = 160 条实测，另每条件 1 次预热；2026-12-30 10:45:25–10:45:34 +08:00，9 s），汇总 [`summary_budget_modes.csv`](../../kernel/benchmarks/dynamic-media/results/summary_budget_modes.csv)、逐次 [`summary_budget_modes_runs.csv`](../../kernel/benchmarks/dynamic-media/results/summary_budget_modes_runs.csv)、生成表 [`report_tables_budget_modes.md`](../../kernel/benchmarks/dynamic-media/results/report_tables_budget_modes.md)；分析 [`analyze_budget_modes.py`](../../kernel/benchmarks/dynamic-media/analyze_budget_modes.py)，一键复现 [`run_budget_modes.py`](../../kernel/benchmarks/dynamic-media/run_budget_modes.py)。
+
+**候选成本与冻结的阈值。** 同一 K=8 候选（结束帧 8..15，旧→新；raw 用结束帧 1 帧、grid 用截至结束帧的 4 帧；JPEG q90；候选 0..7）：
+
+| 编码 | 输出 w×h | 8 张候选 data URL bytes（0..7，旧→新） | 合计 | Host 视觉 token/图 |
+|---|---:|---|---:|---:|
+| raw | 1280×720 | 168,543 / 168,163 / 168,595 / 169,707 / 170,123 / 171,171 / 172,347 / 172,295 | 1,360,944 | 559 |
+| grid | 1282×722 | 289,075 / 289,555 / 289,179 / 290,683 / 291,095 / 291,563 / 293,279 / 293,383 | 2,327,812 | 561 |
+
+- **`max_bytes`** 阈值 = **最后 m 张候选的 data URL 长度精确和**（Host `apply_image_budget` 的 `image_bytes` 按 image URL string length 计，不是整个 `req.body` 的字节）。raw：m=4→685,936；m=2→344,642；m=1→172,295。grid：m=4→1,169,320；m=2→586,662；m=1→293,383。
+- **`max_tokens`** 阈值 = **最后 m 张候选的 Host 视觉 token 估算和**（`ModelLimits::default()` 即 deepseek 预设，`image_tokens` 对 `ImageShape(w,h,Detail::High)`：raw 559/图、grid 561/图）。raw：m=4→2,236；m=2→1,118；m=1→559。grid：m=4→2,244；m=2→1,122；m=1→561。这是 **Host 的视觉 token 估算**，不是 provider 账单；它只计图像视觉 token，`RoundAssembled` 的 `round_input_tokens` 还含文本/工具（例如 raw 4 图时 3,688）。
+- 阈值均在运行前从候选成本冻结、写入每条 condition；分析器核对所有非空阈值是否恰为候选后缀和（**56 项检查，bad 0**），32 个 condition 的候选成本与 raw meta 一致；**160/160 次实测的 `expected_matches` 为 true**（含 pinned 反例的预测）。每次运行仍重建新 Host；实际交付顺序/图数/degraded 以 `req.body` + `RoundAssembled` 为准，预测只作对照。
+
+**A/B. `max_bytes` 与 `max_tokens`：均精确裁到最后 m 张**
+
+| 阈值字段 | 编码 | m | 阈值 | 实际交付候选 | 图数 | 丢图 | 实际 req.body B | round_input_tokens |
+|---|---|---:|---:|---|---:|---:|---:|---:|
+| max_bytes | raw | 4 | 685,936 | 4,5,6,7 | 4/8 | 4 | 691,373 | 3,688 |
+| max_bytes | raw | 2 | 344,642 | 6,7 | 2/8 | 6 | 349,211 | 2,362 |
+| max_bytes | raw | 1 | 172,295 | 7 | 1/8 | 7 | 176,430 | 1,699 |
+| max_bytes | grid | 4 | 1,169,320 | 4,5,6,7 | 4/8 | 4 | 1,178,601 | 4,784 |
+| max_bytes | grid | 2 | 586,662 | 6,7 | 2/8 | 6 | 593,153 | 2,910 |
+| max_bytes | grid | 1 | 293,383 | 7 | 1/8 | 7 | 298,479 | 1,973 |
+| max_tokens | raw | 4 | 2,236 | 4,5,6,7 | 4/8 | 4 | 691,373 | 3,688 |
+| max_tokens | raw | 2 | 1,118 | 6,7 | 2/8 | 6 | 349,211 | 2,362 |
+| max_tokens | raw | 1 | 559 | 7 | 1/8 | 7 | 176,430 | 1,699 |
+| max_tokens | grid | 4 | 2,244 | 4,5,6,7 | 4/8 | 4 | 1,178,601 | 4,784 |
+| max_tokens | grid | 2 | 1,122 | 6,7 | 2/8 | 6 | 593,153 | 2,910 |
+| max_tokens | grid | 1 | 561 | 7 | 1/8 | 7 | 298,479 | 1,973 |
+
+12/12 行都**恰留最后 m 张**（顺序不变，最老→最新）；每条都只有一条真实 degraded：`the capture budget dropped {4,6,7} oldest unpinned image(s)`，等于 requested−delivered。这些行的 `image_url_bytes` 恰等于阈值（如 raw m=4：685,936；grid m=1：293,383），但 body 更大（691,373 / 298,479）——**max_bytes 限制的是图像 URL 字节和，不是请求体字节**，不要拿它当整包上限。
+
+**C. `pinned=true`：pinned 优先保留，且可超预算并改变“最新”证据**
+
+K=8，Trigger `max_images=2`；除列出的 pinned 候选外全部未 pinned；pinned 只设在 `PreparedImage.pinned`：
+
+| 编码 | case | pinned | 实际交付 | 图数 | 丢图 | req.body B | 最新图龄 P50 ms | 最老锚龄 P50 ms | 最老采样帧龄 P50 ms | degraded（简） |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| raw | unpinned_control | – | 6,7 | 2 | 6 | 349,211 | 1.08 | 63.58 | 63.58 | dropped 6 |
+| raw | pin_oldest1 | 0 | 0,7 | 2 | 6 | 345,406 | 1.35 | 438.85 | 438.85 | dropped 6 |
+| raw | pin_oldest2 | 0,1 | 0,1 | 2 | 6 | 341,274 | 376.29 | 438.79 | 438.79 | dropped 6 |
+| raw | pin_newest1 | 7 | 6,7 | 2 | 6 | 349,211 | 1.44 | 63.94 | 63.94 | dropped 6 |
+| raw | pin_oldest3_over | 0,1,2 | **0,1,2** | **3** | 5 | 510,303 | 313.78 | 438.78 | 438.78 | unmet + dropped 5 |
+| grid | unpinned_control | – | 6,7 | 2 | 6 | 593,153 | 1.32 | 63.82 | 251.32 | dropped 6 |
+| grid | pin_oldest1 | 0 | 0,7 | 2 | 6 | 588,945 | 1.30 | 438.80 | 626.30 | dropped 6 |
+| grid | pin_oldest2 | 0,1 | 0,1 | 2 | 6 | 585,114 | 376.29 | 438.79 | 626.29 | dropped 6 |
+| grid | pin_newest1 | 7 | 6,7 | 2 | 6 | 593,153 | 1.24 | 63.74 | 251.24 | dropped 6 |
+| grid | pin_oldest3_over | 0,1,2 | **0,1,2** | **3** | 5 | 875,686 | 313.86 | 438.86 | 626.36 | unmet + dropped 5 |
+
+10 个 pinned case 的 `pinned_outside_delivered` 全为空：**pinned 图从未被丢**；`trim_images` 只从最前/最老未 pinned 图删。结果：
+
+- **最老 pinned（pin_oldest1，max_images=2）** 交付 **[0,7]**，而不是无 pin 的 [6,7]：候选 0 是最老的 pinned 图被保留，候选 6 被挤掉（body 345,406 B；最老锚龄 438.85 ms，最新 1.35 ms）。**pin_oldest2** 更交付 **[0,1]**（两张最老 pinned 图，最新帧 15/候选 7 被丢）：最新交付图龄 376.29 ms，最老锚龄 438.79 ms；grid 对应最老实际采样帧龄 626.29 ms。
+- **pin_newest1** 与 unpinned control 完全相同（raw [6,7]/349,211 B，grid [6,7]/593,153 B）：最新图原本就是最后被删的，pin 最新不改变结果、不增加收益。
+- **pinned 超额不是拒绝、也不是自动丢 pinned，而是超发 + 两条 degraded**：pin_oldest3_over 有 3 张 pinned、`max_images=2`；Host 最终 **仍发出 3 张 [0,1,2]**（image_count=3 > 2，多 1 张），只丢未 pinned 的 3..7 共 5 张，`dropped_count=5`，没有 abort/missing。`RoundAssembled.data.degraded` 两条依次为 `the capture budget of 2 images cannot be met: every remaining image is pinned`、`the capture budget dropped 5 oldest unpinned image(s)`。请求最新交付图龄 313.78 ms（grid 313.86 ms；最新三张被丢光），最老锚龄 438.78 ms；body 510,303 B（grid 875,686 B）。**max_images 是尽力裁剪，不是硬上限；超额时以 degraded 和实际 body 为准。**
+- 其帧龄明细（每张交付图的 P50 与 max）在 [`report_tables_budget_modes.md`](../../kernel/benchmarks/dynamic-media/results/report_tables_budget_modes.md) B5 与 `summary_budget_modes.csv` 的 `image_age_ms_p50_list` / `image_age_ms_max_list`；逐次原始值在 `raw_budget_modes.json` 的 `runs[].image_ages_us`。
+
+**D. 多预算同时设置：约束取交集，裁剪按 images→bytes→tokens；跨 Trigger/Host 取 min。** 以下全未 pinned，K=8：
+
+| 编码 | case | Trigger img / bytes / tokens | Host bytes / tokens | 实际交付 | 图数 | 丢图 | req.body B | round_input_tokens |
+|---|---|---|---|---:|---:|---:|---:|---:|
+| raw | img4_bytes2_tokens4 | 4 / 344,642 / 2,236 | – | 6,7 | 2/8 | 6 | 349,211 | 2,362 |
+| raw | img6_bytes4_tokens4 | 6 / 685,936 / 2,236 | – | 4,5,6,7 | 4/8 | 4 | 691,373 | 3,688 |
+| raw | img1_bytes4_tokens4 | 1 / 685,936 / 2,236 | – | 7 | 1/8 | 7 | 176,430 | 1,699 |
+| raw | trigger_img4_host_bytes2 | 4 / – / – | 344,642 / – | 6,7 | 2/8 | 6 | 349,211 | 2,362 |
+| raw | trigger_img4_host_tokens2 | 4 / – / – | – / 1,118 | 6,7 | 2/8 | 6 | 349,211 | 2,362 |
+| grid | img4_bytes2_tokens4 | 4 / 586,662 / 2,244 | – | 6,7 | 2/8 | 6 | 593,153 | 2,910 |
+| grid | img6_bytes4_tokens4 | 6 / 1,169,320 / 2,244 | – | 4,5,6,7 | 4/8 | 4 | 1,178,601 | 4,784 |
+| grid | img1_bytes4_tokens4 | 1 / 1,169,320 / 2,244 | – | 7 | 1/8 | 7 | 298,479 | 1,973 |
+| grid | trigger_img4_host_bytes2 | 4 / – / – | 586,662 / – | 6,7 | 2/8 | 6 | 593,153 | 2,910 |
+| grid | trigger_img4_host_tokens2 | 4 / – / – | – / 1,122 | 6,7 | 2/8 | 6 | 593,153 | 2,910 |
+
+（Host 仅设 bytes/tokens 的 4 行，其 Host bytes/tokens 列分别给出阈值，其余以 “–” 表示未设。）逐行读法：`img4_bytes2_tokens4` 中 images=4 先留最后 4 张，bytes=last2 再裁到 **2 张 [6,7]**，tokens=last4 不更紧（**bytes 主导**）；`img6_bytes4_tokens4` 先 images=6 再被 bytes/tokens 的 last4 卡到 **4 张 [4..7]**（bytes 与 tokens 同界）；`img1_bytes4_tokens4` 由 images=1 主导，剩 **[7]**；Trigger img=4 + **Host** bytes=last2 或 Host tokens=last2 都得到 **[6,7]**，两级同时约束取较紧者的 **min**。全部 10 行各只有一条 `dropped 6/4/7 oldest unpinned image(s)` 降级、无 abort；实际交付与预测一致（160/160）。本 fixture 每图 token 数相等（559 或 561），所以 max_tokens 阈值在数值上等价于按张数裁；其他分辨率/混合编码未必如此，见边界。
+
+**与 §2.6 canonical raw 的 1 B 差交叉检查。** 本补充在更新后的 HEAD（8bda240e）上重测：同样交付 raw [4..7] 的 `req.body`=691,373 B（§2.6 canonical 的 max_images=4 是 691,374），同样交付 raw [6,7] 为 349,211 B（canonical max_images=2 是 349,212）；grid [4..7] 是 1,178,601 vs canonical 1,178,602，grid [6,7] 是 593,153 vs canonical 593,154。**原 canonical raw 与 §2.6 数字未改**；两节各自以本节的 raw JSON 为准。这说明 1 B 差**并非只在旧 raw 的“raw 配置”里可见，也不能仅归因于 K 或交付集**；根因仍未定位，字节预算请留 1–2 B 余量，不要跨实验混用绝对 body 字节。
+
+**本节边界。** 单场景 `multi_region`、raw/grid、K=8、JPEG q90、默认 grid 参数；pinned 只测 K=8 + Trigger `max_images=2` 的 5 种模式（10 个条件），未测 pinned 与 max_bytes/max_tokens 的组合、其他 K、mixed 编码、多场景、其他分辨率/帧率或历史前缀复用；combo 为全 unpinned。`max_tokens` 是 Host 视觉 token 估算（非账单，且只覆盖图像）；`max_bytes` 只按图像 URL 长度，不是整包字节上限。测试在 5 次重复（每次新 Host）上给出，未隔离共享机负载；本补充不测 OCR/VLM 质量、时延或编码成本（裁剪发生在编码之后，丢图不回收 encode/JPEG）。所有结果来自真实 Host + 离线 Recorder，不改生产默认/Host 代码；可由 `analyze_budget_modes.py` 仅从 `raw_budget_modes.json` 复算。
 
 ## 3. 推荐默认策略（2–3 套，含适用边界）
 
-以下都是**建议**，没有改任何生产默认、配置或协议；`capture.budget.max_images`、`Encoding` 默认、`EncodeParams` 默认保持原样（`max_images` 的实测边界见 §2.6）。
+以下都是**建议**，没有改任何生产默认、配置或协议；`capture.budget.max_images`、`Encoding` 默认、`EncodeParams` 默认保持原样（`max_images` 的实测边界见 §2.6；`max_bytes`/`max_tokens`/pinned/组合见 §2.7）。
 
 **证据等级：** 策略 A/C 的新鲜度、字节、耗时与 OCR 文字可见性有本次数据支持；**策略 B 的“过程 / 因果分析”收益是从编码设计推出的待验证假设**——本次只测 OCR 文字可见性/字节/耗时，没有测箭头、切带、变化框、轨迹的语义理解或任务成功率，也未验证 B 的推荐默认。
 
@@ -257,14 +336,14 @@
 - **默认主图 = `glyph` 当宿主有可靠交互事件，否则 `raw`。** 两者只读最新帧（N=1 的输入就够；本基准也测了 N=2..16，结果相同），都保留 1:1 坐标与可点击 `base`。本次 N=8：raw 130.5 KiB / encode P50 0.67 ms / total P50 8.06 ms / OCR 1.000；glyph 131.0 KiB / 0.72 ms / 7.98 ms / 1.000。glyph 用真实事件才能画出指针轨迹、点击环、文本角标；没有事件时与 raw 等效，不要凭空造事件。
 - **若需要“刚刚在动”再追加 1 张动态图，绝不替换主图。** 小范围、需要方向：`flow` + N=2（只用最后两帧、窗口 62.5 ms、11.6 ms P50、132.3 KiB、OCR 0.972/宽松 1.0）；连续进度/等待/滚动且预算允许：`slit` + N ≤ 8（20.6 ms P50、134.4 KiB、OCR 1.000）；预算很紧时 N=4（14.2 ms）仍保真。
 - **边界**：最终状态必须能在最新帧看到（raw/glyph 1.000 的前提）。glyph 依赖事件源的坐标/时间质量；raw/glyph 不回答“之前发生了什么”。slit 的时带只能反映一条线（默认 active_center），且默认 `band_px=64` 对 937.5 ms@16 Hz 只填前 16 列，其余是洋红空列（建议宿主把 band_px 设为采样帧数；本次未调参、未评带语义）。若任务要“因果/轨迹”而非仅最新状态，转策略 B 并仍保留锚点。
-- **多图预算的硬边界（§2.6 实测）**：Trigger/Host 的 `capture.budget.max_images` 小于候选张数时，Host 在组装阶段从最老未 pinned 图开始丢并记 `degraded`。K=8 同编码序列、`max_images=2` 只保留最后 2 张：raw 请求体 1,368,117→349,212 B、最老锚龄 438.90→63.62 ms；grid 2,342,664→593,154 B、端点锚 64.26 ms，但窗口最老实际采样帧 251.76 ms。若一次请求有多张图，raw/glyph 锚点要放**最新/最后**或 pin（pin 未测）；不要把锚点放最老。
+- **多图预算的硬边界（§2.6 实测）**：Trigger/Host 的 `capture.budget.max_images` 小于候选张数时，Host 在组装阶段从最老未 pinned 图开始丢并记 `degraded`。K=8 同编码序列、`max_images=2` 只保留最后 2 张：raw 请求体 1,368,117→349,212 B、最老锚龄 438.90→63.62 ms；grid 2,342,664→593,154 B、端点锚 64.26 ms，但窗口最老实际采样帧 251.76 ms。若一次请求有多张图，raw/glyph 锚点要放**最新/最后**；§2.7 显示 pin 最老图会挤掉更新图并可能让请求超发，不应把锚点放最老或依赖 pin 绕过预算。
 
 ### 策略 B：过程 / 因果分析（多重证据；待验证假设）
 
 - **短窗口优先，4–8 帧就够，多数任务不要 16 帧。** 多时刻总览：`grid` N=4（11.54 ms P50、214.5 KiB、0.901；N 增大不提高 OCR，耗时也基本不变（pooled P50 N=4 11.541→N=16 11.480 ms，差 0.061 ms 在噪声内，不是有意义的改善），却让最老帧从 199→949 ms）；只把它当四格概览，最终状态用 raw/glyph 核实（grid 四格 OCR 限制见 1.3）。多区域因果/变化定位：`boxes` overlay N=4（13.11 ms、0.958；N=8 18.47 ms/0.877，N=16 28.58 ms/0.887）——**要精确文字别靠它**，给了 raw 还不行就不要用 boxes 作文字证据。短时拖动/回弹/滑入：`trail` N=4（13.89 ms、0.861；只用最后 3 帧，N 增大只增加最老帧，不提高准确率），避免在进度/滚动等残影处读字。
 - **`rank` 只做辅助运动/热区信号；`rgb` 不作为状态读出。** 如果非用 rgb 不可：用短窗 N=4（0.758）而不是 N=16（0.542），并且永远配 raw；本数据没有显示 rgb 的严格召回能超过同窗的 raw。rank 的 0.057 召回意味着它不能独立承担“告诉模型现在是什么状态”的职责。
 - **边界**：B 的所有图都可能引入旧状态、残影、框或标签；boundary 是必须配一张 raw/glyph 最新帧作为“当前状态”证据，并在 prompt 里区分“当前帧”与“历史/动态图”。若请求预算只允许 1 张图，不要用 B；走策略 A 的 raw/glyph。16 帧只用于允许约 1 s 旧证据的长过程（slit 32.6 ms / boxes 28.6 ms / rank 36.1 ms 的 P50，最老帧约 0.95–0.97 s）。
-- **多图预算会削掉过程覆盖（§2.6）**：grid 4 帧窗 × K=8 的最老实际采样帧龄，不限时 627.0 ms（max_images=8 为 627.3 ms）、max_images=4 时 377.0 ms、max_images=2 时只剩 251.8 ms。要保留超过约 0.25/0.38 s 的过程证据，`max_images` 不能是 2/4；预算紧时少采并拉开窗或 pin（未测），且仍配最新 raw/glyph 锚点。
+- **多图预算会削掉过程覆盖（§2.6）**：grid 4 帧窗 × K=8 的最老实际采样帧龄，不限时 627.0 ms（max_images=8 为 627.3 ms）、max_images=4 时 377.0 ms、max_images=2 时只剩 251.8 ms。要保留超过约 0.25/0.38 s 的过程证据，`max_images` 不能是 2/4；预算紧时少采并拉开窗；§2.7 显示 pin 旧图会让最新交付图龄升到 376 ms、pin 超额还会超发，不能把 pin 当作免费扩容。仍配最新 raw/glyph 锚点。
 - **注意最小帧数**：N=2 不能调用 rgb/trail/grid（fail-closed），不要把 N=2 的请求路由到它们；需要在 2 帧内完成动态观测时，只能用 flow/rank/slit/boxes/raw/glyph。
 
 ### 策略 C：低延迟 / 带宽优先（只保真最新状态时）
@@ -293,8 +372,8 @@
 - **合成数据、单一环境**：6 个 1280×720 合成界面、英文 UI、唯一主题/字体/尺度（1440/1080p/缩放/深色模式/中文文本/复杂图标未测）；不是实拍或真实用户会话，不能直接外推到任意 UI。
 - **不是 VLM**：没有调用任何模型、没有 token 级费用或任务成功率；EasyOCR 对 `ch_sim+en` 的识别只是可见文字能否读出的代理。OCR 对箭头、切片带、变化框的语义理解没有测量；对 `rank` 的“无字可读”及 `rgb/trail` 的旧状态误读是确定证据，但不代表 VLM 不能利用这些图形。
 - **OCR 口径**：**strict 是唯一主指标**（归一化后的子串命中）；strict 对单字 OCR 误读是严格/保守的，但 fuzzy 不是。0.85 宽松值只是近似可见性：198 例中 31 次 strict→fuzzy 救回有 **16 次**改变或丢失数字序列（64→66、87→82、12→2、12→10、7→丢等）；**不能把 fuzzy 当作数值正确或“部分可读”的证据，它也不保守**。阅读顺序是启发式（y 中心聚类）；`grid` 四格整图命中不证明最终格，`rgb/trail` 的命中也可能来自旧/残影字。OCR 只是可见文字探针，不是“模型相信了这个状态”的度量。
-- **计时/边界**：主基准只到单张 on-wire JSON 部件；§2.6 的请求级补充才走真实 Host 组装、预算裁剪、annotations/prompt 文本和完整请求体序列化，但两者都不含 HTTP/TLS、模型首 token、排队或模型时间。请求级补充是 5 次重复的黑盒墙钟（含 Host 调度和 worker 交接），只对 1 个场景、raw/grid、未 pinned 候选；时间只作量级。JPEG 只测 q90 4:2:0、1280×720；没有降质/缓存/多线程/批处理/GPU 编码。CPU 未隔离，未做多轮稳定运行、10,000 观测或内存/CPU 利用率剖析；P95/max 只基于 5 次重复。**不要拿本表与不同机器/不同负载的绝对值直接比较**。
-- **采样/参数**：只测了 16 Hz、最后 N 帧、N∈{2,4,8,16}、`EncodeParams::default()`。没有测其他帧率、非均匀采样、动态区域 ROI、`slit` 的 band_px/sample_rate_hz 调参、`boxes` ribbon 版式、`slit` XT 方向、`flow` 参数、`grid` cell_scale/label_scale、`rank` custom weights、`trail` 参数；`capture.budget.max_images` 的请求级交互仅见 §2.6（只测该预算，只测 raw/grid 同编码多图且全 unpinned；未测 mixed 编码、pinned、`max_bytes`/`max_tokens`、历史前缀复用或 K>8）。任何这些都可能改变字节/时延/OCR，结论只在默认参数下成立。
+- **计时/边界**：主基准只到单张 on-wire JSON 部件；§2.6 的请求级补充才走真实 Host 组装、预算裁剪、annotations/prompt 文本和完整请求体序列化，但两者都不含 HTTP/TLS、模型首 token、排队或模型时间。请求级补充是 5 次重复的黑盒墙钟（含 Host 调度和 worker 交接），只对 1 个场景、raw/grid；§2.6 未 pinned，§2.7 只补 K=8 的 `max_bytes`/`max_tokens`/pinned/组合，mixed、其他 K、其他场景/分辨率仍未测；时间只作量级。JPEG 只测 q90 4:2:0、1280×720；没有降质/缓存/多线程/批处理/GPU 编码。CPU 未隔离，未做多轮稳定运行、10,000 观测或内存/CPU 利用率剖析；P95/max 只基于 5 次重复。**不要拿本表与不同机器/不同负载的绝对值直接比较**。
+- **采样/参数**：只测了 16 Hz、最后 N 帧、N∈{2,4,8,16}、`EncodeParams::default()`。没有测其他帧率、非均匀采样、动态区域 ROI、`slit` 的 band_px/sample_rate_hz 调参、`boxes` ribbon 版式、`slit` XT 方向、`flow` 参数、`grid` cell_scale/label_scale、`rank` custom weights、`trail` 参数；预算交互见 §2.6（`max_images` 2/4/8、K=2/4/8、raw/grid、全 unpinned）与 §2.7（仅 K=8、单场景 `multi_region`、raw/grid：`max_bytes`/`max_tokens`/pinned/组合）；未测 mixed 编码、其他 K/场景/分辨率、历史前缀复用等。任何这些都可能改变字节/时延/OCR，结论只在默认参数下成立。
 - **反例保留**：`flow` 的 scroll 单字错（0.833 严格）；`rgb` 在 more frames（N=16）更差（0.542）并在 progress/multi 读旧值；`boxes` 在 text_change/progress 压字（0.714/0.750）；`trail` progress 0.500；`grid` 小字与四格限制；`rank` 17/24 全零；`slit`/`boxes`/`rank` 成本随 N 增大；`flow` 在 noise 变慢近 2 倍。**策略推荐已把这些反例作为边界，而不是只看均值。**
 
 ## 6. 复现与产物
@@ -313,12 +392,21 @@ python kernel/benchmarks/dynamic-media/run_request_budget.py
 
 它复用同一 corpus，真实 Host + 离线 Recorder，无需 OCR/网络/API key（或 `--skip-synth --skip-build` 只重算分析/环境）；约 40 s，写 `results/raw_request_budget.json` → `analyze_request.py` → `summary_request_budget*.csv` / `report_tables_request.md`，并更新 `environment.json`。等价的手工分步命令、各文件字段与数据字典见 [`kernel/benchmarks/dynamic-media/README.md`](../../kernel/benchmarks/dynamic-media/README.md)。在当前机器实测：主 benchmark 20 s（990 次运行）、OCR 约 103 s（198 例）、请求级补充 40 s（160 条实测）。不需要 API key、网络或付费调用；`--device cpu` 必须显式给出，默认 cuda 缺 CUDA 即退出。
 
+**§2.7 的预算边界补充单独一条命令**：
+
+```sh
+python kernel/benchmarks/dynamic-media/run_budget_modes.py
+```
+
+它复用同一 corpus、真实 Host + 离线 Recorder，无 OCR/网络/API key（`--skip-synth --skip-build` 可复用已编译产物）；约 9 s，写 `results/raw_budget_modes.json` → `analyze_budget_modes.py` → `summary_budget_modes*.csv` / `report_tables_budget_modes.md`（不覆盖 canonical raw）。
+
 本次仅新增文件（不改生产默认/共享接口/已有文档）：
 
 - [`kernel/examples/bench_dynamic_media.rs`](../../kernel/examples/bench_dynamic_media.rs)：单图编码主基准；只调用公开 `media::encode::encode`、`media::codec::encode_jpeg/decode_jpeg`、`adapter::base64_encode`；`annotation_text` 仅用于字节记账（注释标明是 host 格式复刻）。
 - [`kernel/examples/bench_dynamic_media_request.rs`](../../kernel/examples/bench_dynamic_media_request.rs)：请求级补充（§2.6）；同样只调用公开 Host/transport/media API，不修改 Host 或默认；用离线 `HttpBackend` Recorder 读真实 `req.body`。
-- [`kernel/benchmarks/dynamic-media/synth_ui.py`](../../kernel/benchmarks/dynamic-media/synth_ui.py)、[`ocr_eval.py`](../../kernel/benchmarks/dynamic-media/ocr_eval.py)、[`analyze.py`](../../kernel/benchmarks/dynamic-media/analyze.py)、[`analyze_request.py`](../../kernel/benchmarks/dynamic-media/analyze_request.py)、[`run_dynamic_media.py`](../../kernel/benchmarks/dynamic-media/run_dynamic_media.py)、[`run_request_budget.py`](../../kernel/benchmarks/dynamic-media/run_request_budget.py)、[`README.md`](../../kernel/benchmarks/dynamic-media/README.md)。
-- [`kernel/benchmarks/dynamic-media/results/`](../../kernel/benchmarks/dynamic-media/results)：`raw_measurements.json`、`raw_ocr.json`、`summary_conditions.csv`、`summary_pooled.csv`、`summary_tokens_n8.csv`、`report_tables.md`、`environment.json`；请求级补充 `raw_request_budget.json`、`summary_request_budget.csv`、`summary_request_budget_runs.csv`、`report_tables_request.md`。
+- [`kernel/examples/bench_dynamic_media_budget.rs`](../../kernel/examples/bench_dynamic_media_budget.rs)：预算边界补充（§2.7：max_bytes/max_tokens/pinned/组合）；同一 Host/Recorder 路径，含 pinned 反例与同时预算；不改生产默认。
+- [`kernel/benchmarks/dynamic-media/synth_ui.py`](../../kernel/benchmarks/dynamic-media/synth_ui.py)、[`ocr_eval.py`](../../kernel/benchmarks/dynamic-media/ocr_eval.py)、[`analyze.py`](../../kernel/benchmarks/dynamic-media/analyze.py)、[`analyze_request.py`](../../kernel/benchmarks/dynamic-media/analyze_request.py)、[`analyze_budget_modes.py`](../../kernel/benchmarks/dynamic-media/analyze_budget_modes.py)、[`run_dynamic_media.py`](../../kernel/benchmarks/dynamic-media/run_dynamic_media.py)、[`run_request_budget.py`](../../kernel/benchmarks/dynamic-media/run_request_budget.py)、[`run_budget_modes.py`](../../kernel/benchmarks/dynamic-media/run_budget_modes.py)、[`README.md`](../../kernel/benchmarks/dynamic-media/README.md)。
+- [`kernel/benchmarks/dynamic-media/results/`](../../kernel/benchmarks/dynamic-media/results)：`raw_measurements.json`、`raw_ocr.json`、`summary_conditions.csv`、`summary_pooled.csv`、`summary_tokens_n8.csv`、`report_tables.md`、`environment.json`；请求级补充 `raw_request_budget.json`、`summary_request_budget.csv`、`summary_request_budget_runs.csv`、`report_tables_request.md`；预算边界补充 `raw_budget_modes.json`、`summary_budget_modes.csv`、`summary_budget_modes_runs.csv`、`report_tables_budget_modes.md`。
 - [`docs/figures/dynamic-media/`](../figures/dynamic-media)：6 张 PNG 图（载荷、耗时、阶段耗时、召回热图、召回曲线、progress 九编码对照）。
 
-验证口径：`raw_measurements.json` 的 198 个 ok 条件只在第 1 次实测 repeat 1 各做一次 JPEG 解码 + JSON 往返自检（198 次通过）；warmup 与 repeat 2–5（另 792 条实测）未做自检。216 条件 = 198 ok×5 + 18 rejected；`raw_ocr.json` 198 例零错误。请求级补充 32 条件 × 5 = 160 条实测（每次新 Host）；60 条裁剪的实测都有与 `requested−delivered` 数值一致的 `degraded` 文本、100 条未裁剪 `degraded=[]`、`missing_feeds=[]`、无 aborted，且交付 URL 全部精确匹配并按最后 delivered 张顺序。复算时：请求级 `analyze_request.py` 的 2 个 CSV + `report_tables_request.md` 和主 `analyze.py` 的 3 个 CSV + `report_tables.md` 只依赖提交的 raw JSON；主 6 张图中 5 张只依赖 raw JSON，第 6 张 `contact-sheet-progress-n8.png` 还需同次 `bench_dynamic_media --emit` 的 PPM 目录（运行时产物，未提交）。不需要 OCR 或 Host 再推理。基线 `main 3ec81e0d`，工作分支 `dsh/dynamic-encoding-bench`；未 push、未建 PR。
+验证口径：`raw_measurements.json` 的 198 个 ok 条件只在第 1 次实测 repeat 1 各做一次 JPEG 解码 + JSON 往返自检（198 次通过）；warmup 与 repeat 2–5（另 792 条实测）未做自检。216 条件 = 198 ok×5 + 18 rejected；`raw_ocr.json` 198 例零错误。请求级补充 §2.6 32 条件 × 5 = 160 条实测（每次新 Host）；60 条裁剪的实测都有与 `requested−delivered` 数值一致的 `degraded` 文本、100 条未裁剪 `degraded=[]`、`missing_feeds=[]`、无 aborted，且交付 URL 全部精确匹配并按最后 delivered 张顺序。预算边界补充 §2.7 32 条件 × 5 = 160 条实测（每次新 Host）：160/160 `expected_matches` 为 true；56 项阈值后缀和校验 bad 0；独立纯模拟按 Host 的 `apply_image_budget`/`trim_images` 规则从候选成本/预算/pinned 重算 160/160 次的交付顺序、dropped 与 degraded 全匹配；仅 pinned 超额的两条件（raw、grid `pin_oldest3_over`）实际超出 `max_images=2`（发出 3 张、成对 degraded），其余全部在有效预算内。复算时：请求级 `analyze_request.py` 的 2 个 CSV + `report_tables_request.md`、预算边界 `analyze_budget_modes.py` 的 2 个 CSV + `report_tables_budget_modes.md`、主 `analyze.py` 的 3 个 CSV + `report_tables.md` 只依赖提交的 raw JSON；主 6 张图中 5 张只依赖 raw JSON，第 6 张 `contact-sheet-progress-n8.png` 还需同次 `bench_dynamic_media --emit` 的 PPM 目录（运行时产物，未提交）。不需要 OCR 或 Host 再推理。基线 `main 3ec81e0d`（#286 已合并 main 到 8bda240e），工作分支 `dsh/dynamic-encoding-bench`；未 push、未建 PR。

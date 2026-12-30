@@ -2,8 +2,9 @@
 
 Reproducible measurement of the nine `media::encode` encodings on a deterministic,
 synthetic dynamic-UI corpus.  It adds no production behaviour and changes no default:
-the Rust files are `kernel/examples/bench_dynamic_media.rs` (single-image encoding) and
-`kernel/examples/bench_dynamic_media_request.rs` (request-level `max_images` follow-up);
+the Rust files are `kernel/examples/bench_dynamic_media.rs` (single-image encoding),
+`kernel/examples/bench_dynamic_media_request.rs` (request-level `max_images` follow-up) and
+`kernel/examples/bench_dynamic_media_budget.rs` (max_bytes/max_tokens/pinned follow-up);
 everything else here is measurement code, generated raw data or the report input tables.
 The human report is
 `docs/checkpoints/2026-12-29-dsh-dynamic-media.md`.
@@ -51,6 +52,21 @@ to reuse existing stages.  It writes `results/raw_request_budget.json`,
 `results/report_tables_request.md`, and updates `environment.json`.  The report section
 is 2.6.
 
+## Budget-modes follow-up (`max_bytes`, `max_tokens`, `pinned`)
+
+```sh
+python kernel/benchmarks/dynamic-media/run_budget_modes.py
+```
+
+This third, independent one-command run reuses or creates the same corpus (`--skip-synth`
+to reuse), runs `--example bench_dynamic_media_budget` through the real Host and offline
+HTTP `HttpBackend` Recorder, then runs `analyze_budget_modes.py` and the environment
+collector. No OCR/network/API call; the canonical `raw_request_budget.json` and
+`raw_measurements.json` are never overwritten. It writes `results/raw_budget_modes.json`,
+`results/summary_budget_modes.csv`, `results/summary_budget_modes_runs.csv` and
+`results/report_tables_budget_modes.md`; the report section is 2.7. Use `--skip-build`
+to reuse the compiled example and `--skip-analyze` to skip re-aggregation.
+
 ## Files
 
 | file | purpose |
@@ -61,6 +77,12 @@ is 2.6.
 | `run_dynamic_media.py` | Orchestrator for the main run + shared `environment.json` collector. |
 | `analyze_request.py` | Aggregates `raw_request_budget.json` into the two request CSVs and `report_tables_request.md`. |
 | `run_request_budget.py` | One-command orchestrator for the request-level `max_images` follow-up (no OCR). |
+| `analyze_budget_modes.py` | Aggregates `raw_budget_modes.json` into `summary_budget_modes.csv`, `summary_budget_modes_runs.csv` and `report_tables_budget_modes.md`; verifies thresholds are candidate suffix sums and checks delivered/dropped/degraded. |
+| `run_budget_modes.py` | One-command orchestrator for the budget-modes follow-up (`max_bytes`/`max_tokens`/pinned/combinations; no OCR). |
+| `results/raw_budget_modes.json` | Unmodified output of `bench_dynamic_media_budget`: meta (frozen candidate URL bytes + Host visual token costs), 32 conditions, 160 runs (5 measured + 1 warmup per condition). |
+| `results/summary_budget_modes.csv` | One row per budget-mode condition: limits, delivered candidates/count, dropped, body bytes, degraded reasons, tokens and ages. |
+| `results/summary_budget_modes_runs.csv` | One flat row per measured run (160), including per-image ages, delivered/pinned candidates and raw timestamps. |
+| `results/report_tables_budget_modes.md` | Generated budget-mode tables quoted in report section 2.7. |
 | `results/raw_request_budget.json` | Unmodified output of `bench_dynamic_media_request`: meta, 32 conditions, 160 runs (5 measured + 1 discarded warmup per condition). |
 | `results/summary_request_budget.csv` | One row per (encoding, K, budget) condition: delivered/dropped, exact body byte range, degradation, latency and frame-age P50/P95/max. |
 | `results/summary_request_budget_runs.csv` | One flat row per measured run (160), including delivered candidates, per-image ages, timings and degraded text. |
@@ -144,15 +166,66 @@ is 2.6.
   e.g. `the capture budget dropped 6 oldest unpinned image(s)`. K=8 -> 2/4 drops 6/4 oldest
   candidates and keeps the last 2/4. Same delivered set yields identical image URLs.
   Body bytes are identical for all 5 repeats within each condition (min=max in every
-  condition of the submitted JSON). A systematic 1-byte cross-configuration difference
-  exists only for raw: 2 images delivered (ending frames 14,15) are 349,211 B for K=2 and
-  K=4/M=2, but 349,212 B for K=8/M=2, K=8 Host=2 and both K=8 two-level orders; 4 images
-  are 691,373 B for K=4 vs 691,374 B for K=8/M=4. Grid is stable at 593,154 /
-  1,178,602 / 2,342,664 B for those delivered counts, and 8 images are stable at
-  1,368,117 B raw / 2,342,664 B grid. The root cause of the 1-byte difference is not
-  isolated; raw JSON is authoritative and summaries carry min/max. Do not treat it as
+  condition of the submitted JSON). Within this canonical raw, a systematic 1-byte
+  cross-configuration difference exists only for raw: 2 images delivered (ending frames
+  14,15) are 349,211 B for K=2 and K=4/M=2, but 349,212 B for K=8/M=2, K=8 Host=2 and both
+  K=8 two-level orders; 4 images are 691,373 B for K=4 vs 691,374 B for K=8/M=4. Grid is
+  stable at 593,154 / 1,178,602 / 2,342,664 B for those delivered counts, and 8 images are
+  stable at 1,368,117 B raw / 2,342,664 B grid. The root cause of the 1-byte difference is
+  not isolated; raw JSON is authoritative and summaries carry min/max. Do not treat it as
   run-to-run noise or derive a byte formula from it.
+  **Cross-experiment note:** the budget-modes suite on HEAD 8bda240e measured raw AND grid
+  2/4-image bodies 1 B below this canonical raw for the same delivered subsets (e.g. raw
+  349,211 vs 349,212 and 691,373 vs 691,374; grid 593,153 vs 593,154 and 1,178,601 vs
+  1,178,602). The canonical raw is unchanged; the 1-byte difference is therefore not
+  exclusive to the raw configurations of this canonical raw and its source remains
+  unisolated. Use each raw as the authority for its own experiment.
 
+
+### Budget-modes follow-up (`raw_budget_modes.json.meta`)
+
+* **Scene / K**: `multi_region`, fixed K=8 raw/grid candidates identical in definition to the
+  K=8 candidates of the request suite: last 8 sampling windows ending at frames 8..15,
+  oldest first; raw = endpoint frame only, grid = four frames ending at the endpoint;
+  kWh=`EncodeParams::default()`, JPEG q90, annotations included; one `PreparedSample::Images`
+  block of feed 0, `latest.count=8`. 32 conditions x (1 warmup + 5 measured fresh-Host runs)
+  = 160 measured runs.
+* **max_bytes thresholds**: Trigger `capture.budget.max_bytes` is the exact sum of the data-URL
+  string lengths of the last m candidates, m in {4,2,1}. Host's `image_bytes` measure counts
+  the image/origin URL string length, not the whole `req.body`: raw m=4 limit 685,936 B vs
+  actual body 691,373 B. Values are frozen from `meta.candidate_costs[].data_url_bytes`.
+* **max_tokens thresholds**: Trigger `capture.budget.max_tokens` is the exact sum of the Host
+  visual-token estimate for the last m candidates (m in {4,2,1}):
+  `ModelLimits::default()` (deepseek preset) `image_tokens(ImageShape(w,h,Detail::High))` =
+  559 per raw image (1280x720) or 561 per grid image (1282x722). This is the Host's image
+  token estimate only: `round_input_tokens` from `RoundAssembled` also includes text/tools
+  and is not a provider bill.
+* **pinned cases** (Trigger max_images=2, both encodings): unpinned control; pin oldest #0;
+  pin oldest #0/#1; pin newest #7; pin oldest #0/#1/#2 (three pinned against limit 2).
+  The flag is set on `PreparedImage.pinned`. `trim_images` removes only the first/oldest
+  UNPINNED `SuffixPart::Image`: pinned images are always delivered, pinning old ones can
+  push out newer images, and three pinned images against max_images=2 are over-delivered as
+  3 images with a real `degraded` entry `the capture budget of 2 images cannot be met: every
+  remaining image is pinned` (plus the dropped-unpinned message). This is not a rejection;
+  max_images is a best-effort trim, not a hard cap.
+* **combinations**: Trigger `img4_bytes2_tokens4` (bytes binds, final last 2),
+  `img6_bytes4_tokens4` (bytes/tokens tie, final last 4), `img1_bytes4_tokens4` (images binds,
+  final last 1); plus Trigger max_images=4 with Host max_bytes=last2 or Host max_tokens=last2
+  (Host/Trigger min, final last 2). All combination candidates are unpinned.
+* **Checks / fields**: each run builds a fresh Host (Probe clock, TimedDevice, offline
+  HttpBackend Recorder) and reads actual `req.body`; delivered candidates are matched by
+  exact URL; `RoundAssembled.data.degraded[]` is recorded verbatim; `expected_matches`
+  compares actual order to the frozen prediction and is true for all 160 runs. The analyzer
+  independently checks that every non-null threshold is an exact candidate suffix sum
+  (56 checks, bad 0) and writes `summary_budget_modes.csv` (32 conditions) and
+  `summary_budget_modes_runs.csv` (160 runs). Frame ages use the same capture-to-request-ready
+  boundary as the request suite; tokens are also recorded as `round_input_tokens`,
+  `round_total_tokens` and `round_blocks`.
+* **Scope**: one scene, raw/grid, K=8, q90, default grid parameters; pinned only with
+  max_images=2 (not combined with max_bytes/max_tokens), no mixed encodings, other K,
+  other scenes/resolutions or history prefixes. Actual body bytes differ from the
+  canonical §2.6 raw by 1 B for the same delivered subsets on this HEAD; the canonical raw
+  is unchanged and each raw is the authority for its own experiment.
 
 ## Measured machine (2026-12-29, Asia/Shanghai)
 
@@ -163,6 +236,8 @@ Pillow 12.2.0. Benchmark `started_unix_s` 1798557386 -> 2026-12-29 23:16:26+08:0
 finished 23:16:46 (20 s); OCR 198 images sum 100.8 s plus 2.0 s reader load.
 Request-level follow-up: 2026-12-30 00:22:51-00:23:31 +08:00 (40 s), same machine/build;
 see `raw_request_budget.json.meta`.
+Budget-modes follow-up: 2026-12-30 10:45:25-10:45:34 +08:00 (9 s), same machine;
+see `raw_budget_modes.json.meta`.
 See `results/environment.json` for exact fields.
 
 ## Notes
@@ -173,9 +248,15 @@ See `results/environment.json` for exact fields.
   a VLM, not an action-success measure, and makes no claim about model reasoning.
 * For `grid`, OCR sees all four cells, so a token hit does not prove the final cell
   (bottom-right) was read; see the report limitations.
-* The request-level follow-up was run once (5 repeats per condition) on the shared machine;
-  dispatch/assembly wall times are noisy (5 repeats; order not randomized). Body bytes
-  are deterministic within each condition; the only 1-byte difference is the systematic
-  cross-configuration raw gap described above. It covers only `max_images` (not
-  `max_bytes`/`max_tokens`), un-pinned images and raw/grid; a systematic P50 reduction
-  was not established at 0.1 ms scale.
+* Request-level follow-ups were each run once (5 repeats per condition) on the shared
+  machine; dispatch/assembly wall times are noisy (5 repeats; order not randomized).
+  Body bytes are deterministic within each condition; the 1-byte difference described
+  above remains unisolated (the budget-modes suite on HEAD 8bda240e is 1 B below the
+  canonical raw for same raw/grid delivered subsets). §2.6's max_images suite is
+  un-pinned (K=2/4/8); §2.7's budget-modes suite adds `max_bytes`, `max_tokens`, pinned
+  and combinations only for K=8 raw/grid on `multi_region`. Pinned is retained even when
+  it leads to retaining older images, and three pinned images against max_images=2 are
+  over-delivered as 3 images with an explicit unmet-budget degraded message (not a
+  rejection and not a hard cap). Mixed encodings/scenes, other K/resolutions and
+  history prefix reuse are untested; a systematic P50 reduction was not established at
+  0.1 ms scale.
