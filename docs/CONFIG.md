@@ -90,7 +90,7 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 | `device.viewport` | string|null | `null` | 适配器请求的视口：`native` 或 `WxH`（两边为正整数）；`null` 表示适配器默认 1280x720 |
 | `device.device_scale_factor` | number|null | `null` | 设备像素比，指定时须为正的有限数。随附适配器在固定视口下默认使用 1，`native` 下须留为 `null` 并使用浏览器实际值 |
 | `device.capture_format` | string | `"jpeg"` | `capture` 请求的图像格式 |
-| `device.capture_quality` | uint | `90` | `capture` 请求的 JPEG 质量 |
+| `device.capture_quality` | uint | `90` | `capture` 请求的 JPEG 质量；浏览器设备要求 0–100，选择 PNG 时也校验此范围 |
 | `device.scene_max_age_us` | uint | `0` | 场景观测可用于规划效果的最长微秒数；0 表示总是用最近一次观测 |
 | `device.act_ttl_ms` | uint|null | `null` | `act` 请求在适配器里最多等待的毫秒数；缺省由设备决定 |
 | `device.max_pending` | uint | `256` | 宿主对设备保持的在途请求上限；超过上限的作业在到达设备前被拒 |
