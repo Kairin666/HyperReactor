@@ -1,6 +1,6 @@
 # 2026-12-30 原生 Windows 桌面适配器（真实 Win32 输入）检查点
 
-分支：`feat/native-win32-desktop`。当前 rebase 后基线/merge-base 为 `04a0bb2`（历史原始工作树基 `24e3dfe`；第一轮文档曾以 `f6800f3`/`f71e52a` 为基线；本轮在 `0571046` 之上修复；如之后再次 rebase，以当时父提交/merge-base 为准）。
+分支：`feat/native-win32-desktop`。当前 rebase 后基线/merge-base 为 `3306b46`（历史原始工作树基 `24e3dfe`；第一轮文档曾以 `f6800f3`/`f71e52a`/`04a0bb2` 为基线；如之后再次 rebase，以当时父提交/merge-base 为准）。
 工作树：`public-native-desktop`。范围：仅 `desktop/native/**`、`desktop/native.protocol.test.mjs`、本检查点。
 未修改 `desktop/adapter.mjs`、`desktop/README.md`、`package.json`、任何 Rust 文件或开放 PR 文件；未创建 PR。
 
@@ -95,7 +95,7 @@ DPI/几何场景失效、GDI 截图、失焦/拖动中断与真实释放验证�
 | --- | --- |
 | S1 | `backendStep` 在命令交给 helper 前置 `job.touched=true`；`confirmedEffect` 唯在 helper `ok:true` 后为真；`refuseOrFail` 仅 helper 明确注入前拒绝且无先前成功步骤时清除 touched 回 `rejected`；`claimedStep` 发出前预登记资源，中断时立即 `release` 并确认实际 held；`ActAbort` 记录 `abortedPending` 并在 detail 标明命令已发出、结果未知。覆盖 move/click/drag/press/key_down/key_up/hold_key/hold_button/scroll/focus 与原子 move_down；复核两个 repro 脚本均输出 `uncertain`、held 为空。 |
 | M1 | 原生测试增加临时锁 fail-fast 并提示独占空闲桌面；README/检查点明确不得与另一个 native 测试/桌面自动化/活跃用户并发；证据先按 helper input 日志 requested 与 fixture 事件、cursor 二次核对；仅 `applied` 且重新确认自有 fixture 仍前台时对受干扰证据重试（最多 3 次），rejected/uncertain 不重试。 |
-| L1/L2/L4/L6/L8 | 基线更新（见上，最终当前为 `04a0bb2`）；删除 `dpi==systemDpi` 强断言；state 事件带 held 并同步 adapter；helper ready 30 秒超时；helper move/wheel 目标检查（move 检查随后引入 M2，见下）。 |
+| L1/L2/L4/L6/L8 | 基线更新（见上，最终当前为 `3306b46`）；删除 `dpi==systemDpi` 强断言；state 事件带 held 并同步 adapter；helper ready 30 秒超时；helper move/wheel 目标检查（move 检查随后引入 M2，见下）。 |
 | L3/L5/L7/L9 | README 补充：退出前台恢复仅 owned 模式；原生未实跑项；helper 同步 capture 会延迟 stop/release 实际抬键；Add-Type 是否闪控制台未实测。 |
 
 ### 失败日志披露（不掩盖）
@@ -115,7 +115,7 @@ DPI/几何场景失效、GDI 截图、失焦/拖动中断与真实释放验证�
 | R2 锁 fail-fast 临时目录泄漏 | `NativeSession` 构造不再 `mkdtemp`；`start()` 在取得独占锁后才创建 tempDir/logPath/triggerPath，启动失败 catch 清理 tempDir 并释放锁；cleanup 对 null tempDir/logPath 安全。原生 test 1 新增模拟：写入存活外部 pid（process.ppid）为锁 owner → `blocked.start()` 立即拒绝、断言 `blocked.tempDir===null`、`blocked.child===undefined`、无新增 `hrt-native-desktop-*` 目录，然后移除模拟锁并正常运行。 |
 | R3 `sendinput_failed` 文案 | `claimedStep` 收到 helper 明确 `sendinput_failed`（helper 仅在 SendInput 成功后把键/按钮加入 held）时清除 job.resource（不执行 release），设置 `notPressedNote`；detail 追加 `the <key|button> <name> was not pressed (SendInput failed before the helper added it to held)`；状态仍为 `uncertain`（SendInput 失败语义不变）。离线 tri-state 测试断言含 `was not pressed` 且不含 `was released`。 |
 | R4 旧 generation 快照回滚 held | `applySnapshot` 对 `reported < epoch` 的迟到快照直接返回，不再覆盖 held/cursor。 |
-| R1 基线号 | 本检查点基线已更新为当前 rebase 后 `04a0bb2`（父提交/merge-base；历史基 `24e3dfe`/`f6800f3`/`f71e52a` 说明保留）。 |
+| R1 基线号 | 本检查点基线已更新为当前 rebase 后 `3306b46`（父提交/merge-base；历史基 `24e3dfe`/`f6800f3`/`f71e52a` 说明保留）。 |
 | R5/R6 | helper ready 30s 超时仅代码审查（无法在不改仓库情况下等待实测）；`scroll/wheel`、右/中键、`focus restore:true`、动态 DPI/几何/标题/隐藏/销毁仍未原生实跑，README 已如实列出（本轮新增 `move restore:true` 原生覆盖）；helper 崩溃/强杀无法抬键/恢复光标、capture 同步延迟 stop/release 仍为文档化残余风险。 |
 
 **M2 修复后真机探针（复核脚本，独占运行，仅 helper 自有 fixture）**：
