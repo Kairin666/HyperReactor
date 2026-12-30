@@ -8,6 +8,8 @@
 
 **2026-12-30 第二轮更新。** `origin/main` 已到 `3e8b2942` 并再次干净合入（merge commit `9af134417cc2d2d0e6363f832d235b7775b73387`，tree `6ac9fe48d6674ef9a31ea13c61486192497f42e8`）。WSL2 安装 Chrome for Testing 159.0.8154.112 后，此前 SKIPPED 的 Chromium 浏览器适配器、启动与 host-process 检查已实跑通过；验证脚本新增 libtest/TAP 结果计数守卫。详见 §10；§8、§9 中旧的未验证/基于旧树的措辞以 §10 为准。
 
+**2026-12-30 第三次更新。** `origin/main` 又前进到 `40976cf2`（11 个提交），lead 已把其合入本分支为 merge commit `a640ebac`。唯一冲突在 `docs/TESTING.md`：保留 main 的新浏览器说明，再接上分支的 Linux 三段并移除旧 Google Chrome 句。已在 `a640ebac` 的 `git archive` 上重跑完整 WSL2 验证，并按 main 新增的 16 个测试更新 `npm test` 预期计数；结果见 §11。
+
 ## 结论
 
 - **没有找到这五条分支的 PR 或 CI 证据。** `gh api repos/s772Au/HyperReactor/pulls?state=all&head=s772Au:<branch>` 五条均返回 `[]`；每个 head 的 `commits/<sha>/check-runs` 与 `actions/runs?head_sha=<sha>` 的 `total_count` 均为 0，`gh run list --branch <branch>` 也为空。当时的 `Core checks` 只由 push `main`、`pull_request` 和 `workflow_dispatch` 触发；只推分支不会产生运行。`main` `3ec81e0d` 自己的 push 运行成功（[run 52538518379](https://github.com/s772Au/HyperReactor/actions/runs/52538518379)），但它当时只有 `windows-latest`。
@@ -257,3 +259,19 @@ bash scripts/verify-linux-portability.sh
 - **此前 SKIPPED 的三组浏览器命令本次已真实执行并通过**：`HRT_TEST_SYSTEM_CHROMIUM=1 node --test browser/adapter-launch.test.mjs`（2）、`npm run test:adapter:linux`（60）、`npm run test:host-process:linux`（7）。不再有浏览器跳过项。
 
 **仍存在的边界（不是跳过项，但不算已验证）：** 1 个既存 `host::assembly::tests::phase12_microbench_materialize_owned_vs_shared` 仍是 ignored（未计入 1328/1367）；`acceptance_strict` / `acceptance_wave2`、release resident 与 `npm run test:browser` 仍未运行；Windows 回归未重跑；没有 CI/PR Actions 结果（token 无 `workflow` scope）；没有 Debian 真机验证；WSL2 的 Node 仍为 22.23.1（文档要求 24，仅警告）；Chrome for Testing 159 不是发行版 chromium 包。
+
+## 11 · 2026-12-30 第三次更新：合入 main 40976cf2、docs/TESTING.md 冲突解决与 a640ebac 全套复跑
+
+**新 main。** `origin/main` 从 `3e8b2942` 再前进 11 个提交到 `40976cf2aa3ff605177d270fa9dc72efcb8873cd`（相对 3e8b：18 files，+2562/−53）。lead 已将它合入本分支：**`a640ebac7bb5df1117272e4436ea3b30716d41ce`**，第一父 `e4ba558fe2c6c89d32c37fdf1f23a419706257c4`，第二父 `40976cf2`，tree `3bc5dec3a9ee98c8fc1a1535c4f7ccc0e4aebad4`。
+
+**冲突解决复核（没有覆盖他人改动）。** `git merge-tree --write-tree --messages e4ba558f 40976cf2` 退出 1，唯一冲突是 `docs/TESTING.md`（自动结果树 `5ef58059…`）；提交后的 `a640ebac` 与自动结果树之间 `git diff --name-status` **只有 `docs/TESTING.md`** 不同。即其他所有文件都是自动合并的原样，没有手工覆盖。冲突处是分支旧句 `The host browser checks above require Google Chrome…` 对 main 的新段 `Install the browser you want to test. Chrome is the default. Both Chrome and Microsoft Edge exercise the Chromium adapter…`。解决为：保留 main 的新段，紧接着保留分支的三段 Linux 说明（`node --test browser/adapter-launch.test.mjs`；`npm run test:adapter:linux`；`npm run test:host-process:linux`），保留 `In a container, use an init process…`，移除旧 Google Chrome 句。相对 merge-base `3e8b2942` 逐行核对：main 新增的 5 行全部存在；分支新增的 27 行中仅缺被有意移除的旧句；main 删除的 4 行均不再出现；没有冲突标记。main 在 `TESTING.md` 的其它新内容（`test:ring2` / `test:browser` 两行更新、`HRT_TEST_CHANNEL=msedge npm run test:ring2`、synthetic Node suites 与 desktop 说明）全部保留，分支的 `### Linux and Windows` 与 `### Host and adapter shutdown` 也完整。
+
+**计数守卫对 main 新增测试的正确响应。** 把 `a640ebac` 的 `git archive` 解到干净 WSL2 目录并原样跑脚本：step 0–7 通过；step 8 `npm test` 本身为 34 个 libtest 行、**1344 passed / 0 failed / 1 ignored**、所有 TAP 正常，但旧预期 1328 不匹配，脚本按设计打印 `FAIL: [npm-test] expected 34 libtest result line(s) with 1328 passed and 0 failed; saw 34 line(s): 1344 passed, 0 failed, 1 ignored.` 并 **`SCRIPT_EXIT=1`**（没有掩盖成绿）。核对 main 的新增用例：`host_llm` 149→151（+2）、`recovery_process` 61→73（+12，新增 `combined_*` 场景）、`evaluate_program_routes` example 10→12（+2），合计正好 +16；其余 suite 计数与行数不变。因此只把 `scripts/verify-linux-portability.sh` 中 `npm-test` 的预期 passed 数 **1328→1344**（预期行数仍 34）；这是本轮唯一的非 docs 改动，未放宽断言或超时，未改任何 tests。
+
+**更新后的完整 WSL2 复跑（a640ebac archive 解到干净的临时目录；Chrome for Testing 159.0.8154.112 已在 `/usr/bin/chromium`）。**
+- 结果：**`SCRIPT_EXIT=0`，无 `SKIPPED` 行、无 `FAIL` 行**；全部 14 条 `COUNT` 守卫通过。
+- libtest：45 个 `test result: ok` 行，**1383 passed / 0 failed / 1 ignored**。step 8 `npm test`：34 行 / **1344 passed / 0 failed / 1 ignored**；step 9 `host-process:linux`：2 行 / 7 passed；定向步骤 9 行 / 32 passed。
+- Node TAP：`desktop-adapter` 11/11；`adapter-launch` 2/2；`adapter:linux` 60/60；所有报告的 fail/cancelled/skipped/todo 均为 0。原先 SKIPPED 的三组 Chromium 命令仍全部真实执行并通过（2 + 60 + 7）。
+- **负向校验复跑**：在 a640ebac 快照复制脚本、仅把第一条 change_watch 的 `--exact` 名替换为不存在的名字；cargo 报 `0 passed; 0 failed; 66 filtered out` 退出 0，但脚本在 step 5 报 `FAIL: [change_watch-saturated] expected ... 1 passed ... saw ... 0 passed` 并 **退出 1**。副本随后删除。
+
+**仍有边界（同 §10）：** 无浏览器 SKIPPED；1 个既存 ignored（`phase12_microbench_materialize_owned_vs_shared`）仍 non-pass；`acceptance_strict` / `acceptance_wave2`、release resident、`npm run test:browser`、Windows 回归、CI、Debian 真机仍未验证；WSL2 Node 22.23.1；浏览器为 Chrome for Testing 159，非发行版 chromium。

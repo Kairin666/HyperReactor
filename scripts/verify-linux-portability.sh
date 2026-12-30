@@ -199,7 +199,7 @@ run_cargo_tests w0_process 1 8 --test w0_process -- --test-threads=1
 say "step 8: locked JavaScript dependencies and the default npm test suite"
 npm ci --ignore-scripts --no-audit --no-fund
 run_logged "npm-test" "$LOG_DIR/npm-test.log" npm test
-check_cargo_result "npm-test" 34 1328 "$LOG_DIR/npm-test.log"
+check_cargo_result "npm-test" 34 1344 "$LOG_DIR/npm-test.log"
 check_node_result "desktop-adapter" 11 11 "$LOG_DIR/npm-test.log"
 
 if [[ -x /usr/bin/chromium ]]; then
