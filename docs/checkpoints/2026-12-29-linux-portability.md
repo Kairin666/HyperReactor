@@ -6,6 +6,8 @@
 
 **2026-12-30 更新。** 本报告 §1–§7 保留对旧基线 `3ec81e0d` 的盘点；随后 `origin/main` 前进到 `4bea9c9d`，本分支已将其合入（merge commit `18cebd379d37a0040c012dff29c1631adff93afa`）。新基线计数、冲突解决与合并后验证见 §8。此后 lead 推送本分支被 GitHub 拒绝：当前 OAuth App token 没有 `workflow` scope，不能更新 `.github/workflows/ci.yml`。最终的最小重编把 live workflow 恢复为最新 `origin/main` 原样，Linux CI 改动仅作为 `scripts/linux-ci-draft.patch` 草案交付（§5、§9）；本分支不再声称 CI 已接线。
 
+**2026-12-30 第二轮更新。** `origin/main` 已到 `3e8b2942` 并再次干净合入（merge commit `9af134417cc2d2d0e6363f832d235b7775b73387`，tree `6ac9fe48d6674ef9a31ea13c61486192497f42e8`）。WSL2 安装 Chrome for Testing 159.0.8154.112 后，此前 SKIPPED 的 Chromium 浏览器适配器、启动与 host-process 检查已实跑通过；验证脚本新增 libtest/TAP 结果计数守卫。详见 §10；§8、§9 中旧的未验证/基于旧树的措辞以 §10 为准。
+
 ## 结论
 
 - **没有找到这五条分支的 PR 或 CI 证据。** `gh api repos/s772Au/HyperReactor/pulls?state=all&head=s772Au:<branch>` 五条均返回 `[]`；每个 head 的 `commits/<sha>/check-runs` 与 `actions/runs?head_sha=<sha>` 的 `total_count` 均为 0，`gh run list --branch <branch>` 也为空。当时的 `Core checks` 只由 push `main`、`pull_request` 和 `workflow_dispatch` 触发；只推分支不会产生运行。`main` `3ec81e0d` 自己的 push 运行成功（[run 52538518379](https://github.com/s772Au/HyperReactor/actions/runs/52538518379)），但它当时只有 `windows-latest`。
@@ -227,7 +229,7 @@ bash scripts/verify-linux-portability.sh
 - 完整 `bash scripts/verify-linux-portability.sh` 在合并后的树上重新执行，**第二次运行 `SCRIPT_EXIT=0`**：38 个 `test result: ok` 行，**1249 passed / 0 failed / 1 ignored**；唯一 skipped 仍是 `/usr/bin/chromium`。其中 step 8 `npm test`：30 个结果行，**1217 passed / 0 failed / 1 ignored**。
 - **第一次完整运行**在 step 8 的 `recovery_process` 中 `device_dispatch::program_second` 超时失败（该 suite 42.16s；同快照单独重跑 `recovery_process` 是 21/21 passed、3.38s；单测单独 1 passed、0.30s；第二次完整运行通过）。保留为 WSL2 重负载下的既存时序型 flake 记录：不修改断言/超时来掩盖，也不把它计为通过。
 - **1 个既存 ignored：** `host::assembly::tests::phase12_microbench_materialize_owned_vs_shared`（`3ec81e0d` 已存在；日志：`Phase12 profiling microbench: run explicitly with --ignored --nocapture`）。报告 §4 的 1201（`npm test`）与 1233（旧脚本）以及本节的 1217、1249 均是 passed 数，均不含这一条；0 failed 不等于所有用例全部执行。
-- 仍未验证：依赖 system Chromium 的浏览器适配器与 7 个 host-process 检查（本环境没有 `/usr/bin/chromium`）；`acceptance_strict` 与 `acceptance_wave2` 未运行；Windows 回归未在合并后重跑；任何 CI/PR 运行、Debian 机器。
+- 当时仍未验证：依赖 system Chromium 的浏览器适配器与 7 个 host-process 检查（本环境没有 `/usr/bin/chromium`）；`acceptance_strict` 与 `acceptance_wave2` 未运行；Windows 回归未在合并后重跑；任何 CI/PR 运行、Debian 机器。（第二轮已在 §10 用 Chrome for Testing 实跑 Chromium 步骤；其余边界仍见 §10。）
 
 ## 9 · 2026-12-30 追加：`workflow` scope 阻塞后的最小重编
 
@@ -235,4 +237,23 @@ bash scripts/verify-linux-portability.sh
 - 先 `git fetch origin main`：`origin/main` 已是 `f232551221f136b69d8373bf94e5a527b3a32bd0`（不是 `6c44faed` / `4bea9c9d`）。其 `.github/workflows/ci.yml` 的 blob 为 `d36d64315699bf63790a9fddad5ee35423ca1dbf`，与 `4bea9c9d`、`6c44faed` 的完全一致。本分支把 worktree/index 中该文件恢复为该 blob，`git diff origin/main -- .github/workflows/ci.yml` 为空；本轮不合并 `f2325512` 的其余改动。
 - 本分支相对 `origin/main` 原来对 workflow 的全部 delta 保存为 [scripts/linux-ci-draft.patch](../../scripts/linux-ci-draft.patch)：它是以最新 `origin/main` 的 `.github/workflows/ci.yml` 为基线的统一 diff，可从仓库根直接 apply。在恢复后的 live 文件上 `git apply --check scripts/linux-ci-draft.patch` 退出 0；**没有 apply、没有提交任何 workflow 变更**。
 - 报告 §5、§7 及 §3.1、§4 的 CI 表述已改；凡提原计划 workflow 改动均指向草案，口径为“当前 token 无 `workflow` scope，CI 草案随 PR 交付，需维护者应用后由 Actions 验证”。**CI 并未接线，也没有任何 Actions 运行结果。**
-- 本轮只撤销 live workflow 变更、新增草案、改报告；Rust/JS 源码、依赖与 `scripts/verify-linux-portability.sh` 未变。§8 的 WSL2 结果仍是最后一次完整验证的证据（代码树基于 `18cebd37`），因此未重跑完整 WSL。
+- 本轮只撤销 live workflow 变更、新增草案、改报告；Rust/JS 源码、依赖与 `scripts/verify-linux-portability.sh` 未变。§8 的 WSL2 结果仍是当时最后一次完整验证的证据（代码树基于 `18cebd37`），因此本轮未重跑完整 WSL。（第二轮 §10 已在 `9af13441`/`6ac9fe48` 的合并树与强化脚本上重跑全套。）
+
+## 10 · 2026-12-30 第二轮：真实 Chromium 实跑、防 0-test 假绿与最新 main 合并
+
+**浏览器环境安装（WSL2 Ubuntu 22.04.5 x86_64，仍不是 Debian/真机/CI）。** `apt-cache policy chromium` 在 Ubuntu 22.04 没有候选；`chromium-browser` 是 snap 过渡包，未采用。改为安装官方 **Chrome for Testing Stable `159.0.8154.112`**（从 `googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json` 取得 linux64 zip，下载并解压到 `/opt/chrome-for-testing/chrome-linux64/`），用 apt 安装 Chrome 运行库（`libnss3`、`libnspr4`、`libatk*`/`libatspi2.0-0`、`libgbm1`、`libasound2`、`libpango-1.0-0`、`libcairo2`、`fonts-liberation` 等），再 `ln -sfn /opt/chrome-for-testing/chrome-linux64/chrome /usr/bin/chromium`。冒烟确认：`/usr/bin/chromium --version` 输出 `Google Chrome for Testing 159.0.8154.112`，`--headless --no-sandbox --dump-dom` 输出 HTML 且退出 0。`/usr/bin/chromium` 是指向 Chrome for Testing 的符号链接。
+
+**最新 main 干净合入。** fetch 后 `origin/main` 为 `3e8b2942f3863d09e9c99c1c9e597c9214fea2c7`（相对上次合并基线 `4bea9c9d` 为 77 提交，99 files / +17545 −837）。先 `git merge-tree --write-tree --messages HEAD origin/main` 退出 0（只有 Auto-merging，没有冲突），再 `--no-ff` 合并为 `9af134417cc2d2d0e6363f832d235b7775b73387`（第一父 `fedc57d0`，第二父 `3e8b2942`，tree `6ac9fe48d6674ef9a31ea13c61486192497f42e8`，等于 merge-tree 的结果）。本分支未手工编辑 `browser/adapter.mjs`；main 的更新（包含 #317）由自动合并带入，并在下面全套实跑通过。`gh pr view 317` 现为 `state=MERGED`（提交 `e9e9fa18` 已在 origin/main）。live `.github/workflows/ci.yml` 仍是 `origin/main` 的 blob `d36d64315699bf63790a9fddad5ee35423ca1dbf`，`scripts/linux-ci-draft.patch` 对它的 `git apply --check` 仍退出 0；本轮没有改 live workflow。新 main 的 `cfg.*windows` grep 仍为 src 91 / tests 103，合并树为 src 91 / tests 129。
+
+**`scripts/verify-linux-portability.sh` 的防假绿强化（未改 timeout 或任何断言；本轮没有改 tests）。**
+- `run_cargo_tests` 用 `tee` 保留输出并检查：退出码 0、libtest `test result:` 行数精确等于预期、passed 精确等于预期、failed 为 0。筛选测试用 `--exact`；`file_url` 两个用例改按完整测试名分别执行。锁定：`contract_slots` 15、`managed_lifecycle` 1、`w7_program_frames` 3、两条 `change_watch` 各 1、两条 `file_url` 各 1、`host_process` 本地 URL 边界 1、`w0_process` 8。
+- `run_node_tests` 解析 Node TAP 摘要并要求 tests/pass 与预期精确相等且 failed/cancelled/skipped/todo 均为 0：`adapter-launch` 2/2，`adapter:linux` 60/60。`npm test` 另外用 `check_cargo_result` 查 34 个 libtest 结果行、1328 passed / 0 failed / 1 ignored，并用 `check_node_result` 查 `desktop-adapter` 11/11。`npm run test:host-process:linux` 查 2 个结果行、7 passed（`host_process` 6 + `recovery_operator_contract` 1）/ 0 failed。
+- **负向自测：** 把脚本复制到同目录，仅将第一条 `change_watch` 的 `--exact` 测试名替换为不存在的名字后运行。cargo 仍报 `test result: ok. 0 passed; 0 failed; ... 66 filtered out` 且退出 0，但脚本打印 `FAIL: [change_watch-saturated] expected 1 libtest result line(s) with 1 passed and 0 failed; saw 1 line(s): 0 passed, 0 failed, 0 ignored.` 并**退出 1**。强化前这会假绿；现在是明确失败。测试副本已删除，未改 tests。预期数与所测树的测试集合绑定；后续 suite 真有新增时须评审后更新计数，不能以放宽断言/超时过关。
+
+**强化脚本 + 合并后的 WSL2 全套结果（tree `6ac9fe48`，Rust 1.99.1，Node 22.23.1）。**
+- 完整运行（WSL2 临时日志）：**`SCRIPT_EXIT=0`，无 `SKIPPED` 行，无 `FAIL` 行**；所有 `COUNT` 守卫通过。运行副本只比最终文件少顶部注释（随后只改注释，`bash -n` 通过）。
+- libtest：45 个 `test result: ok` 行，**1367 passed / 0 failed / 1 ignored**。其中 step 8 `npm test` 34 行 = 1328 passed / 0 failed / 1 ignored；其余定向步骤合计 9 行 / 32 passed；step 9 `host-process:linux` 2 行 / 7 passed。
+- Node TAP：`desktop-adapter` **11/11**；`adapter-launch` **2/2**（真实 system Chromium 的临时与持久 profile）；`adapter:linux` **60/60**（此前 SKIPPED 的整条 Linux 浏览器适配器套件）；三次报告的 fail/cancelled/skipped/todo 都是 0。
+- **此前 SKIPPED 的三组浏览器命令本次已真实执行并通过**：`HRT_TEST_SYSTEM_CHROMIUM=1 node --test browser/adapter-launch.test.mjs`（2）、`npm run test:adapter:linux`（60）、`npm run test:host-process:linux`（7）。不再有浏览器跳过项。
+
+**仍存在的边界（不是跳过项，但不算已验证）：** 1 个既存 `host::assembly::tests::phase12_microbench_materialize_owned_vs_shared` 仍是 ignored（未计入 1328/1367）；`acceptance_strict` / `acceptance_wave2`、release resident 与 `npm run test:browser` 仍未运行；Windows 回归未重跑；没有 CI/PR Actions 结果（token 无 `workflow` scope）；没有 Debian 真机验证；WSL2 的 Node 仍为 22.23.1（文档要求 24，仅警告）；Chrome for Testing 159 不是发行版 chromium 包。
