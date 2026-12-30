@@ -19,9 +19,8 @@ use hyperreactor_kernel::{
             BlockKind, BlockSpec, ExternalSpec, FeedSpec, FeedWindow, ProgramRef, Protocol,
             RpmClass, SourceKind, TargetKind,
         },
-        state::Status,
     },
-    entries::{Access, Entry},
+    entries::Access,
     host::{
         Clock, Host, HostDeps, ManualClock, MonotonicClock,
         config::HostConfig,
@@ -38,8 +37,8 @@ use hyperreactor_kernel::{
     },
     triggers::Event,
 };
-use serde_json::{Value, json};
-use std::collections::HashMap;
+use serde_json::json;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
@@ -1450,10 +1449,12 @@ fn e4_an_estopped_host_stays_stopped_and_recovery_needs_a_fresh_host() {
 /// A unique directory under the private build target. It is removed with
 /// retries on drop; a worker or compiler still holding a file makes that
 /// visible instead of silently passing.
+#[cfg(windows)]
 struct TempTree {
     path: PathBuf,
 }
 
+#[cfg(windows)]
 impl TempTree {
     fn new(kind: &str, tag: &str) -> Self {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1501,6 +1502,7 @@ impl TempTree {
     }
 }
 
+#[cfg(windows)]
 impl Drop for TempTree {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
@@ -1580,13 +1582,15 @@ fn main(){
 mod managed_in_process {
     use super::*;
     use hyperreactor_kernel::{
+        contract::state::Status,
+        entries::Entry,
         host::{program::ManagedRunner, round::RoundId},
         managed::{
             CallId, DeployPolicy, Deployer, IsolateReason, Phase, Report, Runtime, SubmissionId,
             TrustLevel,
         },
     };
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
 
     const MANAGED: u64 = 1 << 32;
     const POLL_US: u64 = 5_000;
@@ -2442,6 +2446,7 @@ mod managed_in_process {
 #[cfg(windows)]
 mod hr_host_process {
     use super::*;
+    use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;

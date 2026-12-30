@@ -557,6 +557,7 @@ process.stdin.on("data", (chunk) => {
 "#;
 
 /// A managed worker that answers every call at once.
+#[cfg(windows)]
 const WORKER_FAST: &str = r#"use std::io::{self,BufRead,Write};
 fn main(){
     let mut out=io::stdout().lock();
@@ -571,6 +572,7 @@ fn main(){
 "#;
 
 /// A managed worker that answers each call after 1.5 seconds.
+#[cfg(windows)]
 const WORKER_SLOW: &str = r#"use std::io::{self,BufRead,Write};
 use std::thread;
 use std::time::Duration;
@@ -588,6 +590,7 @@ fn main(){
 "#;
 
 /// A managed worker that never answers a call.
+#[cfg(windows)]
 const WORKER_SILENT: &str = r#"use std::io::{self,BufRead,Write};
 use std::thread;
 use std::time::Duration;
@@ -602,6 +605,7 @@ fn main(){
 }
 "#;
 
+#[cfg(windows)]
 fn managed_config(dir: &TempDir, source: &Path) -> Value {
     json!({
         "managed": {
@@ -613,6 +617,7 @@ fn managed_config(dir: &TempDir, source: &Path) -> Value {
     })
 }
 
+#[cfg(windows)]
 fn managed_trigger(periodic: bool) -> Value {
     let source = if periodic {
         json!({"kind": "periodic", "period_ms": 1000})
@@ -1778,6 +1783,7 @@ fn a_managed_round_that_never_answers_is_isolated() {
 /// A managed worker that answers every call after 500 ms. Slow enough that a
 /// second invocation of an ordered Trigger waits while another Trigger's
 /// parallel invocation may be released first.
+#[cfg(windows)]
 const WORKER_PACED: &str = r#"use std::io::{self,BufRead,Write};
 use std::thread;
 use std::time::Duration;
@@ -1890,6 +1896,7 @@ fn triggers_with_different_lanes_share_one_managed_program_and_each_round_ends_o
 
 /// A managed worker that reports ready and parks without ever answering its
 /// first call. Only terminating its private job ends it.
+#[cfg(windows)]
 const WORKER_PARKED: &str = r#"use std::io::{self, Write};
 fn main(){
     println!("ready");
@@ -1903,6 +1910,7 @@ fn main(){
 /// A managed worker that answers its first two calls at once and parks on the
 /// third. With a periodic exclusive Trigger the first two rounds complete and
 /// leave a third call in flight for the revocation.
+#[cfg(windows)]
 const WORKER_TWO_THEN_PARK: &str = r#"use std::io::{self,BufRead,Write};
 fn main(){
     let mut out=io::stdout().lock();
