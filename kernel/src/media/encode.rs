@@ -845,9 +845,11 @@ struct Canvas {
 
 impl Canvas {
     fn new(width: usize, height: usize, fill: [u8; 4]) -> Self {
-        let mut data = Vec::with_capacity(width * height * 4);
-        for _ in 0..width * height {
-            data.extend_from_slice(&fill);
+        let mut data = vec![0u8; width * height * 4];
+        if fill != [0, 0, 0, 0] {
+            for pixel in data.as_chunks_mut::<4>().0 {
+                *pixel = fill;
+            }
         }
         Self { width, height, data }
     }
@@ -886,9 +888,24 @@ impl Canvas {
     }
 
     fn fill_rect(&mut self, x: i64, y: i64, width: i64, height: i64, color: [u8; 3]) {
-        for py in y..y + height {
-            for px in x..x + width {
-                self.put(px, py, color);
+        if width <= 0 || height <= 0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = x.saturating_add(width).min(self.width as i64);
+        let y1 = y.saturating_add(height).min(self.height as i64);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let (ux0, ux1) = (x0 as usize, x1 as usize);
+        let (uy0, uy1) = (y0 as usize, y1 as usize);
+        let fill = [color[0], color[1], color[2], 255];
+        for py in uy0..uy1 {
+            let row_start = (py * self.width + ux0) * 4;
+            let row_end = (py * self.width + ux1) * 4;
+            for pixel in self.data[row_start..row_end].as_chunks_mut::<4>().0 {
+                *pixel = fill;
             }
         }
     }
@@ -2049,19 +2066,21 @@ fn grid(input: &Input<'_>, p: &GridParams) -> Result<EncodedImage, EncodeError> 
     let t0 = input.frames[picks[0]].captured_us;
 
     let mut canvas = Canvas::new(out_width, out_height, [0, 0, 0, 255]);
+    let sx_offsets: Vec<usize> = (0..cell_w).map(|dx| (dx * width / cell_w) * 4).collect();
     let mut annotations = Vec::with_capacity(8);
     for (k, &index) in picks.iter().enumerate() {
         let (ox, oy) = ((k % 2) * (cell_w + gap), (k / 2) * (cell_h + gap));
         let frame = &input.frames[index];
         for dy in 0..cell_h {
             let sy = dy * height / cell_h;
-            for dx in 0..cell_w {
-                let i = (sy * width + dx * width / cell_w) * 4;
-                canvas.put(
-                    (ox + dx) as i64,
-                    (oy + dy) as i64,
-                    [frame.pixels[i], frame.pixels[i + 1], frame.pixels[i + 2]],
-                );
+            let src_row = &frame.pixels[sy * width * 4..(sy + 1) * width * 4];
+            let dst_start = ((oy + dy) * out_width + ox) * 4;
+            let dst_row = &mut canvas.data[dst_start..dst_start + cell_w * 4];
+            for (dst_px, &sx_off) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(&sx_offsets) {
+                dst_px[0] = src_row[sx_off];
+                dst_px[1] = src_row[sx_off + 1];
+                dst_px[2] = src_row[sx_off + 2];
+                dst_px[3] = 255;
             }
         }
         let seconds = (frame.captured_us - t0) as f64 / 1e6;
@@ -2308,5 +2327,57 @@ pub mod synthetic {
         scene.events.push(event(InteractionKind::Voice, 200, 0, 0, None, Some(450)));
         scene.events.push(event(InteractionKind::Voice, 800, 0, 0, None, None));
         scene
+    }
+}
+
+#[cfg(test)]
+mod grid_and_canvas_tests {
+    use super::*;
+
+    #[test]
+    fn fill_rect_clips_negative_and_out_of_bounds_edges_identically() {
+        let mut c = Canvas::new(8, 6, [10, 20, 30, 255]);
+        c.fill_rect(-2, -1, 5, 4, [200, 100, 50]);
+        c.fill_rect(6, 4, 10, 10, [1, 2, 3]);
+        c.fill_rect(0, 0, 0, 3, [9, 9, 9]);
+        for y in 0..6usize {
+            for x in 0..8usize {
+                let i = (y * 8 + x) * 4;
+                let expected = if x < 3 && y < 3 {
+                    [200, 100, 50, 255]
+                } else if x >= 6 && y >= 4 {
+                    [1, 2, 3, 255]
+                } else {
+                    [10, 20, 30, 255]
+                };
+                assert_eq!(&c.data[i..i + 4], &expected, "at ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn grid_handles_fractional_scales_and_odd_dimensions() {
+        let scene = synthetic::horizontal_motion(19, 13, 6, 1, 50_000);
+        let views: Vec<FrameView<'_>> = scene
+            .frames
+            .iter()
+            .zip(&scene.times_us)
+            .enumerate()
+            .map(|(i, (px, &t))| FrameView::new(19, 13, px, t, i as u64 + 1).unwrap())
+            .collect();
+        for cell_scale in [0.25, 0.5, 1.0, 1.5] {
+            let mut params = EncodeParams::default();
+            params.grid.cell_scale = cell_scale;
+            params.grid.gap_px = 5;
+            let img = encode(&EncodeRequest {
+                frames: &views,
+                format: Encoding::Grid,
+                params,
+                events: &[],
+            })
+            .unwrap();
+            assert!(img.pixels.chunks_exact(4).all(|px| px[3] == 255));
+            assert_eq!(img.annotations.len(), 8);
+        }
     }
 }

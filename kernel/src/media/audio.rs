@@ -146,6 +146,42 @@ pub struct CapturedAudio {
     samples: Vec<i16>,
 }
 impl CapturedAudio {
+    /// Construct canonical PCM16 audio directly from in-memory interleaved
+    /// signed-16 samples (e.g. from a warm local ASR / microphone buffer) with
+    /// the same bounds enforced on WAVE inputs.
+    pub fn from_pcm16(
+        sample_rate: u32,
+        channels: u16,
+        samples: Vec<i16>,
+    ) -> Result<Self, AudioInputError> {
+        validate_in_memory_spec(sample_rate, channels, samples.len(), 2)?;
+        Ok(Self {
+            sample_rate,
+            channels,
+            samples,
+        })
+    }
+
+    /// Construct canonical PCM16 audio directly from in-memory normalized
+    /// IEEE float32 samples in `[-1.0, 1.0]`, applying the same fail-closed
+    /// finiteness/range checks and quantization as `decode_wav`.
+    pub fn from_f32(
+        sample_rate: u32,
+        channels: u16,
+        samples: &[f32],
+    ) -> Result<Self, AudioInputError> {
+        validate_in_memory_spec(sample_rate, channels, samples.len(), 4)?;
+        let mut pcm = Vec::with_capacity(samples.len());
+        for (sample_index, &value) in samples.iter().enumerate() {
+            pcm.push(quantize_f32_sample(sample_index, value, value.to_bits())?);
+        }
+        Ok(Self {
+            sample_rate,
+            channels,
+            samples: pcm,
+        })
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -166,18 +202,28 @@ impl CapturedAudio {
     }
     /// Interleaved little-endian signed-16 PCM bytes.
     pub fn pcm_s16le(&self) -> Vec<u8> {
-        self.samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+        let mut out = Vec::with_capacity(self.samples.len() * 2);
+        for &s in &self.samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
     }
     /// A real RIFF/WAVE file with canonical PCM format tag 1 and 16-bit samples.
     pub fn canonical_wav(&self) -> Vec<u8> {
-        canonical_pcm16_wav(self.sample_rate, self.channels, &self.pcm_s16le())
+        canonical_pcm16_wav_samples(self.sample_rate, self.channels, &self.samples)
     }
     /// `data:audio/wav;base64,...` containing the canonical WAVE bytes.
     pub fn data_url(&self) -> String {
         let wav = self.canonical_wav();
         let mut out =
-            String::with_capacity(AUDIO_WAV_DATA_URL_PREFIX.len() + (wav.len() + 2) / 3 * 4);
+            String::with_capacity(AUDIO_WAV_DATA_URL_PREFIX.len() + wav.len().div_ceil(3) * 4);
         out.push_str(AUDIO_WAV_DATA_URL_PREFIX);
+        #[cfg(feature = "browser-host")]
+        {
+            use ::base64::Engine as _;
+            ::base64::engine::general_purpose::STANDARD.encode_string(&wav, &mut out);
+        }
+        #[cfg(not(feature = "browser-host"))]
         base64_into(&wav, &mut out);
         out
     }
@@ -544,21 +590,7 @@ pub fn decode_wav(bytes: &[u8]) -> Result<CapturedAudio, AudioInputError> {
         SampleEncoding::Float32 => {
             for (sample_index, c) in data.chunks_exact(4).enumerate() {
                 let bits = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                let value = f32::from_bits(bits);
-                if !value.is_finite() {
-                    return Err(AudioInputError::NonFiniteFloat { sample_index, bits });
-                }
-                // Strict normalized domain: finite out-of-range values are overflow, not silently clipped.
-                if !(-1.0..=1.0).contains(&value) {
-                    return Err(AudioInputError::FloatOutOfRange { sample_index, bits });
-                }
-                // Asymmetric endpoint-preserving scale; ties round away from zero (f32::round).
-                let scaled = if value >= 0.0 {
-                    value * 32767.0
-                } else {
-                    value * 32768.0
-                };
-                samples.push(scaled.round() as i16);
+                samples.push(quantize_f32_sample(sample_index, f32::from_bits(bits), bits)?);
             }
         }
         _ => unreachable!(),
@@ -570,10 +602,64 @@ pub fn decode_wav(bytes: &[u8]) -> Result<CapturedAudio, AudioInputError> {
     })
 }
 
-fn canonical_pcm16_wav(sample_rate: u32, channels: u16, pcm: &[u8]) -> Vec<u8> {
+fn validate_in_memory_spec(
+    sample_rate: u32,
+    channels: u16,
+    samples_len: usize,
+    input_bytes_per_sample: u16,
+) -> Result<(), AudioInputError> {
+    if !(1..=MAX_AUDIO_CHANNELS).contains(&channels) {
+        return Err(AudioInputError::InvalidChannels(channels));
+    }
+    if sample_rate == 0 || sample_rate > 384_000 {
+        return Err(AudioInputError::InvalidSampleRate(sample_rate));
+    }
+    if samples_len == 0 {
+        return Err(AudioInputError::EmptyPcm);
+    }
+    if !samples_len.is_multiple_of(channels as usize) {
+        return Err(AudioInputError::PcmNotFrameAligned {
+            bytes: samples_len.saturating_mul(usize::from(input_bytes_per_sample)),
+            block_align: channels * input_bytes_per_sample,
+        });
+    }
+    let decoded_bytes = samples_len
+        .checked_mul(2)
+        .ok_or(AudioInputError::DecodedPcmTooLarge {
+            bytes: usize::MAX,
+            limit: MAX_CAPTURE_PCM_BYTES,
+        })?;
+    if decoded_bytes > MAX_CAPTURE_PCM_BYTES {
+        return Err(AudioInputError::DecodedPcmTooLarge {
+            bytes: decoded_bytes,
+            limit: MAX_CAPTURE_PCM_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn quantize_f32_sample(sample_index: usize, value: f32, bits: u32) -> Result<i16, AudioInputError> {
+    if !value.is_finite() {
+        return Err(AudioInputError::NonFiniteFloat { sample_index, bits });
+    }
+    // Strict normalized domain: finite out-of-range values are overflow, not silently clipped.
+    if !(-1.0..=1.0).contains(&value) {
+        return Err(AudioInputError::FloatOutOfRange { sample_index, bits });
+    }
+    // Asymmetric endpoint-preserving scale; ties round away from zero (f32::round).
+    let scaled = if value >= 0.0 {
+        value * 32767.0
+    } else {
+        value * 32768.0
+    };
+    Ok(scaled.round() as i16)
+}
+
+fn canonical_pcm16_wav_samples(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+    let pcm_len = samples.len() * 2;
     let block_align = channels * 2;
-    let riff_size = 36u32 + pcm.len() as u32;
-    let mut out = Vec::with_capacity(44 + pcm.len());
+    let riff_size = 36u32 + pcm_len as u32;
+    let mut out = Vec::with_capacity(44 + pcm_len);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(b"WAVE");
@@ -586,28 +672,38 @@ fn canonical_pcm16_wav(sample_rate: u32, channels: u16, pcm: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&block_align.to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
-    out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
-    out.extend_from_slice(pcm);
+    out.extend_from_slice(&(pcm_len as u32).to_le_bytes());
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
     out
 }
+
+#[cfg(not(feature = "browser-host"))]
 fn base64_into(bytes: &[u8], out: &mut String) {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for chunk in bytes.chunks(3) {
         let a = chunk[0];
         let b = *chunk.get(1).unwrap_or(&0);
         let c = *chunk.get(2).unwrap_or(&0);
-        out.push(T[(a >> 2) as usize] as char);
-        out.push(T[(((a & 3) << 4) | (b >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            T[(((b & 15) << 2) | (c >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            T[(c & 63) as usize] as char
-        } else {
-            '='
-        });
+        let quad = [
+            T[(a >> 2) as usize],
+            T[(((a & 3) << 4) | (b >> 4)) as usize],
+            if chunk.len() > 1 {
+                T[(((b & 15) << 2) | (c >> 6)) as usize]
+            } else {
+                b'='
+            },
+            if chunk.len() > 2 {
+                T[(c & 63) as usize]
+            } else {
+                b'='
+            },
+        ];
+        // Every byte in `T` and `=` is 7-bit ASCII.
+        if let Ok(text) = std::str::from_utf8(&quad) {
+            out.push_str(text);
+        }
     }
 }
 
@@ -1069,5 +1165,71 @@ mod tests {
         assert_eq!(block.generation, 13);
         assert_eq!(block.prepared_us, 999);
         assert_eq!(block.sample, PreparedSample::Audio(vec![url]));
+    }
+
+    #[test]
+    fn in_memory_pcm16_and_f32_constructors_match_wav_decode_and_fail_closed() {
+        let samples = vec![0i16, 1234, -32768, 32767];
+        let pcm_audio = CapturedAudio::from_pcm16(16_000, 2, samples.clone()).unwrap();
+        let roundtrip = decode_wav(&pcm_audio.canonical_wav()).unwrap();
+        assert_eq!(roundtrip.samples(), samples.as_slice());
+        assert_eq!(roundtrip.data_url(), pcm_audio.data_url());
+        assert_eq!(pcm_audio.duration_us(), 125);
+
+        let f32_audio = CapturedAudio::from_f32(48_000, 1, &[-1.0, 0.0, 0.5, 1.0]).unwrap();
+        assert_eq!(f32_audio.samples(), &[-32768, 0, 16384, 32767]);
+        let wav_f32 = decode_wav(&wav(
+            WAVE_FORMAT_IEEE_FLOAT,
+            1,
+            48_000,
+            32,
+            &float_data(&[-1.0, 0.0, 0.5, 1.0]),
+        ))
+        .unwrap();
+        assert_eq!(f32_audio.samples(), wav_f32.samples());
+        assert_eq!(f32_audio.data_url(), wav_f32.data_url());
+
+        // Fail-closed validation on invalid specs/bounds/values.
+        assert_eq!(
+            CapturedAudio::from_pcm16(16_000, 0, vec![0]),
+            Err(AudioInputError::InvalidChannels(0))
+        );
+        assert_eq!(
+            CapturedAudio::from_pcm16(0, 1, vec![0]),
+            Err(AudioInputError::InvalidSampleRate(0))
+        );
+        assert_eq!(
+            CapturedAudio::from_pcm16(16_000, 1, vec![]),
+            Err(AudioInputError::EmptyPcm)
+        );
+        assert_eq!(
+            CapturedAudio::from_pcm16(16_000, 2, vec![1, 2, 3]),
+            Err(AudioInputError::PcmNotFrameAligned {
+                bytes: 6,
+                block_align: 4
+            })
+        );
+        assert!(matches!(
+            CapturedAudio::from_f32(16_000, 1, &[0.25, f32::NAN]),
+            Err(AudioInputError::NonFiniteFloat {
+                sample_index: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            CapturedAudio::from_f32(16_000, 1, &[1.05]),
+            Err(AudioInputError::FloatOutOfRange {
+                sample_index: 0,
+                ..
+            })
+        ));
+        let too_many = vec![0i16; MAX_CAPTURE_PCM_BYTES / 2 + 1];
+        assert_eq!(
+            CapturedAudio::from_pcm16(16_000, 1, too_many),
+            Err(AudioInputError::DecodedPcmTooLarge {
+                bytes: MAX_CAPTURE_PCM_BYTES + 2,
+                limit: MAX_CAPTURE_PCM_BYTES
+            })
+        );
     }
 }
