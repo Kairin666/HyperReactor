@@ -466,3 +466,5 @@ mod combined_macro_completed_applied_rejected;
 mod combined_macro_completed_rejected;
 #[path = "recovery_process/combined_macro_completed_returned.rs"]
 mod combined_macro_completed_returned;
+#[path = "recovery_process/combined_macro_completed_applied_uncertain.rs"]
+mod combined_macro_completed_applied_uncertain;
