@@ -238,7 +238,7 @@ pub fn compile(def: &MacroDef) -> Result<Plan, Invalid> {
         });
     }
 
-    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(def.steps.len());
     for (position, step) in def.steps.iter().enumerate() {
         if !is_label(&step.id, MAX_LABEL_LEN) {
             return Err(Invalid::BadStepId(step.id.clone()));
@@ -250,6 +250,7 @@ pub fn compile(def: &MacroDef) -> Result<Plan, Invalid> {
 
     let mut planned: Vec<PlannedStep> = Vec::with_capacity(def.steps.len());
     let mut returns: Vec<usize> = Vec::new();
+    let mut refs: Vec<TemplateRef> = Vec::new();
     let mut effect_steps = 0u32;
     let mut program_steps = 0u32;
     let mut model_steps = 0u32;
@@ -257,7 +258,7 @@ pub fn compile(def: &MacroDef) -> Result<Plan, Invalid> {
     let mut union = RightsSpec::default();
 
     for (position, step) in def.steps.iter().enumerate() {
-        let mut refs: Vec<TemplateRef> = Vec::new();
+        refs.clear();
         check_step(def, step, &types, &mut refs)?;
         // A step that touches anything outside the kernel declares the bits its
         // kind always needs, so an empty `rights` can never widen the caller.

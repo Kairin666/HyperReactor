@@ -193,27 +193,30 @@ fn set_leaf(root: &mut Value, path: &FieldPath, value: Value) -> Result<(), Reje
 
 /// The indices of a `{"$remove": [..]}` object, which must hold nothing else.
 fn parse_remove(path: &FieldPath, map: &Map<String, Value>) -> Result<Vec<u64>, Reject> {
-    let text = path.to_string();
     if map.len() != 1 {
-        return Err(Reject::MixedRemove { path: text });
+        return Err(Reject::MixedRemove {
+            path: path.to_string(),
+        });
     }
-    let expected = "$remove: uint[]".to_string();
     let Some(items) = map["$remove"].as_array() else {
         return Err(Reject::TypeMismatch {
-            path: text,
-            expected,
+            path: path.to_string(),
+            expected: "$remove: uint[]".to_string(),
         });
     };
-    let mut indices = Vec::new();
+    let mut indices = Vec::with_capacity(items.len());
     for item in items {
         let Some(index) = item.as_u64() else {
             return Err(Reject::TypeMismatch {
-                path: text,
-                expected,
+                path: path.to_string(),
+                expected: "$remove: uint[]".to_string(),
             });
         };
         if indices.contains(&index) {
-            return Err(Reject::DuplicateIndex { path: text, index });
+            return Err(Reject::DuplicateIndex {
+                path: path.to_string(),
+                index,
+            });
         }
         indices.push(index);
     }
@@ -467,6 +470,19 @@ pub fn apply_delta(
     apply_patch(base, patch, PatchMode::Edit)
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Apply a delta in the given mode.
 pub fn apply_patch(
     base: &TriggerConfig,
@@ -474,18 +490,23 @@ pub fn apply_patch(
     mode: PatchMode,
 ) -> Result<(TriggerConfig, Vec<FieldChange>), Reject> {
     let original = base.to_value();
-    let mut root = original.clone();
     let mut found = Found::default();
     // The cheap structural bounds come first: a list cap is known without
     // serializing anything.
     collect(&FieldPath::root(), patch, &original, &mut found)?;
     // Still before anything grows: the serialized size.
-    if serde_json::to_vec(patch).map_or(usize::MAX, |bytes| bytes.len()) > MAX_PATCH_BYTES {
+    let mut counter = ByteCounter(0);
+    let patch_bytes = match serde_json::to_writer(&mut counter, patch) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    };
+    if patch_bytes > MAX_PATCH_BYTES {
         return Err(Reject::TooLarge {
             what: "serialized bytes",
             limit: MAX_PATCH_BYTES,
         });
     }
+    let mut root = original.clone();
 
     // 1. An index past the end appends: grow every array addressed by position.
     let mut appended: BTreeSet<(String, u64)> = BTreeSet::new();
