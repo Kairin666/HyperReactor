@@ -3049,7 +3049,9 @@ fn run(args: Args) -> i32 {
             config.clock.start_us,
             &config_path,
             &text,
-            std::env::args().collect(),
+            // Only the executable name can contain non-Unicode bytes here.
+            // Render it for the JSON manifest, never for option parsing.
+            std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()).collect(),
         );
         manifest.jsonl = Some(display_path(path));
         manifest.panel = started.panel.as_ref().map(|panel| panel.url());
@@ -3660,7 +3662,16 @@ fn run_audio_file_diagnostic(path: &Path, max_chunk_bytes: usize) -> i32 {
 }
 
 fn main() -> ExitCode {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // Skip argv[0] before decoding. A Unix launcher may supply any byte
+    // string there. Do not silently substitute bytes in an option or path.
+    let Ok(raw) = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("hr-host: command-line arguments must be valid UTF-8");
+        return ExitCode::from(EXIT_CONFIG as u8);
+    };
     if raw.first().map(String::as_str) == Some("audio-request") {
         return ExitCode::from(audio_request_cli::run(&raw[1..]) as u8);
     }

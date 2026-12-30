@@ -1493,6 +1493,54 @@ fn the_command_line_is_checked() {
     assert!(String::from_utf8_lossy(&finished.stderr).contains("cannot read the configuration"));
 }
 
+#[cfg(unix)]
+#[test]
+fn non_utf8_argument_is_a_configuration_error_without_echoing_it() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = Command::new(host_bin())
+        .arg("--config")
+        .arg(std::ffi::OsStr::from_bytes(b"bad-path-\xff.json"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(EXIT_CONFIG));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("UTF-8"), "{stderr}");
+    assert!(!stderr.contains("bad-path-"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_executable_name_allows_help_and_manifest_recording() {
+    use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+
+    let name = std::ffi::OsStr::from_bytes(b"launcher-\xff/hr-host");
+    let help = Command::new(host_bin()).arg0(name).arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(EXIT_OK));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("usage: hr-host"));
+
+    let dir = TempDir::new("argv");
+    dir.write("echo.mjs", include_str!("fixtures/adapter-echo.mjs"));
+    let path = config_path(&dir, &json!({
+        "device": {"kind": "stdio", "command": [fixture_runtime(), "echo.mjs"]},
+        "obs": {"dir": dir.path().join("obs")},
+        "panel": {"port": 0},
+        "triggers": []
+    }));
+    let output = Command::new(host_bin())
+        .arg0(name)
+        .arg("--config").arg(&path)
+        .arg("--self-test")
+        .env("HRT_SELF_TEST_SECONDS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(EXIT_OK), "{}", String::from_utf8_lossy(&output.stderr));
+    let file = dir.path().join("obs/events.jsonl.manifest.json");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(manifest["argv"], json!(["launcher-\u{fffd}/hr-host", "--config", path, "--self-test"]));
+}
+
 #[test]
 fn the_documented_examples_are_valid() {
     let examples = documented_examples();
