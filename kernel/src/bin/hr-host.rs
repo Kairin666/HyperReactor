@@ -3934,6 +3934,10 @@ mod model_capability_declarations {
                     Err(error) => return Err(format!("accept failed: {error}")),
                 }
             };
+            // On Windows an accepted socket inherits the listener's nonblocking
+            // mode. Clear it before arming a read timeout; otherwise the first
+            // read while the client is still sending headers returns WouldBlock.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
