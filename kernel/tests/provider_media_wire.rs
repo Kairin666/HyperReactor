@@ -769,11 +769,50 @@ fn chat_wire_maps_history_without_leading_text_and_merges_late_assistant_text() 
 }
 
 #[test]
+fn chat_wire_keeps_complete_sequential_call_groups_in_order() {
+    let provider = chat_provider();
+    let mut request = ModelRequest::text("qwen-vl", "local-chat", "go");
+    request.input = vec![
+        json!({"role": "user", "content": "go"}),
+        json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}),
+        json!({"type": "function_call_output", "call_id": "c1", "output": "one"}),
+        json!({"type": "function_call", "call_id": "c2", "name": "wait", "arguments": "{\"ms\":1}"}),
+        json!({"type": "function_call_output", "call_id": "c2", "output": "two"}),
+    ];
+    let body = build_body(&provider, &request).expect("complete sequential groups are valid");
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "click", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "one"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "wait", "arguments": "{\"ms\":1}"}}]},
+            {"role": "tool", "tool_call_id": "c2", "content": "two"}
+        ])
+    );
+}
+
+#[test]
 fn chat_wire_refuses_malformed_function_history_and_unsupported_history_kinds() {
     let cases: Vec<(&str, Vec<Value>, &str)> = vec![
         ("orphan function_call_output", vec![json!({"type": "function_call_output", "call_id": "c1", "output": "ok"})], "must pair"),
         ("unclosed function_call", vec![json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"})], "must pair"),
         ("duplicate call id", vec![json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}), json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}), json!({"type": "function_call_output", "call_id": "c1", "output": "ok"})], "must pair"),
+        ("new function_call after a partial parallel result", vec![
+            json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}),
+            json!({"type": "function_call", "call_id": "c2", "name": "wait", "arguments": "{}"}),
+            json!({"type": "function_call_output", "call_id": "c1", "output": "ok1"}),
+            json!({"type": "function_call", "call_id": "c3", "name": "tg", "arguments": "{}"}),
+            json!({"type": "function_call_output", "call_id": "c2", "output": "ok2"}),
+            json!({"type": "function_call_output", "call_id": "c3", "output": "ok3"}),
+        ], "must pair"),
+        ("assistant text after a partial parallel result", vec![
+            json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}),
+            json!({"type": "function_call", "call_id": "c2", "name": "wait", "arguments": "{}"}),
+            json!({"type": "function_call_output", "call_id": "c1", "output": "ok1"}),
+            json!({"role": "assistant", "content": [{"type": "output_text", "text": "late"}]}),
+            json!({"type": "function_call_output", "call_id": "c2", "output": "ok2"}),
+        ], "must pair"),
         ("message while a call is open", vec![json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}), json!({"role": "user", "content": "interrupt"})], "must pair"),
         ("duplicate result", vec![json!({"type": "function_call", "call_id": "c1", "name": "click", "arguments": "{}"}), json!({"type": "function_call_output", "call_id": "c1", "output": "ok"}), json!({"type": "function_call_output", "call_id": "c1", "output": "ok"})], "must pair"),
         ("call missing name", vec![json!({"type": "function_call", "call_id": "c1", "arguments": "{}"})], "function_call history requires"),
@@ -1526,9 +1565,9 @@ fn a_real_host_functions_round_drives_chat_tool_calls_executes_click_and_replays
     let aborted: Vec<_> = events.iter().filter(|event| event.kind == hyperreactor_kernel::obs::EventKind::RoundAborted).collect();
     assert!(aborted.is_empty(), "no round aborted: {:?}", aborted.iter().map(|event| event.data.clone()).collect::<Vec<_>>());
     assert_eq!(
-        events.iter().filter(|event| event.kind == hyperreactor_kernel::obs::EventKind::RoundCommitted).count() >= 2,
-        true,
-        "both model rounds committed"
+        events.iter().filter(|event| event.kind == hyperreactor_kernel::obs::EventKind::RoundCommitted).count(),
+        2,
+        "exactly the two model rounds committed"
     );
     assert_eq!(http.stats().requests, 2);
     assert_eq!(http.stats().completed, 2);
@@ -1568,11 +1607,11 @@ fn chat_stream_mapper_aggregates_parallel_split_tool_calls_with_text_and_usage()
             ]}),
             None,
         ),
-        stream_frame(json!({"tool_calls": [{"index": 2, "function": {"name": "cli", "arguments": r#"{"t":"#}}]}), None),
+        stream_frame(json!({"tool_calls": [{"index": 2, "function": {"name": "click", "arguments": r#"{"t":"#}}]}), None),
         stream_frame(
             json!({"tool_calls": [
                 {"index": 2, "id": "call_c", "type": "function"},
-                {"index": 2, "function": {"name": "ck", "arguments": "1}"}}
+                {"index": 2, "function": {"name": "click", "arguments": "1}"}}
             ]}),
             None,
         ),
@@ -1669,15 +1708,20 @@ fn chat_stream_mapper_refuses_incomplete_conflicting_and_malformed_tool_call_sha
     let cases: Vec<(&str, Vec<SseFrame>, &str)> = vec![
         ("missing id at finish", vec![tool(json!({"index": 0, "type": "function", "function": {"name": "click", "arguments": "{}"}})), finish("tool_calls")], "missing an id"),
         ("missing name at finish", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"arguments": "{}"}})), finish("tool_calls")], "missing a function name"),
-        ("missing arguments at finish", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click"}})), finish("tool_calls")], "arguments are missing or not valid JSON"),
-        ("empty arguments at finish", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": ""}})), finish("tool_calls")], "arguments are missing or not valid JSON"),
-        ("malformed JSON arguments", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": r#"{"x":"#}})), finish("tool_calls")], "arguments are missing or not valid JSON"),
+        ("missing arguments at finish", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click"}})), finish("tool_calls")], "arguments are missing or not a JSON object"),
+        ("empty arguments at finish", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": ""}})), finish("tool_calls")], "arguments are missing or not a JSON object"),
+        ("malformed JSON arguments", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": r#"{"x":"#}})), finish("tool_calls")], "arguments are missing or not a JSON object"),
         ("unknown tool type", vec![tool(json!({"index": 0, "id": "call_1", "type": "custom", "function": {"name": "click", "arguments": "{}"}}))], "type is not function"),
         ("non-string tool type", vec![tool(json!({"index": 0, "id": "call_1", "type": 5, "function": {"name": "click", "arguments": "{}"}}))], "type is not function"),
         ("empty id", vec![tool(json!({"index": 0, "id": "", "type": "function", "function": {"name": "click", "arguments": "{}"}}))], "id is empty or not a string"),
         ("non-string id", vec![tool(json!({"index": 0, "id": 5, "type": "function", "function": {"name": "click", "arguments": "{}"}}))], "id is empty or not a string"),
         ("empty name", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "", "arguments": "{}"}}))], "function.name is empty or not a string"),
         ("non-string name", vec![tool(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": 5, "arguments": "{}"}}))], "function.name is empty or not a string"),
+        ("conflicting later name for the same index", vec![tool(call("call_1", "click", "{}")), tool(json!({"index": 0, "function": {"name": "wait"}}))], "function.name conflicts with its earlier name"),
+        ("conflicting shorter name for the same index", vec![tool(call("call_1", "click", "{}")), tool(json!({"index": 0, "function": {"name": "cli"}}))], "function.name conflicts with its earlier name"),
+        ("conflicting cumulative name for the same index", vec![tool(call("call_1", "click", "{}")), tool(json!({"index": 0, "function": {"name": "clickagain"}}))], "function.name conflicts with its earlier name"),
+        ("primitive JSON arguments are not an object", vec![tool(call("call_1", "click", "true")), finish("tool_calls")], "arguments are missing or not a JSON object"),
+        ("array JSON arguments are not an object", vec![tool(call("call_1", "click", "[]")), finish("tool_calls")], "arguments are missing or not a JSON object"),
         ("missing index", vec![tool(json!({"id": "call_1", "type": "function", "function": {"name": "click", "arguments": "{}"}}))], "no non-negative integer index"),
         ("negative index", vec![tool(json!({"index": -1, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": "{}"}}))], "no non-negative integer index"),
         ("fractional index", vec![tool(json!({"index": 0.5, "id": "call_1", "type": "function", "function": {"name": "click", "arguments": "{}"}}))], "no non-negative integer index"),

@@ -837,6 +837,18 @@ fn plan_messages<'a>(input: &'a [Value], instructions: Option<&'a str>) -> Resul
         match kind {
             Some("function_call") => {
                 let (calls, next) = plan_calls_run(input, index)?;
+                // A Chat assistant message carries one tool_calls group and
+                // must be followed by all of that group's tool results before
+                // any next assistant message. Once a result has been emitted
+                // the last message is a ToolResult: opening a new call group
+                // here would interleave a later result (e.g. c2) behind an
+                // unrelated assistant message and is not representable. Fail
+                // closed instead of emitting an invalid Chat sequence.
+                let continuing_group =
+                    matches!(messages.last(), Some(ChatMessagePlan::AssistantToolCalls { .. }));
+                if !open_calls.is_empty() && !continuing_group {
+                    return Err(chat_unsupported(CHAT_TOOL_HISTORY_PAIRING_UNSUPPORTED));
+                }
                 register_calls(&calls, &mut seen_calls, &mut open_calls)?;
                 if let Some(ChatMessagePlan::AssistantToolCalls { calls: existing, .. }) = messages.last_mut() {
                     existing.extend(calls);
@@ -1094,6 +1106,14 @@ impl Serialize for PartSer<'_> {
 
 const CHAT_MAX_ERROR_CHARS: usize = 300;
 
+/// Chat function arguments are a JSON object (the serialized function-call
+/// arguments), never a bare primitive or array. Both complete validation and
+/// the terminal emission use this one check.
+fn chat_arguments_are_object(arguments: &str) -> bool {
+    !arguments.is_empty()
+        && serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object())
+}
+
 #[derive(Debug, Default, Clone)]
 struct ChatToolCallState {
     call_id: Option<String>,
@@ -1264,8 +1284,8 @@ impl ChatStreamMapper {
             if state.name.is_empty() {
                 return Some(MapStatus::Invalid("chat tool call is missing a function name"));
             }
-            if state.arguments.is_empty() || serde_json::from_str::<Value>(&state.arguments).is_err() {
-                return Some(MapStatus::Invalid("chat tool call arguments are missing or not valid JSON"));
+            if !chat_arguments_are_object(&state.arguments) {
+                return Some(MapStatus::Invalid("chat tool call arguments are missing or not a JSON object"));
             }
         }
         None
@@ -1278,10 +1298,7 @@ impl ChatStreamMapper {
             let Some(call_id) = state.call_id.clone() else {
                 return MapStatus::Invalid("chat tool call is missing an id at completion");
             };
-            if state.name.is_empty()
-                || state.arguments.is_empty()
-                || serde_json::from_str::<Value>(&state.arguments).is_err()
-            {
+            if state.name.is_empty() || !chat_arguments_are_object(&state.arguments) {
                 return MapStatus::Invalid("chat tool call is incomplete at completion");
             }
             out.push(TransportEvent::FunctionArgsDone {
@@ -1447,17 +1464,14 @@ impl ChatStreamMapper {
             if let Some(name) = incoming_name {
                 if state.name.is_empty() {
                     state.name.push_str(name);
-                } else if state.name == name {
-                    // Repeated full name in later argument chunks.
-                } else if name.starts_with(state.name.as_str()) {
-                    // Cumulative streaming: "cli" then "click".
-                    state.name.clear();
-                    state.name.push_str(name);
-                } else if state.name.starts_with(name) {
-                    // A repeated shorter prefix adds nothing.
-                } else {
-                    // Fragment continuation: "cl" then "ick".
-                    state.name.push_str(name);
+                } else if state.name != name {
+                    // The first non-empty name is final. A different later
+                    // name is a conflict, never a fragment to concatenate or
+                    // a shorter prefix to ignore: fail closed before any
+                    // FunctionArgsDone can be emitted.
+                    return Some(MapStatus::Invalid(
+                        "chat tool call function.name conflicts with its earlier name",
+                    ));
                 }
             }
             if let Some(arguments) = incoming_arguments {
