@@ -214,6 +214,7 @@ Functions 的 `key_down` 与 `hold_key` 共用内核入口，输出白名单仍�
 - `context.follow` 为真时 `retarget_prompt` 到新检查点。
 - 决策：`Renew`（本轮续订意图或 tg 的 `+`）或 `Silent`；`finish(turn, decision)` 由 `Host::finish_round` 交回内核，发射 `round.finished`。
 - **供应商缓存命中只来自真实回执。** `ModelRound.usage` 只保存 `TransportEvent::Completed { usage }` 带来的供应端 `usage` 对象；`round.committed` 事件的 `cache_hit_tokens` / `cache_receipt` 仅从其中的 `input_tokens_details.cached_tokens`（或 `prompt_tokens_details.cached_tokens`、`prompt_cache_hit_tokens`、`cached_tokens`）取值。没有该字段就是 `null`，不因本地前缀相同而声称命中。稳定前缀本身是不可变 `CachePoint` 链：新后缀经 `commit_branch` 成为父节点的新增量，旧节点与共享前缀不被改写。
+- `round.committed` 的 `input_tokens` 和 `output_tokens` 取自同次回执的 `usage`。对应字段缺失时分别读取 `prompt_tokens` 和 `completion_tokens`。只接受非负整数，缺失或无效时记为 `null`。装配时的估算值和缓存命中数都不用于补算。
 - 生命周期（续订、静默后恰好一轮 Grace、Grace 再静默即结束、次数耗尽、到期、撤 FIRE）由内核决定，宿主只负责把决策交对。
 
 ## 6. 失败与取消
