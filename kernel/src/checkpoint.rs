@@ -760,8 +760,12 @@ impl std::fmt::Display for CheckpointError {
 impl std::error::Error for CheckpointError {}
 
 pub fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes { out.push_str(&format!("{b:02x}")); }
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
     out
 }
 
@@ -794,7 +798,7 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<CheckpointEnvelope, CheckpointErr
     let obj = value.as_object().ok_or_else(|| CheckpointError::Corrupt("envelope is not an object".to_owned()))?;
     let payload_value = obj.get("payload").ok_or_else(|| CheckpointError::Corrupt("missing payload".to_owned()))?;
     let version = payload_value.get("schema_version").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let checksum = obj.get("checksum").and_then(Value::as_str).ok_or_else(|| CheckpointError::Corrupt("missing checksum".to_owned()))?.to_owned();
+    let checksum = obj.get("checksum").and_then(Value::as_str).ok_or_else(|| CheckpointError::Corrupt("missing checksum".to_owned()))?;
     match version {
         0 => {
             // v0: no host/pending sections; checksum is over the v0 JSON value.
@@ -1031,7 +1035,7 @@ pub(crate) fn export_kernel_with_prefix(
                 || (slot.state == crate::State::Vacant && slot.terminal.is_none()),
             naturally_ended: slot.state == crate::State::Vacant && slot.terminal.is_none(),
             run_revoked: slot.run_revoked,
-            terminal: slot.terminal.as_ref().map(|t| serde_json::to_value(t).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "running".to_owned())),
+            terminal: slot.terminal.map(|t| t.as_str().to_owned()),
             terminal_at: slot.terminal_at,
             runtime: RuntimeCheckpoint { base: runtime.base, tick: runtime.tick, matched: runtime.matched, cooldown_until: runtime.cooldown_until, last: runtime.last, owed: runtime.owed, spent: runtime.spent, owed_due: runtime.owed_due.iter().copied().collect(), pending_due: runtime.pending_due, trailing_due: runtime.trailing_due, opportunities: runtime.opportunities, ticks_skipped: runtime.ticks_skipped, ticks_coalesced: runtime.ticks_coalesced, ticks_admission_refused: runtime.ticks_admission_refused, pending_event: runtime.pending_offer.as_ref().map(|pending| { let (source, name) = match &pending.event { crate::triggers::Event::ConditionNamed { name, .. } => ("condition", Some(name.clone())), crate::triggers::Event::Condition(_) => ("condition", None), crate::triggers::Event::Signal { name } => ("signal", Some(name.clone())), crate::triggers::Event::ExternalChannel { channel } => ("external", Some(channel.clone())), crate::triggers::Event::External => ("external", None), _ => ("event", None) }; PendingEventCheckpoint { source: source.to_owned(), name, opportunity_us: pending.opportunity_us, first_refused_us: pending.first_refused_us, attempts: pending.attempts, superseded: pending.superseded, deadline_us: pending.deadline_us, last_reason: pending.last_reason.to_owned() } }), event_offered: runtime.event_offered, event_admitted: runtime.event_admitted, event_merged: runtime.event_merged, event_dropped: runtime.event_dropped },
             recipe: match &slot.recipe {
@@ -1080,15 +1084,25 @@ pub(crate) fn restore_kernel_checked<T>(
         if sc.slot >= fresh.len() || fresh[sc.slot].generation != 0 { return Err(CheckpointError::Corrupt("invalid or duplicate checkpoint slot".to_owned())); }
         if sc.generation == 0 { return Err(CheckpointError::Corrupt("restored slot has zero generation".to_owned())); }
         let ring = parse_ring(&sc.ring).ok_or_else(|| CheckpointError::Corrupt("unknown ring in checkpoint".to_owned()))?;
-        let config: crate::contract::TriggerConfig = serde_json::from_value(sc.config.clone()).map_err(|e| CheckpointError::Corrupt(format!("invalid recovered TriggerConfig: {e}")))?;
+        let config = crate::contract::TriggerConfig::from_value(&sc.config).map_err(|e| CheckpointError::Corrupt(format!("invalid recovered TriggerConfig: {e}")))?;
         if let Err(violations) = crate::contract::validate::validate(&config) { return Err(CheckpointError::Corrupt(format!("recovered TriggerConfig violates contract: {violations:?}"))); }
         let version = crate::contract::ConfigVersion::new(sc.version).ok_or_else(|| CheckpointError::Corrupt("restored config version 0".to_owned()))?;
-        let terminal = match &sc.terminal { Some(s) => Some(serde_json::from_value::<crate::contract::Status>(Value::String(s.clone())).map_err(|e| CheckpointError::Corrupt(format!("unknown terminal status: {e}")))?), None => None };
+        let terminal = match &sc.terminal {
+            Some(s) => Some(
+                crate::contract::Status::ALL
+                    .iter()
+                    .copied()
+                    .find(|status| status.as_str() == s)
+                    .ok_or_else(|| CheckpointError::Corrupt(format!("unknown terminal status: {s}")))?,
+            ),
+            None => None,
+        };
+        let needs_cancellation = config.target.kind != crate::contract::config::TargetKind::Llm;
         let config = Arc::new(config);
         let slot = &mut fresh[sc.slot];
         restore_entry_denials(kernel, cp.kernel_id, slot, &sc.denied_entries)?;
         slot.generation = sc.generation; slot.ring = ring; slot.rights = Rights::from_bits(sc.rights);
-        slot.config = Some(config.clone()); slot.version = version; slot.fires = sc.fires; slot.last_fire_us = sc.last_fire_us;
+        slot.config = Some(config); slot.version = version; slot.fires = sc.fires; slot.last_fire_us = sc.last_fire_us;
         slot.created_at_us = sc.created_at_us; slot.updated_at_us = sc.updated_at_us; slot.run_revoked = sc.run_revoked;
         slot.stopped = sc.stopped;
         slot.paused = terminal.is_none() && !sc.naturally_ended;
@@ -1108,7 +1122,7 @@ pub(crate) fn restore_kernel_checked<T>(
         } else {
             crate::State::Running
         };
-        slot.cancellation = (config.target.kind != crate::contract::config::TargetKind::Llm).then(Default::default);
+        slot.cancellation = needs_cancellation.then(Default::default);
         let mut owed_due: std::collections::VecDeque<u64> = sc.runtime.owed_due.iter().copied().collect();
         if owed_due.is_empty() && sc.runtime.owed > 0 {
             owed_due.extend(std::iter::repeat(sc.runtime.base).take(sc.runtime.owed as usize));
