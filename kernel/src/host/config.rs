@@ -33,7 +33,7 @@ use crate::{
     host::program::{ANY_PROGRAM, TRACK_PROGRAM},
     obs::DEFAULT_PANEL_PORT,
     security,
-    transport::ProviderConfig,
+    transport::{ModelCapabilities, ProviderConfig},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -370,6 +370,14 @@ pub struct HttpModelConfig {
     /// (the bounded OpenAI-compatible Chat Completions wire).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wire: Option<String>,
+    /// Trusted-operator input modality declaration for the primary HTTP model.
+    /// Omitted means the legacy capabilities (text/image/video accepted, audio
+    /// refused). This declares what the operator vouches the route accepts; it
+    /// does not probe or grant provider support. Additional routes use
+    /// `model_routes[].capabilities`, not a capabilities object inside their
+    /// model entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ModelCapabilities>,
     /// Override only the preset's tool forwarding policy for this endpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_tools: Option<bool>,
@@ -1330,6 +1338,12 @@ pub struct PlannedGrant {
 pub struct Resolved {
     pub triggers: Vec<PlannedTrigger>,
     pub model: Option<ResolvedModel>,
+    /// Effective input-modality declaration of the primary `model` route.
+    /// HTTP models default to `ModelCapabilities::legacy()` when the optional
+    /// `model.capabilities` field is omitted; scripted or absent models keep
+    /// the same legacy default. Extra routes carry their own declarations in
+    /// `model_routes`.
+    pub model_capabilities: ModelCapabilities,
     pub model_routes: Vec<(ResolvedModel, crate::transport::ModelCapabilities)>,
     pub programs: ResolvedPrograms,
 }
@@ -1459,6 +1473,10 @@ pub static FIELDS: &[FieldDoc] = &[
     field("model.provider", Kind::String, "—", "供应端名：`deepseek-official`、`opendesign-amr`，或带 `base_url` 的自定义名"),
     field("model.base_url", Kind::NullableString, "null", "Responses 端点；覆盖预置供应端的端点。必须是 https，回环地址可用 http"),
     field("model.wire", Kind::NullableString, "null", "请求/响应线协议：`responses`（缺省）或 `chat-completions`（有界 OpenAI Chat Completions 线上文本/图像/音频子集）"),
+    field("model.capabilities.text", Kind::Bool, "true", "HTTP 主模型输入模态声明：允许文本输入；仅主 `model`（kind=http），缺省 true；受信操作者声明，不探测供应商"),
+    field("model.capabilities.image", Kind::Bool, "true", "HTTP 主模型输入模态声明：允许图像输入；缺省 true"),
+    field("model.capabilities.video", Kind::Bool, "true", "HTTP 主模型输入模态声明：允许视频帧输入；缺省 true"),
+    field("model.capabilities.audio", Kind::Bool, "false", "HTTP 主模型输入模态声明：允许音频输入；缺省 false；Chat 主路由须显式 true 才允许 input_audio"),
     field("model.send_tools", Kind::NullableBool, "null", "是否发送工具定义与选择策略，未指定时沿用供应端预设"),
     field("model.model", Kind::String, "—", "请求里的模型名"),
     field("model.key_env", Kind::NullableString, "null", "保存密钥的环境变量名（只写名字）；与 `key_file` 二选一"),
@@ -2053,11 +2071,21 @@ impl HostConfig {
         self.check_kernel(&mut errors);
         self.check_device(&mut errors);
         let model = self.model.as_ref().and_then(|m| Self::check_model(m, &mut errors));
+        let model_capabilities = match &self.model {
+            Some(ModelConfig::Http(http)) => http.capabilities.unwrap_or_default(),
+            _ => ModelCapabilities::legacy(),
+        };
         let mut model_routes = Vec::new();
         if !self.model_routes.is_empty() && self.model.is_none() {
             errors.push(ConfigError::new("model_routes", "additional routes require a default model"));
         }
         for (index, entry) in self.model_routes.iter().enumerate() {
+            if let ModelConfig::Http(http) = &entry.model && http.capabilities.is_some() {
+                errors.push(ConfigError::new(
+                    format!("model_routes[{index}].model.capabilities"),
+                    "additional routes declare capabilities in model_routes[].capabilities, not inside the route's model object",
+                ));
+            }
             let mut issues = Vec::new();
             let candidate = Self::check_model(&entry.model, &mut issues);
             for error in issues {
@@ -2114,6 +2142,7 @@ impl HostConfig {
             Ok(Resolved {
                 triggers,
                 model,
+                model_capabilities,
                 model_routes,
                 programs,
             })

@@ -725,7 +725,14 @@ fn prepare_models(resolved: &Resolved, base: &Path) -> Result<Option<SharedModel
     use hyperreactor_kernel::transport::{ModelCapabilities, ModelRoute, ModelRouter, ModelRule, ProviderConfig};
 
     let Some(primary) = &resolved.model else { return Ok(None) };
-    let entries = std::iter::once((primary, ModelCapabilities::legacy()))
+    let primary_capabilities = resolved.model_capabilities;
+    // Extra routes always build a ModelRouter. Without them, an undeclared or
+    // legacy-equivalent primary keeps the original direct single transport; a
+    // non-legacy declaration uses a one-route router so `capabilities()` can
+    // report it (HttpTransport declares none) and the router backstop applies.
+    let direct_primary = resolved.model_routes.is_empty()
+        && primary_capabilities == ModelCapabilities::legacy();
+    let entries = std::iter::once((primary, primary_capabilities))
         .chain(resolved.model_routes.iter().map(|(model, caps)| (model, *caps)));
     // Snapshot all keys first. Several approved models may use the same
     // variable. Scrub even on failure, before constructing any transport.
@@ -751,7 +758,7 @@ fn prepare_models(resolved: &Resolved, base: &Path) -> Result<Option<SharedModel
             }
             error
         })?;
-        if resolved.model_routes.is_empty() {
+        if direct_primary {
             return Ok(Some(transport));
         }
         let mut provider = match model {
@@ -3729,4 +3736,383 @@ fn main() -> ExitCode {
         return ExitCode::from(run_audio_file_diagnostic(path, bound) as u8);
     }
     ExitCode::from(run(args) as u8)
+}
+
+#[cfg(test)]
+mod model_capability_declarations {
+    use super::*;
+    use hyperreactor_kernel::{
+        Rights, Ring,
+        contract::config::{BlockKind, BlockSpec, Protocol},
+        host::{
+            Host, HostDeps, ManualClock,
+            config::HostConfig,
+            testing::{RecordingDevice, perf},
+        },
+        media::audio::AudioFileProducer,
+        obs::EventKind,
+        transport::ModelCapabilities,
+        triggers::Event,
+    };
+    use serde_json::{Value, json};
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpListener,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const NOW: u64 = 1_000_000;
+    static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_file(label: &str, bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "hr-wire-{label}-{}-{}.tmp",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::write(&path, bytes).expect("write temp fixture");
+        path
+    }
+
+    fn chat_document(port: u16, key_file: &str, capabilities: Option<Value>) -> Value {
+        let mut model = json!({
+            "kind": "http", "provider": "local-chat", "wire": "chat-completions",
+            "base_url": format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            "model": "qwen-vl", "key_file": key_file
+        });
+        if let Some(capabilities) = capabilities {
+            model["capabilities"] = capabilities;
+        }
+        json!({"device": {"url": "page.html"}, "model": model})
+    }
+
+    fn chat_stop_reply() -> Vec<u8> {
+        let role = json!({
+            "id": "chatcmpl-hr", "object": "chat.completion.chunk", "created": 1, "model": "qwen-vl",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
+        });
+        let stop = json!({
+            "id": "chatcmpl-hr", "object": "chat.completion.chunk", "created": 1, "model": "qwen-vl",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        });
+        format!("data: {role}\n\ndata: {stop}\n\ndata: [DONE]\n\n").into_bytes()
+    }
+
+    #[test]
+    fn prepare_models_reports_declared_primary_capabilities_and_preserves_the_direct_default() {
+        let key_path = temp_file("prepare-key", b"offline-fixture-key");
+        let key_string = key_path.to_string_lossy().into_owned();
+        let base = std::env::temp_dir();
+        let doc_default = chat_document(9, &key_string, None).to_string();
+        let (_, resolved_default) = HostConfig::check(&doc_default, NOW).expect("default config resolves");
+        assert_eq!(resolved_default.model_capabilities, ModelCapabilities::legacy());
+        let prepared_default = prepare_models(&resolved_default, &base).expect("default prepares").expect("model");
+        assert_eq!(
+            prepared_default.capabilities("local-chat", "qwen-vl"),
+            None,
+            "no declaration keeps the original direct HttpTransport path (which reports no capabilities)"
+        );
+        assert_eq!(prepared_default.sends_tools("local-chat", "qwen-vl"), Some(false));
+
+        let doc_empty = chat_document(9, &key_string, Some(json!({}))).to_string();
+        let (_, resolved_empty) = HostConfig::check(&doc_empty, NOW).expect("empty declaration resolves");
+        assert_eq!(resolved_empty.model_capabilities, ModelCapabilities::legacy());
+        let prepared_empty = prepare_models(&resolved_empty, &base).expect("empty declaration prepares").expect("model");
+        assert_eq!(
+            prepared_empty.capabilities("local-chat", "qwen-vl"),
+            None,
+            "an explicit declaration equivalent to legacy also keeps the original direct transport path"
+        );
+
+        let doc_audio = chat_document(9, &key_string, Some(json!({"audio": true}))).to_string();
+        let (_, resolved_audio) = HostConfig::check(&doc_audio, NOW).expect("declared config resolves");
+        assert_eq!(
+            resolved_audio.model_capabilities,
+            ModelCapabilities { text: true, image: true, video: true, audio: true }
+        );
+        let prepared_audio = prepare_models(&resolved_audio, &base).expect("declared prepares").expect("model");
+        assert_eq!(
+            prepared_audio.capabilities("local-chat", "qwen-vl"),
+            Some(ModelCapabilities::all()),
+            "a non-legacy declaration without extra routes uses a one-route ModelRouter carrying the declaration"
+        );
+        assert_eq!(prepared_audio.sends_tools("local-chat", "qwen-vl"), Some(false));
+        assert!(!prepared_audio.supports_shared_dispatch("local-chat", "qwen-vl"));
+
+        let restricted_caps = ModelCapabilities { text: true, image: false, video: true, audio: false };
+        let doc_restricted = chat_document(9, &key_string, Some(json!({"image": false}))).to_string();
+        let (_, resolved_restricted) = HostConfig::check(&doc_restricted, NOW).expect("partial config resolves");
+        assert_eq!(resolved_restricted.model_capabilities, restricted_caps);
+        let prepared_restricted = prepare_models(&resolved_restricted, &base).expect("restricted prepares").expect("model");
+        assert_eq!(
+            prepared_restricted.capabilities("local-chat", "qwen-vl"),
+            Some(restricted_caps),
+            "non-legacy restrictions also need the router to report their exact declaration"
+        );
+
+        // With additional routes the primary uses its declaration instead of the
+        // hard-coded legacy value, while each additional route keeps its own.
+        let routes = json!([{
+            "model": {
+                "kind": "http", "provider": "local-chat-second", "wire": "chat-completions",
+                "base_url": "http://127.0.0.1:9/v1/chat/completions/second",
+                "model": "qwen-second", "key_file": key_string
+            },
+            "capabilities": {"image": false, "video": false}
+        }]);
+        let mut with_routes = chat_document(9, &key_string, Some(json!({"audio": true})));
+        with_routes["model_routes"] = routes.clone();
+        let (_, resolved_routes) = HostConfig::check(&with_routes.to_string(), NOW).expect("routed config resolves");
+        let prepared_routes = prepare_models(&resolved_routes, &base).expect("routed prepares").expect("model");
+        assert_eq!(
+            prepared_routes.capabilities("local-chat", "qwen-vl"),
+            Some(ModelCapabilities::all()),
+            "the primary route uses its declared capabilities, not legacy"
+        );
+        assert_eq!(
+            prepared_routes.capabilities("local-chat-second", "qwen-second"),
+            Some(ModelCapabilities { text: true, image: false, video: false, audio: false }),
+            "the additional route keeps its own declaration"
+        );
+        assert!(prepared_routes.route_ok("local-chat", "qwen-vl").is_ok());
+        assert!(prepared_routes.route_ok("local-chat-second", "qwen-second").is_ok());
+
+        let mut routes_default = chat_document(9, &key_string, None);
+        routes_default["model_routes"] = routes;
+        let (_, resolved_routes_default) = HostConfig::check(&routes_default.to_string(), NOW).expect("default routed config resolves");
+        let prepared_routes_default = prepare_models(&resolved_routes_default, &base).expect("default routed prepares").expect("model");
+        assert_eq!(
+            prepared_routes_default.capabilities("local-chat", "qwen-vl"),
+            Some(ModelCapabilities::legacy()),
+            "an omitted primary beside routes still resolves to the legacy declaration"
+        );
+        let _ = fs::remove_file(&key_path);
+    }
+
+    fn wav_fixture() -> Vec<u8> {
+        let rate = 8_000u32;
+        let channels = 1u16;
+        let samples: Vec<i16> = (0..8).map(|index| (index as i16 - 4) * 900).collect();
+        let pcm: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        wav
+    }
+
+    fn spawn_chat_server(reply: Vec<u8>) -> (u16, thread::JoinHandle<Result<(String, String), String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err("no HTTP request arrived".to_owned());
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => return Err(format!("accept failed: {error}")),
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if buf.len() > 1_048_576 {
+                    return Err("request headers too large".to_owned());
+                }
+                let read = stream.read(&mut chunk).map_err(|error| format!("read request: {error}"))?;
+                if read == 0 {
+                    return Err("client closed before request headers".to_owned());
+                }
+                buf.extend_from_slice(&chunk[..read]);
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            if content_length == 0 {
+                return Err(format!("request has no body: {head}"));
+            }
+            while buf.len() < header_end + content_length {
+                let read = stream.read(&mut chunk).map_err(|error| format!("read body: {error}"))?;
+                if read == 0 {
+                    return Err("client closed before full body".to_owned());
+                }
+                buf.extend_from_slice(&chunk[..read]);
+            }
+            let body = String::from_utf8_lossy(&buf[header_end..header_end + content_length]).into_owned();
+            let response_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            );
+            stream.write_all(response_head.as_bytes()).map_err(|error| format!("write head: {error}"))?;
+            stream.write_all(&reply).map_err(|error| format!("write body: {error}"))?;
+            stream.flush().ok();
+            Ok((head, body))
+        });
+        (port, handle)
+    }
+
+    fn drive_until(host: &mut Host, now: &mut u64, ready: impl Fn(&Host) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stop = host.stop_handle();
+        while !ready(host) {
+            let seen = stop.generation();
+            *now += 1_000;
+            host.step(*now);
+            if ready(host) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "host did not settle");
+            stop.wait(Some(Duration::from_millis(2)), seen);
+        }
+    }
+
+    fn audio_trigger(channel: &str, reject_unsupported: bool) -> hyperreactor_kernel::contract::TriggerConfig {
+        let mut trigger = perf::model_trigger(None, channel, Protocol::Compact, "qwen-vl", vec![], 1, "listen to the audio");
+        trigger.inference.provider = Some("local-chat".into());
+        let mut params = serde_json::Map::new();
+        if reject_unsupported {
+            params.insert("on_unsupported".to_owned(), json!("reject"));
+        }
+        trigger.input.blocks.push(BlockSpec {
+            kind: BlockKind::Audio,
+            source: Some("program:17.filter".to_owned()),
+            params,
+            ..Default::default()
+        });
+        trigger
+    }
+
+    #[test]
+    fn declared_chat_audio_primary_reaches_a_real_local_http_backend_through_host() {
+        let key_path = temp_file("audio-key", b"offline-fixture-key");
+        let key_string = key_path.to_string_lossy().into_owned();
+        let (port, server) = spawn_chat_server(chat_stop_reply());
+        let doc = chat_document(port, &key_string, Some(json!({"audio": true})));
+        let (mut config, resolved) = HostConfig::check(&doc.to_string(), NOW).expect("declared config resolves");
+        assert_eq!(resolved.model_capabilities, ModelCapabilities::all());
+        let prepared = prepare_models(&resolved, &std::env::temp_dir()).expect("prepares").expect("model");
+        assert_eq!(prepared.capabilities("local-chat", "qwen-vl"), Some(ModelCapabilities::all()));
+        config.tools.enabled = false;
+        let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+        deps.model = Some(prepared);
+        deps.clock = Arc::new(ManualClock::new(NOW));
+        let mut host = Host::new(config, deps);
+        let mut now = NOW;
+        drive_until(&mut host, &mut now, |host| host.scene().observed);
+        let trigger = audio_trigger("audio-cap", false);
+        let handle = host.register(0, Ring::Reactor, Rights::ALL, Arc::new(trigger), now).expect("audio trigger registers");
+        let captured = AudioFileProducer::decode(&wav_fixture()).expect("decode real WAV fixture");
+        let captured_us = now + 1;
+        assert!(host.stage_captured_audio(&captured, 1, captured_us) >= 1, "audio feed stages through the formal API");
+        assert_eq!(
+            host.staged_for_mut(handle).expect("registered handle").get(1).expect("feed 1").sample,
+            hyperreactor_kernel::host::assembly::PreparedSample::Audio(vec![captured.data_url()])
+        );
+        let sent = captured_us + 1_000_000;
+        assert_eq!(host.deliver(Event::ExternalChannel { channel: "audio-cap".into() }, sent), 1);
+        now = sent;
+        drive_until(&mut host, &mut now, |host| host.rounds().is_empty() && host.llm_rounds().is_empty());
+
+        let (head, body_text) = server.join().expect("mock server joined").expect("local backend received the request");
+        assert!(head.starts_with("POST /v1/chat/completions "), "request line: {head}");
+        let body: Value = serde_json::from_str(&body_text).expect("Chat request body is JSON");
+        assert_eq!(body["model"], "qwen-vl");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+        assert!(body.get("input").is_none(), "the Responses shape was translated to Chat messages");
+        let messages = body["messages"].as_array().expect("Chat messages");
+        assert_eq!(messages[0]["role"], "system");
+        let user = messages.iter().rev().find(|message| message["role"] == "user").expect("user message");
+        let parts = user["content"].as_array().expect("multimodal content parts");
+        let audio = parts.iter().find(|part| part["type"] == "input_audio").expect("input_audio reached the backend");
+        let expected_data = captured.data_url();
+        let expected_base64 = expected_data.strip_prefix("data:audio/wav;base64,").expect("formal audio data URL");
+        assert_eq!(audio["input_audio"], json!({"data": expected_base64, "format": "wav"}));
+        assert!(parts.iter().any(|part| part["type"] == "text" && part["text"].as_str().is_some_and(|text| text.contains("listen to the audio"))), "{parts:?}");
+
+        let events = host.bus().snapshot(0);
+        let aborted: Vec<_> = events.iter().filter(|event| event.kind == EventKind::RoundAborted).collect();
+        assert!(aborted.is_empty(), "the declared-audio round must not abort: {:?}", aborted.iter().map(|event| event.data.clone()).collect::<Vec<_>>());
+        assert_eq!(events.iter().filter(|event| event.kind == EventKind::RoundCommitted && event.trigger == Some(handle)).count(), 1);
+        host.shutdown();
+        let _ = fs::remove_file(&key_path);
+    }
+
+    #[test]
+    fn default_chat_primary_still_rejects_audio_before_any_http_request() {
+        let key_path = temp_file("reject-key", b"offline-fixture-key");
+        let key_string = key_path.to_string_lossy().into_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let doc = chat_document(port, &key_string, None);
+        let (mut config, resolved) = HostConfig::check(&doc.to_string(), NOW).expect("default config resolves");
+        assert_eq!(resolved.model_capabilities, ModelCapabilities::legacy());
+        let prepared = prepare_models(&resolved, &std::env::temp_dir()).expect("prepares").expect("model");
+        assert_eq!(prepared.capabilities("local-chat", "qwen-vl"), None, "default stays on the direct transport path");
+        config.tools.enabled = false;
+        let mut deps = HostDeps::new(Arc::new(RecordingDevice::default()));
+        deps.model = Some(prepared);
+        deps.clock = Arc::new(ManualClock::new(NOW));
+        let mut host = Host::new(config, deps);
+        let mut now = NOW;
+        drive_until(&mut host, &mut now, |host| host.scene().observed);
+        let trigger = audio_trigger("audio-default", true);
+        let handle = host.register(0, Ring::Reactor, Rights::ALL, Arc::new(trigger), now).expect("audio trigger registers");
+        let captured = AudioFileProducer::decode(&wav_fixture()).expect("decode real WAV fixture");
+        let captured_us = now + 1;
+        assert!(host.stage_captured_audio(&captured, 1, captured_us) >= 1);
+        let sent = captured_us + 1_000_000;
+        assert_eq!(host.deliver(Event::ExternalChannel { channel: "audio-default".into() }, sent), 1);
+        now = sent;
+        drive_until(&mut host, &mut now, |host| host.rounds().is_empty() && host.llm_rounds().is_empty());
+
+        let events = host.bus().snapshot(0);
+        let aborted: Vec<_> = events.iter().filter(|event| event.kind == EventKind::RoundAborted).collect();
+        assert!(!aborted.is_empty(), "the default legacy declaration rejects the audio block: {events:?}");
+        let reason = aborted[0].data["reason"].as_str().unwrap_or_default();
+        assert!(reason.contains("UnsupportedModality") && reason.contains("audio"), "abort reason names the unsupported modality: {reason}");
+        assert_eq!(events.iter().filter(|event| event.kind == EventKind::RoundCommitted && event.trigger == Some(handle)).count(), 0);
+        match listener.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => panic!("the default legacy route sent an HTTP request for a rejected audio round"),
+            Err(error) => panic!("unexpected accept error: {error}"),
+        }
+        host.shutdown();
+        let _ = fs::remove_file(&key_path);
+    }
 }

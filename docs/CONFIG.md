@@ -98,7 +98,7 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 | `device.idle_poll_us` | uint | `5000` | 没有在途请求时设备泵阻塞等待的微秒数上限；适配器没有到达通知，这个值界定一条主动消息（事件、紧停）最久等多久 |
 | `model` | null \| {kind: http\|script, …} | `null` | 模型传输：`null`（纯程序）、`{"kind":"http", …}` 或 `{"kind":"script", …}` |
 | `model_routes` | array | `[]` | 附加可信路由，每项含 model 对象及可选的 capabilities，要求供应端与模型组合唯一 |
-| `model_routes[].model` | model | `—` | 与 model 相同的脚本或 HTTP 端点配置 |
+| `model_routes[].model` | model | `—` | 与 model 相同的脚本或 HTTP 端点配置；附加路由的 capabilities 只写在 `model_routes[].capabilities`，路由 model 对象内不接受 capabilities |
 | `model_routes[].capabilities.text` | bool | `true` | 允许文本输入 |
 | `model_routes[].capabilities.image` | bool | `true` | 允许图像输入 |
 | `model_routes[].capabilities.video` | bool | `true` | 允许视频帧输入 |
@@ -107,6 +107,10 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 | `model.provider` | string | `—` | 供应端名：`deepseek-official`、`opendesign-amr`，或带 `base_url` 的自定义名 |
 | `model.base_url` | string|null | `null` | Responses 端点；覆盖预置供应端的端点。必须是 https，回环地址可用 http |
 | `model.wire` | string|null | `null` | 线协议：`responses`（缺省）或 `chat-completions`（有界 OpenAI Chat Completions 子集，见 TRANSPORT.md §11） |
+| `model.capabilities.text` | bool | `true` | HTTP 主模型输入模态声明：允许文本输入；仅主 `model`（kind=http），缺省 true；受信操作者声明，不探测供应商 |
+| `model.capabilities.image` | bool | `true` | HTTP 主模型输入模态声明：允许图像输入；缺省 true |
+| `model.capabilities.video` | bool | `true` | HTTP 主模型输入模态声明：允许视频帧输入；缺省 true |
+| `model.capabilities.audio` | bool | `false` | HTTP 主模型输入模态声明：允许音频输入；缺省 false；Chat 主路由须显式 true 才允许 input_audio |
 | `model.send_tools` | bool|null | `null` | 是否发送工具定义与选择策略，未指定时沿用供应端预设 |
 | `model.model` | string | `—` | 请求里的模型名 |
 | `model.key_env` | string|null | `null` | 保存密钥的环境变量名（只写名字）；与 `key_file` 二选一 |
@@ -264,7 +268,7 @@ hr-host voice-query --config <host.json> (--transcript <text> | --transcript-fil
 }
 ```
 
-Trigger 在 `inference` 中指定 `provider` 和 `model`，缺失的分量取自主模型。组合必须唯一且已注册，匹配失败不会改投其他账号。附加 HTTP 路由沿用主模型的配置格式及密钥规则，可共用环境变量。每个路由独立声明输入能力，声明不改变供应端的实际协议。主模型沿用默认能力。
+Trigger 在 `inference` 中指定 `provider` 和 `model`，缺失的分量取自主模型。组合必须唯一且已注册，匹配失败不会改投其他账号。附加 HTTP 路由沿用主模型的配置格式及密钥规则，可共用环境变量。主 HTTP `model` 也可选用 `capabilities` 声明自己的输入模态（与 `model_routes[].capabilities` 相同的 `ModelCapabilities {text,image,video,audio}` 语义；省略字段按 legacy 缺省 true/true/true/false；只接受在 `kind:"http"` 的 `model` 上）。不写 `capabilities` 或写等价 legacy 时，主模型仍保持 legacy 默认能力与旧路径；显式声明非 legacy（例如在 Chat 主模型上写 `"capabilities": {"audio": true}`）会让 `hr-host::prepare_models` 按该声明装配/报告单路由 `ModelRouter`。附加路由仍各自在 `model_routes[].capabilities` 声明输入能力；不可以在 `model_routes[].model` 里写 `capabilities`（配置会拒绝并提示改用路由级字段）。这些声明是受信操作者的声明，不改变或探测供应端的实际协议。
 
 只登记可接收相同上下文的可信端点。授予切换模型的权限前，检查历史消息、预卷和工具结果是否允许发往所有可选端点。Trigger 不能自行增加端点或指定密钥来源。
 
@@ -443,7 +447,7 @@ cargo run --locked --manifest-path kernel/Cargo.toml --bin hr-host -- --config l
 
 若端点是本地或远程的 OpenAI-compatible `/v1/chat/completions` 服务，可用 `model.wire: "chat-completions"` 选择有界 Chat Completions 线（自定义 provider 同时给 `base_url` 指向该 Chat 端点；回环地址可用 http）。当前这条线只覆盖**无工具的多模态文本请求**：system/developer/user/assistant 消息、`input_image` → `image_url`（可选 `detail` auto/low/high）、wav/mp3 data URL 的 `input_audio` → `{data, format}`（或直接 Chat 形状的 `input_audio`），以及文本流式 SSE 与 usage。它**不发送工具菜单**：`tools` 非空且 `tool_choice` 非 `"none"`、任意非 `none` 的 `tool_choice`、或历史含 `function_call`/`function_call_output`/`reasoning` 等条目，都会在预检被 typed `Unsupported` 拒绝，不会静默丢弃；Chat 流式工具调用是后续 PR。因此 Functions 协议的活跃工具菜单不能配这条线，当前请用 `compact`/`symbols` 或不带工具的触发。默认 `model.wire` 缺省为 `responses`，两个 Responses 预设的字节、预检与编码体缓存行为不变。
 
-**Chat 线与宿主能力声明（重要）：** 主 `model` 路由在 `hr-host::prepare_models` 中固定使用 `ModelCapabilities::legacy()`——text/image/video 为 true、**audio 为 false**；`model_routes[].capabilities.audio` 缺省也为 false，`HttpTransport` 自身不声明能力。因此只给主 `model` 写 `wire: "chat-completions"` 时，文本与图像可用，但**主路由不能直接发送音频**：音频 feed 会在宿主组装阶段被省略/拒绝，不会到达 HTTP（wire 编码器本身支持 `input_audio` 只是必要条件）。要在宿主端使用 Chat 音频，需在 `model_routes` 另配一条带自身 `model.wire:"chat-completions"`、独立 provider/模型（及 `base_url`）、并显式声明 `capabilities.audio: true` 的附加路由，再把对应 Trigger 指向该路由。
+**Chat 线与宿主能力声明（重要）：** 输入模态由受信操作者的声明决定，**不是对供应商能力的探测或保证**。`HttpTransport` 自身不声明能力；`hr-host::prepare_models` 在主 HTTP `model.capabilities` 省略（或等价 legacy）时保持旧行为：无附加路由直接构建单端点传输，主路由按 `ModelCapabilities::legacy()`——text/image/video 为 true、**audio 为 false**。因此只给主 `model` 写 `wire: "chat-completions"` 时文本与图像可用，但**主路由默认仍不能发音频**：音频 feed 会在宿主组装阶段被省略/拒绝，不会到达 HTTP（wire 编码器支持 `input_audio` 是必要条件而非充分条件）。要在宿主端使用 Chat 音频，可在主 HTTP `model` 上显式声明 `"capabilities": {"audio": true}`（字段语义同 `model_routes[].capabilities`，只需写要改的字段，未写字段按 legacy 缺省 true/true/true/false）：无附加路由时 `prepare_models` 会构建带该声明的单路由 `ModelRouter`（`capabilities()` 返回声明，路由白名单固定为已注册 provider/model/effort），有附加路由时主路由使用该声明而不是硬编码 legacy；附加路由仍各自使用 `model_routes[].capabilities`（其缺省 audio=false），主声明不会扩到附加路由。只有主声明 `audio:true`（直连单路由）或附加路由 `capabilities.audio:true` 时，宿主才允许把 `input_audio` 送进对应路由；真实端点是否接受仍由供应商决定。显式声明 `text/image/video=false` 同样会限制对应模态。
 
 **历史兼容边界：** Chat wire 对 assistant/任意角色的 `output_text` 历史额外容忍空的 `annotations: []`（或 `null`；Responses 编辑/产出常见元数据，映射为纯文本并忽略空列表）。**非空 `annotations`**（引用/注释）及其他额外字段仍以 typed `Unsupported` 拒绝，不会静默丢弃引用；空 `content` 数组与空消息列表同样在预检拒绝。
 
