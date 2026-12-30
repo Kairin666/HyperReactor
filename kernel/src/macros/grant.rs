@@ -282,10 +282,15 @@ impl GrantStore {
                 return Err(GrantDenied::NoManagement { needed });
             }
         }
-        let doomed = self.closure_of(id);
-        for id in &doomed {
-            if let Some(grant) = self.grants.iter().find(|grant| grant.id == *id) {
+        let mut doomed = vec![id];
+        for grant in &self.grants {
+            if grant.id == id {
                 grant.token.cancel();
+            } else if grant.is_live()
+                && grant.upstream.is_some_and(|parent| doomed.contains(&parent))
+            {
+                grant.token.cancel();
+                doomed.push(grant.id);
             }
         }
         Ok(doomed)
@@ -294,26 +299,17 @@ impl GrantStore {
     /// Take back every grant of one holder, whatever issued it. The host calls
     /// this when an instance is destroyed.
     pub fn revoke_holder(&mut self, holder: Principal) -> Vec<GrantId> {
-        let doomed: Vec<GrantId> = self
-            .grants
-            .iter()
-            .filter(|grant| grant.is_live() && grant.holder == holder)
-            .map(|grant| grant.id)
-            .collect();
-        let mut all = doomed.clone();
-        for id in &doomed {
-            for other in self.closure_of(*id) {
-                if !all.contains(&other) {
-                    all.push(other);
-                }
-            }
-        }
-        for id in &all {
-            if let Some(grant) = self.grants.iter().find(|grant| grant.id == *id) {
+        let mut doomed = Vec::new();
+        for grant in &self.grants {
+            if grant.is_live()
+                && (grant.holder == holder
+                    || grant.upstream.is_some_and(|parent| doomed.contains(&parent)))
+            {
                 grant.token.cancel();
+                doomed.push(grant.id);
             }
         }
-        all
+        doomed
     }
 
     /// The first live `use` grant of the holder on this macro version.
@@ -397,21 +393,6 @@ impl GrantStore {
             next = parent.upstream;
         }
         out
-    }
-
-    /// The grant and every live grant issued under it. Grants follow their
-    /// upstream in issue order, so one forward pass finds the closure.
-    fn closure_of(&self, id: GrantId) -> Vec<GrantId> {
-        let mut doomed = vec![id];
-        for grant in &self.grants {
-            if grant.is_live()
-                && grant.upstream.is_some_and(|parent| doomed.contains(&parent))
-                && !doomed.contains(&grant.id)
-            {
-                doomed.push(grant.id);
-            }
-        }
-        doomed
     }
 }
 
