@@ -390,3 +390,5 @@ mod combined_macro_uncertain;
 mod combined_model_possible;
 #[path = "recovery_process/combined_model_rejected_pending.rs"]
 mod combined_model_rejected_pending;
+#[path = "recovery_process/combined_model_applied_rejected.rs"]
+mod combined_model_applied_rejected;
